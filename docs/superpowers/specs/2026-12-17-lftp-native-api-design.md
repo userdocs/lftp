@@ -251,6 +251,14 @@ Because security and integrity are #1 and the repository currently only has a le
 4. **Deterministic Offline Test Suite & Legacy Live-Network Test Gating *(Builder Call)*:**
    - Four existing upstream tests in `tests/` (`ftp-list`, `ftp-cls-l`, `http-get`, `lftp-https-get`) hit live external servers (`mirror.yandex.ru` and `lftp.yar.ru`), which would make offline WSL builds and GitHub Actions flaky.
    - Milestone 1 gates those 4 legacy live-internet tests behind `LFTP_RUN_LIVE_NET_TESTS=1` (returning Automake exit code `77` = `SKIP` when unset, preserving their logic intact for manual/scheduled live checks), while keeping existing offline tests (`ftp-mlsd`, `module1`, `lftp-queue-kill`) and all new loopback/in-process `tests/api-*.cc` tests active by default on every `make check`.
+5. **Cross-Agent (Gemini & Claude) Repository Tooling Layout:**
+   - **`AGENTS.md` (Canonical Single Source of Truth):** Loaded natively by Antigravity (Gemini) and other `AGENTS.md`-compatible harnesses; defines the `gh-swap userdocs` pre-commit gate, security/C++ invariants (`-fno-exceptions -fno-rtti`, single-threaded `SMTask`, zero `CmdExec::FeedCmd`), Ubuntu 24.04 Docker/WSL build & sanitizer commands, and the handoff workflow.
+   - **`CLAUDE.md` (Claude Code Entrypoint):** Slim import file (`@AGENTS.md` and `@docs/superpowers/STATUS.md`) so Claude Code expands the canonical rules and live status without duplicating prose or relying on Windows-fragile Git symlinks.
+   - **`.gemini/settings.json` (Gemini CLI Entrypoint):** Sets `"context": { "fileName": ["AGENTS.md", "GEMINI.md"] }` so standalone `gemini` CLI reads `AGENTS.md` directly without a redundant `GEMINI.md`.
+   - **`.agents/skills/lftp-dev-workflow/SKILL.md` + `.claude/skills/lftp-dev-workflow/SKILL.md`:** Canonical project runbook skill in `.agents/skills/` paired with a symlink-free forwarding `SKILL.md` in `.claude/skills/` + `tools/dev/Dockerfile` (`ubuntu:24.04` builder image) for identical Windows/WSL/Linux verification across Gemini and Claude.
+   - **`.mcp.json` (Claude Code Workspace MCP Parity):** Configures secret-free `context7` (`npx -y @upstash/context7-mcp`) for Claude Code without duplicating `.agents/mcp_config.json` in Antigravity.
+   - **`docs/superpowers/STATUS.md` (Live Cross-Agent Handoff Ledger):** Checked into Git and updated with each task commit alongside plan checkboxes (`- [x]`), recording active milestone, branch, last verified commit, test/ASan health, and exact next task.
+   - **`.gitattributes` & `.gitignore` Guardrails:** Enforces `eol=lf` on shell scripts, Autotools files, and C/C++ sources so Windows edits never break Linux `/bin/sh`, and ignores `.superpowers/`, `.claude/settings.local.json`, `compile_commands.json`, `.cache/`, and `.scannerwork/`.
 
 ---
 
