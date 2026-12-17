@@ -19,6 +19,7 @@
 
 #include <config.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,15 +143,20 @@ static void test_local_path_confinement() {
    char *base = mkdtemp(tmpl);
    assert(base != 0);
 
-   xstring allowed_dir;  allowed_dir.setf("%s/root", base);
-   xstring real_sub;     real_sub.setf("%s/root/real_sub", base);
-   xstring existing_f;   existing_f.setf("%s/root/real_sub/data.bin", base);
-   xstring sibling_dir;  sibling_dir.setf("%s/root-secret", base);
-   xstring outside_dir;  outside_dir.setf("%s/outside", base);
-   xstring sym_escape;   sym_escape.setf("%s/root/escape", base);
-   xstring sym_dangling; sym_dangling.setf("%s/root/dangling", base);
-   xstring dangling_dst; dangling_dst.setf("%s/outside/no-such-target", base);
-   xstring sym_inside;   sym_inside.setf("%s/root/in_link", base);
+   xstring allowed_dir;     allowed_dir.setf("%s/root", base);
+   xstring real_sub;        real_sub.setf("%s/root/real_sub", base);
+   xstring existing_f;      existing_f.setf("%s/root/real_sub/data.bin", base);
+   xstring sibling_dir;     sibling_dir.setf("%s/root-secret", base);
+   xstring sibling_file;    sibling_file.setf("%s/root-secret/file.txt", base);
+   xstring outside_dir;     outside_dir.setf("%s/outside", base);
+   xstring outside_file;    outside_file.setf("%s/outside/file.txt", base);
+   xstring sym_escape;      sym_escape.setf("%s/root/escape", base);
+   xstring sym_escape_file; sym_escape_file.setf("%s/root/escape_file", base);
+   xstring sym_dangling;    sym_dangling.setf("%s/root/dangling", base);
+   xstring sib_dangling;    sib_dangling.setf("%s/root-secret/dangling", base);
+   xstring base_dangling;   base_dangling.setf("%s/dangling_in_base", base);
+   xstring dangling_dst;    dangling_dst.setf("%s/outside/no-such-target", base);
+   xstring sym_inside;      sym_inside.setf("%s/root/in_link", base);
 
    assert(mkdir(allowed_dir, 0700) == 0);
    assert(mkdir(real_sub, 0700) == 0);
@@ -158,9 +164,18 @@ static void test_local_path_confinement() {
    assert(fd >= 0);
    assert(close(fd) == 0);
    assert(mkdir(sibling_dir, 0700) == 0);
+   fd = open(sibling_file, O_CREAT | O_WRONLY, 0600);
+   assert(fd >= 0);
+   assert(close(fd) == 0);
    assert(mkdir(outside_dir, 0700) == 0);
+   fd = open(outside_file, O_CREAT | O_WRONLY, 0600);
+   assert(fd >= 0);
+   assert(close(fd) == 0);
    assert(symlink(outside_dir, sym_escape) == 0);
+   assert(symlink(outside_file, sym_escape_file) == 0);
    assert(symlink(dangling_dst, sym_dangling) == 0);
+   assert(symlink(dangling_dst, sib_dangling) == 0);
+   assert(symlink(dangling_dst, base_dangling) == 0);
    assert(symlink(real_sub, sym_inside) == 0);
 
    ApiPolicy p;
@@ -209,18 +224,64 @@ static void test_local_path_confinement() {
    xstring via_sym; via_sym.setf("%s/escape/pwn.txt", allowed_dir.get());
    assert(p.ValidateLocalPath(via_sym).code == LFTP_API_ERR_POLICY_DENIED);
 
-   // Dangling symlink (leaf or intermediate) must FAIL
-   assert(p.ValidateLocalPath(sym_dangling).code == LFTP_API_ERR_POLICY_DENIED);
+   // Dangling symlink (leaf or intermediate) inside allowed_dir must FAIL with dangling-symlink error
+   ApiStatus st_in_dang = p.ValidateLocalPath(sym_dangling);
+   assert(st_in_dang.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_in_dang.sys_errno == ENOENT);
+   assert(strstr(st_in_dang.message, "dangling") != 0);
    xstring via_dangling; via_dangling.setf("%s/dangling/pwn.txt", allowed_dir.get());
-   assert(p.ValidateLocalPath(via_dangling).code == LFTP_API_ERR_POLICY_DENIED);
+   ApiStatus st_via_dang = p.ValidateLocalPath(via_dangling);
+   assert(st_via_dang.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_via_dang.sys_errno == ENOENT);
+
+   // In-bounds non-directory intermediate must return INVALID_ARGUMENT (ENOTDIR)
+   xstring in_nondir; in_nondir.setf("%s/child", existing_f.get());
+   ApiStatus st_in_nondir = p.ValidateLocalPath(in_nondir);
+   assert(st_in_nondir.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(st_in_nondir.sys_errno == ENOTDIR);
+
+   // Out-of-bounds non-directory intermediate paths must return uniform POLICY_DENIED (sys_errno == 0)
+   xstring sib_nondir; sib_nondir.setf("%s/child", sibling_file.get());
+   ApiStatus st_sib_nondir = p.ValidateLocalPath(sib_nondir);
+   assert(st_sib_nondir.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_sib_nondir.sys_errno == 0);
+   assert(!strcmp(st_sib_nondir.message, "local path is outside allowed directories"));
+
+   xstring esc_nondir; esc_nondir.setf("%s/escape/file.txt/child", allowed_dir.get());
+   ApiStatus st_esc_nondir = p.ValidateLocalPath(esc_nondir);
+   assert(st_esc_nondir.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_esc_nondir.sys_errno == 0);
+   assert(!strcmp(st_esc_nondir.message, "local path is outside allowed directories"));
+
+   xstring esc_file_sym; esc_file_sym.setf("%s/escape_file/child", allowed_dir.get());
+   ApiStatus st_esc_fsym = p.ValidateLocalPath(esc_file_sym);
+   assert(st_esc_fsym.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_esc_fsym.sys_errno == 0);
+   assert(!strcmp(st_esc_fsym.message, "local path is outside allowed directories"));
+
+   // Out-of-bounds dangling symlinks must also return uniform POLICY_DENIED (sys_errno == 0)
+   ApiStatus st_sib_dang = p.ValidateLocalPath(sib_dangling);
+   assert(st_sib_dang.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_sib_dang.sys_errno == 0);
+   assert(!strcmp(st_sib_dang.message, "local path is outside allowed directories"));
+
+   ApiStatus st_base_dang = p.ValidateLocalPath(base_dangling);
+   assert(st_base_dang.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_base_dang.sys_errno == 0);
+   assert(!strcmp(st_base_dang.message, "local path is outside allowed directories"));
 
    // xfer:destination-directory write must honor ValidateLocalPath
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, sibling_dir).code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, allowed_dir).ok());
 
    assert(unlink(sym_inside) == 0);
+   assert(unlink(base_dangling) == 0);
+   assert(unlink(sib_dangling) == 0);
    assert(unlink(sym_dangling) == 0);
+   assert(unlink(sym_escape_file) == 0);
    assert(unlink(sym_escape) == 0);
+   assert(unlink(outside_file) == 0);
+   assert(unlink(sibling_file) == 0);
    assert(unlink(existing_f) == 0);
    assert(rmdir(real_sub) == 0);
    assert(rmdir(outside_dir) == 0);

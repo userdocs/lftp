@@ -238,6 +238,69 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
    return ApiStatus::Ok();
 }
 
+static bool is_canonical_path_allowed(const char *canonical, const StringSet &allowed_dirs)
+{
+   if(!canonical || !*canonical)
+      return false;
+   size_t clen = strlen(canonical);
+   for(int i = 0; i < allowed_dirs.Count(); i++) {
+      const char *dir = allowed_dirs[i];
+      if(!dir || !*dir)
+         continue;
+      if(strcmp(dir, "/") == 0) {
+         if(canonical[0] == '/')
+            return true;
+         continue;
+      }
+      size_t dlen = strlen(dir);
+      if(strcmp(canonical, dir) == 0
+      || (clen > dlen && strncmp(canonical, dir, dlen) == 0 && canonical[dlen] == '/')) {
+         return true;
+      }
+   }
+   return false;
+}
+
+static bool is_strict_ancestor_of_any(const char *canonical, const StringSet &allowed_dirs)
+{
+   if(!canonical || !*canonical)
+      return false;
+   size_t clen = strlen(canonical);
+   for(int i = 0; i < allowed_dirs.Count(); i++) {
+      const char *dir = allowed_dirs[i];
+      if(!dir || !*dir)
+         continue;
+      size_t dlen = strlen(dir);
+      if(strcmp(canonical, "/") == 0) {
+         if(dlen > 1 && dir[0] == '/')
+            return true;
+         continue;
+      }
+      if(dlen > clen && strncmp(dir, canonical, clen) == 0 && dir[clen] == '/')
+         return true;
+   }
+   return false;
+}
+
+static ApiStatus outside_allowed_dirs_error()
+{
+   return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
+}
+
+static ApiStatus handle_non_dir_component(const char *prefix_path, const StringSet &allowed_dirs)
+{
+   char *comp_res = realpath(prefix_path, 0);
+   bool comp_allowed = comp_res && is_canonical_path_allowed(comp_res, allowed_dirs);
+   free(comp_res);
+   if(!comp_allowed)
+      return outside_allowed_dirs_error();
+   return ApiStatus::Error(
+      LFTP_API_ERR_INVALID_ARGUMENT,
+      "non-directory component in local path",
+      "path",
+      ENOTDIR);
+}
+
 ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canonical_out) const
 {
    if(!input_path || !*input_path)
@@ -298,45 +361,57 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
          if(S_ISLNK(lst.st_mode)) {
             struct stat target_st;
             if(stat(prefix.get(), &target_st) != 0) {
+               int saved_errno = errno;
+               char *parent_res = realpath(last_existing_prefix.get(), 0);
+               if(!parent_res)
+                  return outside_allowed_dirs_error();
+               xstring cand(parent_res);
+               free(parent_res);
+               if(!cand.ends_with("/"))
+                  cand.append('/');
+               cand.append(segs[i]);
+               if(!is_canonical_path_allowed(cand.get(), allowed_local_dirs))
+                  return outside_allowed_dirs_error();
                return ApiStatus::Error(
                   LFTP_API_ERR_POLICY_DENIED,
                   "dangling or unresolvable symlink in local path",
                   "path",
-                  errno);
+                  saved_errno);
             }
-            if(i + 1 < segs.Count() && !S_ISDIR(target_st.st_mode)) {
-               return ApiStatus::Error(
-                  LFTP_API_ERR_INVALID_ARGUMENT,
-                  "non-directory component in local path",
-                  "path",
-                  ENOTDIR);
-            }
+            if(i + 1 < segs.Count() && !S_ISDIR(target_st.st_mode))
+               return handle_non_dir_component(prefix.get(), allowed_local_dirs);
          } else if(i + 1 < segs.Count() && !S_ISDIR(lst.st_mode)) {
-            return ApiStatus::Error(
-               LFTP_API_ERR_INVALID_ARGUMENT,
-               "non-directory component in local path",
-               "path",
-               ENOTDIR);
+            return handle_non_dir_component(prefix.get(), allowed_local_dirs);
          }
          last_existing_idx = i;
          last_existing_prefix.set(prefix);
       } else if(errno == ENOENT) {
          break;
       } else {
-         lftp_api_err_t err_code = (errno == EACCES || errno == ELOOP)
+         int saved_errno = errno;
+         char *parent_res = realpath(last_existing_prefix.get(), 0);
+         if(!parent_res)
+            return outside_allowed_dirs_error();
+         xstring cand(parent_res);
+         if(!cand.ends_with("/"))
+            cand.append('/');
+         cand.append(segs[i]);
+         bool reachable = is_canonical_path_allowed(parent_res, allowed_local_dirs)
+                       || is_canonical_path_allowed(cand.get(), allowed_local_dirs)
+                       || is_strict_ancestor_of_any(cand.get(), allowed_local_dirs);
+         free(parent_res);
+         if(!reachable)
+            return outside_allowed_dirs_error();
+         lftp_api_err_t err_code = (saved_errno == EACCES || saved_errno == ELOOP)
             ? LFTP_API_ERR_POLICY_DENIED
             : LFTP_API_ERR_INVALID_ARGUMENT;
-         return ApiStatus::Error(err_code, "cannot inspect local path", "path", errno);
+         return ApiStatus::Error(err_code, "cannot inspect local path", "path", saved_errno);
       }
    }
 
    char *resolved = realpath(last_existing_prefix.get(), 0);
    if(!resolved) {
-      return ApiStatus::Error(
-         LFTP_API_ERR_POLICY_DENIED,
-         "cannot canonicalize local path",
-         "path",
-         errno);
+      return outside_allowed_dirs_error();
    }
 
    xstring canonical(resolved);
@@ -348,28 +423,8 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
       canonical.append(segs[i]);
    }
 
-   bool allowed = false;
-   for(int i = 0; i < allowed_local_dirs.Count(); i++) {
-      const char *dir = allowed_local_dirs[i];
-      if(!dir || !*dir)
-         continue;
-      if(strcmp(dir, "/") == 0) {
-         if(canonical.get()[0] == '/') {
-            allowed = true;
-            break;
-         }
-         continue;
-      }
-      size_t dlen = strlen(dir);
-      if(canonical.eq(dir)
-      || (canonical.length() > dlen && strncmp(canonical.get(), dir, dlen) == 0 && canonical.get()[dlen] == '/')) {
-         allowed = true;
-         break;
-      }
-   }
-
-   if(!allowed)
-      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
+   if(!is_canonical_path_allowed(canonical.get(), allowed_local_dirs))
+      return outside_allowed_dirs_error();
 
    if(canonical_out)
       canonical_out->set(canonical.get());
