@@ -529,7 +529,7 @@ git commit -m "feat(api): add --with-api build target, ApiStatus, and ApiPolicy 
   };
   ```
 
-- [ ] **Step 1: Write the failing test `tests/api-settings.cc`**
+- [x] **Step 1: Write the failing test `tests/api-settings.cc`**
 
 Pin full CRUD, closure overrides, atomic batch rollback, and Review Focus #1, #2, #3, and #5:
 ```cpp
@@ -630,12 +630,12 @@ int main(int argc, char **argv) {
 }
 ```
 
-- [ ] **Step 2: Update `src/Makefile.am` and `tests/Makefile.am`, then run build to confirm test fails (RED)**
+- [x] **Step 2: Update `src/Makefile.am` and `tests/Makefile.am`, then run build to confirm test fails (RED)**
 
 Run in `lftp-api-builder:ubuntu-24.04`: `make -C tests api-settings`
 Expected: FAIL (`api/SettingsService.h: No such file or directory`).
 
-- [ ] **Step 3: Implement `src/api/SettingsService.h` and `src/api/SettingsService.cc`**
+- [x] **Step 3: Implement `src/api/SettingsService.h` and `src/api/SettingsService.cc`**
 
 Implementation notes:
 - Call `ResType::ClassInit()` in `SettingsService` constructor so `ResType::types_by_name` and defaults are always initialized even in standalone library consumers that haven't instantiated `CmdExec`.
@@ -644,7 +644,7 @@ Implementation notes:
 - In `Set`: (1) `ResolveCanonical`, (2) `policy.CheckSettingWrite(type->name, effective_closure, value)` **before** any validator, (3) if `!strcmp(type->name, "ftp:proxy") && value && *value`, parse with `ParsedURL(value)` and reject `url.user && !url.pass` with `LFTP_API_ERR_INVALID_ARGUMENT`, (4) call `const_cast<ResType*>(type)->Set(effective_closure, value, false)`.
 - To query whether an exact `(canonical_name, closure)` override exists without needing `friend` access to `Resource`, iterate `ResMgr::QueryNext(type->name, &cl_scan, &res_iter)` (`cl_scan` initialized to `0`, `res_iter` initialized to `0`) and match `xstrcmp(cl_scan, effective_closure) == 0`. Use this same exact-override snapshot in `ApplyBatch` so rollback restores either the previous override string or `Unset`s if none existed prior to the batch.
 
-- [ ] **Step 4: Run `make check` to verify `api-policy` and `api-settings` pass (GREEN)**
+- [x] **Step 4: Run `make check` to verify `api-policy` and `api-settings` pass (GREEN)**
 
 Run in `lftp-api-builder:ubuntu-24.04`:
 ```bash
@@ -652,7 +652,7 @@ make -j"$(nproc)" && make check
 ```
 Expected: `PASS: api-policy`, `PASS: api-settings`, `FAIL: 0`.
 
-- [ ] **Step 5: Update Task 4 checkboxes & `STATUS.md`, and commit under `userdocs`**
+- [x] **Step 5: Update Task 4 checkboxes & `STATUS.md`, and commit under `userdocs`**
 
 Run in PowerShell:
 ```powershell

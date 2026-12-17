@@ -1,6 +1,6 @@
 check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
 if WITH_API
-  check_PROGRAMS += api-policy
+  check_PROGRAMS += api-policy api-settings
 endif
 check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
 
@@ -31,6 +31,10 @@ if WITH_API
   api_policy_SOURCES = api-policy.cc
   api_policy_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
   api_policy_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
+
+  api_settings_SOURCES = api-settings.cc
+  api_settings_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  api_settings_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
 endif
 
 check_LTLIBRARIES = module1.la
