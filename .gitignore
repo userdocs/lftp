@@ -45,3 +45,47 @@ autom4te.cache/
 # gettext
 /ABOUT-NLS
 /po/Makevars
+
+# Agent, IDE & static-analysis scratch
+.superpowers/
+.claude/settings.local.json
+.claude/worktrees/
+.gemini/*.local.*
+compile_commands.json
+.cache/
+.scannerwork/
+.worktrees/
+
+# Ubuntu 24.04 gnulib / autopoint / automake bootstrap outputs
+.dirstamp
+/lib/ctype.h
+/lib/dup-safer-flag.c
+/lib/dup-safer.c
+/lib/error.h
+/lib/fd-safer-flag.c
+/lib/fd-safer.c
+/lib/glob-libc.gl.h
+/lib/iconv_open-zos.h
+/lib/parse-datetime-gen.h
+/lib/pipe-safer.c
+/lib/pipe.c
+/lib/stdckdint.h
+/lib/uchar.h
+/lib/unicase.h
+/lib/unicase/
+/lib/unictype.h
+/lib/unictype/
+/lib/uninorm.h
+/lib/unistd--.h
+/lib/unistd-safer.h
+/m4/eealloc.m4
+/m4/gettext.m4
+/m4/intlmacosx.m4
+/m4/longlong.m4
+/m4/nls.m4
+/m4/pipe.m4
+/m4/po.m4
+/m4/progtest.m4
+/m4/unistd-safer.m4
+/m4/wchar_t.m4
+

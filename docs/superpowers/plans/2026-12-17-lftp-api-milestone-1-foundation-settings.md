@@ -19,7 +19,7 @@
 - **Single-Threaded `SMTask` Invariant:** Never spawn `std::thread` or `pthread` threads touching `SMTask`, `Job`, `ResMgr`, `FileAccess`, or `xmalloc`.
 - **Zero Raw String Command Parsing:** Never call `CmdExec::FeedCmd()`, `parsecmd`, `system()`, or `popen()` from `liblftp-api`.
 - **License:** GPLv3+ header on all new `.h` and `.cc` files matching `lftp` conventions.
-- **Build Environment (`lftp-api-builder:ubuntu-24.04` Docker image or Ubuntu 24.04 Linux):** Packages: `gnulib build-essential autoconf automake autopoint libtool pkg-config gettext gperf libncurses-dev libreadline-dev libssl-dev libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev clang clang-tidy bear git`.
+- **Build Environment (`lftp-api-builder:ubuntu-24.04` Docker image or Ubuntu 24.04 Linux):** Packages: `gnulib build-essential autoconf automake autopoint libtool pkg-config bison gettext gperf libncurses-dev libreadline-dev libssl-dev libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev clang clang-tidy bear git`.
 - **Redaction Rule:** Secret values and embedded URL passwords are always masked as `"***"`.
 
 ## Review Focus
@@ -84,14 +84,14 @@
     `docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "<cmd>"`
   - Single-source cross-agent config (`AGENTS.md`, `CLAUDE.md`, `.gemini/settings.json`, `.mcp.json`, `.agents/skills/lftp-dev-workflow/SKILL.md`, `.claude/skills/lftp-dev-workflow/SKILL.md`, `docs/superpowers/STATUS.md`).
 
-- [ ] **Step 1: Add `.gitattributes` and update `.gitignore` (including gnulib/autotools & agent scratch paths)**
+- [x] **Step 1: Add `.gitattributes` and update `.gitignore` (including gnulib/autotools & agent scratch paths)**
 
 1. Create `.gitattributes` enforcing `text=auto eol=lf` on `*`, and explicit `text eol=lf` on `*.sh`, `*.ac`, `*.am`, `*.m4`, `*.c`, `*.cc`, `*.h`, `*.md`, `*.yml`, `*.yaml`, `*.json`, `bootstrap`, `bootstrap.conf`, `autogen.sh`, and `tests/*`.
 2. Append to `.gitignore`:
    - Agent & IDE scratch: `.superpowers/`, `.claude/settings.local.json`, `.claude/worktrees/`, `.gemini/*.local.*`, `compile_commands.json`, `.cache/`, `.scannerwork/`, `.worktrees/`
    - Note: check `git status` after running `./bootstrap` in Step 4 so any newly generated untracked gnulib/autotools files in `lib/`, `m4/`, `build-aux/`, or `po/` that upstream does not track are either cleaned with `make maintainer-clean` or listed cleanly in `.gitignore` (verify against existing tracked files with `git ls-files` so no tracked file is ignored!).
 
-- [ ] **Step 2: Create `tools/dev/Dockerfile` and build `lftp-api-builder:ubuntu-24.04`**
+- [x] **Step 2: Create `tools/dev/Dockerfile` and build `lftp-api-builder:ubuntu-24.04`**
 
 `tools/dev/Dockerfile`:
 ```dockerfile
@@ -110,7 +110,7 @@ docker build -t lftp-api-builder:ubuntu-24.04 -f tools/dev/Dockerfile tools/dev
 ```
 Expected: Image `lftp-api-builder:ubuntu-24.04` builds with exit code `0`.
 
-- [ ] **Step 3: Author `AGENTS.md`, `CLAUDE.md`, `.gemini/settings.json`, `.mcp.json`, skills, and `docs/superpowers/STATUS.md`**
+- [x] **Step 3: Author `AGENTS.md`, `CLAUDE.md`, `.gemini/settings.json`, `.mcp.json`, skills, and `docs/superpowers/STATUS.md`**
 
 1. `AGENTS.md` (concise, < 180 lines):
    - Project goal & architecture summary (native `liblftp-api` + opt-in `SMTask` HTTP/JSON/SSE daemon; link to `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`).
@@ -147,7 +147,7 @@ Expected: Image `lftp-api-builder:ubuntu-24.04` builds with exit code `0`.
 6. `.claude/skills/lftp-dev-workflow/SKILL.md` (same YAML frontmatter `name: lftp-dev-workflow` and `description`, instructing Claude Code to read and follow `.agents/skills/lftp-dev-workflow/SKILL.md` verbatim so zero rules are duplicated and no Windows symlinks are required).
 7. `docs/superpowers/STATUS.md`: records active branch `feat/native-api`, spec path, Milestone 1 plan path, Milestone roadmap summary (1–8), Task 1 completed status, and Task 2 as next up.
 
-- [ ] **Step 4: Verify baseline `lftp` bootstrap, build, and offline tests inside `lftp-api-builder:ubuntu-24.04`**
+- [x] **Step 4: Verify baseline `lftp` bootstrap, build, and offline tests inside `lftp-api-builder:ubuntu-24.04`**
 
 Run:
 ```powershell
@@ -155,7 +155,7 @@ docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu
 ```
 Expected: `PASS: ftp-mlsd`, `PASS: module1`, `PASS: lftp-queue-kill`, `FAIL: 0`. Ensure any untracked bootstrap-generated files (`lib/`, `m4/`, `po/`, etc.) are ignored in `.gitignore` (after checking `git status --ignored` and `git diff` on tracked files) or cleaned so `git status` shows **only** the intended Task 1 files!
 
-- [ ] **Step 5: Update Task 1 checkboxes & `STATUS.md`, and commit under `userdocs`**
+- [x] **Step 5: Update Task 1 checkboxes & `STATUS.md`, and commit under `userdocs`**
 
 Run in PowerShell:
 ```powershell
