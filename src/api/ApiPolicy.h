@@ -1,0 +1,66 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_POLICY_H
+#define API_POLICY_H
+
+#include "lftp/api.h"
+#include "api/ApiStatus.h"
+#include "StringSet.h"
+#include "xstring.h"
+
+namespace lftp_api {
+
+class ApiPolicy {
+   bool sealed;
+   bool allow_tls_trust_mutation;
+   bool allow_host_exec;
+   StringSet allowed_local_dirs;
+
+   ApiPolicy(const ApiPolicy &);
+   ApiPolicy &operator=(const ApiPolicy &);
+
+public:
+   ApiPolicy();
+   ~ApiPolicy();
+
+   void Seal();
+   bool IsSealed() const { return sealed; }
+
+   ApiStatus SetAllowTlsTrustMutation(bool allow);
+   ApiStatus SetAllowHostExec(bool allow);
+   ApiStatus AddAllowedLocalDir(const char *dir_path);
+   ApiStatus ClearAllowedLocalDirs();
+   bool AllowsTlsTrustMutation() const { return allow_tls_trust_mutation; }
+   bool AllowsHostExec() const { return allow_host_exec; }
+
+   static lftp_api_tier_t ClassifySetting(const char *canonical_name);
+   static bool IsSecretSetting(const char *canonical_name);
+   static bool IsUrlCredentialSetting(const char *canonical_name);
+
+   ApiStatus CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const;
+   ApiStatus ValidateLocalPath(const char *input_path, xstring_c *canonical_out = 0) const;
+
+   static void RedactUrl(const char *raw_url, xstring &out);
+   static void RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out);
+};
+
+} // namespace lftp_api
+
+#endif // API_POLICY_H

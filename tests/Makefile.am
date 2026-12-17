@@ -1,4 +1,7 @@
 check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
+if WITH_API
+  check_PROGRAMS += api-policy
+endif
 check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
 
 ftp_mlsd_SOURCES = ftp-mlsd.cc
@@ -6,7 +9,7 @@ ftp_list_SOURCES = ftp-list.cc
 ftp_cls_l_SOURCES = ftp-cls-l.cc
 http_get_SOURCES = http-get.cc
 
-AM_CPPFLAGS = -I$(top_srcdir)/lib -I$(top_srcdir)/trio -I$(top_srcdir)/src
+AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/lib -I$(top_srcdir)/trio -I$(top_srcdir)/src
 
 if WITH_MODULES
   PROTO_FTP =
@@ -24,6 +27,11 @@ ftp_mlsd_LDADD = $(PROTO_FTP) $(LIBTASKS)
 ftp_list_LDADD = $(PROTO_FTP) $(LIBTASKS)
 ftp_cls_l_LDADD = $(PROTO_FTP) $(LIBJOBS) $(LIBTASKS)
 http_get_LDADD = $(PROTO_HTTP) $(LIBTASKS)
+if WITH_API
+  api_policy_SOURCES = api-policy.cc
+  api_policy_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  api_policy_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
+endif
 
 check_LTLIBRARIES = module1.la
 module1_la_SOURCES = module1.cc

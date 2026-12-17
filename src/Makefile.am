@@ -1,3 +1,5 @@
+AUTOMAKE_OPTIONS = subdir-objects
+
 pkgverlibdir = $(pkglibdir)/$(VERSION)
 
 bin_PROGRAMS = lftp
@@ -18,6 +20,13 @@ else
   JOB_MODULES_STATIC = $(JOB_MODULES)
 endif
 lib_LTLIBRARIES = liblftp-tasks.la liblftp-jobs.la
+if WITH_API
+  lib_LTLIBRARIES += liblftp-api.la
+  pkginclude_HEADERS = $(top_srcdir)/include/lftp/api.h
+  liblftp_api_la_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  liblftp_api_la_SOURCES = api/ApiStatus.h api/ApiStatus.cc api/ApiPolicy.h api/ApiPolicy.cc
+  liblftp_api_la_LIBADD = liblftp-jobs.la liblftp-tasks.la
+endif
 
 proto_ftp_la_SOURCES  = ftpclass.cc ftpclass.h FtpListInfo.cc FtpListInfo.h\
  FtpDirList.cc FtpDirList.h ftp-opie.c netkey.c FileCopyFtp.cc FileCopyFtp.h
@@ -100,7 +109,7 @@ lftp_DEPENDENCIES = liblftp-jobs.la
 
 CLEANFILES = *.la
 
-AM_CPPFLAGS = -I$(top_srcdir)/lib -I$(top_srcdir)/trio
+AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/src -I$(top_srcdir)/lib -I$(top_srcdir)/trio
 
 # libtool does not strip modules, do it here.
 install-data-hook:

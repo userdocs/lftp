@@ -232,6 +232,15 @@ else
    enable_shared=no
 fi
 
+AC_ARG_WITH([api],
+   AS_HELP_STRING([--without-api], [disable built-in programmatic API (default: enabled)]),
+   [with_api=$withval],
+   [with_api=yes])
+AM_CONDITIONAL([WITH_API], [test "$with_api" = yes])
+if test "$with_api" = yes; then
+   AC_DEFINE([WITH_API], [1], [Define to 1 to build native lftp API])
+fi
+
 #test -z "$enable_static" && enable_static=no
 LT_INIT([dlopen])
 LIBTOOL="$LIBTOOL --silent"

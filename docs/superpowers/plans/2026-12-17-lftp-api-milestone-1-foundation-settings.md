@@ -312,7 +312,7 @@ git commit -m "ci(api): gate live-internet legacy tests and add GitHub Actions C
     };
     ```
 
-- [ ] **Step 1: Write the failing test `tests/api-policy.cc`**
+- [x] **Step 1: Write the failing test `tests/api-policy.cc`**
 
 Cover all `ApiStatus` and `ApiPolicy` contracts, including Review Focus #4 and #5:
 ```cpp
@@ -431,7 +431,7 @@ int main(int argc, char **argv) {
 }
 ```
 
-- [ ] **Step 2: Wire `--with-api` in `configure.ac`, `Makefile.am`, `src/Makefile.am`, and `tests/Makefile.am`, then verify `make -C tests api-policy` fails (RED)**
+- [x] **Step 2: Wire `--with-api` in `configure.ac`, `Makefile.am`, `src/Makefile.am`, and `tests/Makefile.am`, then verify `make -C tests api-policy` fails (RED)**
 
 1. `configure.ac`: add `AC_ARG_WITH([api], AS_HELP_STRING([--without-api], [disable built-in programmatic API (default: enabled)]), [with_api=$withval], [with_api=yes])`, `AM_CONDITIONAL([WITH_API], [test "$with_api" = yes])`, and `if test "$with_api" = yes; then AC_DEFINE([WITH_API], [1], [Define to 1 to build native lftp API]) fi`.
 2. `src/Makefile.am`: add `AUTOMAKE_OPTIONS = subdir-objects` and update `AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/src -I$(top_srcdir)/lib -I$(top_srcdir)/trio`; when `WITH_API`, append `liblftp-api.la` to `lib_LTLIBRARIES`, set `pkginclude_HEADERS = $(top_srcdir)/include/lftp/api.h`, set `liblftp_api_la_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow`, `liblftp_api_la_SOURCES = api/ApiStatus.h api/ApiStatus.cc api/ApiPolicy.h api/ApiPolicy.cc`, and `liblftp_api_la_LIBADD = liblftp-jobs.la liblftp-tasks.la`.
@@ -441,7 +441,7 @@ int main(int argc, char **argv) {
 Run `./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure -q --with-api && make -C tests api-policy` in `lftp-api-builder:ubuntu-24.04`.
 Expected: FAIL (`lftp/api.h` / `api/ApiPolicy.h` not found).
 
-- [ ] **Step 3: Implement `include/lftp/api.h`, `src/api/ApiStatus.{h,cc}`, and `src/api/ApiPolicy.{h,cc}`**
+- [x] **Step 3: Implement `include/lftp/api.h`, `src/api/ApiStatus.{h,cc}`, and `src/api/ApiPolicy.{h,cc}`**
 
 Key rules pinned by the spec:
 - `ApiPolicy()` initializes `allowed_local_dirs` to `realpath(".", ...)` if available so local paths default to the startup working directory until reconfigured before `Seal()`.
@@ -453,7 +453,7 @@ Key rules pinned by the spec:
 - `ValidateLocalPath`: reject empty paths; convert relative paths against current working directory; reject any raw or normalized `..` traversal segment; walk upward from full path to find the deepest existing directory/entry, resolve it via `realpath()`, verify that none of the remaining non-existent path segments are `".."` or empty, join canonical ancestor + remaining segments, and verify it equals an entry in `allowed_local_dirs` or starts with `allowed_dir + "/"` (handling `"/"` root cleanly).
 - `RedactSettingValue`: return `""` for null/empty values; return `"***"` when `IsSecretSetting` matches (`http:authorization`, `http:cookie`, `http:set-cookies`, `ftp:acct`, `ftp:anon-pass`, or `strstr(name, "token")` / `strstr(name, "pass")`); when `IsUrlCredentialSetting` matches (`ftp:proxy`, `http:proxy`, `https:proxy`, `hftp:proxy`), parse via `ParsedURL`, replace non-empty `url.pass` with `"***"`, and reconstruct via `url.CombineTo(...)`.
 
-- [ ] **Step 4: Build and run `tests/api-policy` (GREEN) under `--with-api` and verify `--without-api`**
+- [x] **Step 4: Build and run `tests/api-policy` (GREEN) under `--with-api` and verify `--without-api`**
 
 Run in `lftp-api-builder:ubuntu-24.04`:
 ```bash
@@ -461,7 +461,7 @@ make -j"$(nproc)" && make check
 ```
 Expected: `PASS: api-policy` and `FAIL: 0`. Also verify `./configure -q --without-api && make -j"$(nproc)" && make check` succeeds without building `api-policy`, then restore `./configure -q --with-api && make -j"$(nproc)"`.
 
-- [ ] **Step 5: Update Task 3 checkboxes & `STATUS.md`, and commit under `userdocs`**
+- [x] **Step 5: Update Task 3 checkboxes & `STATUS.md`, and commit under `userdocs`**
 
 Run in PowerShell:
 ```powershell

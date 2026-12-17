@@ -31,7 +31,8 @@ dist-hook:
 REL_DIR=$(HOME)/www-lftp/ftp
 
 release-check:
-	for opt in "--with-modules" "--without-gnutls" "--without-openssl" \
+	for opt in "--with-modules" "--with-modules --with-api" "--without-api" \
+			"--without-gnutls" "--without-openssl" \
 			"--without-gnutls --without-openssl" \
 			"--with-modules --without-gnutls --without-openssl" \
 			"--disable-ipv6" ""; \
