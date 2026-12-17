@@ -3,6 +3,8 @@
 */
 
 #include <config.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 #include "FileAccess.h"
 #include "log.h"
@@ -11,6 +13,10 @@ char *program_name;
 
 int main(int argc,char **argv)
 {
+   const char *live = getenv("LFTP_RUN_LIVE_NET_TESTS");
+   if(!live || strcmp(live, "1") != 0)
+      return 77;
+
    program_name=argv[0];
 
    Log::global=new Log("debug");

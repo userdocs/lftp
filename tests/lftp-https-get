@@ -1,5 +1,9 @@
 #!/bin/sh
 
+if [ "${LFTP_RUN_LIVE_NET_TESTS:-0}" != "1" ]; then
+   exit 77
+fi
+
 ../src/lftp <<EOF
 # test if https is available first
 open https://localhost & || exit 77

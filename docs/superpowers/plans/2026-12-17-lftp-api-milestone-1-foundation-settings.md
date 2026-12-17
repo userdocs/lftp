@@ -181,7 +181,7 @@ git commit -m "chore(agents): add cross-agent Gemini/Claude repo layout and Ubun
 - Consumes: `lftp-api-builder:ubuntu-24.04` from Task 1; Automake `TESTS` runner (`exit 77` = `SKIP`).
 - Produces: Deterministic offline `make check` (`0` failures without internet) when `LFTP_RUN_LIVE_NET_TESTS` is unset; opt-in live execution when `LFTP_RUN_LIVE_NET_TESTS=1`; `.github/workflows/ci.yml` executing `build-matrix`, `asan-ubsan`, `clang-tidy`, and conditional `sonarqube`.
 
-- [ ] **Step 1: Gate the 4 live-internet tests behind `LFTP_RUN_LIVE_NET_TESTS=1`**
+- [x] **Step 1: Gate the 4 live-internet tests behind `LFTP_RUN_LIVE_NET_TESTS=1`**
 
 In `tests/ftp-list.cc`, `tests/ftp-cls-l.cc`, and `tests/http-get.cc` (`#include <stdlib.h>` and `<string.h>`), at the very top of `main`:
 ```cpp
@@ -196,7 +196,7 @@ if [ "${LFTP_RUN_LIVE_NET_TESTS:-0}" != "1" ]; then
 fi
 ```
 
-- [ ] **Step 2: Run full `make check` with `--network=none` in Docker to prove 100% offline determinism**
+- [x] **Step 2: Run full `make check` with `--network=none` in Docker to prove 100% offline determinism**
 
 Run:
 ```powershell
@@ -204,7 +204,7 @@ docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api
 ```
 Expected: `PASS: ftp-mlsd`, `PASS: module1`, `PASS: lftp-queue-kill`, `SKIP: ftp-list`, `SKIP: ftp-cls-l`, `SKIP: http-get`, `SKIP: lftp-https-get`, `FAIL: 0` even with `--network=none`!
 
-- [ ] **Step 3: Create `.github/workflows/ci.yml` and validate YAML & workflow security**
+- [x] **Step 3: Create `.github/workflows/ci.yml` and validate YAML & workflow security**
 
 Define top-level `permissions: contents: read` and triggers on `push` (`master`, `feat/**`) and `pull_request` on `ubuntu-24.04` with 4 jobs:
 1. `build-matrix`: matrix over `compiler: [{cc: gcc, cxx: g++}, {cc: clang, cxx: clang++}]` and `configure_flags: ["--with-api", "--with-modules --with-api", "--without-api"]` (note: before Task 3 lands `--with-api` in `configure.ac`, `configure` accepts `--with-*` flags with a harmless unrecognized-option warning; Task 3 wires the `AC_ARG_WITH([api])` macro!), installing the Global Constraints apt packages, running `./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po`, `CC=${{ matrix.compiler.cc }} CXX=${{ matrix.compiler.cxx }} ./configure ${{ matrix.configure_flags }}`, `make -j$(nproc)`, and `make check`.
@@ -214,7 +214,7 @@ Define top-level `permissions: contents: read` and triggers on `push` (`master`,
 
 If `ghcr.io/zizmorcore/zizmor:latest` is available locally, run `docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work ghcr.io/zizmorcore/zizmor:latest .github/workflows/ci.yml` to verify zero high/medium GitHub Actions security issues.
 
-- [ ] **Step 4: Update Task 2 checkboxes & `STATUS.md`, and commit under `userdocs`**
+- [x] **Step 4: Update Task 2 checkboxes & `STATUS.md`, and commit under `userdocs`**
 
 Run in PowerShell:
 ```powershell

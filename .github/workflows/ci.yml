@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-matrix:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { cc: gcc, cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+        configure_flags:
+          - "--with-api"
+          - "--with-modules --with-api"
+          - "--without-api"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnulib build-essential autoconf automake autopoint libtool pkg-config \
+            bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
+            libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
+            clang clang-tidy bear git
+
+      - name: Bootstrap autotools
+        run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
+
+      - name: Configure, build, and test
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+          CONFIGURE_FLAGS: ${{ matrix.configure_flags }}
+        run: |
+          read -r -a flags <<< "$CONFIGURE_FLAGS"
+          ./configure "${flags[@]}"
+          make -j"$(nproc)"
+          make check
+
+  asan-ubsan:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnulib build-essential autoconf automake autopoint libtool pkg-config \
+            bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
+            libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
+            clang clang-tidy bear git
+
+      - name: Bootstrap autotools
+        run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
+
+      - name: Configure, build, and test with ASan and UBSan
+        env:
+          CC: clang
+          CXX: clang++
+          CFLAGS: "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+          CXXFLAGS: "-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer"
+          LDFLAGS: "-fsanitize=address,undefined"
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          ./configure --with-api
+          make -j"$(nproc)"
+          make check
+
+  clang-tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnulib build-essential autoconf automake autopoint libtool pkg-config \
+            bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
+            libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
+            clang clang-tidy bear git
+
+      - name: Bootstrap autotools
+        run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
+
+      - name: Build compilation database and run clang-tidy
+        env:
+          CC: clang
+          CXX: clang++
+        run: |
+          ./configure --with-api
+          bear -- make -j"$(nproc)"
+          shopt -s nullglob
+          files=(src/api/*.cc tests/api-*.cc)
+          if [ "${#files[@]}" -gt 0 ]; then
+            clang-tidy -p compile_commands.json \
+              --checks="bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters" \
+              --warnings-as-errors="*" \
+              "${files[@]}"
+          else
+            echo "No src/api/*.cc or tests/api-*.cc files present yet; skipping clang-tidy."
+          fi
+
+  sonarqube:
+    runs-on: ubuntu-24.04
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - name: Checkout repository
+        if: ${{ env.SONAR_TOKEN != '' && hashFiles('sonar-project.properties') != '' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: SonarQube Scan
+        if: ${{ env.SONAR_TOKEN != '' && hashFiles('sonar-project.properties') != '' }}
+        uses: SonarSource/sonarqube-scan-action@2f77a1ec69fb1d595b06f35ab27e97605bdef703 # v5.3.2
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+
+      - name: Report skipped SonarQube scan
+        if: ${{ env.SONAR_TOKEN == '' || hashFiles('sonar-project.properties') == '' }}
+        run: echo "Skipping SonarQube scan (SONAR_TOKEN or sonar-project.properties not present)."

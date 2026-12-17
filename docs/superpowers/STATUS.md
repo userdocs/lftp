@@ -11,16 +11,16 @@
 
 ## Current State
 
-- **Last Completed Task:** Task 1 — Cross-Agent (Gemini & Claude) Repo Tooling, Dev Image & Handoff Ledger
-- **Next Task Up:** Task 2 — Deterministic Offline Test Gating & Self-Contained GitHub Actions CI (`docs/superpowers/plans/2026-12-17-lftp-api-milestone-1-foundation-settings.md`)
-- **Latest Verification:** `lftp-api-builder:ubuntu-24.04` built cleanly (including `bison` for `parse-datetime.y`); baseline `./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure -q && make -j$(nproc)` succeeded; offline tests `make -C tests check TESTS='ftp-mlsd module1 lftp-queue-kill'` inside `C:/git/userdocs/lftp:/work` passed (`PASS: ftp-mlsd`, `SKIP: module1`, `PASS: lftp-queue-kill`; `TOTAL: 3, PASS: 2, SKIP: 1, FAIL: 0`), `LF` line endings verified (`CRLF=0` across all Task 1 files), and `.gitignore` verified clean.
+- **Last Completed Task:** Task 2 — Deterministic Offline Test Gating & Self-Contained GitHub Actions CI
+- **Next Task Up:** Task 3 — `--with-api` Build Plumbing, Error Taxonomy & `ApiPolicy` Security Engine (`docs/superpowers/plans/2026-12-17-lftp-api-milestone-1-foundation-settings.md`)
+- **Latest Verification:** Offline `make -j$(nproc) && make check` inside `lftp-api-builder:ubuntu-24.04` with `--network=none` and `LFTP_RUN_LIVE_NET_TESTS` unset passed (`TOTAL: 7, PASS: 2, SKIP: 5, FAIL: 0` — `PASS: ftp-mlsd`, `PASS: lftp-queue-kill`, `SKIP: ftp-list`, `SKIP: ftp-cls-l`, `SKIP: http-get`, `SKIP: lftp-https-get`, `SKIP: module1`); opt-in direction verified with `LFTP_RUN_LIVE_NET_TESTS=1` bypassing exit `77`; `.github/workflows/ci.yml` validated with Python `yaml.safe_load` and `zizmor` (`EXIT=0`, 0 findings); `LF` line endings verified (`CRLF=0` across all Task 2 files).
 
 ---
 
 ## Milestone 1 Task Progress
 
 - [x] **Task 1:** Cross-Agent (Gemini & Claude) Repo Tooling, Dev Image & Handoff Ledger
-- [ ] **Task 2:** Deterministic Offline Test Gating & Self-Contained GitHub Actions CI
+- [x] **Task 2:** Deterministic Offline Test Gating & Self-Contained GitHub Actions CI
 - [ ] **Task 3:** `--with-api` Build Plumbing, Error Taxonomy & `ApiPolicy` Security Engine
 - [ ] **Task 4:** `SettingsService` over `ResMgr` (Schema, Closures, Anti-`GetPass`, Canonical Policy Guard & Batch Rollback)
 - [ ] **Task 5:** `ApiContext`, System Diagnostics (`ver`, `capabilities`, `tasks`, `debug`), `SMTask` Stepping & Public C ABI
@@ -31,7 +31,7 @@
 
 | Milestone | Scope | Status |
 | :--- | :--- | :--- |
-| **Milestone 1** | Cross-Agent Repo Tooling, GitHub Actions CI, `--with-api` Skeleton, `ApiPolicy`, `SettingsService` (`ResMgr`), System Diagnostics & C ABI | **In Progress** (Task 1/5 complete) |
+| **Milestone 1** | Cross-Agent Repo Tooling, GitHub Actions CI, `--with-api` Skeleton, `ApiPolicy`, `SettingsService` (`ResMgr`), System Diagnostics & C ABI | **In Progress** (Task 2/5 complete) |
 | **Milestone 2** | Sessions, Slots, Connection Cache (`SessionSlotService`) & Bookmarks/Aliases/Cache (`BookmarkAliasCacheService`) | Planned |
 | **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | Planned |
 | **Milestone 4** | Jobs, Typed `QueueAction` Engine (`QueueFeeder`), Scheduling & `ApiEventBus` | Planned |
