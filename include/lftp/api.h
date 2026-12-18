@@ -20,6 +20,8 @@
 #ifndef LFTP_API_H
 #define LFTP_API_H
 
+#include <stddef.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -46,6 +48,88 @@ typedef enum lftp_api_tier {
 
 int lftp_api_err_http_status(lftp_api_err_t err);
 const char *lftp_api_err_name(lftp_api_err_t err);
+
+typedef struct lftp_api_ctx lftp_api_ctx_t;
+
+typedef struct lftp_api_setting_schema {
+   const char *name;
+   const char *default_value;
+   const char *value_type;
+   lftp_api_tier_t tier;
+   int writable;
+   int accepts_closure;
+   int requires_closure;
+} lftp_api_setting_schema_t;
+
+typedef struct lftp_api_setting_entry {
+   const char *name;
+   const char *closure;
+   const char *effective_value;
+   const char *default_value;
+   lftp_api_tier_t tier;
+   int is_overridden;
+   int writable;
+} lftp_api_setting_entry_t;
+
+typedef struct lftp_api_setting_mutation {
+   const char *name;
+   const char *closure;
+   const char *value;
+   int unset;
+} lftp_api_setting_mutation_t;
+
+typedef struct lftp_api_system_info {
+   const char *version;
+   int with_modules;
+   int with_ssl;
+   int policy_sealed;
+   int allow_tls_trust_mutation;
+   int allow_host_exec;
+   int active_sm_tasks;
+   int active_jobs;
+   int debug_level;
+} lftp_api_system_info_t;
+
+lftp_api_ctx_t *lftp_api_ctx_create(void);
+void lftp_api_ctx_destroy(lftp_api_ctx_t *ctx);
+const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx);
+
+/* Policy configuration (must be called before lftp_api_ctx_seal) */
+lftp_api_err_t lftp_api_policy_allow_tls_trust_mutation(lftp_api_ctx_t *ctx, int allow);
+lftp_api_err_t lftp_api_policy_allow_host_exec(lftp_api_ctx_t *ctx, int allow);
+lftp_api_err_t lftp_api_policy_clear_allowed_local_dirs(lftp_api_ctx_t *ctx);
+lftp_api_err_t lftp_api_policy_add_allowed_local_dir(lftp_api_ctx_t *ctx, const char *dir_path);
+void lftp_api_ctx_seal(lftp_api_ctx_t *ctx);
+
+/* Non-blocking cooperative SMTask stepping */
+int lftp_api_ctx_step(lftp_api_ctx_t *ctx);
+
+/* System & diagnostics (ver, capabilities, tasks, debug level) */
+lftp_api_err_t lftp_api_system_get_info(lftp_api_ctx_t *ctx, lftp_api_system_info_t *out_info);
+lftp_api_err_t lftp_api_system_set_debug_level(lftp_api_ctx_t *ctx, int level);
+
+/* Settings API */
+lftp_api_err_t lftp_api_settings_get(
+   lftp_api_ctx_t *ctx, const char *name, const char *closure,
+   lftp_api_setting_entry_t **out_entry);
+void lftp_api_setting_entry_free(lftp_api_setting_entry_t *entry);
+
+lftp_api_err_t lftp_api_settings_list(
+   lftp_api_ctx_t *ctx, int include_defaults,
+   lftp_api_setting_entry_t **out_items, size_t *out_count);
+void lftp_api_setting_entry_array_free(lftp_api_setting_entry_t *items, size_t count);
+
+lftp_api_err_t lftp_api_settings_list_schema(
+   lftp_api_ctx_t *ctx,
+   lftp_api_setting_schema_t **out_items, size_t *out_count);
+void lftp_api_setting_schema_array_free(lftp_api_setting_schema_t *items, size_t count);
+
+lftp_api_err_t lftp_api_settings_set(
+   lftp_api_ctx_t *ctx, const char *name, const char *closure, const char *value);
+lftp_api_err_t lftp_api_settings_unset(
+   lftp_api_ctx_t *ctx, const char *name, const char *closure);
+lftp_api_err_t lftp_api_settings_apply_batch(
+   lftp_api_ctx_t *ctx, const lftp_api_setting_mutation_t *items, size_t count);
 
 #ifdef __cplusplus
 }

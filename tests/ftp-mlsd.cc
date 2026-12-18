@@ -108,5 +108,8 @@ int main()
       fprintf(stderr,"count=%d (expected %d)\n",set->count(),COUNT);
       return 1;
    }
+   delete set;
+   SMTask::Delete(ftp);
+   SMTask::CollectGarbage();
    return 0;
 }

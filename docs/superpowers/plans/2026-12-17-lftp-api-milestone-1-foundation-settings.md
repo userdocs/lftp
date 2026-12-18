@@ -762,7 +762,7 @@ git commit -m "feat(api): add SettingsService with canonical policy and anti-han
      lftp_api_ctx_t *ctx, const lftp_api_setting_mutation_t *items, size_t count);
   ```
 
-- [ ] **Step 1: Write the failing black-box C ABI test `tests/api-c-abi.cc`**
+- [x] **Step 1: Write the failing black-box C ABI test `tests/api-c-abi.cc`**
 
 Include **only** `<config.h>`, `<assert.h>`, `<string.h>`, and `"lftp/api.h"` (no internal `src/` headers!) to verify clean ABI isolation:
 ```cpp
@@ -829,12 +829,12 @@ int main(int argc, char **argv) {
 }
 ```
 
-- [ ] **Step 2: Wire `api/ApiContext.{h,cc}` and `tests/api-c-abi.cc` into Makefiles and confirm build fails before implementation (RED)**
+- [x] **Step 2: Wire `api/ApiContext.{h,cc}` and `tests/api-c-abi.cc` into Makefiles and confirm build fails before implementation (RED)**
 
 Run in `lftp-api-builder:ubuntu-24.04`: `make -C tests api-c-abi`
 Expected: FAIL (undefined references to `lftp_api_ctx_create`, etc.).
 
-- [ ] **Step 3: Implement `include/lftp/api.h` declarations and `src/api/ApiContext.{h,cc}`**
+- [x] **Step 3: Implement `include/lftp/api.h` declarations and `src/api/ApiContext.{h,cc}`**
 
 Implementation notes:
 - `lftp_api_ctx` wraps `lftp_api::ApiContext` (containing `ApiPolicy policy`, `SettingsService settings`, `ApiStatus last_status`, `int debug_level`).
@@ -844,7 +844,7 @@ Implementation notes:
 - Duplicate returned C strings in `lftp_api_setting_entry_t` / `lftp_api_setting_schema_t` with `xstrdup` and release all fields + array buffers via `xfree` inside `lftp_api_setting_*_free` so callers have standalone lifetimes independent of `ResMgr` mutations.
 - Null-pointer checks on `ctx` / required `out_*` arguments return `LFTP_API_ERR_INVALID_ARGUMENT`.
 
-- [ ] **Step 4: Run complete 5-way verification matrix (Static, `--with-modules`, `--without-api`, ASan+UBSan, `clang-tidy`)**
+- [x] **Step 4: Run complete 5-way verification matrix (Static, `--with-modules`, `--without-api`, ASan+UBSan, `clang-tidy`)**
 
 Run in `lftp-api-builder:ubuntu-24.04`:
 ```bash
@@ -882,7 +882,7 @@ make distclean >/dev/null
 ```
 Expected: `PASS: api-policy`, `PASS: api-settings`, `PASS: api-c-abi` across `--with-api`, `--with-modules --with-api`, and ASan+UBSan (`0` leaks, `0` UB errors), clean `--without-api` build, `0` `clang-tidy` warnings, and clean working tree after `make distclean`.
 
-- [ ] **Step 5: Update Task 5 checkboxes & `STATUS.md` (Milestone 1 Complete), and commit under `userdocs`**
+- [x] **Step 5: Update Task 5 checkboxes & `STATUS.md` (Milestone 1 Complete), and commit under `userdocs`**
 
 Run in PowerShell:
 ```powershell

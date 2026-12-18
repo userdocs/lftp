@@ -36,7 +36,7 @@ jobs:
             gnulib build-essential autoconf automake autopoint libtool pkg-config \
             bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
             libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang clang-tidy bear git
+            clang libclang-rt-18-dev clang-tidy bear git
 
       - name: Bootstrap autotools
         run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
@@ -67,7 +67,7 @@ jobs:
             gnulib build-essential autoconf automake autopoint libtool pkg-config \
             bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
             libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang clang-tidy bear git
+            clang libclang-rt-18-dev clang-tidy bear git
 
       - name: Bootstrap autotools
         run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
@@ -101,7 +101,7 @@ jobs:
             gnulib build-essential autoconf automake autopoint libtool pkg-config \
             bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
             libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang clang-tidy bear git
+            clang libclang-rt-18-dev clang-tidy bear git
 
       - name: Bootstrap autotools
         run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
