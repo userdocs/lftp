@@ -13,7 +13,7 @@
 
 - **Last Completed Task:** Milestone 2, Task 2 — `BookmarkAliasCacheService` (`872e3891`, review fixes `3eaef125`, `40e5b595`). Also closed the remaining Task 1 URL redaction gaps (`80412349`).
 - **Next Task Up:** Milestone 2, Task 3 — `SessionSlotService` (Sessions, Working Directories, Named Slots & Connection Cache)
-- **Queued After Milestone 2:** Milestone 2b, CMake build alongside Autotools — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md` (design `docs/superpowers/specs/2026-12-19-lftp-cmake-build-design.md`). Not started.
+- **Queued After Milestone 2:** Milestone 2b, CMake build alongside Autotools — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md` (design `docs/superpowers/specs/2026-12-19-lftp-cmake-build-design.md`). Plan approved 2026-12-19, subagent-driven; not started.
 - **Carry Forward (Task 3):** Call `ApiPolicy::CheckHost` on the decoded host and lowercase the scheme before `FileAccess::New`; core `SFtp.cc`/`Fish.cc` still pass a host starting with `-` to `ssh` as an option. `CloseSession` on a live connection is untested. Without host exec, `SetAlias` accepts only an allowlist (no transfers, wrappers or abbreviations). Deferred minor: percent-encoded nested URLs (`next=ftp%3A%2F%2Fu%3Apw%40h`) are not masked.
 - **Latest Verification:** `40e5b595`: all gates pass (static, modules, noapi, ASan+UBSan, clang-tidy, C99 header); 0 failures, 0 leaks. Final scoped re-review passed.
 
