@@ -130,8 +130,12 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
    }
 
    struct stat st;
-   if(stat(canon, &st) != 0 || !S_ISDIR(st.st_mode)) {
-      int err = errno != 0 ? errno : ENOTDIR;
+   int err = 0;
+   if(stat(canon, &st) != 0)
+      err = errno;
+   else if(!S_ISDIR(st.st_mode))
+      err = ENOTDIR;
+   if(err != 0) {
       free(canon);
       return ApiStatus::Error(
          LFTP_API_ERR_INVALID_ARGUMENT,

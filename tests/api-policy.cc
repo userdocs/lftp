@@ -188,7 +188,10 @@ static void test_local_path_confinement() {
    assert(symlink(real_sub, sym_inside) == 0);
 
    ApiPolicy p;
-   assert(p.AddAllowedLocalDir(existing_f).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   errno = EACCES; // a stale errno must not be reported for a non-directory
+   ApiStatus not_dir = p.AddAllowedLocalDir(existing_f);
+   assert(not_dir.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(not_dir.sys_errno == ENOTDIR);
    assert(p.ClearAllowedLocalDirs().ok());
    assert(p.AddAllowedLocalDir(allowed_dir).ok());
    p.Seal();
