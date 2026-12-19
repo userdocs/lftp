@@ -38,55 +38,20 @@ We are building a **first-class, high-integrity native API inside `lftp`** on br
 docker build -t lftp-api-builder:ubuntu-24.04 -f tools/dev/Dockerfile tools/dev
 ```
 
-Run any Linux command below inside Docker from the repo root via:
-```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "<cmd>"
+### Verification Gates
+
+```bash
+bash tools/dev/verify.sh            # all gates: c99 static modules noapi asan tidy
+bash tools/dev/verify.sh static     # fast inner loop; any subset works
 ```
-*(On native Ubuntu 24.04 / WSL2, run `<cmd>` directly after installing the packages in `tools/dev/Dockerfile`.)*
 
-### Bootstrap & 5-Way Verification Matrix
+The script runs the gates in parallel, each in its own copy of the working tree in the container (exact configure flags live there), prints one `PASS`/`FAIL` line per gate plus the relevant errors, and writes full logs to `.superpowers/verify/<gate>.log`. From PowerShell, where `bash` may resolve to WSL, use:
 
-1. **Bootstrap (run once or after `configure.ac` / `Makefile.am` changes):**
-   ```bash
-   ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
-   ```
-2. **Default Static Build (`--with-api`):**
-   ```bash
-   ./configure --with-api && make -j$(nproc) && make check
-   ```
-   *(Before Task 2 gates live-network legacy tests, run offline tests via `make -C tests check TESTS='ftp-mlsd module1 lftp-queue-kill'`.)*
-3. **Dynamic Modules Build (`--with-modules --with-api`):**
-   ```bash
-   make distclean || true
-   ./configure --with-modules --with-api && make -j$(nproc) && make check
-   ```
-4. **Minimal API-Disabled Build (`--without-api`):**
-   ```bash
-   make distclean || true
-   ./configure --without-api && make -j$(nproc) && make check
-   ```
-5. **AddressSanitizer + UndefinedBehaviorSanitizer (`asan-ubsan`):**
-   ```bash
-   make distclean || true
-   CC=clang CXX=clang++ \
-     CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-     CXXFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-     LDFLAGS="-fsanitize=address,undefined" \
-     ./configure --with-api && make -j$(nproc) && \
-     ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 \
-     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-     make check
-   ```
-6. **Static Analysis (`clang-tidy` on `src/api/` and `tests/api-*.cc`):**
-   ```bash
-   make distclean || true
-   CC=clang CXX=clang++ ./configure --with-api && bear -- make -j$(nproc)
-   if ls src/api/*.cc >/dev/null 2>&1; then
-     clang-tidy -p compile_commands.json \
-       --checks="bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters" \
-       --warnings-as-errors="*" src/api/*.cc tests/api-*.cc
-   fi
-   ```
+```powershell
+docker run --rm --network=none -e LFTP_VERIFY_INNER=1 -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash tools/dev/verify.sh static
+```
+
+**Output discipline:** never stream raw `configure`/`make` output into an agent's context. For one-off container commands, redirect to a file under `.superpowers/` and grep it.
 
 ## 4. Cross-Agent Handoff Protocol (Gemini & Claude)
 
@@ -96,5 +61,5 @@ This repository supports zero-drift handoff between **Gemini** (Antigravity & Ge
 - **On Every Task Commit:**
   1. Verify all required builds/tests pass and `git status` contains zero unintended tracked diffs or untracked build artifacts.
   2. Mark completed `- [x]` checkboxes in the active plan file under `docs/superpowers/plans/`.
-  3. Update `docs/superpowers/STATUS.md` with the completed task, latest test/sanitizer verification summary, and next task up.
+  3. Update `docs/superpowers/STATUS.md` with the completed task, a one-line gate result (it loads into every session, so keep the file short; details belong in the task report), and next task up.
   4. Run `. $PROFILE; gh-swap userdocs`, verify `userdocs` authorship, and commit cleanly with `LF` line endings.

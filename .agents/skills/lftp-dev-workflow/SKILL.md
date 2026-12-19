@@ -22,59 +22,14 @@ Ensure the local builder image exists:
 docker build -t lftp-api-builder:ubuntu-24.04 -f tools/dev/Dockerfile tools/dev
 ```
 
-Execute commands inside the container from `C:/git/userdocs/lftp` (or directly on Ubuntu 24.04 / WSL2):
-```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "<cmd>"
+Run the gates with the script; do not run `configure`/`make` by hand or stream their output:
+
+```bash
+bash tools/dev/verify.sh static     # while iterating
+bash tools/dev/verify.sh            # all gates, before completing a task
 ```
 
-### Verification Sequence
-
-1. **Bootstrap (when `configure` is absent or Autotools files changed):**
-   ```bash
-   ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
-   ```
-   *Always include `--copy` on Windows bind mounts to avoid symlink failures.*
-
-2. **Build 1 — Static with API (`--with-api`):**
-   ```bash
-   ./configure --with-api && make -j$(nproc) && make check
-   ```
-
-3. **Build 2 — Dynamic Modules with API (`--with-modules --with-api`):**
-   ```bash
-   make distclean || true
-   ./configure --with-modules --with-api && make -j$(nproc) && make check
-   ```
-
-4. **Build 3 — API Disabled (`--without-api`):**
-   ```bash
-   make distclean || true
-   ./configure --without-api && make -j$(nproc) && make check
-   ```
-
-5. **Build 4 — ASan + UBSan Gate:**
-   ```bash
-   make distclean || true
-   CC=clang CXX=clang++ \
-     CFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-     CXXFLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
-     LDFLAGS="-fsanitize=address,undefined" \
-     ./configure --with-api && make -j$(nproc) && \
-     ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 \
-     UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-     make check
-   ```
-
-6. **Build 5 — `clang-tidy` Static Analysis Gate:**
-   ```bash
-   make distclean || true
-   CC=clang CXX=clang++ ./configure --with-api && bear -- make -j$(nproc)
-   if ls src/api/*.cc >/dev/null 2>&1; then
-     clang-tidy -p compile_commands.json \
-       --checks="bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters" \
-       --warnings-as-errors="*" src/api/*.cc tests/api-*.cc
-   fi
-   ```
+See `AGENTS.md` section 3 for the PowerShell form. On `FAIL`, grep the named log in `.superpowers/verify/`. Plans that spell out the older manual matrix are satisfied by the matching gates.
 
 ## 3. Working-Tree Hygiene & LF Check
 
@@ -87,7 +42,7 @@ Before committing any completed task:
 1. Mark all completed `- [x]` checkboxes for the task in the active plan file (`docs/superpowers/plans/...`).
 2. Update `docs/superpowers/STATUS.md`:
    - Move the task to completed (`[x]`)
-   - Record the verification commands and pass counts executed
+   - Record the gates run and their result in one line
    - Set **Next Task Up** to the exact next task in the plan
 
 ## 5. Mandatory `userdocs` Authorship Gate & Commit
