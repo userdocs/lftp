@@ -399,6 +399,11 @@ public:
    // start with n==0, then increase n; returns 0 when no more
    static FileAccess *Walk(int *n,const char *proto);
 
+   static int PoolCapacity();
+   static const FileAccess *PeekSession(int n);
+   static bool CloseSession(int n);
+   static int CloseAllNonBlocking();
+
    static void ClearAll();
 };
 

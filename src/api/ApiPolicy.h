@@ -32,6 +32,7 @@ class ApiPolicy {
    bool allow_tls_trust_mutation;
    bool allow_host_exec;
    StringSet allowed_local_dirs;
+   StringSet allowed_protocols;
 
    ApiPolicy(const ApiPolicy &);
    ApiPolicy &operator=(const ApiPolicy &);
@@ -47,6 +48,10 @@ public:
    ApiStatus SetAllowHostExec(bool allow);
    ApiStatus AddAllowedLocalDir(const char *dir_path);
    ApiStatus ClearAllowedLocalDirs();
+   const char *FirstAllowedLocalDir() const;
+   ApiStatus ClearAllowedProtocols();
+   ApiStatus AddAllowedProtocol(const char *proto);
+   ApiStatus CheckProtocol(const char *proto) const;
    bool AllowsTlsTrustMutation() const { return allow_tls_trust_mutation; }
    bool AllowsHostExec() const { return allow_host_exec; }
 
@@ -58,6 +63,7 @@ public:
    ApiStatus ValidateLocalPath(const char *input_path, xstring_c *canonical_out = 0) const;
 
    static void RedactUrl(const char *raw_url, xstring &out);
+   static void RedactEmbeddedUrls(const char *raw_text, xstring &out);
    static void RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out);
 };
 

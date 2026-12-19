@@ -678,6 +678,40 @@ FileAccess *SessionPool::Walk(int *n,const char *proto)
    return 0;
 }
 
+int SessionPool::PoolCapacity()
+{
+   return pool_size;
+}
+
+const FileAccess *SessionPool::PeekSession(int n)
+{
+   if(n<0 || n>=pool_size)
+      return 0;
+   return pool[n];
+}
+
+bool SessionPool::CloseSession(int n)
+{
+   if(n<0 || n>=pool_size || !pool[n])
+      return false;
+   pool[n]->Close();
+   pool[n]->Disconnect();
+   SMTask::Delete(pool[n]);
+   pool[n]=0;
+   return true;
+}
+
+int SessionPool::CloseAllNonBlocking()
+{
+   int closed=0;
+   for(int n=0; n<pool_size; n++)
+   {
+      if(CloseSession(n))
+	 closed++;
+   }
+   return closed;
+}
+
 void SessionPool::ClearAll()
 {
    int pass=0;

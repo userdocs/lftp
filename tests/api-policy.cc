@@ -28,6 +28,14 @@
 #include "lftp/api.h"
 #include "api/ApiStatus.h"
 #include "api/ApiPolicy.h"
+#include "ConnectionSlot.h"
+#include "FileAccess.h"
+#include "LsCache.h"
+#include "ResMgr.h"
+#include "SMTask.h"
+#include "StringSet.h"
+#include "alias.h"
+#include "bookmark.h"
 
 char *program_name;
 
@@ -322,6 +330,290 @@ static void test_redaction() {
    assert(!strcmp(out, "no"));
 }
 
+static void test_protocol_allowlist_and_dlopen_traversal_guard() {
+   using namespace lftp_api;
+   ApiPolicy p;
+
+   static const char *const kDefaultAllowed[] = {
+      "ftp", "FTPS", "http", "https", "hftp", "sftp", "fish", "file"
+   };
+   for(size_t i = 0; i < sizeof(kDefaultAllowed) / sizeof(kDefaultAllowed[0]); i++) {
+      ApiStatus st = p.CheckProtocol(kDefaultAllowed[i]);
+      assert(st.ok());
+      assert(st.code == LFTP_API_OK);
+   }
+
+   static const char *const kUnknownDenied[] = {
+      "gopher", "bm", "slot", "BM", "SLOT"
+   };
+   for(size_t i = 0; i < sizeof(kUnknownDenied) / sizeof(kUnknownDenied[0]); i++) {
+      ApiStatus st = p.CheckProtocol(kUnknownDenied[i]);
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(!strcmp(st.field, "proto"));
+   }
+
+   assert(p.CheckProtocol(0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!strcmp(p.CheckProtocol(0).field, "proto"));
+   assert(p.CheckProtocol("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!strcmp(p.CheckProtocol("").field, "proto"));
+   assert(p.CheckProtocol("abcdefghijklmnopqrstuvwxyz0123456").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!strcmp(p.CheckProtocol("abcdefghijklmnopqrstuvwxyz0123456").field, "proto"));
+
+   static const char *const kTraversalDenied[] = {
+      "../../../../tmp/evil",
+      "ftp/../../evil",
+      "file:",
+      "ftp://host"
+   };
+   for(size_t i = 0; i < sizeof(kTraversalDenied) / sizeof(kTraversalDenied[0]); i++) {
+      ApiStatus st = p.CheckProtocol(kTraversalDenied[i]);
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(!strcmp(st.field, "proto"));
+   }
+
+   ApiPolicy custom;
+   assert(custom.ClearAllowedProtocols().ok());
+   assert(custom.CheckProtocol("ftp").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(custom.AddAllowedProtocol("HTTPS").ok());
+   assert(custom.AddAllowedProtocol("https").ok());
+   assert(custom.CheckProtocol("https").ok());
+   assert(custom.CheckProtocol("HTTPS").ok());
+   assert(custom.CheckProtocol("ftp").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(custom.CheckProtocol("http").code == LFTP_API_ERR_POLICY_DENIED);
+
+   ApiStatus bad_proto = custom.AddAllowedProtocol("../bad");
+   assert(bad_proto.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!strcmp(bad_proto.field, "proto"));
+   assert(custom.AddAllowedProtocol("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(custom.AddAllowedProtocol(0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(custom.AddAllowedProtocol("abcdefghijklmnopqrstuvwxyz0123456").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   custom.Seal();
+   ApiStatus clear_sealed = custom.ClearAllowedProtocols();
+   assert(clear_sealed.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!strcmp(clear_sealed.field, "allowed_protocols"));
+   ApiStatus add_sealed = custom.AddAllowedProtocol("ftp");
+   assert(add_sealed.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!strcmp(add_sealed.field, "allowed_protocols"));
+
+   ApiPolicy dir_pol;
+   char *cwd = realpath(".", 0);
+   assert(cwd != 0);
+   assert(dir_pol.FirstAllowedLocalDir() != 0);
+   assert(!strcmp(dir_pol.FirstAllowedLocalDir(), cwd));
+   free(cwd);
+   assert(dir_pol.ClearAllowedLocalDirs().ok());
+   assert(dir_pol.FirstAllowedLocalDir() == 0);
+}
+
+static void test_redact_embedded_urls() {
+   using namespace lftp_api;
+   xstring out;
+
+   ApiPolicy::RedactEmbeddedUrls(
+      "File moved to `ftp://alice:s3cr3t@127.0.0.1:2121/new' (retry)", out);
+   assert(!strcmp(out, "File moved to `ftp://alice:***@127.0.0.1:2121/new' (retry)"));
+
+   ApiPolicy::RedactEmbeddedUrls("Redirect (http://u:p@host) failed", out);
+   assert(!strcmp(out, "Redirect (http://u:***@host) failed"));
+
+   ApiPolicy::RedactEmbeddedUrls(
+      "open http://u1:p1@h1 && open https://u2:p2@h2/p", out);
+   assert(!strcmp(out, "open http://u1:***@h1 && open https://u2:***@h2/p"));
+
+   ApiPolicy::RedactEmbeddedUrls(
+      "open http://u1@h1 && open https://h2/path?k=v", out);
+   assert(!strcmp(out, "open http://u1@h1 && open https://h2/path?k=v"));
+
+   ApiPolicy::RedactEmbeddedUrls("plain text without any urls", out);
+   assert(!strcmp(out, "plain text without any urls"));
+
+   ApiPolicy::RedactEmbeddedUrls(0, out);
+   assert(!strcmp(out, ""));
+   ApiPolicy::RedactEmbeddedUrls("", out);
+   assert(!strcmp(out, ""));
+
+   // Aliasing guard (raw_url / raw_text == out.get())
+   out.set("ftp://alice:AliasSecret@127.0.0.1/dir");
+   ApiPolicy::RedactUrl(out.get(), out);
+   assert(!strcmp(out, "ftp://alice:***@127.0.0.1/dir"));
+
+   out.set("Error on `ftp://alice:AliasSecret@127.0.0.1/dir'");
+   ApiPolicy::RedactEmbeddedUrls(out.get(), out);
+   assert(!strcmp(out, "Error on `ftp://alice:***@127.0.0.1/dir'"));
+
+   // Pre-flight Ruling #2: bm: / slot: must never expand or recurse via ParsedURL
+   FileAccess::ClassInit();
+   ResMgr::Set("bmk:auto-sync", 0, "no");
+   lftp_bookmarks.Add("loop", "bm:loop");
+   {
+      SMTaskRef<FileAccess> slot_fa(FileAccess::New("ftp", "slot.example.com"));
+      assert(slot_fa.get() != 0);
+      slot_fa->Login("slotuser", "slotsecret");
+      ConnectionSlot::Set("prod", slot_fa);
+   }
+
+   ApiPolicy::RedactUrl("bm:loop", out);
+   assert(!strcmp(out, "bm:loop"));
+   ApiPolicy::RedactUrl("bm://loop", out);
+   assert(!strcmp(out, "bm://loop"));
+   ApiPolicy::RedactUrl("BM://alice:bmkpass@loop/path", out);
+   assert(!strcmp(out, "BM://alice:***@loop/path"));
+   ApiPolicy::RedactUrl("slot:prod", out);
+   assert(!strcmp(out, "slot:prod"));
+   ApiPolicy::RedactUrl("slot://prod", out);
+   assert(!strcmp(out, "slot://prod"));
+   ApiPolicy::RedactUrl("SLOT://bob:slotpw@prod/dir", out);
+   assert(!strcmp(out, "SLOT://bob:***@prod/dir"));
+
+   ApiPolicy::RedactEmbeddedUrls(
+      "targets: bm:loop bm://loop bm://u:pw1@loop slot:prod slot://u:pw2@prod/x", out);
+   assert(!strcmp(
+      out,
+      "targets: bm:loop bm://loop bm://u:***@loop slot:prod slot://u:***@prod/x"));
+
+   lftp_bookmarks.Remove("loop");
+   ResMgr::Set("bmk:auto-sync", 0, static_cast<const char *>(0));
+   ConnectionSlot::Cleanup();
+   SessionPool::CloseAllNonBlocking();
+   SMTask::CollectGarbage();
+}
+
+static void test_core_structured_helpers() {
+   FileAccess::ClassInit();
+
+   // 1. ConnectionSlot::ListNames & ConnectionSlot::Remove
+   {
+      SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "example.com"));
+      assert(fa.get() != 0);
+      ConnectionSlot::Set("beta", fa);
+      ConnectionSlot::Set("alpha", fa);
+
+      StringSet names;
+      ConnectionSlot::ListNames(names);
+      assert(names.Count() == 2);
+      assert(!strcmp(names[0], "alpha"));
+      assert(!strcmp(names[1], "beta"));
+
+      ConnectionSlot::Remove("alpha");
+      assert(ConnectionSlot::FindSession("alpha") == 0);
+      assert(ConnectionSlot::FindSession("beta") != 0);
+      ConnectionSlot::Remove(0);
+
+      ConnectionSlot::ListNames(names);
+      assert(names.Count() == 1);
+      assert(!strcmp(names[0], "beta"));
+
+      ConnectionSlot::Cleanup();
+      ConnectionSlot::ListNames(names);
+      assert(names.Count() == 0);
+   }
+   SessionPool::CloseAllNonBlocking();
+   SMTask::CollectGarbage();
+
+   // 2. SessionPool::PoolCapacity, PeekSession, CloseSession, CloseAllNonBlocking
+   {
+      int cap = SessionPool::PoolCapacity();
+      assert(cap > 0);
+      assert(SessionPool::PeekSession(-1) == 0);
+      assert(SessionPool::PeekSession(cap) == 0);
+
+      FileAccess *fa = FileAccess::New("ftp", "cache.example.com");
+      assert(fa != 0);
+      SessionPool::Reuse(fa);
+
+      int idx = -1;
+      for(int i = 0; i < cap; i++) {
+         if(SessionPool::PeekSession(i) != 0) {
+            idx = i;
+            break;
+         }
+      }
+      assert(idx >= 0);
+      const FileAccess *peek1 = SessionPool::PeekSession(idx);
+      const FileAccess *peek2 = SessionPool::PeekSession(idx);
+      assert(peek1 == fa);
+      assert(peek2 == fa);
+
+      assert(SessionPool::CloseSession(idx));
+      assert(SessionPool::PeekSession(idx) == 0);
+      assert(!SessionPool::CloseSession(idx));
+      assert(!SessionPool::CloseSession(-1));
+      assert(!SessionPool::CloseSession(cap));
+      SMTask::CollectGarbage();
+
+      FileAccess *p1 = FileAccess::New("ftp", "cache1.example.com");
+      FileAccess *p2 = FileAccess::New("ftp", "cache2.example.com");
+      assert(p1 != 0 && p2 != 0);
+      SessionPool::Reuse(p1);
+      SessionPool::Reuse(p2);
+      assert(SessionPool::CloseAllNonBlocking() == 2);
+      assert(SessionPool::CloseAllNonBlocking() == 0);
+      SMTask::CollectGarbage();
+   }
+
+   // 3. Alias::First, Next, Name, Value
+   {
+      Alias::Add("zz", "cls -la");
+      Alias::Add("aa", "pwd");
+
+      const Alias *first = Alias::First();
+      assert(first != 0);
+      assert(!strcmp(first->Name(), "aa"));
+      assert(!strcmp(first->Value(), "pwd"));
+
+      const Alias *second = first->Next();
+      assert(second != 0);
+      assert(!strcmp(second->Name(), "zz"));
+      assert(!strcmp(second->Value(), "cls -la"));
+      assert(second->Next() == 0);
+
+      Alias::Del("aa");
+      Alias::Del("zz");
+      assert(Alias::First() == 0);
+   }
+
+   // 4. LsCache::GetStats
+   {
+      assert(FileAccess::cache != 0);
+      FileAccess::cache->Flush();
+
+      long bytes_used = -1;
+      int entry_count = -1;
+      long max_bytes = -1;
+      bool enabled = false;
+      FileAccess::cache->GetStats(&bytes_used, &entry_count, &max_bytes, &enabled);
+      assert(bytes_used == 0);
+      assert(entry_count == 0);
+      assert(max_bytes > 0);
+      assert(enabled);
+      FileAccess::cache->GetStats(0, 0, 0, 0);
+
+      SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "lscache.example.com"));
+      assert(fa.get() != 0);
+      static const char kListing[] = "drwxr-xr-x 2 ftp ftp 4096 Jan 01 00:00 pub\r\n";
+      FileAccess::cache->Add(
+         fa, "", FileAccess::LONG_LIST, FileAccess::OK,
+         kListing, static_cast<int>(sizeof(kListing) - 1));
+
+      FileAccess::cache->GetStats(&bytes_used, &entry_count, &max_bytes, &enabled);
+      assert(entry_count == 1);
+      assert(bytes_used > 0);
+      assert(enabled);
+
+      FileAccess::cache->Flush();
+      FileAccess::cache->GetStats(&bytes_used, &entry_count, 0, 0);
+      assert(entry_count == 0);
+      assert(bytes_used == 0);
+   }
+
+   ConnectionSlot::Cleanup();
+   SessionPool::CloseAllNonBlocking();
+   FileAccess::cache->Flush();
+   SMTask::CollectGarbage();
+   FileAccess::ClassCleanup();
+}
+
 int main(int argc, char **argv) {
    static char fallback_prog[] = "api-policy";
    program_name = argc > 0 ? argv[0] : fallback_prog;
@@ -329,5 +621,8 @@ int main(int argc, char **argv) {
    test_tier_classification_and_seal();
    test_local_path_confinement();
    test_redaction();
+   test_protocol_allowlist_and_dlopen_traversal_guard();
+   test_redact_embedded_urls();
+   test_core_structured_helpers();
    return 0;
 }

@@ -41,6 +41,11 @@ public:
 
    static char *Format();
 
+   static const Alias *First() { return base; }
+   const Alias *Next() const { return next; }
+   const char *Name() const { return alias; }
+   const char *Value() const { return value; }
+
    friend char *command_generator(const char *text,int state);
 };
 

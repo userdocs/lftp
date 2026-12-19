@@ -94,6 +94,7 @@ public:
       }
 
    void List();
+   void GetStats(long *out_bytes_used,int *out_entry_count,long *out_max_bytes,bool *out_enabled);
 };
 
 #endif//LSCACHE_H

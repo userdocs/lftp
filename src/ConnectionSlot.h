@@ -22,6 +22,7 @@
 
 #include "FileAccess.h"
 #include "keyvalue.h"
+#include "StringSet.h"
 
 class ConnectionSlot : public KeyValueDB
 {
@@ -46,6 +47,7 @@ public:
    static void Set(const char *n,const FileAccess *s);
    static void SetCwd(const char *n,const FileAccess::Path &cwd);
    static void Remove(const char *n);
+   static void ListNames(StringSet &out_names);
    static char *Format();
    char *FormatThis();
    static void Cleanup();

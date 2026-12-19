@@ -73,6 +73,18 @@ const FileAccess *ConnectionSlot::FindSession(const char *n)
       return s->session;
    return 0;
 }
+void ConnectionSlot::Remove(const char *n)
+{
+   if(n)
+      lftp_slots.KeyValueDB::Remove(n);
+}
+void ConnectionSlot::ListNames(StringSet &out_names)
+{
+   out_names.Empty();
+   lftp_slots.Sort();
+   for(lftp_slots.Rewind(); lftp_slots.CurrentKey(); lftp_slots.Next())
+      out_names.Append(lftp_slots.CurrentKey());
+}
 char *ConnectionSlot::Format()
 {
    return lftp_slots.FormatThis();

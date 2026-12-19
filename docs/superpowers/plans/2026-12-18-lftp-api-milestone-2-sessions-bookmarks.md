@@ -90,7 +90,7 @@
     - `const char *FirstAllowedLocalDir() const;`
     - `static void RedactEmbeddedUrls(const char *raw_text, xstring &out);`
 
-- [ ] **Step 1: Write failing tests in `tests/api-policy.cc`**
+- [x] **Step 1: Write failing tests in `tests/api-policy.cc`**
 
 Add test functions invoked from `main()` in `tests/api-policy.cc`:
 1. `test_protocol_allowlist_and_dlopen_traversal_guard()`:
@@ -107,7 +107,7 @@ Add test functions invoked from `main()` in `tests/api-policy.cc`:
    - `Alias`: add `"zz"` and `"aa"`, walk `Alias::First()`/`Next()` verifying sorted names `"aa"`, `"zz"` and values, then `Alias::Del`.
    - `LsCache`: call `FileAccess::cache->Flush()`, verify `GetStats` reports `bytes_used == 0`, `entry_count == 0`, `enabled == true`, add one cached entry on an `"ftp"` `FileAccess`, verify `entry_count == 1` and `bytes_used > 0`, then `Flush()`.
 
-- [ ] **Step 2: Run build in Docker to verify `tests/api-policy.cc` fails to compile**
+- [x] **Step 2: Run build in Docker to verify `tests/api-policy.cc` fails to compile**
 
 Run:
 ```powershell
@@ -115,7 +115,7 @@ docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu
 ```
 Expected: FAIL with missing declarations for `CheckProtocol`, `RedactEmbeddedUrls`, `ConnectionSlot::ListNames`, `SessionPool::PeekSession`, `Alias::First`, and `LsCache::GetStats`.
 
-- [ ] **Step 3: Implement core `lftp` helpers and `ApiPolicy` protocol/redaction methods**
+- [x] **Step 3: Implement core `lftp` helpers and `ApiPolicy` protocol/redaction methods**
 
 1. In `src/ConnectionSlot.h` / `src/ConnectionSlot.cc` (include `"StringSet.h"` in `ConnectionSlot.h`):
    - Define `void ConnectionSlot::Remove(const char *n) { if(n) lftp_slots.KeyValueDB::Remove(n); }`.
@@ -130,7 +130,7 @@ Expected: FAIL with missing declarations for `CheckProtocol`, `RedactEmbeddedUrl
    - Populate `allowed_protocols` in `ApiPolicy::ApiPolicy()` with `"ftp"`, `"ftps"`, `"http"`, `"https"`, `"hftp"`, `"sftp"`, `"fish"`, `"file"`.
    - Implement `ClearAllowedProtocols()`, `AddAllowedProtocol(const char *proto)`, `CheckProtocol(const char *proto) const`, `FirstAllowedLocalDir() const`, and `RedactEmbeddedUrls(const char *raw_text, xstring &out)` (note: skip `"bm:"` / `"slot:"` as non-`://` tokens so `ParsedURL` inside `RedactUrl` never triggers `bm:` lookup).
 
-- [ ] **Step 4: Run `api-policy`, ASan+UBSan, and `clang-tidy` to verify Task 1 passes**
+- [x] **Step 4: Run `api-policy`, ASan+UBSan, and `clang-tidy` to verify Task 1 passes**
 
 Run:
 ```powershell
@@ -138,7 +138,7 @@ docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api
 ```
 Expected: `PASS: api-policy`, `FAIL: 0`, 0 sanitizer errors/leaks, 0 `clang-tidy` warnings.
 
-- [ ] **Step 5: Update Task 1 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
+- [x] **Step 5: Update Task 1 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
 
 1. Mark Task 1 steps `- [x]` in this plan and update `docs/superpowers/STATUS.md` (`Last Completed Task: Milestone 2, Task 1`, `Next Task Up: Milestone 2, Task 2`).
 2. Verify clean `git status` and zero `CRLF` bytes on all touched files.

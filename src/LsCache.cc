@@ -196,6 +196,28 @@ void LsCache::List()
       printf(_(", maximum size %ld\n"),sizelimit);
 }
 
+void LsCache::GetStats(long *out_bytes_used,int *out_entry_count,long *out_max_bytes,bool *out_enabled)
+{
+   Trim();
+
+   long bytes_used=0;
+   int entry_count=0;
+   for(LsCacheEntry *c=IterateFirst(); c; c=IterateNext())
+   {
+      bytes_used+=c->EstimateSize();
+      entry_count++;
+   }
+
+   if(out_bytes_used)
+      *out_bytes_used=bytes_used;
+   if(out_entry_count)
+      *out_entry_count=entry_count;
+   if(out_max_bytes)
+      *out_max_bytes=SizeLimit();
+   if(out_enabled)
+      *out_enabled=IsEnabled(0);
+}
+
 void LsCache::Changed(change_mode m,const FileAccess *f,const char *dir)
 {
    xstring fdir(dir_file(f->GetCwd(),dir));

@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "api/ApiPolicy.h"
@@ -48,6 +49,20 @@ static bool path_has_dotdot_segment(const char *path)
    return false;
 }
 
+static bool is_ascii_alnum_char(char c)
+{
+   return (c >= 'a' && c <= 'z')
+       || (c >= 'A' && c <= 'Z')
+       || (c >= '0' && c <= '9');
+}
+
+static char ascii_to_lower(char c)
+{
+   if(c >= 'A' && c <= 'Z')
+      return static_cast<char>(c + ('a' - 'A'));
+   return c;
+}
+
 ApiPolicy::ApiPolicy()
    : sealed(false),
      allow_tls_trust_mutation(false),
@@ -58,6 +73,11 @@ ApiPolicy::ApiPolicy()
       allowed_local_dirs.Append(cwd);
       free(cwd);
    }
+   static const char *const kDefaultProtocols[] = {
+      "ftp", "ftps", "http", "https", "hftp", "sftp", "fish", "file"
+   };
+   for(size_t i = 0; i < sizeof(kDefaultProtocols) / sizeof(kDefaultProtocols[0]); i++)
+      allowed_protocols.Append(kDefaultProtocols[i]);
 }
 
 ApiPolicy::~ApiPolicy()
@@ -130,6 +150,92 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
    allowed_local_dirs.Append(canon);
    free(canon);
    return ApiStatus::Ok();
+}
+
+const char *ApiPolicy::FirstAllowedLocalDir() const
+{
+   return allowed_local_dirs.Count() > 0 ? allowed_local_dirs[0] : 0;
+}
+
+ApiStatus ApiPolicy::ClearAllowedProtocols()
+{
+   if(sealed)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot modify sealed policy", "allowed_protocols");
+   allowed_protocols.Empty();
+   return ApiStatus::Ok();
+}
+
+ApiStatus ApiPolicy::AddAllowedProtocol(const char *proto)
+{
+   if(sealed)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot modify sealed policy", "allowed_protocols");
+   if(!proto || !*proto)
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "protocol name is empty", "proto");
+
+   char norm[33];
+   size_t len = 0;
+   for(const char *p = proto; *p; p++) {
+      if(!is_ascii_alnum_char(*p)) {
+         return ApiStatus::Error(
+            LFTP_API_ERR_INVALID_ARGUMENT,
+            "protocol name must contain only ASCII alphanumeric characters",
+            "proto");
+      }
+      if(len >= 32) {
+         return ApiStatus::Error(
+            LFTP_API_ERR_INVALID_ARGUMENT,
+            "protocol name exceeds maximum length",
+            "proto");
+      }
+      norm[len++] = ascii_to_lower(*p);
+   }
+   norm[len] = '\0';
+
+   for(int i = 0; i < allowed_protocols.Count(); i++) {
+      if(strcmp(allowed_protocols[i], norm) == 0)
+         return ApiStatus::Ok();
+   }
+
+   allowed_protocols.Append(norm);
+   return ApiStatus::Ok();
+}
+
+ApiStatus ApiPolicy::CheckProtocol(const char *proto) const
+{
+   if(!proto || !*proto)
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "protocol name is empty", "proto");
+
+   for(const char *p = proto; *p; p++) {
+      if(!is_ascii_alnum_char(*p)) {
+         return ApiStatus::Error(
+            LFTP_API_ERR_POLICY_DENIED,
+            "protocol is not allowed by policy",
+            "proto");
+      }
+   }
+
+   size_t len = strlen(proto);
+   if(len > 32) {
+      return ApiStatus::Error(
+         LFTP_API_ERR_INVALID_ARGUMENT,
+         "protocol name exceeds maximum length",
+         "proto");
+   }
+
+   char norm[33];
+   for(size_t i = 0; i < len; i++)
+      norm[i] = ascii_to_lower(proto[i]);
+   norm[len] = '\0';
+
+   for(int i = 0; i < allowed_protocols.Count(); i++) {
+      if(strcmp(allowed_protocols[i], norm) == 0)
+         return ApiStatus::Ok();
+   }
+
+   return ApiStatus::Error(
+      LFTP_API_ERR_POLICY_DENIED,
+      "protocol is not allowed by policy",
+      "proto");
 }
 
 lftp_api_tier_t ApiPolicy::ClassifySetting(const char *canonical_name)
@@ -432,21 +538,154 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
    return ApiStatus::Ok();
 }
 
+static bool is_scheme_start_char(char c)
+{
+   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+static bool is_scheme_body_char(char c)
+{
+   return is_scheme_start_char(c)
+       || (c >= '0' && c <= '9')
+       || c == '+' || c == '-' || c == '.';
+}
+
+static bool is_url_token_delimiter(char c)
+{
+   unsigned char uc = static_cast<unsigned char>(c);
+   if(uc <= 0x20 || uc == 0x7f)
+      return true;
+   return c == '"' || c == '\'' || c == '`'
+       || c == '<' || c == '>'
+       || c == '(' || c == ')'
+       || c == ';';
+}
+
+static bool starts_with_scheme_slashes(const char *s, size_t len)
+{
+   if(len < 4 || !is_scheme_start_char(s[0]))
+      return false;
+   size_t j = 1;
+   while(j < len && is_scheme_body_char(s[j]))
+      j++;
+   return j + 3 <= len && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/';
+}
+
+static void append_redacted_scheme_url(const char *token, size_t token_len, xstring &out)
+{
+   size_t colon_idx = 0;
+   while(colon_idx < token_len && token[colon_idx] != ':')
+      colon_idx++;
+   if(colon_idx == 0
+   || colon_idx + 3 > token_len
+   || token[colon_idx + 1] != '/'
+   || token[colon_idx + 2] != '/') {
+      out.append(token, token_len);
+      return;
+   }
+
+   size_t auth_start = colon_idx + 3;
+   size_t auth_end = auth_start;
+   while(auth_end < token_len
+   && token[auth_end] != '/'
+   && token[auth_end] != '?'
+   && token[auth_end] != '#') {
+      auth_end++;
+   }
+
+   size_t at_idx = auth_end;
+   for(size_t i = auth_start; i < auth_end; i++) {
+      if(token[i] == '@')
+         at_idx = i;
+   }
+   if(at_idx == auth_end) {
+      out.append(token, token_len);
+      return;
+   }
+
+   size_t pw_colon_idx = at_idx;
+   for(size_t i = auth_start; i < at_idx; i++) {
+      if(token[i] == ':') {
+         pw_colon_idx = i;
+         break;
+      }
+   }
+   if(pw_colon_idx == at_idx || pw_colon_idx + 1 >= at_idx) {
+      out.append(token, token_len);
+      return;
+   }
+
+   out.append(token, pw_colon_idx + 1);
+   out.append("***", 3);
+   out.append(token + at_idx, token_len - at_idx);
+}
+
 void ApiPolicy::RedactUrl(const char *raw_url, xstring &out)
 {
-   out.set("");
-   if(!raw_url || !*raw_url)
+   if(!raw_url || !*raw_url) {
+      out.set("");
       return;
+   }
 
-   ParsedURL parsed(raw_url);
+   xstring_c input(raw_url);
+   out.set("");
+
+   const char *s = input.get();
+   size_t len = strlen(s);
+   if(strncasecmp(s, "bm:", 3) == 0 || strncasecmp(s, "slot:", 5) == 0) {
+      append_redacted_scheme_url(s, len, out);
+      return;
+   }
+
+   if(starts_with_scheme_slashes(s, len)) {
+      append_redacted_scheme_url(s, len, out);
+      return;
+   }
+
+   ParsedURL parsed(s);
    if(parsed.pass && *parsed.pass) {
       parsed.pass.set("***");
-      out.truncate();
+      out.set("");
       parsed.CombineTo(out);
       return;
    }
 
-   out.set(raw_url);
+   out.set(s);
+}
+
+void ApiPolicy::RedactEmbeddedUrls(const char *raw_text, xstring &out)
+{
+   if(!raw_text || !*raw_text) {
+      out.set("");
+      return;
+   }
+
+   xstring_c input(raw_text);
+   out.set("");
+
+   const char *s = input.get();
+   size_t n = strlen(s);
+   size_t i = 0;
+   while(i < n) {
+      if(is_scheme_start_char(s[i])) {
+         size_t j = i + 1;
+         while(j < n && is_scheme_body_char(s[j]))
+            j++;
+         if(j + 3 <= n && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/') {
+            size_t tok_end = j + 3;
+            while(tok_end < n && !is_url_token_delimiter(s[tok_end]))
+               tok_end++;
+            append_redacted_scheme_url(s + i, tok_end - i, out);
+            i = tok_end;
+            continue;
+         }
+         out.append(s + i, j - i);
+         i = j;
+         continue;
+      }
+      out.append(s[i]);
+      i++;
+   }
 }
 
 void ApiPolicy::RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out)
