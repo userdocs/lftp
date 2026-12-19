@@ -566,6 +566,15 @@ static bool starts_with_scheme_slashes(const char *s, size_t len)
    return j + 3 <= len && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/';
 }
 
+static bool is_numeric_port(const char *s, size_t len)
+{
+   for(size_t k = 0; k < len; k++) {
+      if(s[k] < '0' || s[k] > '9')
+         return false;
+   }
+   return true;
+}
+
 // Scans `n` bytes of `s` for "scheme://" occurrences and masks any password in
 // their authority. The authority ends only at '/' (as ParsedURL does) or, when
 // stop_at_break is set, at whitespace/control characters; '#', '?', ';', quotes
@@ -601,6 +610,29 @@ static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstr
          if(s[k] == '@')
             at_idx = k;
       }
+      if(at_idx == auth_end && s[auth_start] != '[') {
+         // A raw '/' inside the password ends the authority early: mask through
+         // a later '@' when the text after the first ':' is not a numeric port.
+         size_t colon = auth_start;
+         while(colon < auth_end && s[colon] != ':')
+            colon++;
+         if(colon < auth_end && !is_numeric_port(s + colon + 1, auth_end - colon - 1)) {
+            size_t tok_end = auth_end;
+            while(tok_end < n && !(stop_at_break && is_url_text_break(s[tok_end])))
+               tok_end++;
+            size_t last_at = tok_end;
+            for(size_t k = auth_end; k < tok_end; k++) {
+               if(s[k] == '@')
+                  last_at = k;
+            }
+            if(last_at < tok_end) {
+               out.append(s + i, colon + 1 - i);
+               out.append("***", 3);
+               i = last_at;
+               continue;
+            }
+         }
+      }
       size_t pw_colon_idx = at_idx;
       if(at_idx < auth_end) {
          for(size_t k = auth_start; k < at_idx; k++) {
@@ -634,25 +666,44 @@ void ApiPolicy::RedactUrl(const char *raw_url, xstring &out)
 
    const char *s = input.get();
    size_t len = strlen(s);
-   if(strncasecmp(s, "bm:", 3) == 0 || strncasecmp(s, "slot:", 5) == 0) {
-      redact_scheme_urls(s, len, false, out);
-      return;
+   // Scheme-less leading authority (user:pw@host, bm:pw@host), masked on the raw
+   // text. Never parsed, never expanded; over-masking is acceptable.
+   size_t resume = 0;
+   if(!starts_with_scheme_slashes(s, len)) {
+      size_t auth_end = 0;
+      while(auth_end < len && s[auth_end] != '/')
+         auth_end++;
+      size_t last_at = auth_end;
+      for(size_t k = 0; k < auth_end; k++) {
+         if(s[k] == '@')
+            last_at = k;
+      }
+      size_t colon = 0;
+      while(colon < auth_end && s[colon] != ':')
+         colon++;
+      if(last_at < auth_end) {
+         if(colon < last_at && colon + 1 < last_at) {
+            out.append(s, colon + 1);
+            out.append("***", 3);
+            resume = last_at;
+         }
+      } else if(colon < auth_end
+      && !(auth_end + 1 < len && s[auth_end - 1] == ':' && s[auth_end + 1] == '/')
+      && !is_numeric_port(s + colon + 1, auth_end - colon - 1)) {
+         // Raw '/' in the password: mask through a later '@'.
+         size_t at = len;
+         for(size_t k = auth_end; k < len; k++) {
+            if(s[k] == '@')
+               at = k;
+         }
+         if(at < len) {
+            out.append(s, colon + 1);
+            out.append("***", 3);
+            resume = at;
+         }
+      }
    }
-
-   if(starts_with_scheme_slashes(s, len)) {
-      redact_scheme_urls(s, len, false, out);
-      return;
-   }
-
-   xstring combined;
-   ParsedURL parsed(s);
-   if(parsed.pass && *parsed.pass) {
-      parsed.pass.set("***");
-      parsed.CombineTo(combined);
-   } else {
-      combined.set(s);
-   }
-   redact_scheme_urls(combined.get(), combined.length(), false, out);
+   redact_scheme_urls(s + resume, len - resume, false, out);
 }
 
 void ApiPolicy::RedactEmbeddedUrls(const char *raw_text, xstring &out)

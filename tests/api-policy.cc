@@ -383,6 +383,61 @@ static void test_redaction_delimiters_and_nested() {
    }
 }
 
+static void check_both(const char *in, const char *want, const char *secret) {
+   using namespace lftp_api;
+   xstring out;
+   ApiPolicy::RedactUrl(in, out);
+   assert(!strcmp(out, want));
+   assert(!strstr(out, secret));
+   if(strstr(in, "://")) {
+      ApiPolicy::RedactEmbeddedUrls(in, out);
+      assert(!strcmp(out, want));
+      assert(!strstr(out, secret));
+   }
+}
+
+static void test_redaction_schemeless_and_slash() {
+   using namespace lftp_api;
+   xstring out;
+
+   // Scheme-less leading authority combined with a later scheme:// URL.
+   ApiPolicy::RedactUrl("bob:pw@h1,ftp://u:secret@h2", out);
+   assert(!strcmp(out, "bob:***@h1,ftp://u:***@h2"));
+   assert(!strstr(out, "secret") && !strstr(out, "pw@"));
+   ApiPolicy::RedactUrl("bob:pw@h/x?next=ftp://u:a%2Fb@h2/", out);
+   assert(!strcmp(out, "bob:***@h/x?next=ftp://u:***@h2/"));
+   assert(!strstr(out, "a%2Fb") && !strstr(out, "a/b"));
+
+   // bm: / slot: scheme-less credentials, never expanded.
+   ApiPolicy::RedactUrl("bm:secret@host", out);
+   assert(!strcmp(out, "bm:***@host"));
+   ApiPolicy::RedactUrl("slot:secret@host", out);
+   assert(!strcmp(out, "slot:***@host"));
+
+   // Raw '/' in a password.
+   check_both("http://alice:pa/ss@proxy:3128", "http://alice:***@proxy:3128", "pa/ss");
+   check_both("alice:pa/ss@proxy:3128", "alice:***@proxy:3128", "pa/ss");
+   ApiPolicy::RedactSettingValue("http:proxy", "http://alice:pa/ss@proxy:3128", out);
+   assert(!strcmp(out, "http://alice:***@proxy:3128"));
+   assert(!strstr(out, "pa/ss"));
+
+   // Unchanged: numeric port and bracketed IPv6.
+   static const char *const kKeep[] = {
+      "http://h:21/a@b", "http://[::1]:80/a@b", "http://[::1]/a@b"
+   };
+   for(size_t i = 0; i < sizeof(kKeep) / sizeof(kKeep[0]); i++) {
+      ApiPolicy::RedactUrl(kKeep[i], out);
+      assert(!strcmp(out, kKeep[i]));
+      ApiPolicy::RedactEmbeddedUrls(kKeep[i], out);
+      assert(!strcmp(out, kKeep[i]));
+   }
+
+   // Output aliases input (scheme-less branch).
+   out.set("bob:pw@h1,ftp://u:secret@h2");
+   ApiPolicy::RedactUrl(out.get(), out);
+   assert(!strcmp(out, "bob:***@h1,ftp://u:***@h2"));
+}
+
 static void test_protocol_allowlist_and_dlopen_traversal_guard() {
    using namespace lftp_api;
    ApiPolicy p;
@@ -675,6 +730,7 @@ int main(int argc, char **argv) {
    test_local_path_confinement();
    test_redaction();
    test_redaction_delimiters_and_nested();
+   test_redaction_schemeless_and_slash();
    test_protocol_allowlist_and_dlopen_traversal_guard();
    test_redact_embedded_urls();
    test_core_structured_helpers();
