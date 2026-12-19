@@ -19,10 +19,15 @@
 
 #include <config.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
@@ -41,6 +46,20 @@ static const char *S(const xstring_c &s)
 {
    return s.get() ? s.get() : "";
 }
+
+static const xstring *g_mock_log = 0;   // shown by CHECK_EQ when a live test fails
+
+// like assert(!strcmp(a, b)) but shows both values when it fails
+#define CHECK_EQ(actual, expected) \
+   do { \
+      const char *a_ = (actual); \
+      const char *b_ = (expected); \
+      if(strcmp(a_, b_) != 0) { \
+         (void)fprintf(stderr, "%s:%d: \"%s\" != \"%s\"\nserver log:\n%s\n", __FILE__, __LINE__, a_, b_, \
+                 g_mock_log && g_mock_log->get() ? g_mock_log->get() : "(none)"); \
+         abort(); \
+      } \
+   } while(0)
 
 static xarray_p<ApiSessionInfo> &scratch_session_list()
 {
@@ -157,10 +176,10 @@ static void test_file_session_and_lcd_confinement()
    assert(!strcmp(S(info.proto), "ftp"));
    assert(!strcmp(S(info.host), "127.0.0.1"));
    assert(!strcmp(S(info.port), "2121"));
-   assert(!strcmp(S(info.user), ""));
+   CHECK_EQ(S(info.user), "");
    assert(!info.has_password);
-   assert(!strcmp(S(info.remote_cwd), "~"));
-   assert(!strcmp(S(info.connect_url), "ftp://127.0.0.1:2121"));
+   CHECK_EQ(S(info.remote_cwd), "~");
+   CHECK_EQ(S(info.connect_url), "ftp://127.0.0.1:2121");
    assert(!strcmp(S(info.local_cwd), sb.root.get()));   // not the unconfined process cwd
    assert(!strcmp(S(info.slot_name), ""));
    assert(!info.is_connected);
@@ -371,7 +390,7 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
    ApiSessionInfo info;
    assert(open_url(svc, "FTP://127.0.0.1:2121/pub", &info).ok());
    assert(!strcmp(S(info.proto), "ftp"));
-   assert(!strcmp(S(info.remote_cwd), "~/pub"));
+   CHECK_EQ(S(info.remote_cwd), "~/pub");
    assert(open_proto(svc, "FTP", "ftp://127.0.0.1", 0).ok());
    assert(open_proto(svc, "sftp", "ftp://127.0.0.1", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(open_proto(svc, "http", "127.0.0.1:8080", &info).ok());
@@ -429,11 +448,12 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
       p.user.set("alice");
       p.password.set("p\r\nw");
       assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      // user, password and slot name are literal text: "%0d" is not a CR, so it is accepted
       p.password.set("p%0d%0aw");
-      assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.OpenSession(p, 0).ok());
       p.password.set("pw");
       p.user.set("a%00b");
-      assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.OpenSession(p, 0).ok());
       p.user.set("alice");
       p.proto.set("ftp\r\n");
       assert(svc.OpenSession(p, 0).code != LFTP_API_OK);
@@ -502,10 +522,10 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
 
    // redaction: nothing returned or reported contains the password
    assert(open_url(svc, "ftp://alice:topsecret@127.0.0.1:2121/pub", &info).ok());
-   assert(!strcmp(S(info.user), "alice"));
+   CHECK_EQ(S(info.user), "alice");
    assert(info.has_password);
-   assert(!strcmp(S(info.remote_cwd), "~/pub"));
-   assert(!strcmp(S(info.connect_url), "ftp://alice:***@127.0.0.1:2121/pub"));
+   CHECK_EQ(S(info.remote_cwd), "~/pub");
+   CHECK_EQ(S(info.connect_url), "ftp://alice:***@127.0.0.1:2121/pub");
    assert(!info_contains(info, "topsecret"));
    const char *pw_id = info.session_id.get();
    ApiSessionInfo again;
@@ -514,8 +534,8 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
    assert(!strcmp(S(again.connect_url), "ftp://alice:***@127.0.0.1:2121/pub"));
 
    assert(open_url(svc, "ftp://alice:topsecret@127.0.0.1:2121/%2Fpub", &info).ok());
-   assert(!strcmp(S(info.remote_cwd), "/pub"));
-   assert(!strcmp(S(info.connect_url), "ftp://alice:***@127.0.0.1:2121/%2Fpub"));
+   CHECK_EQ(S(info.remote_cwd), "/pub");
+   CHECK_EQ(S(info.connect_url), "ftp://alice:***@127.0.0.1:2121/%2Fpub");
    assert(!info_contains(info, "topsecret"));
 
    {
@@ -544,28 +564,28 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
    // http: the cwd URL is rebuilt without userinfo
    assert(open_url(svc, "http://u:pw@127.0.0.1:8080/app/", &info).ok());
    assert(!strcmp(S(info.proto), "http"));
-   assert(!strcmp(S(info.remote_cwd), "/app/"));
-   assert(!strcmp(S(info.connect_url), "http://u:***@127.0.0.1:8080/app/"));
+   CHECK_EQ(S(info.remote_cwd), "/app/");
+   CHECK_EQ(S(info.connect_url), "http://u:***@127.0.0.1:8080/app/");
    FileAccess *hfa = 0;
    assert(svc.BorrowSessionFileAccess(info.session_id, &hfa).ok());
    assert(!hfa->GetCwd().is_file);
    assert(hfa->GetCwd().url && !strstr(hfa->GetCwd().url, "pw") && !strstr(hfa->GetCwd().url, "u:"));
    assert(open_url(svc, "http://127.0.0.1:8080/app/dir/file", &info).ok());
-   assert(!strcmp(S(info.remote_cwd), "/app/dir/file"));
+   CHECK_EQ(S(info.remote_cwd), "/app/dir/file");
    assert(svc.BorrowSessionFileAccess(info.session_id, &hfa).ok());
    assert(hfa->GetCwd().is_file);
-   assert(!strcmp(S(info.connect_url), "http://127.0.0.1:8080/app/dir/file"));
+   CHECK_EQ(S(info.connect_url), "http://127.0.0.1:8080/app/dir/file");
    assert(open_url(svc, "http://127.0.0.1:8080", &info).ok());
-   assert(!strcmp(S(info.remote_cwd), "/"));
+   CHECK_EQ(S(info.remote_cwd), "/");
 
    // bookmarks
    assert(bm.SetBookmark("mirror1", "ftp://alice:s3cr3t@127.0.0.1:2121/pub", true).ok());
    assert(open_url(svc, "mirror1", &info).ok());
    assert(!strcmp(S(info.proto), "ftp"));
    assert(!strcmp(S(info.host), "127.0.0.1"));
-   assert(!strcmp(S(info.user), "alice"));
+   CHECK_EQ(S(info.user), "alice");
    assert(info.has_password);
-   assert(!strcmp(S(info.remote_cwd), "~/pub"));
+   CHECK_EQ(S(info.remote_cwd), "~/pub");
    assert(!info_contains(info, "s3cr3t"));
    {
       ApiSessionOpenParams p;
@@ -573,7 +593,7 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
       p.no_bookmark = true;   // "mirror1" is now a host name
       assert(svc.OpenSession(p, &info).ok());
       assert(!strcmp(S(info.host), "mirror1"));
-      assert(!strcmp(S(info.user), ""));
+      CHECK_EQ(S(info.user), "");
       p.no_bookmark = false;
       p.proto.set("ftp");     // an explicit protocol also means "host"
       assert(svc.OpenSession(p, &info).ok());
@@ -589,7 +609,7 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
       p.password.set("pw");
       assert(svc.OpenSession(p, &info).ok());
       assert(info.has_password && !strcmp(S(info.user), "alice"));
-      assert(!strcmp(S(info.remote_cwd), "~/x"));
+      CHECK_EQ(S(info.remote_cwd), "~/x");
    }
    // stored but rejected bookmarks are reported, never dialled as a host name
    lftp_bookmarks.Add("evil", "ftp://127.0.0.1/dir; !id");
@@ -652,6 +672,868 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
    SessionPool::CloseAllNonBlocking();
 }
 
+// ---------------------------------------------------------------------------
+// Synchronous login and cd behaviour (no network is touched)
+// ---------------------------------------------------------------------------
+
+static ApiStatus login_user(SessionSlotService &svc, const char *id, const char *user, const char *pass,
+                            bool verify = false, ApiSessionInfo *out = 0)
+{
+   return svc.LoginSession(id, user, pass, verify, out);
+}
+
+static void test_literal_credentials_and_login_arguments()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   assert(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
+
+   // user and password are literal text: a "%0a" inside them is not a newline and
+   // must reach the server unchanged; only raw control characters are refused.
+   ApiSessionOpenParams p;
+   p.url_or_host.set("ftp://127.0.0.1:2121/pub");
+   p.user.set("al%0aice");
+   p.password.set("p%0d%0aw%00");
+   p.has_password = true;
+   ApiSessionInfo info;
+   assert(svc.OpenSession(p, &info).ok());
+   CHECK_EQ(S(info.user), "al%0aice");
+   assert(info.has_password);
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(info.session_id, &fa).ok());
+   assert(!strcmp(fa->GetUser(), "al%0aice"));
+   assert(!strcmp(fa->GetPassword(), "p%0d%0aw%00"));
+   assert(!info_contains(info, "p%0d%0aw"));
+   xstring id1(info.session_id.get());
+
+   p.password.set("p\nw");
+   assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   p.password.set("pw");
+   p.user.set("al\rice");
+   assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   // parts decoded from a URL keep both checks
+   assert(open_url(svc, "ftp://al%0aice:pw@127.0.0.1/", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(open_url(svc, "ftp://alice:p%0aw@127.0.0.1/", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // LoginSession: same literal rules
+   assert(login_user(svc, id1, "bo%0ab", "pw%0d", false, &info).ok());
+   CHECK_EQ(S(info.user), "bo%0ab");
+   assert(svc.BorrowSessionFileAccess(id1, &fa).ok());
+   assert(!strcmp(fa->GetPassword(), "pw%0d"));
+   assert(login_user(svc, id1, "bo\nb", "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, id1, "bob", "p\r", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.GetSession(id1, &info).ok());
+   CHECK_EQ(S(info.user), "bo%0ab");   // a refused login changes nothing
+
+   // user without password (~/.netrc oracle), empty user, NULL id
+   assert(login_user(svc, id1, "bob", 0, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, id1, "", "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, id1, 0, "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, 0, "bob", "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, "s999", "bob", "pw", false, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.AnonymousLoginSession("s999", false, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.AnonymousLoginSession(0, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // explicit blank password is fine; login resets the cwd to the home directory
+   assert(svc.ChangeRemoteDir(id1, "deeper", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/deeper");
+   assert(login_user(svc, id1, "alice", "", false, &info).ok());
+   CHECK_EQ(S(info.user), "alice");
+   assert(!info.has_password);
+   CHECK_EQ(S(info.remote_cwd), "~");
+   assert(info.state == LFTP_API_SESSION_READY);
+   assert(svc.AnonymousLoginSession(id1, false, &info).ok());
+   CHECK_EQ(S(info.user), "");
+   assert(!info.has_password);
+   assert(svc.BorrowSessionFileAccess(id1, &fa).ok());
+   assert(fa->GetUser() == 0 && fa->GetPassword() == 0);
+   assert(login_user(svc, id1, "alice", "pw", false, &info).ok());
+   assert(info.has_password);
+   CHECK_EQ(S(info.connect_url), "ftp://alice:***@127.0.0.1:2121");
+
+   // a user starting with '-' would become an ssh option
+   ApiSessionInfo sf;
+   if(open_url(svc, "sftp://127.0.0.1:2222", &sf).ok()) {
+      assert(login_user(svc, sf.session_id, "-oProxyCommand=x", "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(login_user(svc, sf.session_id, "bob", "pw", false, 0).ok());
+   }
+
+   // cd without verification composes against the current cwd
+   ApiSessionInfo ci;
+   assert(open_url(svc, "ftp://127.0.0.1:2121/pub", &ci).ok());
+   xstring cid(ci.session_id.get());
+   assert(svc.ChangeRemoteDir(cid, "releases", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/pub/releases");
+   assert(svc.ChangeRemoteDir(cid, "x/../y", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/pub/releases/y");
+   assert(svc.ChangeRemoteDir(cid, "..", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/pub/releases");
+   assert(svc.ChangeRemoteDir(cid, "/srv/ftp", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "/srv/ftp");
+   assert(svc.ChangeRemoteDir(cid, "~", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~");
+   assert(info.state == LFTP_API_SESSION_READY && info.last_error_code == LFTP_API_OK);
+
+   // refusals leave the cwd alone and do not fill the output
+   ApiSessionInfo untouched;
+   assert(svc.ChangeRemoteDir(cid, "", false, &untouched).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(untouched.session_id.get() == 0);
+   assert(svc.ChangeRemoteDir(cid, 0, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(cid, "ftp://other.example/x", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(cid, "http://other.example/", true, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(cid, "a\r\nDELE x", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(cid, "a%0d%0aDELE%20x", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(cid, "a%00b", true, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(0, "x", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir("s999", "x", false, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.GetSession(cid, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~");
+
+   // trailing-slash protocols: cd names a directory, so successive relative cds compose
+   ApiSessionInfo hi;
+   assert(open_url(svc, "http://127.0.0.1:8080/app/", &hi).ok());
+   xstring hid(hi.session_id.get());
+   assert(svc.ChangeRemoteDir(hid, "dir", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "/app/dir");
+   assert(svc.ChangeRemoteDir(hid, "sub", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "/app/dir/sub");
+   assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
+   assert(!fa->GetCwd().is_file);
+   assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/app/dir/sub/"));
+
+   // DisconnectIdleSession on idle sessions that have nothing to disconnect
+   assert(svc.DisconnectIdleSession(cid, false).ok());
+   assert(svc.DisconnectIdleSession(0, true).ok());
+   assert(svc.DisconnectIdleSession(0, false).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.DisconnectIdleSession("s999", false).code == LFTP_API_ERR_NOT_FOUND);
+}
+
+static void test_file_session_cd_and_login()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   char *cwd_before = getcwd(0, 0);
+   assert(cwd_before != 0);
+
+   ApiSessionInfo fi;
+   assert(open_url(svc, "file://", &fi).ok());
+   xstring fid(fi.session_id.get());
+   ApiSessionInfo info;
+   assert(svc.ChangeRemoteDir(fid, "dir_a/sub", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.sub("dir_a/sub"));
+   assert(info.state == LFTP_API_SESSION_READY);
+   expect_cwd_unchanged(cwd_before);
+   // verify=true never starts an async operation on file: (LocalAccess would chdir())
+   assert(svc.ChangeRemoteDir(fid, sb.sub("dir_a"), true, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.sub("dir_a"));
+   assert(info.state == LFTP_API_SESSION_READY);
+   // ".." is refused even where it would stay inside the sandbox
+   assert(svc.ChangeRemoteDir(fid, "..", true, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.ChangeRemoteDir(fid, "sub/..", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(fid, &fa).ok());
+   assert(!fa->IsOpen());
+   assert(svc.ChangeRemoteDir(fid, sb.sub("dir_b"), true, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.sub("dir_b"));
+   assert(svc.ChangeRemoteDir(fid, sb.root.get(), false, &info).ok());
+
+   // escapes: "..", "~", absolute outside, a symlink out
+   assert(svc.ChangeRemoteDir(fid, "..", false, &info).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.ChangeRemoteDir(fid, "/etc", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.ChangeRemoteDir(fid, "dir_a/../..", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(symlink("/etc", sb.sub("escape")) == 0);
+   assert(svc.ChangeRemoteDir(fid, "escape", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   char *old_home = getenv("HOME") ? strdup(getenv("HOME")) : 0;
+   assert(setenv("HOME", "/etc", 1) == 0);
+   assert(svc.ChangeRemoteDir(fid, "~", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.ChangeRemoteDir(fid, "~/ssl", true, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   if(old_home) {
+      assert(setenv("HOME", old_home, 1) == 0);
+      free(old_home);
+   }
+   assert(svc.ChangeRemoteDir(fid, "missing", false, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.ChangeRemoteDir(fid, "plain.txt", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(fid, "file:///etc", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ChangeRemoteDir(fid, "", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.GetSession(fid, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.root.get());   // every refusal left the cwd alone
+
+   // Login and Connect reset the cwd to "~", which would escape confinement
+   assert(login_user(svc, fid, "alice", "pw", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(login_user(svc, fid, "alice", "pw", true, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.AnonymousLoginSession(fid, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.AnonymousLoginSession(fid, true, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.GetSession(fid, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.root.get());
+   assert(svc.BorrowSessionFileAccess(fid, &fa).ok());
+   assert(!strcmp(fa->GetCwd().path.get(), sb.root.get()));
+
+   assert(svc.DisconnectIdleSession(fid, false).ok());   // nothing to disconnect, not an error
+   assert(svc.CloseSession(fid, false).ok());
+   expect_cwd_unchanged(cwd_before);
+   free(cwd_before);
+}
+
+// ---------------------------------------------------------------------------
+// Single-threaded non-blocking loopback FTP server
+// ---------------------------------------------------------------------------
+
+struct MockClient {
+   int fd;
+   int ordinal;
+   xstring in;
+   xstring out;
+   xstring user;
+   xstring cwd;
+   bool logged_in;
+   bool closing;
+   MockClient() : fd(-1), ordinal(0), logged_in(false), closing(false) {}
+};
+
+static const char *mock_home(const char *user)
+{
+   if(!strcmp(user, "alice"))
+      return "/home/alice";
+   if(!strcmp(user, "bob"))
+      return "/home/bob";
+   if(!strcmp(user, "carol"))
+      return "/home/carol";
+   return "/srv/ftp";
+}
+
+static bool mock_credentials_ok(const char *user, const char *pass)
+{
+   if(!strcmp(user, "alice"))
+      return !strcmp(pass, "goodpass");
+   if(!strcmp(user, "bob"))
+      return !strcmp(pass, "bobpass");
+   if(!strcmp(user, "carol"))
+      return !strcmp(pass, "p%0aw");       // literal text, never decoded
+   return !strcmp(user, "anonymous") || !strcmp(user, "ftp");
+}
+
+static bool mock_dir_exists(const char *path)
+{
+   static const char *const dirs[] = {
+      "/", "/home", "/home/alice", "/home/alice/pub", "/home/alice/pub/releases", "/home/bob", "/home/carol",
+      "/srv", "/srv/ftp"
+   };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      if(!strcmp(path, dirs[i]))
+         return true;
+   }
+   return false;
+}
+
+// Absolute, normalised path of "arg" seen from "cwd".
+static void mock_resolve(const char *arg, const char *cwd, xstring &out)
+{
+   xstring joined;
+   if(arg[0] == '/')
+      joined.set(arg);
+   else
+      joined.setf("%s/%s", cwd, arg);
+   out.set("");
+   const char *p = joined.get();
+   while(*p) {
+      while(*p == '/')
+         p++;
+      if(!*p)
+         break;
+      const char *end = strchr(p, '/');
+      size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+      if(len == 2 && p[0] == '.' && p[1] == '.') {
+         const char *slash = strrchr(out.get() ? out.get() : "", '/');
+         if(slash)
+            out.truncate(static_cast<size_t>(slash - out.get()));
+      } else if(!(len == 1 && p[0] == '.')) {
+         out.append('/');
+         out.append(p, len);
+      }
+      p += len;
+   }
+   if(out.length() == 0)
+      out.set("/");
+}
+
+class MockFtpServer {
+   enum { MAX_CLIENTS = 8 };
+   int listen_fd;
+   int port_number;
+   int next_ordinal;
+   MockClient clients[MAX_CLIENTS];
+
+   MockFtpServer(const MockFtpServer &);
+   MockFtpServer &operator=(const MockFtpServer &);
+
+   void Reply(MockClient &c, const char *text)
+   {
+      c.out.append(text);
+      c.out.append("\r\n");
+   }
+   void Drop(MockClient &c)
+   {
+      if(c.fd >= 0)
+         close(c.fd);
+      c.fd = -1;
+      c.in.set("");
+      c.out.set("");
+   }
+   void Accept()
+   {
+      for(;;) {
+         int fd = accept(listen_fd, 0, 0);
+         if(fd < 0)
+            return;
+         if(fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+            close(fd);
+            continue;
+         }
+         MockClient *slot = 0;
+         for(int i = 0; i < MAX_CLIENTS; i++) {
+            if(clients[i].fd < 0) {
+               slot = &clients[i];
+               break;
+            }
+         }
+         if(!slot) {
+            close(fd);
+            continue;
+         }
+         slot->fd = fd;
+         slot->ordinal = ++next_ordinal;
+         slot->user.set("");
+         slot->cwd.set("/");
+         slot->logged_in = false;
+         slot->closing = false;
+         accepted++;
+         Reply(*slot, "220 mock ftp ready");
+      }
+   }
+   void Line(MockClient &c, const char *line)
+   {
+      xstring entry;
+      entry.setf("c%d %s\n", c.ordinal, line);
+      log.append(entry);
+
+      const char *arg = strchr(line, ' ');
+      arg = arg ? arg + 1 : "";
+      if(!strncasecmp(line, "USER ", 5)) {
+         c.user.set(arg);
+         c.logged_in = false;
+         Reply(c, "331 password required");
+      } else if(!strncasecmp(line, "PASS ", 5)) {
+         if(stall_pass)
+            return;
+         const char *user = c.user.get() ? c.user.get() : "";
+         if(!strcmp(user, "dave")) {
+            xstring msg;
+            msg.setf("530 Login incorrect: %s is not valid for dave", arg);
+            Reply(c, msg);
+         } else if(mock_credentials_ok(user, arg)) {
+            c.logged_in = true;
+            c.cwd.set(mock_home(user));
+            Reply(c, "230 logged in");
+         } else {
+            xstring msg;
+            msg.setf("530 Login incorrect for ftp://%s:%s@127.0.0.1", user, arg);
+            Reply(c, msg);
+         }
+      } else if(!strncasecmp(line, "PWD", 3)) {
+         if(!c.logged_in) {
+            Reply(c, "530 Please login with USER and PASS");
+            return;
+         }
+         xstring msg;
+         msg.setf("257 \"%s\" is the current directory", c.cwd.get());
+         Reply(c, msg);
+      } else if(!strncasecmp(line, "CWD", 3) && (line[3] == 0 || line[3] == ' ')) {
+         // lftp walks into a directory one component at a time, relative to the cwd;
+         // a bare CWD means the home directory
+         xstring target;
+         mock_resolve(line[3] == 0 ? mock_home(c.user.get()) : arg, c.cwd.get(), target);
+         if(c.logged_in && mock_dir_exists(target.get())) {
+            c.cwd.set(target.get());
+            Reply(c, "250 directory changed");
+         } else {
+            Reply(c, "550 No such directory");
+         }
+      } else if(!strncasecmp(line, "QUIT", 4)) {
+         quits++;
+         Reply(c, "221 Bye");
+         c.closing = true;
+      } else if(!strncasecmp(line, "TYPE ", 5)) {
+         Reply(c, "200 type set");
+      } else if(!strncasecmp(line, "SYST", 4)) {
+         Reply(c, "215 UNIX Type: L8");
+      } else {
+         Reply(c, "502 command not implemented");
+      }
+   }
+   void Serve(MockClient &c)
+   {
+      char buf[512];
+      for(;;) {
+         ssize_t n = recv(c.fd, buf, sizeof(buf), 0);
+         if(n > 0) {
+            c.in.append(buf, static_cast<size_t>(n));
+            continue;
+         }
+         if(n == 0) {
+            if(!c.closing)
+               eofs++;
+            Drop(c);
+            return;
+         }
+         if(errno == EAGAIN || errno == EWOULDBLOCK)
+            break;
+         if(errno == EINTR)
+            continue;
+         Drop(c);
+         return;
+      }
+      for(;;) {
+         const char *start = c.in.get();
+         const char *nl = start ? strchr(start, '\n') : 0;
+         if(!nl)
+            break;
+         size_t len = static_cast<size_t>(nl - start);
+         xstring line;
+         line.nset(start, static_cast<int>(len));
+         line.chomp('\r');
+         c.in.set_substr(0, len + 1, "");
+         Line(c, line.get() ? line.get() : "");
+         if(c.fd < 0)
+            return;
+      }
+   }
+   void Flush(MockClient &c)
+   {
+      while(c.fd >= 0 && c.out.length() > 0) {
+         ssize_t n = send(c.fd, c.out.get(), c.out.length(), MSG_NOSIGNAL);
+         if(n > 0) {
+            c.out.set_substr(0, static_cast<size_t>(n), "");
+            continue;
+         }
+         if(n < 0 && errno == EINTR)
+            continue;
+         if(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return;
+         Drop(c);
+         return;
+      }
+      if(c.fd >= 0 && c.closing && c.out.length() == 0)
+         Drop(c);
+   }
+
+public:
+   xstring log;
+   int accepted;
+   int quits;
+   int eofs;
+   bool stall_pass;
+
+   MockFtpServer() : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false)
+   {
+      log.set("");
+      g_mock_log = &log;
+      listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+      assert(listen_fd >= 0);
+      int one = 1;
+      assert(setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      sa.sin_port = 0;
+      assert(bind(listen_fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0);
+      assert(listen(listen_fd, 8) == 0);
+      assert(fcntl(listen_fd, F_SETFL, O_NONBLOCK) == 0);
+      socklen_t sl = sizeof(sa);
+      assert(getsockname(listen_fd, reinterpret_cast<struct sockaddr *>(&sa), &sl) == 0);
+      port_number = ntohs(sa.sin_port);
+   }
+   ~MockFtpServer()
+   {
+      g_mock_log = 0;
+      for(int i = 0; i < MAX_CLIENTS; i++)
+         Drop(clients[i]);
+      if(listen_fd >= 0)
+         close(listen_fd);
+   }
+   int Port() const { return port_number; }
+   void Step()
+   {
+      Accept();
+      for(int i = 0; i < MAX_CLIENTS; i++) {
+         if(clients[i].fd >= 0)
+            Serve(clients[i]);
+         if(clients[i].fd >= 0)
+            Flush(clients[i]);
+      }
+   }
+   int OpenClients() const
+   {
+      int n = 0;
+      for(int i = 0; i < MAX_CLIENTS; i++) {
+         if(clients[i].fd >= 0)
+            n++;
+      }
+      return n;
+   }
+   bool Saw(const char *needle) const { return strstr(log.get() ? log.get() : "", needle) != 0; }
+   int Count(const char *needle) const
+   {
+      int n = 0;
+      const char *p = log.get() ? log.get() : "";
+      while((p = strstr(p, needle)) != 0) {
+         n++;
+         p += strlen(needle);
+      }
+      return n;
+   }
+};
+
+static const int PUMP_LIMIT = 20000;   // x 300us: a hard 6s+ bound per wait
+
+static void pump_once(MockFtpServer &srv, SessionSlotService &svc)
+{
+   srv.Step();
+   SMTask::Schedule();
+   svc.TickVerifications();
+   srv.Step();
+   usleep(300);
+}
+
+static void pump_n(MockFtpServer &srv, SessionSlotService &svc, int n)
+{
+   for(int i = 0; i < n; i++)
+      pump_once(srv, svc);
+}
+
+static void fail_wait(const char *what)
+{
+   (void)fprintf(stderr, "api-sessions: timed out waiting for %s\n", what);
+   abort();
+}
+
+static void wait_state(MockFtpServer &srv, SessionSlotService &svc, const char *id,
+                       lftp_api_session_state_t want, ApiSessionInfo *out)
+{
+   xstring sid(id);
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      pump_once(srv, svc);
+      ApiSessionInfo cur;
+      assert(svc.GetSession(sid, &cur).ok());
+      if(cur.state == want) {
+         if(out)
+            assert(svc.GetSession(sid, out).ok());
+         return;
+      }
+      // a verification may only move to READY or ERROR, never back
+      if(cur.state != LFTP_API_SESSION_VERIFYING) {
+         (void)fprintf(stderr, "api-sessions: session %s is in state %d (wanted %d), error %d \"%s\"\nserver log:\n%s\n",
+                 S(cur.session_id), static_cast<int>(cur.state), static_cast<int>(want),
+                 static_cast<int>(cur.last_error_code), S(cur.last_error), srv.log.get() ? srv.log.get() : "");
+         abort();
+      }
+   }
+   fail_wait("session state");
+}
+
+static void wait_disconnected(MockFtpServer &srv, SessionSlotService &svc, const char *id)
+{
+   xstring sid(id);
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      pump_once(srv, svc);
+      ApiSessionInfo cur;
+      assert(svc.GetSession(sid, &cur).ok());
+      if(!cur.is_connected)
+         return;
+   }
+   fail_wait("session to disconnect");
+}
+
+static void wait_clients(MockFtpServer &srv, SessionSlotService &svc, int open_clients)
+{
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      pump_once(srv, svc);
+      if(srv.OpenClients() == open_clients)
+         return;
+   }
+   fail_wait("server connection count");
+}
+
+static void open_verified(SessionSlotService &svc, const char *url, ApiSessionInfo *out)
+{
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   p.verify = true;
+   assert(svc.OpenSession(p, out).ok());
+}
+
+static int pooled_ftp_count(bool connected_only)
+{
+   int n = 0;
+   for(int i = 0; i < SessionPool::PoolCapacity(); i++) {
+      const FileAccess *f = SessionPool::PeekSession(i);
+      if(f && !strcmp(f->GetProto(), "ftp") && (!connected_only || f->IsConnected()))
+         n++;
+   }
+   return n;
+}
+
+static void test_loopback_mock_ftp_live_verification()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:timeout", 0, "20");
+   (void)ResMgr::Set("ftp:ssl-allow", 0, "no");
+   (void)ResMgr::Set("ftp:use-feat", 0, "no");
+
+   MockFtpServer srv;
+   xstring base;
+   base.setf("127.0.0.1:%d", srv.Port());
+   xstring url;
+
+   // Case 1: valid login and initial path
+   url.setf("ftp://alice:goodpass@%s/pub", base.get());
+   ApiSessionInfo info;
+   open_verified(svc, url, &info);
+   xstring s1(info.session_id.get());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   CHECK_EQ(S(info.remote_cwd), "~/pub");
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(s1, &fa).code == LFTP_API_ERR_CONFLICT);
+   // everything that would disturb the running verification is refused
+   assert(svc.ChangeRemoteDir(s1, "x", false, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.ChangeRemoteDir(s1, "x", true, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(login_user(svc, s1, "bob", "bobpass", false, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.AnonymousLoginSession(s1, false, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.DisconnectIdleSession(s1, false).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.DisconnectIdleSession(0, true).ok());   // all_sessions skips it
+   assert(svc.GetSession(s1, &info).ok() && info.state == LFTP_API_SESSION_VERIFYING);
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   assert(info.is_connected);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub");
+   assert(info.last_error_code == LFTP_API_OK && !strcmp(S(info.last_error), ""));
+   assert(!info_contains(info, "goodpass"));
+   assert(srv.Saw("USER alice") && srv.Saw("PASS goodpass") && srv.Saw("PWD") && srv.Saw("CWD pub"));
+   assert(svc.BorrowSessionFileAccess(s1, &fa).ok());
+   assert(!fa->IsOpen());
+   assert(!strcmp(fa->GetCwd().path.get(), "/home/alice/pub"));
+
+   // Case 2: verified cd, success then failure with rollback
+   assert(svc.ChangeRemoteDir(s1, "releases", true, &info).ok());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub");   // not final before the server agrees
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub/releases");
+   assert(srv.Saw("CWD releases"));
+
+   assert(svc.ChangeRemoteDir(s1, "missing", true, &info).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_ERROR, &info);
+   assert(info.last_error_code == LFTP_API_ERR_NOT_FOUND);
+   assert(strstr(S(info.last_error), "550") != 0);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub/releases");   // rolled back
+   assert(svc.BorrowSessionFileAccess(s1, &fa).ok());
+   assert(!fa->IsOpen());
+   assert(!strcmp(fa->GetCwd().path.get(), "/home/alice/pub/releases"));
+   // an ERROR session stays usable: the next verified cd starts again and clears the error
+   assert(svc.ChangeRemoteDir(s1, "..", true, &info).ok());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   assert(info.last_error_code == LFTP_API_OK && !strcmp(S(info.last_error), ""));
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub");
+   // an unverified cd on an ERROR session also clears it
+   assert(svc.ChangeRemoteDir(s1, "missing", true, 0).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_ERROR, 0);
+   assert(svc.ChangeRemoteDir(s1, "releases", false, &info).ok());
+   assert(info.state == LFTP_API_SESSION_READY && info.last_error_code == LFTP_API_OK);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub/releases");
+   assert(svc.ChangeRemoteDir(s1, "..", false, &info).ok());
+
+   // an object a borrower left open is not touched
+   assert(svc.BorrowSessionFileAccess(s1, &fa).ok());
+   fa->Open("/home/alice/pub", FileAccess::CHANGE_DIR);
+   assert(fa->IsOpen());
+   assert(svc.ChangeRemoteDir(s1, "releases", false, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(login_user(svc, s1, "bob", "bobpass", false, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.DisconnectIdleSession(s1, false).code == LFTP_API_ERR_CONFLICT);
+   int quits_before = srv.quits;
+   assert(svc.DisconnectIdleSession(0, true).ok());
+   pump_n(srv, svc, 50);
+   assert(srv.quits == quits_before);
+   assert(svc.GetSession(s1, &info).ok() && info.is_connected);
+   fa->Close();
+   assert(!fa->IsOpen());
+
+   // Case 4: DisconnectIdleSession
+   assert(svc.DisconnectIdleSession(s1, false).ok());
+   wait_disconnected(srv, svc, s1);
+   assert(srv.Saw("QUIT"));
+   wait_clients(srv, svc, 0);
+   assert(svc.GetSession(s1, &info).ok());
+   assert(!info.is_connected && info.state == LFTP_API_SESSION_READY);
+   // the next verified operation reconnects on its own
+   assert(svc.ChangeRemoteDir(s1, "releases", true, 0).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   assert(info.is_connected);
+   CHECK_EQ(S(info.remote_cwd), "/home/alice/pub/releases");
+   assert(srv.accepted == 2);
+   assert(svc.DisconnectIdleSession(0, true).ok());   // all_sessions
+   wait_disconnected(srv, svc, s1);
+   wait_clients(srv, svc, 0);
+
+   // Case 3: failed login (530) with credential redaction
+   url.setf("ftp://alice:badpass@%s/", base.get());
+   ApiSessionInfo bad;
+   open_verified(svc, url, &bad);
+   xstring s2(bad.session_id.get());
+   assert(bad.state == LFTP_API_SESSION_VERIFYING);
+   wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &bad);
+   assert(bad.last_error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   assert(strstr(S(bad.last_error), "***") != 0);
+   assert(!info_contains(bad, "badpass"));
+   assert(strstr(S(bad.last_error), "Login incorrect") != 0);
+
+   // LoginSession on the ERROR session: new credentials, verified
+   assert(login_user(svc, s2, "bob", "bobpass", true, &info).ok());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   assert(info.last_error_code == LFTP_API_OK && !strcmp(S(info.last_error), ""));
+   CHECK_EQ(S(info.user), "bob");
+   wait_state(srv, svc, s2, LFTP_API_SESSION_READY, &info);
+   assert(info.is_connected);
+   CHECK_EQ(S(info.remote_cwd), "/home/bob");   // login resets the cwd to the home directory
+   assert(srv.Saw("USER bob") && srv.Saw("PASS bobpass"));
+
+   // a failed verified login rolls back to the previous credentials and cwd
+   assert(svc.ChangeRemoteDir(s2, "/srv/ftp", false, 0).ok());
+   assert(login_user(svc, s2, "alice", "wrongagain", true, &info).ok());
+   wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
+   assert(info.last_error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   assert(!info_contains(info, "wrongagain"));
+   CHECK_EQ(S(info.user), "bob");
+   CHECK_EQ(S(info.remote_cwd), "/srv/ftp");
+   assert(svc.BorrowSessionFileAccess(s2, &fa).ok());
+   assert(!strcmp(fa->GetUser(), "bob") && !strcmp(fa->GetPassword(), "bobpass"));
+   // and the restored credentials still work
+   assert(svc.ChangeRemoteDir(s2, "/home/bob", true, 0).ok());
+   wait_state(srv, svc, s2, LFTP_API_SESSION_READY, &info);
+   CHECK_EQ(S(info.remote_cwd), "/home/bob");
+
+   // a password that the server echoes raw is replaced as well
+   assert(login_user(svc, s2, "dave", "davepass", true, 0).ok());
+   wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
+   assert(!info_contains(info, "davepass"));
+   assert(strstr(S(info.last_error), "***") != 0);
+   {
+      xarray_p<ApiSessionInfo> &list = scratch_session_list();
+      assert(svc.ListSessions(list).ok());
+      for(int i = 0; i < list.count(); i++) {
+         assert(!info_contains(*list[i], "badpass") && !info_contains(*list[i], "davepass"));
+         assert(!info_contains(*list[i], "wrongagain") && !info_contains(*list[i], "goodpass"));
+      }
+   }
+
+   // a literal "%0a" password reaches the server unchanged
+   assert(login_user(svc, s2, "carol", "p%0aw", true, &info).ok());
+   wait_state(srv, svc, s2, LFTP_API_SESSION_READY, &info);
+   assert(srv.Saw("PASS p%0aw\n"));
+   CHECK_EQ(S(info.remote_cwd), "/home/carol");
+
+   // anonymous login, verified
+   assert(svc.AnonymousLoginSession(s2, true, &info).ok());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   wait_state(srv, svc, s2, LFTP_API_SESSION_READY, &info);
+   CHECK_EQ(S(info.user), "");
+   CHECK_EQ(S(info.remote_cwd), "/srv/ftp");
+   assert(srv.Saw("USER anonymous"));
+
+   // unverified login: no traffic, cwd reset to the (already known) home directory, ready at once
+   int accepted_before = srv.accepted;
+   assert(login_user(svc, s2, "bob", "bobpass", false, &info).ok());
+   assert(info.state == LFTP_API_SESSION_READY);
+   CHECK_EQ(S(info.remote_cwd), "/home/bob");
+   pump_n(srv, svc, 50);
+   assert(srv.accepted == accepted_before);
+
+   // CloseSession on a live connection, disconnect=true: the server sees QUIT or EOF
+   assert(svc.DisconnectIdleSession(0, true).ok());
+   wait_clients(srv, svc, 0);
+   assert(svc.ChangeRemoteDir(s1, ".", true, 0).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   assert(info.is_connected);
+   int closed_before = srv.quits + srv.eofs;
+   assert(svc.CloseSession(s1, true).ok());
+   assert(svc.CloseSession(s1, true).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.GetSession(s1, &info).code == LFTP_API_ERR_NOT_FOUND);
+   wait_clients(srv, svc, 0);
+   assert(srv.quits + srv.eofs > closed_before);
+
+   // CloseSession(disconnect=false) on a verified live connection lands in the pool, still connected
+   url.setf("ftp://alice:goodpass@%s/pub", base.get());
+   ApiSessionInfo pooled;
+   open_verified(svc, url, &pooled);
+   xstring s3(pooled.session_id.get());
+   wait_state(srv, svc, s3, LFTP_API_SESSION_READY, &pooled);
+   assert(pooled.is_connected);
+   int pooled_before = pooled_ftp_count(true);
+   assert(svc.CloseSession(s3, false).ok());
+   assert(svc.GetSession(s3, &info).code == LFTP_API_ERR_NOT_FOUND);
+   assert(pooled_ftp_count(true) == pooled_before + 1);
+   pump_n(srv, svc, 20);
+   assert(srv.OpenClients() == 1);   // the connection is still up
+   SessionPool::CloseAllNonBlocking();
+   wait_clients(srv, svc, 0);
+
+   // closing in the middle of a verification aborts it cleanly and never pools the object
+   srv.stall_pass = true;
+   int stalled_before = srv.Count("PASS goodpass");
+   open_verified(svc, url, &pooled);
+   xstring s4(pooled.session_id.get());
+   for(int i = 0; i < PUMP_LIMIT && srv.Count("PASS goodpass") == stalled_before; i++)
+      pump_once(srv, svc);
+   assert(srv.Count("PASS goodpass") == stalled_before + 1);
+   assert(svc.GetSession(s4, &info).ok() && info.state == LFTP_API_SESSION_VERIFYING);
+   int pooled_idle = pooled_ftp_count(false);
+   assert(svc.CloseSession(s4, false).ok());
+   assert(pooled_ftp_count(false) == pooled_idle);
+   assert(svc.GetSession(s4, &info).code == LFTP_API_ERR_NOT_FOUND);
+   wait_clients(srv, svc, 0);
+   srv.stall_pass = false;
+
+   // closing a session whose verification is still waiting for the greeting
+   url.setf("ftp://bob:bobpass@%s/", base.get());
+   open_verified(svc, url, &pooled);
+   xstring s5(pooled.session_id.get());
+   assert(svc.CloseSession(s5, true).ok());
+   pump_n(srv, svc, 100);
+   wait_clients(srv, svc, 0);
+
+   // the service tears down with a live, half-verified session without leaking
+   url.setf("ftp://alice:goodpass@%s/pub", base.get());
+   open_verified(svc, url, &pooled);
+   pump_n(srv, svc, 5);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -662,6 +1544,10 @@ int main(int argc, char **argv)
 
    test_file_session_and_lcd_confinement();
    test_protocol_auth_netrc_bookmark_and_redaction_guards();
+   test_literal_credentials_and_login_arguments();
+   test_file_session_cd_and_login();
+   test_loopback_mock_ftp_live_verification();
+   SessionPool::CloseAllNonBlocking();
 
    SMTask::CollectGarbage();
    return 0;

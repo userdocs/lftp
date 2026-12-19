@@ -211,6 +211,36 @@ void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstr
    is_connected = fa->IsConnected() != 0;
 }
 
+// Server and library messages may echo the password, either inside a URL or as
+// plain text: mask both before anything is stored or returned.
+void redact_error_text(const char *raw, const char *password, xstring_c &out)
+{
+   xstring red;
+   ApiPolicy::RedactEmbeddedUrls(nz(raw), red);
+   xstring masked;
+   const char *s = nz(red.get());
+   size_t secret_len = has(password) ? strlen(password) : 0;
+   while(*s) {
+      if(secret_len > 0 && !strncmp(s, password, secret_len)) {
+         masked.append("***");
+         s += secret_len;
+      } else {
+         masked.append(*s++);
+      }
+   }
+   out.set(masked.length() > 0 ? masked.get() : "");
+}
+
+lftp_api_err_t map_access_error(int res)
+{
+   return res == FileAccess::NO_FILE ? LFTP_API_ERR_NOT_FOUND : LFTP_API_ERR_REMOTE_PROTOCOL;
+}
+
+bool is_local_access(const FileAccess *fa)
+{
+   return !strcmp(fa->GetProto(), "file");
+}
+
 } // namespace
 
 ApiSessionOpenParams::ApiSessionOpenParams()
@@ -244,6 +274,7 @@ ApiCachedSessionEntry::ApiCachedSessionEntry()
 
 SessionSlotService::SessionEntry::SessionEntry()
    : verifying_cd(false),
+     verifying_login(false),
      state(LFTP_API_SESSION_READY),
      last_error_code(LFTP_API_OK)
 {
@@ -386,11 +417,14 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       return unsafe_text("proto");
    if(!text_is_safe(p.port.get(), true))
       return unsafe_text("port");
-   if(!text_is_safe(p.user.get(), true))
+   // user, password and slot name are literal text and never URL-decoded, so only raw
+   // control characters matter: "%0a" inside a password must reach the server unchanged.
+   // Parts decoded from a URL are re-checked after parsing.
+   if(!text_is_safe(p.user.get(), false))
       return unsafe_text("user");
-   if(!text_is_safe(p.password.get(), true))
+   if(!text_is_safe(p.password.get(), false))
       return unsafe_text("password");
-   if(!text_is_safe(p.slot_name.get(), true))
+   if(!text_is_safe(p.slot_name.get(), false))
       return unsafe_text("slot_name");
    if(has(p.slot_name))
       return bad_arg("slot binding is not supported by this call", "slot_name");
@@ -593,6 +627,8 @@ ApiStatus SessionSlotService::OpenSession(const ApiSessionOpenParams &params, Ap
    st = BuildAccess(target, &fa);
    if(!st.ok())
       return st;
+   if(!fa)
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session object was not created");
 
    SessionEntry *e = new SessionEntry;
    xstring id;
@@ -601,6 +637,9 @@ ApiStatus SessionSlotService::OpenSession(const ApiSessionOpenParams &params, Ap
    e->fa = fa;
    e->local_cwd.set(nz(initial.get()));
    sessions.append(e);
+   // file: needs no connection; its stat() check already was the verification
+   if(params.verify && !target.is_file)
+      BeginVerification(e, FileAccess::Path(fa->GetCwd()), false, false);
    FillInfo(e, out);
    return ApiStatus::Ok();
 }
@@ -641,6 +680,237 @@ ApiStatus SessionSlotService::SetLocalDir(const char *session_id, const char *lo
    return ApiStatus::Ok();
 }
 
+// A session is busy while its verification runs, or while a borrower left an
+// operation open on the FileAccess it was handed. Touching it would abort that work.
+ApiStatus SessionSlotService::CheckIdle(const SessionEntry *e) const
+{
+   if(e->state == LFTP_API_SESSION_VERIFYING)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "session is being verified", "session_id");
+   if(e->fa.get_non_const()->IsOpen())
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "session has an operation in progress", "session_id");
+   return ApiStatus::Ok();
+}
+
+// The one place where a cwd or login change becomes final, whether it was
+// verified or not: the session is READY and every trace of a pending change is gone.
+void SessionSlotService::FinishChange(SessionEntry *e)
+{
+   e->state = LFTP_API_SESSION_READY;
+   e->last_error_code = LFTP_API_OK;
+   e->last_error.set("");
+   e->verifying_cd = false;
+   e->verifying_login = false;
+   e->prev_user.set(0);   // do not keep a second copy of the old password around
+   e->prev_pass.set(0);
+}
+
+void SessionSlotService::BeginVerification(SessionEntry *e, const FileAccess::Path &target, bool is_cd, bool is_login)
+{
+   FileAccess *fa = e->fa.get_non_const();
+   FileAccess::Path wanted(target);   // PathVerify closes the object, so work on a copy
+   e->verifying_cd = is_cd;
+   e->verifying_login = is_login;
+   e->state = LFTP_API_SESSION_VERIFYING;
+   e->last_error_code = LFTP_API_OK;
+   e->last_error.set("");
+   fa->DontSleep();   // an explicit API request is not subject to the reconnect delay
+   fa->PathVerify(wanted);
+}
+
+void SessionSlotService::FailVerification(SessionEntry *e, int res)
+{
+   FileAccess *fa = e->fa.get_non_const();
+   // the message must be read before Close(), which clears it; it can echo the password
+   xstring_c text;
+   redact_error_text(fa->StrError(res), fa->GetPassword(), text);
+   lftp_api_err_t code = map_access_error(res);
+
+   fa->Close();
+   if(e->verifying_login) {
+      // back to the credentials that worked, and the directory the session was in
+      fa->Disconnect();
+      fa->Login(e->prev_user.get(), e->prev_user.get() ? nz(e->prev_pass.get()) : 0);
+      fa->SetCwd(e->prev_cwd);
+      fa->DontSleep();
+   } else if(e->verifying_cd) {
+      fa->SetCwd(e->prev_cwd);
+   }
+   e->state = LFTP_API_SESSION_ERROR;
+   e->last_error_code = code;
+   e->last_error.set(text.get());
+   e->verifying_cd = false;
+   e->verifying_login = false;
+   e->prev_user.set(0);
+   e->prev_pass.set(0);
+}
+
+void SessionSlotService::TickEntry(SessionEntry *e)
+{
+   FileAccess *fa = e->fa.get_non_const();
+   int res = fa->Done();
+   if(res == FileAccess::IN_PROGRESS)
+      return;
+   if(res == FileAccess::OK) {
+      // every protocol has set its own cwd by now (no ChdirAccept() needed)
+      fa->Close();
+      FinishChange(e);
+      return;
+   }
+   FailVerification(e, res);
+}
+
+void SessionSlotService::TickVerifications()
+{
+   for(int i = 0; i < sessions.count(); i++) {
+      SessionEntry *e = sessions[i].get_non_const();
+      if(e->state == LFTP_API_SESSION_VERIFYING)
+         TickEntry(e);
+   }
+}
+
+ApiStatus SessionSlotService::StartLogin(SessionEntry *e, const char *user, const char *pass, bool verify)
+{
+   FileAccess *fa = e->fa.get_non_const();
+   e->prev_user.set(fa->GetUser());
+   e->prev_pass.set(fa->GetPassword());
+   e->prev_cwd = fa->GetCwd();
+
+   // Login() keeps a live connection that belongs to the old credentials
+   fa->Close();
+   fa->Disconnect();
+   fa->Login(user, pass);   // pass is NULL only for the anonymous login
+   if(!verify) {
+      FinishChange(e);
+      return ApiStatus::Ok();
+   }
+   BeginVerification(e, fa->GetCwd(), false, true);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::LoginSession(const char *session_id, const char *user, const char *password,
+                                           bool verify, ApiSessionInfo *out)
+{
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   if(!has(user))
+      return bad_arg("user name is required; use the anonymous login for none", "user");
+   if(!password)
+      return bad_arg("a user name requires a password; pass an empty password for a blank one", "password");
+   if(!text_is_safe(user, false))
+      return unsafe_text("user");
+   if(!text_is_safe(password, false))
+      return unsafe_text("password");
+
+   FileAccess *fa = e->fa.get_non_const();
+   // Login() and Connect() reset the cwd to "~", which would leave the confined directory
+   if(is_local_access(fa))
+      return bad_arg("file sessions have no login", "session_id");
+   if(user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
+      return bad_arg("user name must not start with '-'", "user");
+   ApiStatus busy = CheckIdle(e);
+   if(!busy.ok())
+      return busy;
+
+   ApiStatus st = StartLogin(e, user, password, verify);
+   if(!st.ok())
+      return st;
+   FillInfo(e, out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::AnonymousLoginSession(const char *session_id, bool verify, ApiSessionInfo *out)
+{
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   if(is_local_access(e->fa.get()))
+      return bad_arg("file sessions have no login", "session_id");
+   ApiStatus busy = CheckIdle(e);
+   if(!busy.ok())
+      return busy;
+
+   ApiStatus st = StartLogin(e, 0, 0, verify);
+   if(!st.ok())
+      return st;
+   FillInfo(e, out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char *remote_path, bool verify,
+                                              ApiSessionInfo *out)
+{
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   if(!has(remote_path))
+      return bad_arg("remote path is empty", "remote_path");
+   if(!text_is_safe(remote_path, true))
+      return unsafe_text("remote_path");
+   if(url::is_url(remote_path))
+      return bad_arg("remote path must be a directory name, not a URL", "remote_path");
+
+   FileAccess *fa = e->fa.get_non_const();
+   ApiStatus busy = CheckIdle(e);
+   if(!busy.ok())
+      return busy;
+
+   if(is_local_access(fa)) {
+      // the stat() check inside ConfineLocalDir is the verification; LocalAccess would chdir()
+      xstring_c canonical;
+      ApiStatus st = ConfineLocalDir(remote_path, fa->GetCwd().path.get(), &canonical);
+      if(!st.ok())
+         return st;
+      fa->SetCwd(FileAccess::Path(canonical.get()));
+      FinishChange(e);
+      FillInfo(e, out);
+      return ApiStatus::Ok();
+   }
+
+   // cd names a directory: protocols that need a trailing slash get one, so that
+   // successive relative cds compose
+   xstring dir;
+   dir.set(remote_path);
+   if(url::dir_needs_trailing_slash(fa->GetProto()) && dir.last_char() != '/')
+      dir.append('/');
+   FileAccess::Path wanted(fa->GetCwd());
+   wanted.Change(dir.get(), false);
+
+   if(!verify) {
+      fa->SetCwd(wanted);
+      FinishChange(e);
+   } else {
+      e->prev_cwd = fa->GetCwd();
+      BeginVerification(e, wanted, true, false);
+   }
+   FillInfo(e, out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::DisconnectIdleSession(const char *session_id, bool all_sessions)
+{
+   if(all_sessions) {
+      for(int i = 0; i < sessions.count(); i++) {
+         SessionEntry *e = sessions[i].get_non_const();
+         if(CheckIdle(e).ok())   // busy sessions are skipped
+            e->fa.get_non_const()->Disconnect();
+      }
+      return ApiStatus::Ok();
+   }
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   ApiStatus busy = CheckIdle(e);
+   if(!busy.ok())
+      return busy;
+   e->fa.get_non_const()->Disconnect();
+   return ApiStatus::Ok();
+}
+
 ApiStatus SessionSlotService::CloseSession(const char *session_id, bool disconnect)
 {
    int index = -1;
@@ -651,7 +921,10 @@ ApiStatus SessionSlotService::CloseSession(const char *session_id, bool disconne
 
    FileAccess *fa = e->fa.get_non_const();
    fa->Close();   // aborts any operation still running on the object
-   bool pool_it = !disconnect && strcmp(fa->GetProto(), "file") != 0 && fa->GetHostName();
+   // only a session in a settled state is worth keeping: an unfinished or failed
+   // verification may have left the object half connected or with unproven credentials
+   bool pool_it = !disconnect && e->state == LFTP_API_SESSION_READY
+               && strcmp(fa->GetProto(), "file") != 0 && fa->GetHostName();
    if(pool_it) {
       FileAccess *raw = e->fa.borrow();
       sessions.remove(index);

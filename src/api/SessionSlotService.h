@@ -96,8 +96,11 @@ class SessionSlotService {
       SMTaskRef<FileAccess> fa;
       xstring_c local_cwd;
       xstring_c slot_name;
-      FileAccess::Path prev_cwd;         // rollback target of a verified cd
+      FileAccess::Path prev_cwd;         // rollback target of a verified cd or login
+      xstring_c prev_user;               // rollback target of a verified login
+      xstring_c prev_pass;
       bool verifying_cd;
+      bool verifying_login;
       lftp_api_session_state_t state;
       lftp_api_err_t last_error_code;
       xstring_c last_error;              // already redacted
@@ -127,15 +130,44 @@ class SessionSlotService {
    // against $HOME) and checks that it exists and is a directory.
    ApiStatus ConfineLocalDir(const char *path, const char *base_dir, xstring_c *canonical_out) const;
 
+   // Mutation and verification. A session is "busy" while it verifies or while
+   // a borrower left an operation open on its FileAccess.
+   ApiStatus CheckIdle(const SessionEntry *e) const;
+   ApiStatus StartLogin(SessionEntry *e, const char *user, const char *pass, bool verify);
+   void BeginVerification(SessionEntry *e, const FileAccess::Path &target, bool is_cd, bool is_login);
+   void TickEntry(SessionEntry *e);
+   void FailVerification(SessionEntry *e, int res);
+   // The one place where a cwd or login change becomes final (verified or not):
+   // every successful change ends here, so slot propagation hooks in here.
+   void FinishChange(SessionEntry *e);
+
 public:
    SessionSlotService(const ApiPolicy &pol, const BookmarkAliasCacheService &bookmarks);
    ~SessionSlotService();
 
+   // Cooperative: call once per scheduler step (after SMTask::Schedule()); never blocks.
+   void TickVerifications();
+
    ApiStatus OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out);
    ApiStatus GetSession(const char *session_id, ApiSessionInfo *out);
    ApiStatus ListSessions(xarray_p<ApiSessionInfo> &out);
+   // user and password are literal text (never URL-decoded); a user needs an explicit
+   // password ("" is fine), so ~/.netrc and other sessions' passwords are never consulted.
+   // verify=true reconnects and logs in non-blockingly: the call returns state VERIFYING.
+   // Not allowed on file: sessions (Login resets the cwd to "~").
+   ApiStatus LoginSession(const char *session_id, const char *user, const char *password, bool verify,
+                          ApiSessionInfo *out);
+   ApiStatus AnonymousLoginSession(const char *session_id, bool verify, ApiSessionInfo *out);
+   // remote_path is a directory name relative to the session's cwd, never a URL.
+   // verify=true checks it on the server first; the cwd only changes when the server agrees.
+   // On file: sessions the stat() check is the verification and the result is READY at once.
+   ApiStatus ChangeRemoteDir(const char *session_id, const char *remote_path, bool verify, ApiSessionInfo *out);
    ApiStatus SetLocalDir(const char *session_id, const char *local_path, ApiSessionInfo *out);
-   // disconnect=false pools a connectable session in SessionPool (never a file: one).
+   // Drops the connection of one idle session, or of every idle session with all_sessions
+   // (busy ones are skipped). CONFLICT for a single busy session.
+   ApiStatus DisconnectIdleSession(const char *session_id, bool all_sessions);
+   // disconnect=false pools a READY, connectable session in SessionPool (never a file: one, and
+   // never one that is verifying or failed). Closing aborts a verification still in flight.
    ApiStatus CloseSession(const char *session_id, bool disconnect);
    // Raw access for in-process services; the session keeps ownership.
    ApiStatus BorrowSessionFileAccess(const char *session_id, FileAccess **out_fa);
