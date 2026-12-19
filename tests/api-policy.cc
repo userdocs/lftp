@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -330,6 +331,58 @@ static void test_redaction() {
    assert(!strcmp(out, "no"));
 }
 
+static void test_redaction_delimiters_and_nested() {
+   using namespace lftp_api;
+   xstring out;
+
+   static const char kDelims[] = "#?;()'\"`<>";
+   for(size_t i = 0; kDelims[i]; i++) {
+      char url[64];
+      char text[96];
+      int url_len = snprintf(url, sizeof(url), "http://alice:pa%css@proxy:3128", kDelims[i]);
+      int text_len = snprintf(text, sizeof(text), "see ftp://alice:pa%css@host/new now", kDelims[i]);
+      assert(url_len > 0 && text_len > 0);
+
+      ApiPolicy::RedactUrl(url, out);
+      assert(!strcmp(out, "http://alice:***@proxy:3128"));
+      ApiPolicy::RedactEmbeddedUrls(url, out);
+      assert(!strcmp(out, "http://alice:***@proxy:3128"));
+      ApiPolicy::RedactEmbeddedUrls(text, out);
+      assert(!strcmp(out, "see ftp://alice:***@host/new now"));
+   }
+
+   ApiPolicy::RedactSettingValue("http:proxy", "http://alice:pa#ss@proxy:3128", out);
+   assert(!strcmp(out, "http://alice:***@proxy:3128"));
+   ApiPolicy::RedactSettingValue("http:proxy", "http://alice:pa?ss@proxy:3128", out);
+   assert(!strcmp(out, "http://alice:***@proxy:3128"));
+
+   ApiPolicy::RedactUrl("http://alice:pa ss@proxy", out);
+   assert(!strcmp(out, "http://alice:***@proxy"));
+
+   ApiPolicy::RedactUrl("http://sso/login?next=ftp://u:secret@h/", out);
+   assert(!strcmp(out, "http://sso/login?next=ftp://u:***@h/"));
+   ApiPolicy::RedactEmbeddedUrls("http://sso/login?next=ftp://u:secret@h/", out);
+   assert(!strcmp(out, "http://sso/login?next=ftp://u:***@h/"));
+
+   ApiPolicy::RedactUrl("http://h1,ftp://u:secret@h2", out);
+   assert(!strcmp(out, "http://h1,ftp://u:***@h2"));
+   ApiPolicy::RedactEmbeddedUrls("http://h1,ftp://u:secret@h2", out);
+   assert(!strcmp(out, "http://h1,ftp://u:***@h2"));
+
+   ApiPolicy::RedactEmbeddedUrls("'ftp://h1','ftp://u:p@h2'", out);
+   assert(!strcmp(out, "'ftp://h1','ftp://u:***@h2'"));
+
+   static const char *const kPlain[] = {
+      "http://h/p?q=1#frag", "ftp://host:21/dir/file", "https://h?x=1", "http://h#f"
+   };
+   for(size_t i = 0; i < sizeof(kPlain) / sizeof(kPlain[0]); i++) {
+      ApiPolicy::RedactUrl(kPlain[i], out);
+      assert(!strcmp(out, kPlain[i]));
+      ApiPolicy::RedactEmbeddedUrls(kPlain[i], out);
+      assert(!strcmp(out, kPlain[i]));
+   }
+}
+
 static void test_protocol_allowlist_and_dlopen_traversal_guard() {
    using namespace lftp_api;
    ApiPolicy p;
@@ -621,6 +674,7 @@ int main(int argc, char **argv) {
    test_tier_classification_and_seal();
    test_local_path_confinement();
    test_redaction();
+   test_redaction_delimiters_and_nested();
    test_protocol_allowlist_and_dlopen_traversal_guard();
    test_redact_embedded_urls();
    test_core_structured_helpers();

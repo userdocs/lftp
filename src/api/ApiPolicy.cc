@@ -550,15 +550,10 @@ static bool is_scheme_body_char(char c)
        || c == '+' || c == '-' || c == '.';
 }
 
-static bool is_url_token_delimiter(char c)
+static bool is_url_text_break(char c)
 {
    unsigned char uc = static_cast<unsigned char>(c);
-   if(uc <= 0x20 || uc == 0x7f)
-      return true;
-   return c == '"' || c == '\'' || c == '`'
-       || c == '<' || c == '>'
-       || c == '(' || c == ')'
-       || c == ';';
+   return uc <= 0x20 || uc == 0x7f;
 }
 
 static bool starts_with_scheme_slashes(const char *s, size_t len)
@@ -571,53 +566,60 @@ static bool starts_with_scheme_slashes(const char *s, size_t len)
    return j + 3 <= len && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/';
 }
 
-static void append_redacted_scheme_url(const char *token, size_t token_len, xstring &out)
+// Scans `n` bytes of `s` for "scheme://" occurrences and masks any password in
+// their authority. The authority ends only at '/' (as ParsedURL does) or, when
+// stop_at_break is set, at whitespace/control characters; '#', '?', ';', quotes
+// and brackets are valid password bytes. The password ends at the last '@'.
+// Without credentials only "scheme://" is emitted and scanning resumes at the
+// authority start, so nested and adjacent URLs are still found.
+static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstring &out)
 {
-   size_t colon_idx = 0;
-   while(colon_idx < token_len && token[colon_idx] != ':')
-      colon_idx++;
-   if(colon_idx == 0
-   || colon_idx + 3 > token_len
-   || token[colon_idx + 1] != '/'
-   || token[colon_idx + 2] != '/') {
-      out.append(token, token_len);
-      return;
-   }
+   size_t i = 0;
+   while(i < n) {
+      if(!is_scheme_start_char(s[i])) {
+         out.append(s[i]);
+         i++;
+         continue;
+      }
+      size_t j = i + 1;
+      while(j < n && is_scheme_body_char(s[j]))
+         j++;
+      if(!(j + 3 <= n && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/')) {
+         out.append(s + i, j - i);
+         i = j;
+         continue;
+      }
 
-   size_t auth_start = colon_idx + 3;
-   size_t auth_end = auth_start;
-   while(auth_end < token_len
-   && token[auth_end] != '/'
-   && token[auth_end] != '?'
-   && token[auth_end] != '#') {
-      auth_end++;
-   }
+      size_t auth_start = j + 3;
+      size_t auth_end = auth_start;
+      while(auth_end < n && s[auth_end] != '/'
+      && !(stop_at_break && is_url_text_break(s[auth_end])))
+         auth_end++;
 
-   size_t at_idx = auth_end;
-   for(size_t i = auth_start; i < auth_end; i++) {
-      if(token[i] == '@')
-         at_idx = i;
-   }
-   if(at_idx == auth_end) {
-      out.append(token, token_len);
-      return;
-   }
+      size_t at_idx = auth_end;
+      for(size_t k = auth_start; k < auth_end; k++) {
+         if(s[k] == '@')
+            at_idx = k;
+      }
+      size_t pw_colon_idx = at_idx;
+      if(at_idx < auth_end) {
+         for(size_t k = auth_start; k < at_idx; k++) {
+            if(s[k] == ':') {
+               pw_colon_idx = k;
+               break;
+            }
+         }
+      }
 
-   size_t pw_colon_idx = at_idx;
-   for(size_t i = auth_start; i < at_idx; i++) {
-      if(token[i] == ':') {
-         pw_colon_idx = i;
-         break;
+      if(at_idx < auth_end && pw_colon_idx < at_idx && pw_colon_idx + 1 < at_idx) {
+         out.append(s + i, pw_colon_idx + 1 - i);
+         out.append("***", 3);
+         i = at_idx;
+      } else {
+         out.append(s + i, auth_start - i);
+         i = auth_start;
       }
    }
-   if(pw_colon_idx == at_idx || pw_colon_idx + 1 >= at_idx) {
-      out.append(token, token_len);
-      return;
-   }
-
-   out.append(token, pw_colon_idx + 1);
-   out.append("***", 3);
-   out.append(token + at_idx, token_len - at_idx);
 }
 
 void ApiPolicy::RedactUrl(const char *raw_url, xstring &out)
@@ -633,24 +635,24 @@ void ApiPolicy::RedactUrl(const char *raw_url, xstring &out)
    const char *s = input.get();
    size_t len = strlen(s);
    if(strncasecmp(s, "bm:", 3) == 0 || strncasecmp(s, "slot:", 5) == 0) {
-      append_redacted_scheme_url(s, len, out);
+      redact_scheme_urls(s, len, false, out);
       return;
    }
 
    if(starts_with_scheme_slashes(s, len)) {
-      append_redacted_scheme_url(s, len, out);
+      redact_scheme_urls(s, len, false, out);
       return;
    }
 
+   xstring combined;
    ParsedURL parsed(s);
    if(parsed.pass && *parsed.pass) {
       parsed.pass.set("***");
-      out.set("");
-      parsed.CombineTo(out);
-      return;
+      parsed.CombineTo(combined);
+   } else {
+      combined.set(s);
    }
-
-   out.set(s);
+   redact_scheme_urls(combined.get(), combined.length(), false, out);
 }
 
 void ApiPolicy::RedactEmbeddedUrls(const char *raw_text, xstring &out)
@@ -664,28 +666,7 @@ void ApiPolicy::RedactEmbeddedUrls(const char *raw_text, xstring &out)
    out.set("");
 
    const char *s = input.get();
-   size_t n = strlen(s);
-   size_t i = 0;
-   while(i < n) {
-      if(is_scheme_start_char(s[i])) {
-         size_t j = i + 1;
-         while(j < n && is_scheme_body_char(s[j]))
-            j++;
-         if(j + 3 <= n && s[j] == ':' && s[j + 1] == '/' && s[j + 2] == '/') {
-            size_t tok_end = j + 3;
-            while(tok_end < n && !is_url_token_delimiter(s[tok_end]))
-               tok_end++;
-            append_redacted_scheme_url(s + i, tok_end - i, out);
-            i = tok_end;
-            continue;
-         }
-         out.append(s + i, j - i);
-         i = j;
-         continue;
-      }
-      out.append(s[i]);
-      i++;
-   }
+   redact_scheme_urls(s, strlen(s), true, out);
 }
 
 void ApiPolicy::RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out)
