@@ -722,6 +722,39 @@ static void test_core_structured_helpers() {
    FileAccess::ClassCleanup();
 }
 
+static void test_check_host_and_default_protocol()
+{
+   using namespace lftp_api;
+   static const char *const good[] = {
+      "example.com", "a", "host-1.example.org", "127.0.0.1", "_x.example", "::1", "[::1]", "fe80::1%eth0",
+      "[fe80::1%en-0.1]", "2001:db8::ff:1.2.3.4", "host\xc3\xbc.de"
+   };
+   for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++)
+      assert(ApiPolicy::CheckHost(good[i]).ok());
+
+   static const char *const bad[] = {
+      "", "-oProxyCommand=x", "-", "-a", "a b", "a/b", "a@b", "a;b", "a:b:zz", "::1%", "[::1", "::1]", "::g",
+      "fe80::1%a b", "a`b", "a$b", "a=b", "[]", "a\tb", "a%2Db"
+   };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      ApiStatus st = ApiPolicy::CheckHost(bad[i]);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(st.field && !strcmp(st.field, "host"));
+      assert(!strstr(st.message, "oProxy"));
+   }
+   assert(ApiPolicy::CheckHost(0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   ApiPolicy policy;
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "ftp").ok());
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "SFTP").ok());
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, 0).ok());
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "file").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "FiLe").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "gopher").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "bm").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "../x").code == LFTP_API_ERR_POLICY_DENIED);
+}
+
 int main(int argc, char **argv) {
    static char fallback_prog[] = "api-policy";
    program_name = argc > 0 ? argv[0] : fallback_prog;
@@ -734,5 +767,6 @@ int main(int argc, char **argv) {
    test_protocol_allowlist_and_dlopen_traversal_guard();
    test_redact_embedded_urls();
    test_core_structured_helpers();
+   test_check_host_and_default_protocol();
    return 0;
 }

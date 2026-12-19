@@ -338,6 +338,15 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
          canonical_name);
    }
 
+   if(strcmp(canonical_name, "cmd:default-protocol") == 0 && new_value) {
+      if(strcasecmp(new_value, "file") == 0 || !CheckProtocol(new_value).ok()) {
+         return ApiStatus::Error(
+            LFTP_API_ERR_POLICY_DENIED,
+            "default protocol is not allowed by policy",
+            canonical_name);
+      }
+   }
+
    if(strcmp(canonical_name, "xfer:destination-directory") == 0 && new_value && *new_value)
       return ValidateLocalPath(new_value);
 
@@ -535,6 +544,66 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
    if(canonical_out)
       canonical_out->set(canonical.get());
 
+   return ApiStatus::Ok();
+}
+
+static ApiStatus bad_host()
+{
+   return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "host name is not allowed", "host");
+}
+
+static bool is_host_name_char(char c)
+{
+   unsigned char uc = static_cast<unsigned char>(c);
+   return is_ascii_alnum_char(c) || c == '.' || c == '-' || c == '_' || uc >= 0x80;
+}
+
+static bool is_hex_char(char c)
+{
+   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+ApiStatus ApiPolicy::CheckHost(const char *host)
+{
+   if(!host || !*host)
+      return bad_host();
+
+   xstring h(host);
+   if(host[0] == '[') {
+      size_t len = strlen(host);
+      if(len < 3 || host[len - 1] != ']')
+         return bad_host();
+      h.nset(host + 1, static_cast<int>(len - 2));
+   }
+   const char *s = h.get();
+
+   if(strchr(s, ':')) {
+      // IPv6 literal with an optional %zone
+      const char *pct = strchr(s, '%');
+      size_t addr_len = pct ? static_cast<size_t>(pct - s) : strlen(s);
+      if(addr_len == 0)
+         return bad_host();
+      for(size_t i = 0; i < addr_len; i++) {
+         if(!(is_hex_char(s[i]) || s[i] == ':' || s[i] == '.'))
+            return bad_host();
+      }
+      if(pct) {
+         if(!pct[1])
+            return bad_host();
+         for(const char *z = pct + 1; *z; z++) {
+            if(!(is_ascii_alnum_char(*z) || *z == '.' || *z == '_' || *z == '-'))
+               return bad_host();
+         }
+      }
+      return ApiStatus::Ok();
+   }
+
+   if(s[0] == '-' || host[0] == '[')
+      return bad_host();
+   for(const char *p = s; *p; p++) {
+      if(!is_host_name_char(*p))
+         return bad_host();
+   }
    return ApiStatus::Ok();
 }
 

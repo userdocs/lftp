@@ -364,6 +364,80 @@ static void test_fix1_bookmark_cases()
       assert(svc.DeleteBookmark(all[i]).ok());
 }
 
+static void test_fix2_hosts_and_aliases()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   xstring_c raw;
+
+   static const char *const bad_urls[] = {
+      "sftp://-oProxyCommand=touch%20%2Ftmp%2FPWN", "fish://-oProxyCommand=touch%20%2Ftmp%2FPWN",
+      "sftp://-oX", "sftp://%2DoX", "sftp://%2doX", "SFTP://-oX", "Fish://-oX", "sftp://user@-oX",
+      "sftp://user:pw@-oX:22", "fish://user@%2DoX/x", "ftp://-oX/x", "http://-x", "sftp://a b", "sftp://a%20b",
+      "sftp://[::1", "sftp://a=b"
+   };
+   for(size_t i = 0; i < sizeof(bad_urls) / sizeof(bad_urls[0]); i++) {
+      ApiStatus st = svc.SetBookmark("hb", bad_urls[i]);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(!strstr(st.message, "oProxy"));
+      assert(svc.DeleteBookmark("hb").code == LFTP_API_ERR_NOT_FOUND);
+      lftp_bookmarks.Add("hs", bad_urls[i]);
+      assert(svc.LookupValidatedBookmarkRawUrl("hs", &raw).code != LFTP_API_OK);
+      lftp_bookmarks.Remove("hs");
+   }
+   static const char *const good_urls[] = {
+      "sftp://host.example.com", "fish://user@host/x", "sftp://u:pw@10.0.0.1:22/x", "ftp://[::1]:21/x",
+      "sftp://[fe80::1%25eth0]/x"
+   };
+   for(size_t i = 0; i < sizeof(good_urls) / sizeof(good_urls[0]); i++) {
+      assert(svc.SetBookmark("gb", good_urls[i], true).ok());
+      assert(svc.DeleteBookmark("gb").ok());
+   }
+
+   // aliases: option-like hosts in targets and scheme-less open
+   static const char *const bad_alias[] = {
+      "open sftp://-oProxyCommand=x", "open fish://-oX", "open %2DoProxyCommand=x", "open -oX", "open user@-oX",
+      "open user:pw@-oX:22", "connect %2doX/dir", "open SFTP://-oX", "cd sftp://-oX/x", "open a_b;c"
+   };
+   for(size_t i = 0; i < sizeof(bad_alias) / sizeof(bad_alias[0]); i++) {
+      ApiStatus st = svc.SetAlias("hx", bad_alias[i]);
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(Alias::Find("hx") == 0);
+   }
+   static const char *const good_alias[] = {
+      "open mirror1", "open bob:pw@host/dir", "open host:21", "open alice@host:21", "open [::1]:21",
+      "open -u alice,pw host.example.com", "open -p 21 host", "open ::1", "open host"
+   };
+   for(size_t i = 0; i < sizeof(good_alias) / sizeof(good_alias[0]); i++) {
+      ApiStatus st = svc.SetAlias("hx", good_alias[i]);
+      if(!st.ok()) {
+         (void)fprintf(stderr, "good alias denied: %s\n", good_alias[i]);
+         abort();
+      }
+      assert(svc.DeleteAlias("hx").ok());
+   }
+
+   // G3: set alias names are not URL targets
+   static const char *const set_ok[] = {
+      "set file:use-lock yes", "set file:charset utf-8", "set ftp:passive-mode on"
+   };
+   for(size_t i = 0; i < sizeof(set_ok) / sizeof(set_ok[0]); i++) {
+      ApiStatus st = svc.SetAlias("hx", set_ok[i]);
+      if(!st.ok() && ResType::types_by_name && ResType::types_by_name->lookup(strchr(set_ok[i], ' ') + 1) == 0) {
+         // setting not registered in this link; denial for "unresolved" is expected
+         continue;
+      }
+      if(!st.ok()) {
+         (void)fprintf(stderr, "set alias denied: %s\n", set_ok[i]);
+         abort();
+      }
+      assert(svc.DeleteAlias("hx").ok());
+   }
+   assert(svc.SetAlias("hx", "set cmd:default-protocol file").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetAlias("hx", "set cmd:default-protocol gopher").code == LFTP_API_ERR_POLICY_DENIED);
+}
+
 static void expect_set_alias(BookmarkAliasCacheService &svc, const char *name, const char *value,
                              lftp_api_err_t code)
 {
@@ -569,6 +643,7 @@ int main(int argc, char **argv)
    test_alias_redaction();
    test_alias_crud_policy_and_redaction();
    test_fix1_bookmark_cases();
+   test_fix2_hosts_and_aliases();
    test_lscache_status_flush_and_atomic_config();
 
    SMTask::CollectGarbage();

@@ -467,6 +467,29 @@ bool token_has_explicit_scheme(const char *s)
        || !strncasecmp(s, "bm:", 3) || !strncasecmp(s, "slot:", 5);
 }
 
+// Scheme-less open/connect target (host, host:port, user:pw@host/dir, bookmark
+// name): the decoded host part must be a safe host name.
+bool schemeless_target_host_ok(const char *tok)
+{
+   const char *slash = strchr(tok, '/');
+   xstring auth;
+   auth.nset(tok, static_cast<int>(slash ? static_cast<size_t>(slash - tok) : strlen(tok)));
+   const char *at = strrchr(auth.get(), '@');
+   xstring host(at ? at + 1 : auth.get());
+   if(host.get()[0] == '[') {
+      const char *close = strchr(host.get(), ']');
+      if(!close)
+         return false;
+      host.truncate(static_cast<size_t>(close - host.get()) + 1);
+   } else {
+      const char *first = strchr(host.get(), ':');
+      if(first && !strchr(first + 1, ':'))
+         host.truncate(static_cast<size_t>(first - host.get()));
+   }
+   host.url_decode();
+   return ApiPolicy::CheckHost(host.get()).ok();
+}
+
 // open/connect options: only the listed forms; option arguments must not
 // themselves look like options.
 bool open_options_ok(TokList &t)
@@ -474,8 +497,11 @@ bool open_options_ok(TokList &t)
    int n = t.count();
    for(int i = 1; i < n; i++) {
       const char *s = t[i]->text.get();
-      if(s[0] != '-')
+      if(s[0] != '-') {
+         if(!token_has_explicit_scheme(s) && !schemeless_target_host_ok(s))
+            return false;
          continue;
+      }
       if(!strcmp(s, "-u") || !strcmp(s, "-p") || !strcmp(s, "-s") || !strcmp(s, "--user")
       || !strcmp(s, "--password") || !strcmp(s, "--port") || !strcmp(s, "--slot")) {
          if(i + 1 >= n || t[i + 1]->text.get()[0] == '-')
@@ -515,7 +541,7 @@ ApiStatus check_alias_host_exec(const ApiPolicy &policy, const char *value)
       return alias_denied();
 
    // explicit-scheme targets (any command) must pass the bookmark URL validation
-   for(int i = 1; i < n; i++) {
+   for(int i = 1; i < n && strcasecmp(lead, "set") != 0; i++) {
       const char *s = t[i]->text.get();
       if(token_has_explicit_scheme(s)) {
          ParsedURL u;
@@ -669,6 +695,8 @@ ApiStatus validate_bookmark_url(const ApiPolicy &policy, const char *url, Parsed
 
    if(!u.host || !*u.host)
       return invalid_url("url requires a host");
+   if(!ApiPolicy::CheckHost(u.host.get()).ok())
+      return invalid_url("url host is not allowed");
    return ApiStatus::Ok();
 }
 

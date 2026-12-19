@@ -62,6 +62,7 @@ public:
    ApiStatus CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const;
    ApiStatus ValidateLocalPath(const char *input_path, xstring_c *canonical_out = 0) const;
 
+   static ApiStatus CheckHost(const char *host);
    static void RedactUrl(const char *raw_url, xstring &out);
    static void RedactEmbeddedUrls(const char *raw_text, xstring &out);
    static void RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out);
