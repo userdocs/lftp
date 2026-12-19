@@ -55,14 +55,22 @@ bool is_quote_or_bs(char c)
    return c == '"' || c == '\'' || c == '`' || c == '\\';
 }
 
-bool has_quote_or_bs(const char *s)
+
+bool is_hex_digit(char c)
 {
-   for(; *s; s++) {
-      if(is_quote_or_bs(*s))
-         return true;
-   }
-   return false;
+   return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
+
+int hex_value(char c)
+{
+   if(c >= '0' && c <= '9')
+      return c - '0';
+   if(c >= 'a' && c <= 'f')
+      return c - 'a' + 10;
+   return c - 'A' + 10;
+}
+
+ApiStatus validate_bookmark_url(const ApiPolicy &policy, const char *url, ParsedURL &u);
 
 bool all_digits(const char *s, size_t len)
 {
@@ -73,29 +81,7 @@ bool all_digits(const char *s, size_t len)
    return true;
 }
 
-// true if `tok` (case-insensitive) is a prefix of `name` with at least `min_len` chars
-bool is_prefix_of(const char *tok, const char *name, size_t min_len)
-{
-   size_t tl = strlen(tok);
-   if(tl < min_len || tl > strlen(name))
-      return false;
-   return strncasecmp(tok, name, tl) == 0;
-}
-
-bool is_prefix_of_any(const char *tok, const char *const *names, size_t count, size_t min_len)
-{
-   for(size_t i = 0; i < count; i++) {
-      if(is_prefix_of(tok, names[i], min_len))
-         return true;
-   }
-   return false;
-}
-
 #define COUNT_OF(a) (sizeof(a) / sizeof((a)[0]))
-
-const char *const kExecCommands[] = { "shell", "edit", "source", "module", "eval" };
-const char *const kWrapperCommands[] = { "command", "local", "queue", "repeat", "at", "glob", "alias" };
-const char *const kOpenCommands[] = { "open", "connect", "lftp" };
 
 // ---------------------------------------------------------------------------
 // Alias tokenizer
@@ -275,11 +261,10 @@ void mask_user_spec(const char *spec, xstring &out)
 bool is_known_plain_command(const char *cmd)
 {
    static const char *const kKnown[] = {
-      "ls", "cls", "nlist", "rels", "recls", "cd", "pwd", "lcd", "lpwd", "get", "put", "mget", "mput",
-      "pget", "reget", "reput", "mirror", "rm", "mrm", "mv", "mkdir", "rmdir", "cat", "more", "zcat",
-      "zmore", "bzcat", "bzmore", "du", "find", "close", "cache", "bookmark", "open", "connect", "lftp",
-      "user", "login", "quote", "site", "set", "echo", "wait", "jobs", "exit", "quit", "bye", "touch",
-      "chmod", "ln", "slot", "scache", "debug", "help", "version"
+      "cls", "recls", "ls", "rels", "nlist", "renlist", "cd", "pwd", "lpwd", "du", "find", "rm", "rmdir",
+      "mrm", "mkdir", "mv", "ln", "chmod", "cat", "close", "open", "connect", "user", "login", "anon",
+      "set", "cache", "scache", "slot", "jobs", "kill", "wait", "fg", "exit", "quit", "bye", "echo",
+      "help", "version", "get", "put", "mget", "mput", "pget", "reget", "reput", "mirror", "lcd"
    };
    for(size_t i = 0; i < COUNT_OF(kKnown); i++) {
       if(!strcasecmp(cmd, kKnown[i]))
@@ -294,6 +279,14 @@ void redact_open_args(TokList &t, bool &fail)
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
       if(s[0] != '-') {
+         if(!strchr(s, '@') && strchr(s, ':')) {
+            for(int j = i + 1; j < n; j++) {
+               if(strchr(t[j]->text.get(), '@')) {
+                  fail = true;
+                  return;
+               }
+            }
+         }
          redact_alias_token(s, t[i]->out, fail);
          continue;
       }
@@ -352,7 +345,12 @@ void redact_set_args(TokList &t, bool &fail)
       return;
    }
    const ResType *type = resolve_setting(name, 0);
-   bool secret = !type || ApiPolicy::IsSecretSetting(type->name);
+   bool secret = !type || ApiPolicy::IsSecretSetting(type->name)
+               || ApiPolicy::ClassifySetting(type->name) == LFTP_API_TIER_3_HOST_EXEC;
+   if(type && ApiPolicy::IsUrlCredentialSetting(type->name) && n > 3) {
+      fail = true;
+      return;
+   }
    for(int i = 2; i < n && !fail; i++) {
       if(secret) {
          t[i]->out.set("***");
@@ -400,16 +398,17 @@ void redact_alias_value(const char *value, xstring &out)
          else
             t[i]->out.set("***");
       }
-   } else if(!strcasecmp(cmd, "quote") || !strcasecmp(cmd, "site")) {
-      for(int i = 1; i < n; i++)
-         t[i]->out.set("***");
-   } else if(!strcasecmp(cmd, "open") || !strcasecmp(cmd, "connect") || !strcasecmp(cmd, "lftp")) {
+   } else if(!strcasecmp(cmd, "open") || !strcasecmp(cmd, "connect")) {
       redact_open_args(t, fail);
    } else if(!strcasecmp(cmd, "set")) {
       redact_set_args(t, fail);
    } else {
-      for(int i = 1; i < n && !fail; i++)
-         redact_alias_token(t[i]->text.get(), t[i]->out, fail);
+      for(int i = 1; i < n && !fail; i++) {
+         if(!strcasecmp(cmd, "mirror") && !strncmp(t[i]->text.get(), "--on", 4))
+            fail = true;
+         else
+            redact_alias_token(t[i]->text.get(), t[i]->out, fail);
+      }
    }
 
    if(fail) {
@@ -433,33 +432,75 @@ ApiStatus alias_denied()
                            "alias value is not permitted by policy", "value");
 }
 
-bool is_exec_word(const char *tok)
-{
-   return is_prefix_of_any(tok, kExecCommands, COUNT_OF(kExecCommands), 2);
-}
+const char *const kAliasAllowedCommands[] = {
+   "cls", "recls", "ls", "rels", "nlist", "renlist", "cd", "pwd", "lpwd", "du", "find", "rm", "rmdir",
+   "mrm", "mkdir", "mv", "ln", "chmod", "cat", "close", "open", "connect", "user", "login", "anon",
+   "set", "cache", "scache", "slot", "jobs", "kill", "wait", "fg", "exit", "quit", "bye", "echo",
+   "help", "version"
+};
 
-bool open_option_is_dangerous(const char *s)
+// Every built-in command name (src/commands.cc tables plus the mirror, torrent
+// and sleep modules). An alias may not be named like one of them, otherwise it
+// could shadow an allowlisted command.
+const char *const kBuiltinCommandNames[] = {
+   "!", "(", "?", "alias", "anon", "at", "bookmark", "bye", "cache", "cat", "cd", "chmod", "close", "cls",
+   "connect", "command", "debug", "du", "echo", "edit", "eval", "exit", "fg", "find", "get", "get1", "glob",
+   "help", "jobs", "kill", "lcd", "lftp", "ln", "local", "login", "lpwd", "ls", "mget", "mirror", "mkdir",
+   "mmv", "module", "more", "mput", "mrm", "mv", "nlist", "open", "pget", "put", "pwd", "queue", "quit",
+   "quote", "recls", "reget", "rels", "renlist", "repeat", "reput", "rm", "rmdir", "scache", "set", "shell",
+   "site", "sleep", "slot", "source", "suspend", "torrent", "user", "version", "wait", "zcat", "zmore",
+   "bzcat", "bzmore", "tasks", "subsh", "add"
+};
+
+bool name_in(const char *s, const char *const *list, size_t count)
 {
-   if(s[0] != '-')
-      return false;
-   if(s[1] == '-') {
-      const char *name = s + 2;
-      size_t len = strcspn(name, "=");
-      return len > 0 && len <= strlen("execute") && strncmp(name, "execute", len) == 0;
-   }
-   for(const char *p = s + 1; *p; p++) {
-      if(*p == 'e' || *p == 'c' || *p == 'f')
+   for(size_t i = 0; i < count; i++) {
+      if(strcasecmp(s, list[i]) == 0)
          return true;
-      if(*p == 'u' || *p == 'p' || *p == 's')
-         break;
    }
    return false;
 }
 
+bool token_has_explicit_scheme(const char *s)
+{
+   return strstr(s, "://") != 0 || !strncasecmp(s, "file:", 5)
+       || !strncasecmp(s, "bm:", 3) || !strncasecmp(s, "slot:", 5);
+}
+
+// open/connect options: only the listed forms; option arguments must not
+// themselves look like options.
+bool open_options_ok(TokList &t)
+{
+   int n = t.count();
+   for(int i = 1; i < n; i++) {
+      const char *s = t[i]->text.get();
+      if(s[0] != '-')
+         continue;
+      if(!strcmp(s, "-u") || !strcmp(s, "-p") || !strcmp(s, "-s") || !strcmp(s, "--user")
+      || !strcmp(s, "--password") || !strcmp(s, "--port") || !strcmp(s, "--slot")) {
+         if(i + 1 >= n || t[i + 1]->text.get()[0] == '-')
+            return false;
+         i++;
+      } else if(((s[1] == 'u' || s[1] == 'p') && s[2])   // -uX / -pN
+             || !strncmp(s, "--user=", 7) || !strncmp(s, "--password=", 11)
+             || !strncmp(s, "--port=", 7) || !strncmp(s, "--slot=", 7)
+             || !strcmp(s, "-B") || !strcmp(s, "--no-bookmark") || !strcmp(s, "-d")
+             || !strcmp(s, "--debug") || !strcmp(s, "--env-password")) {
+         // accepted: attached-argument forms and flags
+      } else {
+         return false;
+      }
+   }
+   return true;
+}
+
 ApiStatus check_alias_host_exec(const ApiPolicy &policy, const char *value)
 {
-   if(strpbrk(value, ";|&><`()"))
-      return alias_denied();
+   // 1. no quoting, escapes, comments, history/shell escapes or metacharacters
+   for(const char *p = value; *p; p++) {
+      if(is_quote_or_bs(*p) || *p == '#' || *p == '!' || strchr(";|&><()", *p))
+         return alias_denied();
+   }
 
    TokList t;
    xstring trail;
@@ -468,45 +509,47 @@ ApiStatus check_alias_host_exec(const ApiPolicy &policy, const char *value)
    if(n == 0)
       return alias_denied();
 
+   // 2. exact allowlisted command, not itself an alias
    const char *lead = t[0]->text.get();
-   if(lead[0] == '!' || has_quote_or_bs(lead) || is_exec_word(lead))
+   if(!name_in(lead, kAliasAllowedCommands, COUNT_OF(kAliasAllowedCommands)) || Alias::Find(lead))
       return alias_denied();
 
-   if(is_prefix_of_any(lead, kWrapperCommands, COUNT_OF(kWrapperCommands), 2)) {
-      for(int i = 1; i < n; i++) {
-         const char *s = t[i]->text.get();
-         if(s[0] == '!' || has_quote_or_bs(s) || is_exec_word(s))
+   // explicit-scheme targets (any command) must pass the bookmark URL validation
+   for(int i = 1; i < n; i++) {
+      const char *s = t[i]->text.get();
+      if(token_has_explicit_scheme(s)) {
+         ParsedURL u;
+         if(!validate_bookmark_url(policy, s, u).ok())
             return alias_denied();
       }
    }
 
-   if(is_prefix_of_any(lead, kOpenCommands, COUNT_OF(kOpenCommands), 1)) {
-      for(int i = 1; i < n; i++) {
-         const char *s = t[i]->text.get();
-         if(has_quote_or_bs(s) || open_option_is_dangerous(s))
-            return alias_denied();
-      }
-   }
-
-   if(is_prefix_of(lead, "bookmark", 2) && n >= 2) {
-      const char *sub = t[1]->text.get();
-      if(has_quote_or_bs(sub) || is_prefix_of(sub, "edit", 1))
+   // 4. open/connect option allowlist
+   if(!strcasecmp(lead, "open") || !strcasecmp(lead, "connect")) {
+      if(!open_options_ok(t))
          return alias_denied();
    }
 
-   if(strcasecmp(lead, "set") == 0 || strcasecmp(lead, "se") == 0) {
-      if(n >= 2) {
-         const char *name = t[1]->text.get();
-         if(name[0] == '-' || has_quote_or_bs(name))
-            return alias_denied();
-         xstring_c closure;
-         const ResType *type = resolve_setting(name, &closure);
-         if(!type)
-            return alias_denied();
-         ApiStatus st = policy.CheckSettingWrite(type->name, closure.get(), n >= 3 ? t[2]->text.get() : 0);
-         if(!st.ok())
-            return alias_denied();
+   // 5. set: plain resolvable setting name, policy checked on the joined value
+   if(!strcasecmp(lead, "set")) {
+      if(n < 2)
+         return alias_denied();
+      const char *name = t[1]->text.get();
+      if(name[0] == '-')
+         return alias_denied();
+      xstring_c closure;
+      const ResType *type = resolve_setting(name, &closure);
+      if(!type)
+         return alias_denied();
+      xstring joined;
+      for(int i = 2; i < n; i++) {
+         if(i > 2)
+            joined.append(' ');
+         joined.append(t[i]->text.get());
       }
+      ApiStatus st = policy.CheckSettingWrite(type->name, closure.get(), n > 2 ? joined.get() : 0);
+      if(!st.ok())
+         return alias_denied();
    }
 
    return ApiStatus::Ok();
@@ -550,6 +593,32 @@ ApiStatus invalid_url(const char *msg)
    return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, msg, "url");
 }
 
+// Cuts ":password" out of the authority of a "scheme://user:password@host" URL,
+// leaving every other byte untouched. Returns false when no password is found.
+bool strip_url_password(const char *url, xstring &out)
+{
+   const char *sep = strstr(url, "://");
+   if(!sep)
+      return false;
+   const char *a = sep + 3;
+   const char *ae = a;
+   while(*ae && *ae != '/')
+      ae++;
+   const char *at = 0;
+   for(const char *p = a; p < ae; p++) {
+      if(*p == '@')
+         at = p;
+   }
+   if(!at)
+      return false;
+   const char *colon = static_cast<const char *>(memchr(a, ':', static_cast<size_t>(at - a)));
+   if(!colon)
+      return false;
+   out.nset(url, static_cast<int>(colon - url));
+   out.append(at);
+   return true;
+}
+
 // Validates `url` (never echoing it in errors) and parses it into `u`.
 ApiStatus validate_bookmark_url(const ApiPolicy &policy, const char *url, ParsedURL &u)
 {
@@ -557,10 +626,13 @@ ApiStatus validate_bookmark_url(const ApiPolicy &policy, const char *url, Parsed
       return invalid_url("url is empty");
 
    for(const char *p = url; *p; p++) {
-      if(is_ctl(*p) || *p == ' ' || strchr(";|&`$<>", *p))
+      if(is_ctl(*p) || *p == ' ' || strchr(";|&`$<>\"'\\", *p))
          return invalid_url("url contains forbidden characters");
-      if(p[0] == '%' && p[1] == '0' && p[2] == '0')
-         return invalid_url("url contains an encoded NUL");
+      if(p[0] == '%' && is_hex_digit(p[1]) && is_hex_digit(p[2])) {
+         int v = hex_value(p[1]) * 16 + hex_value(p[2]);
+         if(v < 0x20 || v == 0x7f)
+            return invalid_url("url contains an encoded control character");
+      }
    }
 
    const char *p = url;
@@ -577,8 +649,14 @@ ApiStatus validate_bookmark_url(const ApiPolicy &policy, const char *url, Parsed
       return st;
 
    u.parse(url, true);
-   if(u.path.length() != strlen(u.path.get()))
+   const char *path_text = u.path.get();
+   if(path_text && u.path.length() != strlen(path_text))
       return invalid_url("url contains an embedded NUL");
+   if(u.port) {
+      const char *pt = u.port.get();
+      if(!*pt || !all_digits(pt, strlen(pt)))
+         return invalid_url("url port is not numeric");
+   }
 
    if(!xstrcasecmp(u.proto, "file")) {
       if(u.host && *u.host && strcasecmp(u.host, "localhost") != 0)
@@ -599,8 +677,15 @@ void redact_bookmark_url(const char *stored, xstring &out)
    out.set("");
    if(!stored || !*stored)
       return;
+   bool well_formed = false;
+   if(is_alpha_char(stored[0])) {
+      const char *q = stored;
+      while(is_scheme_body(*q))
+         q++;
+      well_formed = !strncmp(q, "://", 3);
+   }
    bool doubtful = !strncasecmp(stored, "bm:", 3) || !strncasecmp(stored, "slot:", 5)
-                || (!strstr(stored, "://") && strchr(stored, '@'));
+                || (!well_formed && strchr(stored, '@'));
    for(const char *p = stored; !doubtful && *p; p++) {
       if(is_ctl(*p) || *p == ' ')
          doubtful = true;
@@ -673,9 +758,14 @@ ApiStatus BookmarkAliasCacheService::SetBookmark(const char *name, const char *u
 
    xstring stored(url);
    if(u.pass && !save_password && !ResMgr::QueryBool("bmk:save-passwords", u.host)) {
-      u.pass.set(0);
-      stored.set("");
-      u.CombineTo(stored);
+      xstring stripped;
+      if(!strip_url_password(url, stripped))
+         return invalid_url("url credentials are not understood");
+      ParsedURL u2;
+      st = validate_bookmark_url(policy, stripped.get(), u2);
+      if(!st.ok() || u2.pass)
+         return invalid_url("url credentials are not understood");
+      stored.set(stripped.get());
    }
    lftp_bookmarks.Add(name, stored.get());
    return ApiStatus::Ok();
@@ -755,6 +845,8 @@ ApiStatus BookmarkAliasCacheService::SetAlias(const char *name, const char *valu
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "alias value is empty", "value");
 
    if(!policy.AllowsHostExec()) {
+      if(name_in(name, kBuiltinCommandNames, COUNT_OF(kBuiltinCommandNames)))
+         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "alias name shadows a built-in command", "name");
       ApiStatus st = check_alias_host_exec(policy, value);
       if(!st.ok())
          return st;
@@ -848,7 +940,6 @@ ApiStatus BookmarkAliasCacheService::ConfigureCache(int enable_tri, long max_byt
    if(cache_empty_tri >= 0)
       changes[4].value.set(cache_empty_tri ? "yes" : "no");
 
-   int applied = 0;
    const char *err = 0;
    int failed_idx = -1;
    for(int i = 0; i < 5 && !err; i++) {
@@ -858,15 +949,12 @@ ApiStatus BookmarkAliasCacheService::ConfigureCache(int enable_tri, long max_byt
       err = ResMgr::Set(changes[i].name, 0, changes[i].value.get());
       if(err)
          failed_idx = i;
-      else
-         applied++;
    }
    if(err) {
       for(int i = 0; i < failed_idx; i++) {
          if(changes[i].value && changes[i].old_value)
             (void)ResMgr::Set(changes[i].name, 0, changes[i].old_value.get());
       }
-      (void)applied;
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "invalid cache setting value", changes[failed_idx].name);
    }
 
