@@ -22,5 +22,6 @@ The main session orchestrates on Opus at medium effort (`.claude/settings.json`)
 
 - **Escalate one step** (haiku/high → sonnet/medium → sonnet/high → opus/medium → opus/high) after BLOCKED, the same gate failing twice, or a third fix round. Do not retry the same tier with the same information. Return to the table's row for the next task.
 - `xhigh`, `max`, and `fable` outside the row above need the user's request.
-- Rounds that continue the same work resume the same agent; a tier change starts a fresh one with the brief, report and findings paths.
+- **Start a fresh agent for every fix round and re-review**, including rounds 1-3 where skill templates say to resume. Write the findings to a fix brief and pass its path plus the report and diff paths. Resume an agent only to answer its question or for a quick correction within 5 minutes: a resumed agent reloads its whole history.
+- Split a task whose brief creates more than about ten public methods into sequential dispatches that each commit; review the combined diff once.
 - Pass file paths, not pasted content. Use `/clear` between milestones; the ledger and `STATUS.md` hold the state.
