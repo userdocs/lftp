@@ -15,11 +15,11 @@ Follow this runbook on every task in `userdocs/lftp` (`feat/native-api`) so Gemi
    - Last completed task, commit SHA, and exact next task
 2. Read the current task section in the active milestone plan and review `AGENTS.md` invariants (`-fno-exceptions -fno-rtti`, single-threaded `SMTask`, zero `CmdExec::FeedCmd` / `parsecmd`, `ApiPolicy` capability checks before `ResMgr` validators, `"***"` secret redaction, `LF` line endings).
 
-## 2. Reproducible Build & 5-Way Verification (`lftp-api-builder:ubuntu-24.04`)
+## 2. Reproducible Build & 5-Way Verification (`lftp-api-builder:ubuntu-26.04`)
 
 Ensure the local builder image exists:
 ```powershell
-docker build -t lftp-api-builder:ubuntu-24.04 -f tools/dev/Dockerfile tools/dev
+docker build -t lftp-api-builder:ubuntu-26.04 -f tools/dev/Dockerfile tools/dev
 ```
 
 Run the gates with the script; do not run `configure`/`make` by hand or stream their output:

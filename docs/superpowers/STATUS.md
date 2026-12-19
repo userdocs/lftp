@@ -5,7 +5,7 @@
 - **Active Milestone:** Milestone 2 — Sessions, Slots, Connection Cache & Bookmarks/Aliases/Cache
 - **Active Plan:** `docs/superpowers/plans/2026-12-18-lftp-api-milestone-2-sessions-bookmarks.md`
 - **Execution Mode:** Subagent-driven (`superpowers:subagent-driven-development`)
-- **Build Image:** `lftp-api-builder:ubuntu-24.04` (`tools/dev/Dockerfile`)
+- **Build Image:** `lftp-api-builder:ubuntu-26.04` (`tools/dev/Dockerfile`)
 
 ---
 

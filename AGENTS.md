@@ -30,12 +30,12 @@ We are building a **first-class, high-integrity native API inside `lftp`** on br
    - All files must use `LF` (`\n`) line endings (enforced by `.gitattributes`). Never introduce `CRLF`.
    - On Windows Docker bind mounts, always pass `--copy` to `./bootstrap` so `gnulib` copies files instead of creating cross-filesystem symlinks.
 
-## 3. Build & Verification Commands (`ubuntu:24.04`)
+## 3. Build & Verification Commands (`ubuntu:26.04`)
 
 ### Docker Builder Setup (Windows / macOS / Linux Host)
 
 ```powershell
-docker build -t lftp-api-builder:ubuntu-24.04 -f tools/dev/Dockerfile tools/dev
+docker build -t lftp-api-builder:ubuntu-26.04 -f tools/dev/Dockerfile tools/dev
 ```
 
 ### Verification Gates
@@ -48,7 +48,7 @@ bash tools/dev/verify.sh static     # fast inner loop; any subset works
 The script runs the gates in parallel, each in its own copy of the working tree in the container (exact configure flags live there), prints one `PASS`/`FAIL` line per gate plus the relevant errors, and writes full logs to `.superpowers/verify/<gate>.log`. From PowerShell, where `bash` may resolve to WSL, use:
 
 ```powershell
-docker run --rm --network=none -e LFTP_VERIFY_INNER=1 -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash tools/dev/verify.sh static
+docker run --rm --network=none -e LFTP_VERIFY_INNER=1 -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash tools/dev/verify.sh static
 ```
 
 **Output discipline:** never stream raw `configure`/`make` output into an agent's context. For one-off container commands, redirect to a file under `.superpowers/` and grep it.

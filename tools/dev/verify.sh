@@ -5,7 +5,7 @@
 # container, so the checkout stays clean. CPU jobs are divided between gates.
 # Full logs: .superpowers/verify/<gate>.log
 set -u
-IMAGE=lftp-api-builder:ubuntu-24.04
+IMAGE=lftp-api-builder:ubuntu-26.04
 ALL="c99 static modules noapi asan tidy"
 GATES="${*:-$ALL}"
 for g in $GATES; do

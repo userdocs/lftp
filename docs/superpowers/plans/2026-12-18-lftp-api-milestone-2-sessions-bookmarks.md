@@ -6,7 +6,7 @@
 
 **Architecture:** Milestone 2 adds two typed domain services directly over `FileAccess`, `SessionPool`, `ConnectionSlot`, `Bookmark`, `Alias`, and `LsCache` on `lftp`'s single-threaded `SMTask` scheduler—never calling `CmdExec::FeedCmd`, `parsecmd`, `GetPass`, or blocking `SMTask::Block()`. Small structured read/cleanup helpers on `ConnectionSlot`, `SessionPool`, `Alias`, and `LsCache` eliminate `stdout`/`Format()` text scraping; per-session local working directories (`local_cwd`) enforce `ApiPolicy::ValidateLocalPath` without mutating process-global `chdir()`; and optional live host/path verification runs non-blockingly via `FileAccess::PathVerify` / `Chdir(..., true)` across `ApiContext::Step()` ticks.
 
-**Tech Stack:** C++ (`-fno-exceptions -fno-rtti -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow`), C99 public ABI (`include/lftp/api.h`), GNU Autotools (`libtool`), POSIX non-blocking loopback `AF_INET` sockets (mock FTP test fixture), AddressSanitizer + UndefinedBehaviorSanitizer, `clang-tidy`, `lftp-api-builder:ubuntu-24.04` Docker builder.
+**Tech Stack:** C++ (`-fno-exceptions -fno-rtti -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow`), C99 public ABI (`include/lftp/api.h`), GNU Autotools (`libtool`), POSIX non-blocking loopback `AF_INET` sockets (mock FTP test fixture), AddressSanitizer + UndefinedBehaviorSanitizer, `clang-tidy`, `lftp-api-builder:ubuntu-26.04` Docker builder.
 
 **Spec:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`
 
@@ -111,7 +111,7 @@ Add test functions invoked from `main()` in `tests/api-policy.cc`:
 
 Run:
 ```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "./configure --with-api && make -j\$(nproc) check TESTS=api-policy"
+docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "./configure --with-api && make -j\$(nproc) check TESTS=api-policy"
 ```
 Expected: FAIL with missing declarations for `CheckProtocol`, `RedactEmbeddedUrls`, `ConnectionSlot::ListNames`, `SessionPool::PeekSession`, `Alias::First`, and `LsCache::GetStats`.
 
@@ -134,7 +134,7 @@ Expected: FAIL with missing declarations for `CheckProtocol`, `RedactEmbeddedUrl
 
 Run:
 ```powershell
-docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
+docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
 ```
 Expected: `PASS: api-policy`, `FAIL: 0`, 0 sanitizer errors/leaks, 0 `clang-tidy` warnings.
 
@@ -206,7 +206,7 @@ Expected: `PASS: api-policy`, `FAIL: 0`, 0 sanitizer errors/leaks, 0 `clang-tidy
 
 Run:
 ```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure --with-api && make -j\$(nproc) check TESTS=api-bookmarks-cache"
+docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure --with-api && make -j\$(nproc) check TESTS=api-bookmarks-cache"
 ```
 Expected: FAIL because `src/api/BookmarkAliasCacheService.{h,cc}` does not exist yet.
 
@@ -231,7 +231,7 @@ Expected: FAIL because `src/api/BookmarkAliasCacheService.{h,cc}` does not exist
 
 Run:
 ```powershell
-docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
+docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
 ```
 Expected: `PASS: api-bookmarks-cache` and all prior tests, `FAIL: 0`, 0 leaks/UB, 0 `clang-tidy` warnings.
 
@@ -324,7 +324,7 @@ Expected: `PASS: api-bookmarks-cache` and all prior tests, `FAIL: 0`, 0 leaks/UB
 
 Run:
 ```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure --with-api && make -j\$(nproc) check TESTS=api-sessions"
+docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po && ./configure --with-api && make -j\$(nproc) check TESTS=api-sessions"
 ```
 Expected: FAIL because `src/api/SessionSlotService.{h,cc}` does not exist yet.
 
@@ -347,7 +347,7 @@ Key implementation rules:
 
 Run:
 ```powershell
-docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "make -j\$(nproc) && make check && make distclean && ./configure --with-modules --with-api && make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
+docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "make -j\$(nproc) && make check && make distclean && ./configure --with-modules --with-api && make -j\$(nproc) && make check && make distclean && CC=clang CXX=clang++ CFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' CXXFLAGS='-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer' LDFLAGS='-fsanitize=address,undefined' ./configure --with-api && make -j\$(nproc) && ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 make check && make distclean && CC=clang CXX=clang++ ./configure --with-api && bear -- make -j\$(nproc) && clang-tidy -p compile_commands.json --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' --warnings-as-errors='*' src/api/*.cc tests/api-*.cc"
 ```
 Expected: `PASS: api-sessions` in static, `--with-modules`, and ASan+UBSan builds (`FAIL: 0`), 0 leaks/UB, 0 `clang-tidy` warnings.
 
@@ -500,7 +500,7 @@ Add test functions in `tests/api-c-abi.cc` (including **only** `"lftp/api.h"`, `
 
 Run:
 ```powershell
-docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "./configure --with-api && make -j\$(nproc) check TESTS=api-c-abi"
+docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "./configure --with-api && make -j\$(nproc) check TESTS=api-c-abi"
 ```
 Expected: FAIL with undeclared Milestone 2 C ABI types and functions.
 
@@ -513,9 +513,9 @@ Expected: FAIL with undeclared Milestone 2 C ABI types and functions.
 
 - [ ] **Step 4: Execute strict C99 header check and full 5-way verification matrix**
 
-Run inside `lftp-api-builder:ubuntu-24.04` (`--network=none`):
+Run inside `lftp-api-builder:ubuntu-26.04` (`--network=none`):
 ```powershell
-docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-24.04 bash -lc "
+docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash -lc "
   set -euo pipefail
   gcc -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Iinclude -x c include/lftp/api.h
   clang -std=c99 -Wall -Wextra -pedantic -Werror -fsyntax-only -Iinclude -x c include/lftp/api.h
