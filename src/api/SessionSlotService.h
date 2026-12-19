@@ -41,7 +41,7 @@ struct ApiSessionOpenParams {
    bool has_password;         // false: no password supplied (user alone is refused)
    bool anonymous;
    bool no_bookmark;
-   xstring_c slot_name;       // reserved for the slot dispatch; non-empty is refused for now
+   xstring_c slot_name;       // bind the new session to this slot (written after verification succeeds)
    bool verify;
    ApiSessionOpenParams();
 };
@@ -95,7 +95,9 @@ class SessionSlotService {
       xstring_c id;
       SMTaskRef<FileAccess> fa;
       xstring_c local_cwd;
-      xstring_c slot_name;
+      xstring_c slot_name;               // the slot this session is bound to ("" when unbound)
+      xstring_c slot_snapshot;           // what this service last wrote there (secret: see PushToSlot)
+      xstring_c pending_slot;            // slot to bind once the opening verification succeeds
       FileAccess::Path prev_cwd;         // rollback target of a verified cd or login
       xstring_c prev_user;               // rollback target of a verified login
       xstring_c prev_pass;
@@ -141,6 +143,20 @@ class SessionSlotService {
    // every successful change ends here, so slot propagation hooks in here.
    void FinishChange(SessionEntry *e);
 
+   // Slots and the connection cache are process-global: the lftp CLI in the same
+   // process can put objects there that this policy forbids. Anything handed out
+   // from them is re-checked first (protocol, host, user, port, and for file:
+   // the working directory), and a refusal leaves slot and pool untouched.
+   ApiStatus CheckForeignAccess(const FileAccess *fa, xstring_c *file_dir) const;
+   // Takes ownership of fa. file_dir (file: only) is the validated working directory.
+   ApiStatus AdoptAccess(FileAccess *fa, const char *file_dir, ApiSessionInfo *out);
+   // A binding is intact while the slot still holds exactly what this service wrote.
+   bool IsBindingIntact(const SessionEntry *e) const;
+   void UnbindHolders(const char *slot_name, const SessionEntry *except);
+   ApiStatus BindAndWrite(SessionEntry *e, const char *slot_name);
+   ApiStatus WriteSlot(SessionEntry *e);
+   void PushToSlot(SessionEntry *e);
+
 public:
    SessionSlotService(const ApiPolicy &pol, const BookmarkAliasCacheService &bookmarks);
    ~SessionSlotService();
@@ -172,6 +188,27 @@ public:
    // Raw access for in-process services; the session keeps ownership.
    ApiStatus BorrowSessionFileAccess(const char *session_id, FileAccess **out_fa);
    ApiStatus GetSessionLocalCwd(const char *session_id, xstring_c *out_local_cwd) const;
+
+   // Named slots. A name is [A-Za-z0-9._-]{1,64}. A session is bound to at most one slot and
+   // a slot to at most one session: binding, SetSlotUrl and DeleteSlot unbind earlier holders.
+   // A bound session pushes verified cwd changes and login changes to its slot; a failed
+   // verification never touches it. If someone else deletes or rewrites the slot, the session
+   // is unbound and the slot is never re-created.
+   ApiStatus ListSlots(xarray_p<ApiSlotEntry> &out) const;
+   ApiStatus GetSlot(const char *slot_name, ApiSlotEntry *out) const;
+   ApiStatus AssignSlotFromSession(const char *slot_name, const char *session_id, ApiSlotEntry *out);
+   // url goes through the same validated pipeline as OpenSession.
+   ApiStatus SetSlotUrl(const char *slot_name, const char *url, ApiSlotEntry *out);
+   // Returns a new, unbound, independent session cloned from the slot.
+   ApiStatus OpenSessionFromSlot(const char *slot_name, ApiSessionInfo *out);
+   ApiStatus DeleteSlot(const char *slot_name);
+
+   // Connection cache (SessionPool, "scache").
+   ApiStatus ListCachedSessions(xarray_p<ApiCachedSessionEntry> &out) const;
+   // Moves the pooled object into a new unbound session; a refused entry stays in the pool.
+   ApiStatus AdoptCachedSession(int pool_index, ApiSessionInfo *out);
+   ApiStatus CloseCachedSession(int pool_index);
+   ApiStatus ClearCachedSessions(int *out_closed_count = 0);
 };
 
 } // namespace lftp_api

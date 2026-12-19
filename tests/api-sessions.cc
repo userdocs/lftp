@@ -33,6 +33,7 @@
 #include "api/ApiPolicy.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/SessionSlotService.h"
+#include "ConnectionSlot.h"
 #include "FileAccess.h"
 #include "ResMgr.h"
 #include "SMTask.h"
@@ -629,11 +630,11 @@ static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
    lftp_bookmarks.Remove("gopherbm");
    lftp_bookmarks.Remove("outside");
 
-   // slot binding is reserved for the slot dispatch
+   // slot binding is exercised in test_slots_and_scache_lifecycle; here only the name syntax
    {
       ApiSessionOpenParams p;
       p.url_or_host.set("ftp://127.0.0.1");
-      p.slot_name.set("prod");
+      p.slot_name.set("pr od");
       assert(svc.OpenSession(p, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
    }
 
@@ -1534,6 +1535,692 @@ static void test_loopback_mock_ftp_live_verification()
    pump_n(srv, svc, 5);
 }
 
+// ---------------------------------------------------------------------------
+// Slots and the connection cache (scache)
+// ---------------------------------------------------------------------------
+
+static xarray_p<ApiSlotEntry> &scratch_slot_list()
+{
+   static xarray_p<ApiSlotEntry> list;   // see scratch_session_list()
+   list.truncate();
+   return list;
+}
+
+static xarray_p<ApiCachedSessionEntry> &scratch_cache_list()
+{
+   static xarray_p<ApiCachedSessionEntry> list;
+   list.truncate();
+   return list;
+}
+
+static bool slot_contains(const ApiSlotEntry &e, const char *needle)
+{
+   return strstr(S(e.name), needle) || strstr(S(e.proto), needle) || strstr(S(e.host), needle)
+       || strstr(S(e.port), needle) || strstr(S(e.user), needle) || strstr(S(e.connect_url), needle)
+       || strstr(S(e.remote_cwd), needle);
+}
+
+static bool cached_contains(const ApiCachedSessionEntry &e, const char *needle)
+{
+   return strstr(S(e.proto), needle) || strstr(S(e.host), needle) || strstr(S(e.port), needle)
+       || strstr(S(e.user), needle) || strstr(S(e.connect_url), needle) || strstr(S(e.remote_cwd), needle);
+}
+
+static int slot_count(const SessionSlotService &svc)
+{
+   xarray_p<ApiSlotEntry> &list = scratch_slot_list();
+   assert(svc.ListSlots(list).ok());
+   return list.count();
+}
+
+static int cached_count(const SessionSlotService &svc)
+{
+   xarray_p<ApiCachedSessionEntry> &list = scratch_cache_list();
+   assert(svc.ListCachedSessions(list).ok());
+   return list.count();
+}
+
+// What the lftp CLI does: it builds a FileAccess itself and puts it into the
+// process-global slot table or the connection cache, bypassing every API policy.
+static FileAccess *cli_access(const char *proto, const char *host, const char *user, const char *pass)
+{
+   FileAccess *fa = FileAccess::New(proto, host, 0);
+   assert(fa != 0);
+   if(user)
+      fa->Login(user, pass ? pass : "");
+   return fa;
+}
+
+static void cli_set_slot(const char *name, FileAccess *fa)
+{
+   ConnectionSlot::Set(name, fa);
+   SMTask::Delete(fa);   // the slot keeps a clone
+}
+
+static int cli_pool(FileAccess *fa)
+{
+   SessionPool::Reuse(fa);
+   for(int i = 0; i < SessionPool::PoolCapacity(); i++) {
+      if(SessionPool::PeekSession(i) == fa)
+         return i;
+   }
+   return -1;
+}
+
+static ApiStatus open_slot(SessionSlotService &svc, const char *url, const char *slot, ApiSessionInfo *out = 0)
+{
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   p.slot_name.set(slot);
+   return svc.OpenSession(p, out);
+}
+
+static void test_slots_and_scache_lifecycle()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+
+   // a session opened with a slot name is bound to it, and the slot is redacted
+   ApiSessionInfo info;
+   assert(open_slot(svc, "ftp://alice:topsecret@127.0.0.1:2121/pub", "prod", &info).ok());
+   xstring s1(info.session_id.get());
+   CHECK_EQ(S(info.slot_name), "prod");
+   ApiSlotEntry slot;
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.name), "prod");
+   CHECK_EQ(S(slot.proto), "ftp");
+   CHECK_EQ(S(slot.host), "127.0.0.1");
+   CHECK_EQ(S(slot.port), "2121");
+   CHECK_EQ(S(slot.user), "alice");
+   assert(slot.has_password && !slot.is_connected);
+   CHECK_EQ(S(slot.connect_url), "ftp://alice:***@127.0.0.1:2121/pub");
+   CHECK_EQ(S(slot.remote_cwd), "~/pub");
+   assert(!slot_contains(slot, "topsecret"));
+   {
+      xarray_p<ApiSlotEntry> &list = scratch_slot_list();
+      assert(svc.ListSlots(list).ok());
+      assert(list.count() == 1);
+      CHECK_EQ(S(list[0]->name), "prod");
+      assert(!slot_contains(*list[0], "topsecret"));
+      CHECK_EQ(S(list[0]->connect_url), "ftp://alice:***@127.0.0.1:2121/pub");
+   }
+
+   // a bound session pushes its cwd to the slot (unverified cd)
+   assert(svc.ChangeRemoteDir(s1, "releases", false, &info).ok());
+   CHECK_EQ(S(info.slot_name), "prod");
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases");
+   assert(!slot_contains(slot, "topsecret"));
+
+   // OpenSessionFromSlot: a new, unbound, independent session with the slot's credentials
+   ApiSessionInfo clone;
+   assert(svc.OpenSessionFromSlot("prod", &clone).ok());
+   xstring s2(clone.session_id.get());
+   assert(strcmp(s2.get(), s1.get()) != 0);
+   CHECK_EQ(S(clone.slot_name), "");
+   CHECK_EQ(S(clone.user), "alice");
+   assert(clone.has_password);
+   CHECK_EQ(S(clone.remote_cwd), "~/pub/releases");
+   assert(!info_contains(clone, "topsecret"));
+   {
+      FileAccess *fa = 0;
+      assert(svc.BorrowSessionFileAccess(s2, &fa).ok());
+      assert(!strcmp(fa->GetPassword(), "topsecret"));
+   }
+   assert(svc.ChangeRemoteDir(s2, "elsewhere", false, &clone).ok());
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases");   // the clone is independent
+   assert(svc.ChangeRemoteDir(s1, "..", false, 0).ok());
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.remote_cwd), "~/pub/releases/elsewhere");
+
+   // SetSlotUrl: the open pipeline, so policy and redaction apply
+   assert(svc.SetSlotUrl("stage", "http://u:pw@127.0.0.1:8080/app/", &slot).ok());
+   CHECK_EQ(S(slot.proto), "http");
+   CHECK_EQ(S(slot.port), "8080");
+   CHECK_EQ(S(slot.user), "u");
+   assert(slot.has_password);
+   CHECK_EQ(S(slot.connect_url), "http://u:***@127.0.0.1:8080/app/");
+   CHECK_EQ(S(slot.remote_cwd), "/app/");
+   assert(!slot_contains(slot, "pw"));
+   assert(svc.GetSlot("stage", &slot).ok());
+   assert(!slot_contains(slot, "pw"));
+   assert(slot_count(svc) == 2);
+   assert(svc.SetSlotUrl("bad1", "gopher://127.0.0.1/", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetSlotUrl("bad2", "file:///etc", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetSlotUrl("bad3", "slot:prod", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetSlotUrl("bad4", "bm://x", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetSlotUrl("bad5", "ftp://-oProxyCommand=x/", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetSlotUrl("bad6", "ftp://alice@127.0.0.1/", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetSlotUrl("bad7", "ftp://127.0.0.1/%0d%0aDELE%20x", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetSlotUrl("bad8", "", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetSlotUrl("bad9", 0, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetSlotUrl("prod", "gopher://127.0.0.1/", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(slot_count(svc) == 2);   // nothing was created, the refused rewrite left "prod" alone
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub");   // s1's cd ".." moved it; the refused rewrite did not
+   {
+      static const char *const names[] = { "bad1", "bad2", "bad3", "bad4", "bad5", "bad6", "bad7", "bad8", "bad9" };
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+         assert(svc.GetSlot(names[i], 0).code == LFTP_API_ERR_NOT_FOUND);
+   }
+
+   // file: slots stay confined
+   xstring file_url;
+   file_url.setf("file://%s", sb.sub("dir_a"));
+   assert(svc.SetSlotUrl("local", file_url, &slot).ok());
+   CHECK_EQ(S(slot.proto), "file");
+   CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a"));
+   ApiSessionInfo local;
+   assert(svc.OpenSessionFromSlot("local", &local).ok());
+   xstring s3(local.session_id.get());
+   CHECK_EQ(S(local.remote_cwd), sb.sub("dir_a"));
+   assert(svc.ChangeRemoteDir(s3, "sub", false, &local).ok());
+   assert(svc.ChangeRemoteDir(s3, "/etc", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.GetSlot("local", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a"));   // unbound clone: the slot did not move
+
+   // slot names: [A-Za-z0-9._-]{1,64}
+   {
+      xstring ok_name;
+      for(int i = 0; i < 64; i++)
+         ok_name.append('a');
+      xstring long_name(ok_name.get());
+      long_name.append('a');
+      assert(svc.SetSlotUrl(ok_name, "ftp://127.0.0.1/", 0).ok());
+      assert(svc.GetSlot(ok_name, 0).ok());
+      assert(svc.DeleteSlot(ok_name).ok());
+      const char *const bad_names[] = { "", "a b", "a/b", "a:b", "bad\n", "tab\t", "a%41", "n\xc3\xa4me", "../x" };
+      for(size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++) {
+         assert(svc.GetSlot(bad_names[i], 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(svc.SetSlotUrl(bad_names[i], "ftp://127.0.0.1/", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(svc.AssignSlotFromSession(bad_names[i], s1, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(svc.OpenSessionFromSlot(bad_names[i], 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(svc.DeleteSlot(bad_names[i]).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         if(bad_names[i][0])   // an empty slot name just means "no slot" when opening
+            assert(open_slot(svc, "ftp://127.0.0.1/", bad_names[i], 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      assert(svc.GetSlot(0, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.GetSlot(long_name, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.GetSlot("missing", 0).code == LFTP_API_ERR_NOT_FOUND);
+      assert(svc.OpenSessionFromSlot("missing", 0).code == LFTP_API_ERR_NOT_FOUND);
+      assert(svc.DeleteSlot("missing").code == LFTP_API_ERR_NOT_FOUND);
+      assert(svc.AssignSlotFromSession("fresh", "nosuch", 0).code == LFTP_API_ERR_NOT_FOUND);
+      assert(svc.AssignSlotFromSession("fresh", 0, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(slot_count(svc) == 3);
+   }
+   const int sessions_before = session_count(svc);
+   assert(open_slot(svc, "ftp://127.0.0.1/", "bad name", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(open_slot(svc, "gopher://127.0.0.1/", "fresh", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(session_count(svc) == sessions_before);
+   assert(svc.GetSlot("fresh", 0).code == LFTP_API_ERR_NOT_FOUND);
+
+   // a session is bound to one slot and a slot to one session
+   assert(svc.AssignSlotFromSession("prod", s2, &slot).ok());
+   assert(svc.GetSession(s1, &info).ok());
+   CHECK_EQ(S(info.slot_name), "");   // the earlier holder was unbound
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "prod");
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases/elsewhere");
+   assert(svc.ChangeRemoteDir(s1, "ignored", false, 0).ok());
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases/elsewhere");   // s1 no longer drives the slot
+   assert(svc.ChangeRemoteDir(s2, "more", false, 0).ok());
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases/elsewhere/more");
+
+   assert(svc.AssignSlotFromSession("second", s2, &slot).ok());   // moving the session keeps the old slot
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "second");
+   assert(svc.ChangeRemoteDir(s2, "last", false, 0).ok());
+   assert(svc.GetSlot("second", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases/elsewhere/more/last");
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "~/pub/releases/elsewhere/more");
+
+   // SetSlotUrl unbinds the session that drove the slot
+   assert(svc.SetSlotUrl("second", "ftp://127.0.0.1:2222/", 0).ok());
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "");
+   assert(svc.ChangeRemoteDir(s2, "again", false, 0).ok());
+   assert(svc.GetSlot("second", &slot).ok());
+   CHECK_EQ(S(slot.port), "2222");
+   CHECK_EQ(S(slot.remote_cwd), "~/");
+
+   // DeleteSlot unbinds, and the next cd does not re-create the slot
+   assert(svc.AssignSlotFromSession("temp", s2, 0).ok());
+   assert(svc.DeleteSlot("temp").ok());
+   assert(svc.GetSlot("temp", 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "");
+   assert(svc.ChangeRemoteDir(s2, "x", false, 0).ok());
+   assert(svc.GetSlot("temp", 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.DeleteSlot("temp").code == LFTP_API_ERR_NOT_FOUND);
+
+   // a slot removed or rewritten behind the service's back: no crash, no resurrection
+   assert(svc.AssignSlotFromSession("shared", s2, 0).ok());
+   ConnectionSlot::Remove("shared");
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "");   // reported as unbound at once
+   assert(svc.ChangeRemoteDir(s2, "y", false, 0).ok());
+   assert(svc.GetSlot("shared", 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.AssignSlotFromSession("shared", s2, 0).ok());
+   cli_set_slot("shared", cli_access("ftp", "other.example.com", "carol", "cpw"));
+   assert(svc.ChangeRemoteDir(s2, "z", false, 0).ok());
+   assert(svc.GetSlot("shared", &slot).ok());
+   CHECK_EQ(S(slot.host), "other.example.com");
+   CHECK_EQ(S(slot.user), "carol");   // the CLI's slot was not overwritten
+   assert(svc.GetSession(s2, &clone).ok());
+   CHECK_EQ(S(clone.slot_name), "");
+   assert(svc.AssignSlotFromSession("shared", s2, &slot).ok());   // an explicit assignment does replace it
+   CHECK_EQ(S(slot.host), "127.0.0.1");
+   assert(svc.DeleteSlot("shared").ok());
+
+   // closing a session leaves its slot in place
+   assert(svc.AssignSlotFromSession("kept", s2, 0).ok());
+   assert(svc.CloseSession(s2, true).ok());
+   assert(svc.GetSlot("kept", &slot).ok());
+   CHECK_EQ(S(slot.host), "127.0.0.1");
+   assert(svc.GetSession(s2, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.DeleteSlot("kept").ok());
+
+   // the connection cache (scache)
+   assert(svc.CloseSession(s3, true).ok());
+   assert(svc.CloseSession(s1, true).ok());
+   SessionPool::CloseAllNonBlocking();
+   assert(cached_count(svc) == 0);
+   ApiSessionInfo a;
+   assert(open_url(svc, "ftp://alice:topsecret@127.0.0.1:2121/pub", &a).ok());
+   xstring s4(a.session_id.get());
+   ApiSessionInfo h;
+   assert(open_url(svc, "http://u:pw@127.0.0.1:8080/app/", &h).ok());
+   xstring s5(h.session_id.get());
+   assert(svc.CloseSession(s4, false).ok());
+   assert(cached_count(svc) == 1);
+   {
+      xarray_p<ApiCachedSessionEntry> &list = scratch_cache_list();
+      assert(svc.ListCachedSessions(list).ok());
+      assert(list.count() == 1);
+      const ApiCachedSessionEntry &c = *list[0];
+      assert(c.pool_index >= 0 && c.pool_index < SessionPool::PoolCapacity());
+      CHECK_EQ(S(c.proto), "ftp");
+      CHECK_EQ(S(c.host), "127.0.0.1");
+      CHECK_EQ(S(c.port), "2121");
+      CHECK_EQ(S(c.user), "alice");
+      assert(c.has_password && !c.is_connected);
+      CHECK_EQ(S(c.connect_url), "ftp://alice:***@127.0.0.1:2121/pub");
+      CHECK_EQ(S(c.remote_cwd), "~/pub");
+      assert(!cached_contains(c, "topsecret"));
+   }
+   int idx = -1;
+   for(int i = 0; i < SessionPool::PoolCapacity() && idx < 0; i++) {
+      if(SessionPool::PeekSession(i))
+         idx = i;
+   }
+   assert(idx >= 0);
+   int empty_idx = (idx + 1) % SessionPool::PoolCapacity();
+   assert(svc.AdoptCachedSession(-1, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.AdoptCachedSession(SessionPool::PoolCapacity(), 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.AdoptCachedSession(empty_idx, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.CloseCachedSession(-1).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.CloseCachedSession(SessionPool::PoolCapacity()).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.CloseCachedSession(empty_idx).code == LFTP_API_ERR_NOT_FOUND);
+   assert(cached_count(svc) == 1);
+
+   ApiSessionInfo adopted;
+   assert(svc.AdoptCachedSession(idx, &adopted).ok());
+   xstring s6(adopted.session_id.get());
+   assert(strcmp(s6.get(), s4.get()) != 0 && strcmp(s6.get(), s5.get()) != 0);   // ids are never reused
+   CHECK_EQ(S(adopted.slot_name), "");
+   CHECK_EQ(S(adopted.user), "alice");
+   assert(adopted.state == LFTP_API_SESSION_READY);
+   CHECK_EQ(S(adopted.remote_cwd), "~/pub");
+   assert(!info_contains(adopted, "topsecret"));
+   assert(cached_count(svc) == 0);
+   assert(svc.AdoptCachedSession(idx, 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.ChangeRemoteDir(s6, "more", false, &adopted).ok());   // an adopted session is a normal one
+   CHECK_EQ(S(adopted.remote_cwd), "~/pub/more");
+
+   // recycle again, then close and clear
+   assert(svc.CloseSession(s6, false).ok());
+   assert(svc.CloseSession(s5, false).ok());
+   assert(cached_count(svc) == 2);
+   {
+      xarray_p<ApiCachedSessionEntry> &list = scratch_cache_list();
+      assert(svc.ListCachedSessions(list).ok());
+      for(int i = 0; i < list.count(); i++)
+         assert(!cached_contains(*list[i], "topsecret") && !cached_contains(*list[i], "pw\"") && list[i]->has_password);
+      int first = list[0]->pool_index;
+      assert(first != list[1]->pool_index);
+      assert(svc.CloseCachedSession(first).ok());
+      assert(svc.CloseCachedSession(first).code == LFTP_API_ERR_NOT_FOUND);
+   }
+   assert(cached_count(svc) == 1);
+   int closed = -1;
+   assert(svc.ClearCachedSessions(&closed).ok());
+   assert(closed == 1);
+   assert(cached_count(svc) == 0);
+   assert(svc.ClearCachedSessions(&closed).ok() && closed == 0);
+   assert(svc.ClearCachedSessions(0).ok());
+   assert(svc.DeleteSlot("prod").ok());
+   assert(svc.DeleteSlot("second").ok());
+   assert(svc.DeleteSlot("stage").ok());
+   assert(svc.DeleteSlot("local").ok());
+   assert(slot_count(svc) == 0);
+}
+
+// Slots and pool entries the CLI made are not trusted: a refusal leaves both untouched.
+static void test_foreign_slots_and_cache_entries_are_rechecked()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   assert(policy.ClearAllowedProtocols().ok());
+   assert(policy.AddAllowedProtocol("ftp").ok());
+   assert(policy.AddAllowedProtocol("file").ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+
+   cli_set_slot("cli-http", cli_access("http", "127.0.0.1", "u", "pw"));            // protocol not allowed
+   cli_set_slot("cli-dash", cli_access("ftp", "-oProxyCommand=evil", "u", "pw"));   // ssh option as host
+   cli_set_slot("cli-ctl", cli_access("ftp", "bad\nhost", "u", "pw"));              // control character
+   cli_set_slot("cli-good", cli_access("ftp", "127.0.0.1", "u", "gooPw"));
+   {
+      FileAccess *outside = FileAccess::New("file", 0, 0);
+      outside->SetCwd(FileAccess::Path("/etc"));
+      cli_set_slot("cli-etc", outside);
+      FileAccess *inside = FileAccess::New("file", 0, 0);
+      inside->SetCwd(FileAccess::Path(sb.sub("dir_a")));
+      cli_set_slot("cli-in", inside);
+      FileAccess *relative = FileAccess::New("file", 0, 0);
+      relative->SetCwd(FileAccess::Path("dir_a"));
+      cli_set_slot("cli-rel", relative);
+   }
+   assert(slot_count(svc) == 7);
+
+   assert(svc.OpenSessionFromSlot("cli-http", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!svc.OpenSessionFromSlot("cli-dash", 0).ok());
+   assert(!svc.OpenSessionFromSlot("cli-ctl", 0).ok());
+   assert(svc.OpenSessionFromSlot("cli-etc", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!svc.OpenSessionFromSlot("cli-rel", 0).ok());
+   assert(session_count(svc) == 0);
+   assert(slot_count(svc) == 7);   // the slots stay where they are
+   ApiSlotEntry slot;
+   assert(svc.GetSlot("cli-dash", &slot).ok());   // and can still be listed, redacted
+   CHECK_EQ(S(slot.host), "-oProxyCommand=evil");
+   assert(svc.GetSlot("cli-http", &slot).ok());
+   assert(strstr(S(slot.connect_url), "u:***@127.0.0.1") != 0);
+   assert(!slot_contains(slot, "pw"));
+   assert(svc.GetSlot("cli-good", &slot).ok());
+   assert(!slot_contains(slot, "gooPw"));
+
+   ApiSessionInfo info;
+   assert(svc.OpenSessionFromSlot("cli-good", &info).ok());
+   CHECK_EQ(S(info.user), "u");
+   assert(!info_contains(info, "gooPw"));
+   assert(svc.OpenSessionFromSlot("cli-in", &info).ok());
+   CHECK_EQ(S(info.remote_cwd), sb.sub("dir_a"));
+   assert(session_count(svc) == 2);
+
+   // assigning or pushing never lets such a slot be fixed up silently, and SetSlotUrl re-validates
+   assert(svc.SetSlotUrl("cli-http", "http://127.0.0.1/", 0).code == LFTP_API_ERR_POLICY_DENIED);
+
+   // the connection cache
+   FileAccess *p_http = cli_access("http", "127.0.0.1", 0, 0);
+   FileAccess *p_dash = cli_access("ftp", "-oProxyCommand=evil", 0, 0);
+   FileAccess *p_good = cli_access("ftp", "127.0.0.1", "alice", "poolpw");
+   FileAccess *p_ctl = cli_access("ftp", "127.0.0.1", "al\rice", "poolpw");
+   int i_http = cli_pool(p_http);
+   int i_dash = cli_pool(p_dash);
+   int i_good = cli_pool(p_good);
+   int i_ctl = cli_pool(p_ctl);
+   assert(i_http >= 0 && i_dash >= 0 && i_good >= 0 && i_ctl >= 0);
+   assert(cached_count(svc) == 4);   // everything is listed, redacted
+   {
+      xarray_p<ApiCachedSessionEntry> &list = scratch_cache_list();
+      assert(svc.ListCachedSessions(list).ok());
+      for(int i = 0; i < list.count(); i++)
+         assert(!cached_contains(*list[i], "poolpw"));
+   }
+   assert(svc.AdoptCachedSession(i_http, 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!svc.AdoptCachedSession(i_dash, 0).ok());
+   assert(!svc.AdoptCachedSession(i_ctl, 0).ok());
+   assert(SessionPool::PeekSession(i_http) == p_http);   // the pool is untouched
+   assert(SessionPool::PeekSession(i_dash) == p_dash);
+   assert(SessionPool::PeekSession(i_ctl) == p_ctl);
+   assert(session_count(svc) == 2);
+   assert(svc.AdoptCachedSession(i_good, &info).ok());
+   CHECK_EQ(S(info.user), "alice");
+   assert(SessionPool::PeekSession(i_good) == 0);
+   assert(session_count(svc) == 3);
+   int closed = 0;
+   assert(svc.ClearCachedSessions(&closed).ok());   // a refused entry can still be closed
+   assert(closed == 3);
+
+   ConnectionSlot::Cleanup();
+}
+
+// ConnectionSlot::Set() skips the update when SameLocationAs() is true, and the
+// protocols compare different things: every kind of change must still reach the slot.
+static void test_slot_propagation_per_protocol()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   ConnectionSlot::Cleanup();
+
+   static const char *const urls[] = {
+      "ftp://alice:one@127.0.0.1:2121/pub",
+      "http://alice:one@127.0.0.1:8080/app/"
+   };
+   for(size_t k = 0; k < sizeof(urls) / sizeof(urls[0]); k++) {
+      ApiSessionInfo info;
+      assert(open_slot(svc, urls[k], "pp", &info).ok());
+      xstring id(info.session_id.get());
+      ApiSlotEntry slot;
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.user), "alice");
+      const char *before_cwd = S(slot.remote_cwd);
+      xstring first_cwd(before_cwd);
+
+      // cwd
+      assert(svc.ChangeRemoteDir(id, "sub", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      assert(strcmp(S(slot.remote_cwd), first_cwd) != 0);
+      CHECK_EQ(S(slot.remote_cwd), S(info.remote_cwd));
+      assert(svc.ChangeRemoteDir(id, "..", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.remote_cwd), S(info.remote_cwd));   // http normalises "/app/" + ".." to "/app"
+
+      // password only
+      assert(login_user(svc, id, "alice", "two", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.user), "alice");
+      assert(!strcmp(ConnectionSlot::FindSession("pp")->GetPassword(), "two"));
+      assert(!slot_contains(slot, "two") && !slot_contains(slot, "one"));
+
+      // user and password
+      assert(login_user(svc, id, "bob", "three", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.user), "bob");
+      assert(!strcmp(ConnectionSlot::FindSession("pp")->GetPassword(), "three"));
+      assert(slot.has_password);
+
+      // an empty password is a password change as well
+      assert(login_user(svc, id, "bob", "", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      assert(!slot.has_password);
+      assert(!strcmp(ConnectionSlot::FindSession("pp")->GetUser(), "bob"));
+      assert(!ConnectionSlot::FindSession("pp")->GetPassword() || !*ConnectionSlot::FindSession("pp")->GetPassword());
+
+      // anonymous
+      assert(svc.AnonymousLoginSession(id, false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.user), "");
+      assert(!slot.has_password);
+      assert(ConnectionSlot::FindSession("pp")->GetUser() == 0);
+
+      // and back to a login: the slot follows
+      assert(login_user(svc, id, "carol", "four", false, &info).ok());
+      assert(svc.GetSlot("pp", &slot).ok());
+      CHECK_EQ(S(slot.user), "carol");
+      assert(!strcmp(ConnectionSlot::FindSession("pp")->GetPassword(), "four"));
+      CHECK_EQ(S(slot.connect_url), S(info.connect_url));
+
+      assert(svc.DeleteSlot("pp").ok());
+      assert(svc.CloseSession(id, true).ok());
+   }
+
+   // file: sessions have no login, but their cwd reaches the slot
+   {
+      ApiSessionInfo info;
+      xstring url;
+      url.setf("file://%s", sb.sub("dir_a"));
+      assert(open_slot(svc, url, "pf", &info).ok());
+      xstring id(info.session_id.get());
+      ApiSlotEntry slot;
+      assert(svc.GetSlot("pf", &slot).ok());
+      CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a"));
+      assert(svc.ChangeRemoteDir(id, "sub", false, &info).ok());
+      assert(svc.GetSlot("pf", &slot).ok());
+      CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a/sub"));
+      assert(svc.ChangeRemoteDir(id, "/etc", false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(svc.GetSlot("pf", &slot).ok());
+      CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a/sub"));   // a refused cd changes nothing
+      assert(login_user(svc, id, "x", "y", false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.GetSlot("pf", &slot).ok());
+      CHECK_EQ(S(slot.remote_cwd), sb.sub("dir_a/sub"));
+      assert(svc.DeleteSlot("pf").ok());
+      assert(svc.CloseSession(id, true).ok());
+   }
+   ConnectionSlot::Cleanup();
+}
+
+// With verify the slot is bound and written only after the verification succeeded.
+static void test_slot_binding_follows_live_verification()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   ConnectionSlot::Cleanup();
+
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:timeout", 0, "20");
+   (void)ResMgr::Set("ftp:ssl-allow", 0, "no");
+   (void)ResMgr::Set("ftp:use-feat", 0, "no");
+
+   MockFtpServer srv;
+   xstring base;
+   base.setf("127.0.0.1:%d", srv.Port());
+   xstring url;
+   ApiSlotEntry slot;
+   ApiSessionInfo info;
+
+   url.setf("ftp://alice:goodpass@%s/pub", base.get());
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   p.slot_name.set("live");
+   p.verify = true;
+   assert(svc.OpenSession(p, &info).ok());
+   xstring s1(info.session_id.get());
+   assert(info.state == LFTP_API_SESSION_VERIFYING);
+   assert(svc.GetSlot("live", 0).code == LFTP_API_ERR_NOT_FOUND);   // not before the server agrees
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   CHECK_EQ(S(info.slot_name), "live");
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "/home/alice/pub");
+   CHECK_EQ(S(slot.user), "alice");
+   assert(!slot_contains(slot, "goodpass"));
+
+   // a failed verified cd leaves the slot alone, a successful one moves it
+   assert(svc.ChangeRemoteDir(s1, "missing", true, 0).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_ERROR, &info);
+   CHECK_EQ(S(info.slot_name), "live");
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "/home/alice/pub");
+   assert(svc.ChangeRemoteDir(s1, "releases", true, 0).ok());
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "/home/alice/pub");   // still not final
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.remote_cwd), "/home/alice/pub/releases");
+
+   // a failed verified login: the slot keeps the old credentials and the session rolls back to them
+   assert(login_user(svc, s1, "alice", "wrongagain", true, 0).ok());
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.user), "alice");
+   wait_state(srv, svc, s1, LFTP_API_SESSION_ERROR, &info);
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.user), "alice");
+   CHECK_EQ(S(slot.remote_cwd), "/home/alice/pub/releases");
+   assert(!strcmp(ConnectionSlot::FindSession("live")->GetPassword(), "goodpass"));
+   CHECK_EQ(S(info.slot_name), "live");
+   // a successful one moves it
+   assert(login_user(svc, s1, "bob", "bobpass", true, 0).ok());
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+   assert(svc.GetSlot("live", &slot).ok());
+   CHECK_EQ(S(slot.user), "bob");
+   CHECK_EQ(S(slot.remote_cwd), "/home/bob");
+   assert(!strcmp(ConnectionSlot::FindSession("live")->GetPassword(), "bobpass"));
+
+   // assigning a session that is still verifying is a conflict
+   assert(svc.ChangeRemoteDir(s1, ".", true, 0).ok());
+   assert(svc.AssignSlotFromSession("other", s1, 0).code == LFTP_API_ERR_CONFLICT);
+   assert(svc.GetSlot("other", 0).code == LFTP_API_ERR_NOT_FOUND);
+   wait_state(srv, svc, s1, LFTP_API_SESSION_READY, &info);
+
+   // a failed opening verification binds nothing and writes nothing
+   url.setf("ftp://alice:badpass@%s/", base.get());
+   p.url_or_host.set(url);
+   p.slot_name.set("never");
+   assert(svc.OpenSession(p, &info).ok());
+   xstring s2(info.session_id.get());
+   wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
+   CHECK_EQ(S(info.slot_name), "");
+   assert(svc.GetSlot("never", 0).code == LFTP_API_ERR_NOT_FOUND);
+   assert(slot_count(svc) == 1);
+   // ... and a later successful cd does not bind it either
+   assert(svc.ChangeRemoteDir(s2, "x", false, &info).ok());
+   assert(svc.GetSlot("never", 0).code == LFTP_API_ERR_NOT_FOUND);
+
+   // closing the session mid-verification before it was bound leaves no slot behind
+   srv.stall_pass = true;
+   url.setf("ftp://alice:goodpass@%s/pub", base.get());
+   p.url_or_host.set(url);
+   p.slot_name.set("aborted");
+   assert(svc.OpenSession(p, &info).ok());
+   xstring s3(info.session_id.get());
+   pump_n(srv, svc, 200);
+   assert(svc.CloseSession(s3, false).ok());
+   assert(svc.GetSlot("aborted", 0).code == LFTP_API_ERR_NOT_FOUND);
+   srv.stall_pass = false;
+   assert(svc.CloseSession(s1, true).ok());
+   assert(svc.CloseSession(s2, true).ok());
+   wait_clients(srv, svc, 0);
+   assert(svc.GetSlot("live", &slot).ok());   // the slot outlives its session
+   assert(svc.DeleteSlot("live").ok());
+   ConnectionSlot::Cleanup();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -1547,6 +2234,11 @@ int main(int argc, char **argv)
    test_literal_credentials_and_login_arguments();
    test_file_session_cd_and_login();
    test_loopback_mock_ftp_live_verification();
+   test_slots_and_scache_lifecycle();
+   test_foreign_slots_and_cache_entries_are_rechecked();
+   test_slot_propagation_per_protocol();
+   test_slot_binding_follows_live_verification();
+   ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 
    SMTask::CollectGarbage();

@@ -296,7 +296,7 @@ Expected: `PASS: api-bookmarks-cache` and all prior tests, `FAIL: 0`, 0 leaks/UB
       - `ApiStatus CloseCachedSession(int pool_index);`
       - `ApiStatus ClearCachedSessions(int *out_closed_count = 0);`
 
-- [ ] **Step 1: Wire `SessionSlotService` into `Makefile.am` and write failing tests in `tests/api-sessions.cc`**
+- [x] **Step 1: Wire `SessionSlotService` into `Makefile.am` and write failing tests in `tests/api-sessions.cc`**
 
 1. Add `lftp_api_session_state_t` to `include/lftp/api.h`, add `api/SessionSlotService.{h,cc}` to `src/Makefile.am`, and add `api-sessions` to `tests/Makefile.am`.
 2. Create `tests/api-sessions.cc` with:
@@ -320,7 +320,7 @@ Expected: `PASS: api-bookmarks-cache` and all prior tests, `FAIL: 0`, 0 leaks/UB
      - Case 3 (Failed login `530` + credential redaction): `OpenSession` with `"badpass"` and `verify = true` receives `530 Login incorrect for ftp://alice:badpass@127.0.0.1`, transitions to `LFTP_API_SESSION_ERROR` with `last_error_code == LFTP_API_ERR_REMOTE_PROTOCOL`, and `last_error` contains `"***"` instead of `"badpass"`.
      - Case 4 (`DisconnectIdleSession`): disconnects active control socket (`is_connected == false`).
 
-- [ ] **Step 2: Bootstrap and run build to verify failure**
+- [x] **Step 2: Bootstrap and run build to verify failure**
 
 Run:
 ```powershell
@@ -328,7 +328,7 @@ docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu
 ```
 Expected: FAIL because `src/api/SessionSlotService.{h,cc}` does not exist yet.
 
-- [ ] **Step 3: Implement `SessionSlotService` in `src/api/SessionSlotService.{h,cc}`**
+- [x] **Step 3: Implement `SessionSlotService` in `src/api/SessionSlotService.{h,cc}`**
 
 Key implementation rules:
 1. Each `SessionEntry` holds monotonic `xstring_c id` (`"s1"`, `"s2"`, ...), `SMTaskRef<FileAccess> fa` (**not** `FileAccessRef`, so recycling to `SessionPool` happens *only* on `CloseSession(id, /*disconnect=*/false)` for non-`file` protocols), `xstring_c local_cwd`, `xstring_c slot_name`, `FileAccess::Path prev_cwd` (for rollback if verified `cd` fails), `bool verifying_cd`, `lftp_api_session_state_t state`, `lftp_api_err_t last_error_code`, and `xstring_c last_error`.
@@ -343,7 +343,7 @@ Key implementation rules:
    - If `res < 0`: capture `e->fa->StrError(res)`, redact via `ApiPolicy::RedactEmbeddedUrls` (and also replace raw `e->fa->GetPassword()` if non-empty with `"***"`!), map `FileAccess::NO_FILE` (when `e->verifying_cd`) -> `LFTP_API_ERR_NOT_FOUND` and all other protocol/login/lookup errors -> `LFTP_API_ERR_REMOTE_PROTOCOL`, call `e->fa->Close()`, restore `e->fa->SetCwd(e->prev_cwd)` if `e->verifying_cd`, and set `e->state = LFTP_API_SESSION_ERROR`.
 5. Redacted `connect_url` construction: call `fa->GetConnectURL(FileAccess::NO_PASSWORD)` when `!fa->GetPassword() || !*fa->GetPassword()`, and when a password is present, call `ApiPolicy::RedactUrl(fa->GetConnectURL(FileAccess::WITH_PASSWORD), redacted)` so `connect_url` consistently displays `proto://user:***@host...` regardless of `pass_open`.
 
-- [ ] **Step 4: Verify `api-sessions` across static, modular (`--with-modules`), ASan+UBSan, and `clang-tidy` gates**
+- [x] **Step 4: Verify `api-sessions` across static, modular (`--with-modules`), ASan+UBSan, and `clang-tidy` gates**
 
 Run:
 ```powershell
@@ -351,7 +351,7 @@ docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api
 ```
 Expected: `PASS: api-sessions` in static, `--with-modules`, and ASan+UBSan builds (`FAIL: 0`), 0 leaks/UB, 0 `clang-tidy` warnings.
 
-- [ ] **Step 5: Update Task 3 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
+- [x] **Step 5: Update Task 3 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
 
 1. Mark Task 3 steps `- [x]` in this plan and update `docs/superpowers/STATUS.md` (`Last Completed Task: Milestone 2, Task 3`, `Next Task Up: Milestone 2, Task 4`).
 2. Verify clean `git status` and `CRLF=0`.

@@ -25,6 +25,8 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include "api/SessionSlotService.h"
+#include "ConnectionSlot.h"
+#include "StringSet.h"
 #include "misc.h"
 #include "url.h"
 
@@ -241,6 +243,58 @@ bool is_local_access(const FileAccess *fa)
    return !strcmp(fa->GetProto(), "file");
 }
 
+// Slot names are framed by whitespace in KeyValueDB: [A-Za-z0-9._-]{1,64}.
+ApiStatus check_slot_name(const char *name)
+{
+   if(!name || !*name)
+      return bad_arg("slot name is required", "slot_name");
+   size_t len = strlen(name);
+   if(len > 64)
+      return bad_arg("slot name is longer than 64 characters", "slot_name");
+   for(size_t i = 0; i < len; i++) {
+      char c = name[i];
+      if(!(is_alpha_char(c) || is_digit_char(c) || c == '.' || c == '_' || c == '-'))
+         return bad_arg("slot name may only contain letters, digits, '.', '_' and '-'", "slot_name");
+   }
+   return ApiStatus::Ok();
+}
+
+bool slot_exists(const char *name)
+{
+   StringSet names;
+   ConnectionSlot::ListNames(names);
+   for(int i = 0; i < names.Count(); i++) {
+      if(!strcmp(names[i], name))
+         return true;
+   }
+   return false;
+}
+
+// What a slot holds, password included: used only to notice that somebody else
+// changed it, never returned.
+void slot_snapshot_of(const FileAccess *fa, xstring_c &out)
+{
+   xstring raw;
+   raw.set(fa->GetConnectURL(FileAccess::WITH_PASSWORD).get());
+   out.set(raw.get());
+}
+
+// Puts the location of fa into slot "name" (a clone: the slot never shares the object).
+ApiStatus store_slot(const char *name, const FileAccess *fa, xstring_c *snapshot_out)
+{
+   // A slot the CLI created from an unusable URL has no session; ConnectionSlot::Set()
+   // would dereference it.
+   if(!ConnectionSlot::FindSession(name) && slot_exists(name))
+      ConnectionSlot::Remove(name);
+   ConnectionSlot::Set(name, fa);
+   const FileAccess *stored = ConnectionSlot::FindSession(name);
+   if(!stored)
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "slot could not be stored", "slot_name");
+   if(snapshot_out)
+      slot_snapshot_of(stored, *snapshot_out);
+   return ApiStatus::Ok();
+}
+
 } // namespace
 
 ApiSessionOpenParams::ApiSessionOpenParams()
@@ -338,7 +392,7 @@ void SessionSlotService::FillInfo(const SessionEntry *e, ApiSessionInfo *out) co
    fill_endpoint(e->fa.get(), out->proto, out->host, out->port, out->user, out->has_password,
                  out->connect_url, out->remote_cwd, out->is_connected);
    out->local_cwd.set(nz(e->local_cwd.get()));
-   out->slot_name.set(nz(e->slot_name.get()));
+   out->slot_name.set(IsBindingIntact(e) ? e->slot_name.get() : "");
    out->state = e->state;
    out->last_error_code = e->last_error_code;
    out->last_error.set(nz(e->last_error.get()));
@@ -426,10 +480,13 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       return unsafe_text("password");
    if(!text_is_safe(p.slot_name.get(), false))
       return unsafe_text("slot_name");
-   if(has(p.slot_name))
-      return bad_arg("slot binding is not supported by this call", "slot_name");
 
    ApiStatus st;
+   if(has(p.slot_name)) {
+      st = check_slot_name(p.slot_name.get());
+      if(!st.ok())
+         return st;
+   }
    xstring param_proto;
    if(has(p.proto)) {
       st = policy.CheckProtocol(p.proto.get());
@@ -637,6 +694,18 @@ ApiStatus SessionSlotService::OpenSession(const ApiSessionOpenParams &params, Ap
    e->fa = fa;
    e->local_cwd.set(nz(initial.get()));
    sessions.append(e);
+   if(has(params.slot_name)) {
+      if(params.verify && !target.is_file) {
+         e->pending_slot.set(params.slot_name.get());   // bound after the server agreed
+      } else {
+         st = BindAndWrite(e, params.slot_name.get());
+         if(!st.ok()) {
+            e->fa.get_non_const()->Disconnect();
+            sessions.remove(sessions.count() - 1);
+            return st;
+         }
+      }
+   }
    // file: needs no connection; its stat() check already was the verification
    if(params.verify && !target.is_file)
       BeginVerification(e, FileAccess::Path(fa->GetCwd()), false, false);
@@ -702,6 +771,14 @@ void SessionSlotService::FinishChange(SessionEntry *e)
    e->verifying_login = false;
    e->prev_user.set(0);   // do not keep a second copy of the old password around
    e->prev_pass.set(0);
+   if(has(e->pending_slot)) {
+      xstring_c name;
+      name.set(e->pending_slot.get());
+      e->pending_slot.set(0);
+      (void)BindAndWrite(e, name.get());   // a failure leaves the session unbound
+   } else {
+      PushToSlot(e);
+   }
 }
 
 void SessionSlotService::BeginVerification(SessionEntry *e, const FileAccess::Path &target, bool is_cd, bool is_login)
@@ -735,6 +812,7 @@ void SessionSlotService::FailVerification(SessionEntry *e, int res)
    } else if(e->verifying_cd) {
       fa->SetCwd(e->prev_cwd);
    }
+   e->pending_slot.set(0);   // a session that failed its opening verification is never bound
    e->state = LFTP_API_SESSION_ERROR;
    e->last_error_code = code;
    e->last_error.set(text.get());
@@ -959,6 +1037,324 @@ ApiStatus SessionSlotService::GetSessionLocalCwd(const char *session_id, xstring
    if(!out_local_cwd)
       return bad_arg("output pointer is null", "out_local_cwd");
    out_local_cwd->set(nz(e->local_cwd.get()));
+   return ApiStatus::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Slot binding
+// ---------------------------------------------------------------------------
+
+// A binding is intact while the slot still holds exactly what this service wrote.
+// A slot deleted or rewritten by someone else (the lftp CLI shares the table)
+// is no longer ours: it is neither updated nor re-created.
+bool SessionSlotService::IsBindingIntact(const SessionEntry *e) const
+{
+   if(!has(e->slot_name) || !has(e->slot_snapshot))
+      return false;
+   const FileAccess *stored = ConnectionSlot::FindSession(e->slot_name.get());
+   if(!stored)
+      return false;
+   xstring_c now;
+   slot_snapshot_of(stored, now);
+   return strcmp(now.get(), e->slot_snapshot.get()) == 0;
+}
+
+void SessionSlotService::UnbindHolders(const char *slot_name, const SessionEntry *except)
+{
+   for(int i = 0; i < sessions.count(); i++) {
+      SessionEntry *o = sessions[i].get_non_const();
+      if(o == except)
+         continue;
+      if(has(o->slot_name) && !strcmp(o->slot_name.get(), slot_name)) {
+         o->slot_name.set(0);
+         o->slot_snapshot.set(0);
+      }
+      // an explicit slot operation is newer than a binding still waiting for its verification
+      if(has(o->pending_slot) && !strcmp(o->pending_slot.get(), slot_name))
+         o->pending_slot.set(0);
+   }
+}
+
+ApiStatus SessionSlotService::WriteSlot(SessionEntry *e)
+{
+   return store_slot(e->slot_name.get(), e->fa.get(), &e->slot_snapshot);
+}
+
+ApiStatus SessionSlotService::BindAndWrite(SessionEntry *e, const char *slot_name)
+{
+   UnbindHolders(slot_name, e);
+   e->pending_slot.set(0);
+   e->slot_name.set(slot_name);
+   ApiStatus st = WriteSlot(e);
+   if(!st.ok()) {
+      e->slot_name.set(0);
+      e->slot_snapshot.set(0);
+   }
+   return st;
+}
+
+void SessionSlotService::PushToSlot(SessionEntry *e)
+{
+   if(!has(e->slot_name))
+      return;
+   if(!IsBindingIntact(e)) {
+      e->slot_name.set(0);
+      e->slot_snapshot.set(0);
+      return;
+   }
+   if(!WriteSlot(e).ok()) {
+      e->slot_name.set(0);
+      e->slot_snapshot.set(0);
+   }
+}
+
+// ---------------------------------------------------------------------------
+// Objects that come from the process-global slot table and connection cache
+// ---------------------------------------------------------------------------
+
+ApiStatus SessionSlotService::CheckForeignAccess(const FileAccess *fa, xstring_c *file_dir) const
+{
+   ApiStatus st = policy.CheckProtocol(nz(fa->GetVisualProto()));
+   if(!st.ok())
+      return st;
+
+   if(is_local_access(fa)) {
+      const char *cwd = fa->GetCwd().path.get();
+      if(!has(cwd))
+         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no confined local directory is available", "remote_cwd");
+      return ConfineLocalDir(cwd, 0, file_dir);   // absolute or "~" only, inside the allowed roots
+   }
+
+   const char *host = fa->GetHostName();
+   if(!has(host))
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no host", "host");
+   if(!text_is_safe(host, false))
+      return unsafe_text("host");
+   st = ApiPolicy::CheckHost(host);
+   if(!st.ok())
+      return st;
+   const char *user = fa->GetUser();
+   if(!text_is_safe(user, false))
+      return unsafe_text("user");
+   if(has(user) && user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
+      return bad_arg("user name must not start with '-'", "user");
+   if(!text_is_safe(fa->GetPassword(), false))
+      return unsafe_text("password");
+   if(has(fa->GetPort())) {
+      xstring_c port;
+      st = normalize_port(fa->GetPort(), port);
+      if(!st.ok())
+         return st;
+   }
+   if(!text_is_safe(fa->GetCwd().path.get(), false) || !text_is_safe(fa->GetCwd().url.get(), false))
+      return unsafe_text("remote_cwd");
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::AdoptAccess(FileAccess *fa, const char *file_dir, ApiSessionInfo *out)
+{
+   fa->Close();
+   if(has(file_dir))
+      fa->SetCwd(FileAccess::Path(file_dir));   // the validated, canonical directory
+   xstring_c initial;
+   InitialLocalCwd(initial);
+
+   SessionEntry *e = new SessionEntry;
+   xstring id;
+   id.setf("s%lu", ++next_id);
+   e->id.set(id.get());
+   e->fa = fa;
+   e->local_cwd.set(nz(initial.get()));
+   sessions.append(e);
+   FillInfo(e, out);
+   return ApiStatus::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Named slots
+// ---------------------------------------------------------------------------
+
+namespace {
+
+void fill_slot(const char *name, const FileAccess *session, ApiSlotEntry *out)
+{
+   out->name.set(name);
+   if(!session) {
+      // a slot the CLI made from an unusable URL: listed by name only
+      out->proto.set("");
+      out->host.set("");
+      out->port.set("");
+      out->user.set("");
+      out->has_password = false;
+      out->connect_url.set("");
+      out->remote_cwd.set("");
+      out->is_connected = false;
+      return;
+   }
+   fill_endpoint(session, out->proto, out->host, out->port, out->user, out->has_password,
+                 out->connect_url, out->remote_cwd, out->is_connected);
+}
+
+} // namespace
+
+ApiStatus SessionSlotService::ListSlots(xarray_p<ApiSlotEntry> &out) const
+{
+   out.truncate();
+   StringSet names;
+   ConnectionSlot::ListNames(names);
+   for(int i = 0; i < names.Count(); i++) {
+      ApiSlotEntry *entry = new ApiSlotEntry;
+      fill_slot(names[i], ConnectionSlot::FindSession(names[i]), entry);
+      out.append(entry);
+   }
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::GetSlot(const char *slot_name, ApiSlotEntry *out) const
+{
+   ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   const FileAccess *session = ConnectionSlot::FindSession(slot_name);
+   if(!session && !slot_exists(slot_name))
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "slot not found", "slot_name");
+   if(out)
+      fill_slot(slot_name, session, out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::AssignSlotFromSession(const char *slot_name, const char *session_id, ApiSlotEntry *out)
+{
+   ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   // a verifying session has no final location yet, and a borrower may be using the object
+   st = CheckIdle(e);
+   if(!st.ok())
+      return st;
+   st = BindAndWrite(e, slot_name);
+   if(!st.ok())
+      return st;
+   if(out)
+      fill_slot(slot_name, ConnectionSlot::FindSession(slot_name), out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::SetSlotUrl(const char *slot_name, const char *url, ApiSlotEntry *out)
+{
+   ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   ApiSessionOpenParams params;
+   params.url_or_host.set(nz(url));
+   OpenTarget target;
+   st = ResolveTarget(params, 0, target);   // the same checks as OpenSession, before FileAccess::New
+   if(!st.ok())
+      return st;
+   FileAccess *raw = 0;
+   st = BuildAccess(target, &raw);
+   if(!st.ok())
+      return st;
+   SMTaskRef<FileAccess> built;
+   built = raw;
+
+   UnbindHolders(slot_name, 0);   // no session describes the new location
+   st = store_slot(slot_name, built.get(), 0);
+   if(!st.ok())
+      return st;
+   if(out)
+      fill_slot(slot_name, ConnectionSlot::FindSession(slot_name), out);
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::OpenSessionFromSlot(const char *slot_name, ApiSessionInfo *out)
+{
+   ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   const FileAccess *stored = ConnectionSlot::FindSession(slot_name);
+   if(!stored) {
+      if(slot_exists(slot_name))
+         return bad_arg("slot has no usable location", "slot_name");
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "slot not found", "slot_name");
+   }
+   xstring_c dir;
+   st = CheckForeignAccess(stored, &dir);   // before anything is cloned
+   if(!st.ok())
+      return st;
+   FileAccess *copy = stored->Clone();
+   if(!copy)
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "slot could not be cloned", "slot_name");
+   return AdoptAccess(copy, dir.get(), out);
+}
+
+ApiStatus SessionSlotService::DeleteSlot(const char *slot_name)
+{
+   ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   if(!slot_exists(slot_name))
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "slot not found", "slot_name");
+   ConnectionSlot::Remove(slot_name);
+   UnbindHolders(slot_name, 0);   // otherwise the next cd would re-create it
+   return ApiStatus::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Connection cache (scache)
+// ---------------------------------------------------------------------------
+
+ApiStatus SessionSlotService::ListCachedSessions(xarray_p<ApiCachedSessionEntry> &out) const
+{
+   out.truncate();
+   for(int i = 0; i < SessionPool::PoolCapacity(); i++) {
+      const FileAccess *pooled = SessionPool::PeekSession(i);
+      if(!pooled)
+         continue;
+      ApiCachedSessionEntry *entry = new ApiCachedSessionEntry;
+      entry->pool_index = i;
+      fill_endpoint(pooled, entry->proto, entry->host, entry->port, entry->user, entry->has_password,
+                    entry->connect_url, entry->remote_cwd, entry->is_connected);
+      out.append(entry);
+   }
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::AdoptCachedSession(int pool_index, ApiSessionInfo *out)
+{
+   if(pool_index < 0 || pool_index >= SessionPool::PoolCapacity())
+      return bad_arg("pool index is out of range", "pool_index");
+   const FileAccess *pooled = SessionPool::PeekSession(pool_index);
+   if(!pooled)
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");
+   xstring_c dir;
+   ApiStatus st = CheckForeignAccess(pooled, &dir);   // Peek first: a refusal leaves the pool untouched
+   if(!st.ok())
+      return st;
+   FileAccess *fa = SessionPool::GetSession(pool_index);
+   if(!fa)
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");
+   return AdoptAccess(fa, dir.get(), out);
+}
+
+ApiStatus SessionSlotService::CloseCachedSession(int pool_index)
+{
+   if(pool_index < 0 || pool_index >= SessionPool::PoolCapacity())
+      return bad_arg("pool index is out of range", "pool_index");
+   if(!SessionPool::CloseSession(pool_index))
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::ClearCachedSessions(int *out_closed_count)
+{
+   int closed = SessionPool::CloseAllNonBlocking();
+   if(out_closed_count)
+      *out_closed_count = closed;
    return ApiStatus::Ok();
 }
 
