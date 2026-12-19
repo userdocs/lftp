@@ -1,6 +1,6 @@
 check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
 if WITH_API
-  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-c-abi
+  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi
 endif
 check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
 
@@ -39,6 +39,10 @@ if WITH_API
   api_bookmarks_cache_SOURCES = api-bookmarks-cache.cc
   api_bookmarks_cache_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
   api_bookmarks_cache_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
+
+  api_sessions_SOURCES = api-sessions.cc
+  api_sessions_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  api_sessions_LDADD = $(top_builddir)/src/liblftp-api.la $(PROTO_FTP) $(PROTO_HTTP) $(LIBJOBS) $(LIBTASKS)
 
   api_c_abi_SOURCES = api-c-abi.cc
   api_c_abi_CPPFLAGS = -I$(top_builddir)/lib -I$(top_srcdir)/lib -I$(top_srcdir)/include

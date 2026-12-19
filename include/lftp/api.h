@@ -46,6 +46,12 @@ typedef enum lftp_api_tier {
    LFTP_API_TIER_3_HOST_EXEC = 3
 } lftp_api_tier_t;
 
+typedef enum lftp_api_session_state {
+   LFTP_API_SESSION_READY = 0,
+   LFTP_API_SESSION_VERIFYING = 1,
+   LFTP_API_SESSION_ERROR = 2
+} lftp_api_session_state_t;
+
 int lftp_api_err_http_status(lftp_api_err_t err);
 const char *lftp_api_err_name(lftp_api_err_t err);
 
