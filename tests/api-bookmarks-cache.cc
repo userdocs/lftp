@@ -1,0 +1,482 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <config.h>
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include "lftp/api.h"
+#include "api/ApiPolicy.h"
+#include "api/BookmarkAliasCacheService.h"
+#include "FileAccess.h"
+#include "LsCache.h"
+#include "ResMgr.h"
+#include "SMTask.h"
+#include "alias.h"
+#include "bookmark.h"
+
+char *program_name;
+
+using namespace lftp_api;
+
+static const ApiBookmarkEntry *find_bm(const xarray_p<ApiBookmarkEntry> &v, const char *name)
+{
+   for(int i = 0; i < v.count(); i++)
+      if(!strcmp(v[i]->name, name))
+         return v[i];
+   return 0;
+}
+
+static const ApiAliasEntry *find_alias(const xarray_p<ApiAliasEntry> &v, const char *name)
+{
+   for(int i = 0; i < v.count(); i++)
+      if(!strcmp(v[i]->name, name))
+         return v[i];
+   return 0;
+}
+
+// Result arrays live in function-local statics: clang-analyzer's VirtualCall
+// check reports a false positive on xarray_p's destructor (it calls the virtual
+// dispose() by design) whenever a populated local xarray_p is destroyed.
+static xarray_p<ApiBookmarkEntry> &scratch_bm_list()
+{
+   static xarray_p<ApiBookmarkEntry> list;
+   list.truncate();
+   return list;
+}
+
+static xarray_p<ApiAliasEntry> &scratch_alias_list()
+{
+   static xarray_p<ApiAliasEntry> list;
+   list.truncate();
+   return list;
+}
+
+static void test_bookmark_crud_and_password_hygiene()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   assert(svc.SetBookmark("mirror1", "ftp://alice:s3cr3t@127.0.0.1:2121/pub", false).ok());
+   xstring_c raw;
+   assert(svc.LookupValidatedBookmarkRawUrl("mirror1", &raw).ok());
+   assert(!strcmp(raw, "ftp://alice@127.0.0.1:2121/pub"));
+
+   assert(svc.SetBookmark("mirror2", "ftp://alice:s3cr3t@127.0.0.1:2121/pub", true).ok());
+   assert(svc.LookupValidatedBookmarkRawUrl("mirror2", &raw).ok());
+   assert(!strcmp(raw, "ftp://alice:s3cr3t@127.0.0.1:2121/pub"));
+
+   ApiBookmarkEntry e;
+   assert(svc.GetBookmark("mirror2", &e).ok());
+   assert(!strcmp(e.name, "mirror2"));
+   assert(!strcmp(e.url, "ftp://alice:***@127.0.0.1:2121/pub"));
+
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+   assert(svc.ListBookmarks(list).ok());
+   const ApiBookmarkEntry *l2 = find_bm(list, "mirror2");
+   assert(l2 && !strcmp(l2->url, "ftp://alice:***@127.0.0.1:2121/pub"));
+   const ApiBookmarkEntry *l1 = find_bm(list, "mirror1");
+   assert(l1 && !strcmp(l1->url, "ftp://alice@127.0.0.1:2121/pub"));
+
+   // bmk:save-passwords (registered by commands.cc, absent in a library-only link)
+   // keeps the password without the explicit flag.
+   if(ResMgr::Set("bmk:save-passwords", "keep.example.com", "yes") == 0) {
+      assert(svc.SetBookmark("kept", "ftp://u:pw@keep.example.com/x", false).ok());
+      assert(svc.LookupValidatedBookmarkRawUrl("kept", &raw).ok());
+      assert(strstr(raw, ":pw@") != 0);
+      assert(svc.DeleteBookmark("kept").ok());
+      ResMgr::Set("bmk:save-passwords", "keep.example.com", (const char *)0);
+   }
+
+   assert(svc.DeleteBookmark("mirror1").ok());
+   assert(svc.DeleteBookmark("mirror1").code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.GetBookmark("mirror1", &e).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.LookupValidatedBookmarkRawUrl("mirror1", &raw).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.DeleteBookmark("mirror2").ok());
+}
+
+static void test_bookmark_injection_recursion_and_confinement_guards()
+{
+   char tmpl[] = "/tmp/lftp-api-bm-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   assert(dir != 0);
+   char *canon_dir = realpath(dir, 0);
+   assert(canon_dir != 0);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(canon_dir).ok());
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   const char *bad_names[] = { "a b", "a\tb", "a\rb", "a\nb", "a://b", "", "q\"x", "q'x", "q\\x" };
+   for(size_t i = 0; i < sizeof(bad_names) / sizeof(bad_names[0]); i++)
+      assert(svc.SetBookmark(bad_names[i], "ftp://host/dir").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetBookmark(0, "ftp://host/dir").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   const char *bad_urls[] = {
+      "ftp://h/a\rb", "ftp://h/a\nb", "ftp://h/a b", "ftp://h/a\tb", "ftp://h/a%00b", "ftp://h/a%00",
+      "ftp://h/a;b", "ftp://h/a|b", "ftp://h/a&b", "ftp://h/a`b", "ftp://h/a$b", "ftp://h/a>b", "ftp://h/a<b",
+      "host/dir", "ftp:///nohost", "", "ftp://h/\x01"
+   };
+   for(size_t i = 0; i < sizeof(bad_urls) / sizeof(bad_urls[0]); i++)
+      assert(svc.SetBookmark("good", bad_urls[i]).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetBookmark("good", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   assert(svc.SetBookmark("m", "bm:mirror2").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetBookmark("m", "slot:main").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetBookmark("m", "gopher://host").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetBookmark("m", "../../tmp/evil://host").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetBookmark("m", "ev.il://host").code == LFTP_API_ERR_POLICY_DENIED);
+
+   assert(svc.SetBookmark("m", "file:///etc").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.SetBookmark("m", "file://remotehost/tmp").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   xstring inside;
+   inside.setf("file://%s/sub", canon_dir);
+   assert(svc.SetBookmark("inside", inside).ok());
+   xstring_c raw;
+   assert(svc.LookupValidatedBookmarkRawUrl("inside", &raw).ok());
+   assert(!strcmp(raw, inside));
+   assert(svc.DeleteBookmark("inside").ok());
+
+   // Legacy tainted / recursive entries seeded directly
+   lftp_bookmarks.Add("tainted", "ftp://host/dir; !id");
+   lftp_bookmarks.Add("loop", "bm:loop");
+   lftp_bookmarks.Add("slotbm", "slot:main");
+   lftp_bookmarks.Add("schemeless", "bm:secret@host");
+   lftp_bookmarks.Add("spacepw", "ftp://u:pa ss@host/");
+   assert(svc.LookupValidatedBookmarkRawUrl("tainted", &raw).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.LookupValidatedBookmarkRawUrl("loop", &raw).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.LookupValidatedBookmarkRawUrl("slotbm", &raw).code == LFTP_API_ERR_POLICY_DENIED);
+
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+   assert(svc.ListBookmarks(list).ok());
+   const ApiBookmarkEntry *e = find_bm(list, "schemeless");
+   assert(e && !strcmp(e->url, "***"));
+   e = find_bm(list, "loop");
+   assert(e && !strcmp(e->url, "***"));
+   e = find_bm(list, "tainted");
+   assert(e && !strcmp(e->url, "***"));
+   e = find_bm(list, "spacepw");
+   assert(e && !strstr(e->url, "ss@") && !strstr(e->url, "pa "));
+
+   ApiBookmarkEntry one;
+   assert(svc.GetBookmark("schemeless", &one).ok());
+   assert(!strstr(one.url, "secret"));
+   assert(svc.GetBookmark("loop", &one).ok());
+   assert(!strcmp(one.url, "***"));
+
+   // Error text must never echo URLs or passwords
+   ApiStatus st = svc.SetBookmark("m", "ftp://alice:topsecret@h/a;b");
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!strstr(st.message, "topsecret") && (!st.field || !strstr(st.field, "topsecret")));
+
+   const char *cleanup[] = { "tainted", "loop", "slotbm", "schemeless", "spacepw" };
+   for(size_t i = 0; i < sizeof(cleanup) / sizeof(cleanup[0]); i++)
+      lftp_bookmarks.Remove(cleanup[i]);
+
+   free(canon_dir);
+   rmdir(dir);
+}
+
+// Seed values directly (bypassing SetAlias), then verify both GetAlias and
+// ListAliases produce `expected` and never contain `secret`.
+struct AliasCase {
+   const char *value;
+   const char *expected;
+   const char *secret;
+   const char *pre_name;    // alias defined while the case runs (first-word-is-alias)
+   const char *pre_value;
+};
+
+static void test_alias_redaction()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   static const AliasCase cases[] = {
+   { "open -u alice,pw host", "open -u alice,*** host", "pw", 0, 0 },
+   { "open -ualice,pw host", "open -ualice,*** host", "pw", 0, 0 },
+   { "open -u alice:pw host", "open -u alice:*** host", "pw", 0, 0 },
+   { "open -u alice host", "open -u alice host", 0, 0, 0 },
+   { "open --user alice --password pw host", "open --user alice --password *** host", "pw", 0, 0 },
+   { "open --user=alice,pw host", "open --user=alice,*** host", "pw", 0, 0 },
+   { "open --password=pw host", "open --password=*** host", "pw", 0, 0 },
+   { "open -u alice,pw", "open -u alice,***", "pw", 0, 0 },
+   { "open -u", "***", 0, 0, 0 },
+   { "open -u ftp://a:pw@h host", "open -u *** host", "pw", 0, 0 },
+   { "open bob:pw@host", "open bob:***@host", "pw", 0, 0 },
+   { "open bob:p@w:x@host", "open bob:***@host", "p@w", 0, 0 },
+   { "open bob:p@w:x@host", "open bob:***@host", "x@", 0, 0 },
+   { "open bm:secret@host", "open bm:***@host", "secret", 0, 0 },
+   { "user alice pw", "user alice ***", "pw", 0, 0 },
+   { "login alice pw", "login alice ***", "pw", 0, 0 },
+   { "quote PASS pw", "quote *** ***", "pw", 0, 0 },
+   { "site chmod 600 pw", "site *** *** ***", "pw", 0, 0 },
+   { "o -u alice,pw host", "***", "pw", 0, 0 },
+   { "open -du alice,pw host", "***", "pw", 0, 0 },
+   { "open -u \"alice,p w\" host", "***", "p w", 0, 0 },
+   { "open -e 'x' host", "***", 0, 0, 0 },
+   { "set ftp:anon-pass pw", "set ftp:anon-pass ***", "pw", 0, 0 },
+   { "set ftp:anon-pass/host pw", "set ftp:anon-pass/host ***", "pw", 0, 0 },
+   { "set nosuch:var pw", "set nosuch:var ***", "pw", 0, 0 },
+   { "set -d ftp:anon-pass pw", "***", "pw", 0, 0 },
+   { "set http:proxy http://u:pw@p:1", "set http:proxy http://u:***@p:1", "pw", 0, 0 },
+   { "set ftp:proxy u:pw@p:1", "set ftp:proxy u:***@p:1", "pw", 0, 0 },
+   { "set ftp:passive-mode on", "set ftp:passive-mode on", 0, 0, 0 },
+   { "open ftp://u:p w@host", "***", "p w", 0, 0 },
+   { "open ftp://u:pw@host/x", "open ftp://u:***@host/x", "pw", 0, 0 },
+   { "open x:y ftp://u:pw@host/x", "open x:y ftp://u:***@host/x", "pw", 0, 0 },
+   { "get x:ftp://u:pw@host/x", "get ***", "pw", 0, 0 },
+   { "get ftp://[::1]:21/x", "get ftp://[::1]:21/x", 0, 0, 0 },
+   { "get ftp://host:21/x", "get ftp://host:21/x", 0, 0, 0 },
+   { "open 'ftp://u:pw@h'", "***", "pw", 0, 0 },
+   { "open ftp://u:pw@h # c", "***", "pw", 0, 0 },
+   { "open ftp://u:pw@h\\ x", "***", "pw", 0, 0 },
+   { "open ftp://u:pw@h; !id", "***", "pw", 0, 0 },
+   { "shell echo pw", "***", "pw", 0, 0 },
+   { "command open -u a,pw h", "***", "pw", 0, 0 },
+   { "queue open -u a,pw h", "***", "pw", 0, 0 },
+   { "mystery -u a,pw h", "***", "pw", 0, 0 },
+   { "basealias x pw", "***", "pw", "basealias", "open -u a,pw host" },
+   { "cls -la", "***", 0, "cls", "something" },
+   { "cls -la", "cls -la", 0, 0, 0 },
+   { "open -p 2121 host", "open -p 2121 host", 0, 0, 0 },
+   { "open alice@host:21", "open alice@host:21", 0, 0, 0 },
+   { "open  -p  2121   host", "open  -p  2121   host", 0, 0, 0 },
+   };
+
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      const AliasCase &c = cases[i];
+      if(c.pre_name)
+         Alias::Add(c.pre_name, c.pre_value);
+      Alias::Add("tstalias", c.value);
+
+      ApiAliasEntry e;
+      assert(svc.GetAlias("tstalias", &e).ok());
+      if(strcmp(e.value, c.expected) != 0) {
+         (void)fprintf(stderr, "alias redaction mismatch\n  value:    %s\n  expected: %s\n  got:      %s\n",
+                       c.value, c.expected, e.value.get());
+         abort();
+      }
+      if(c.secret)
+         assert(!strstr(e.value, c.secret));
+
+      xarray_p<ApiAliasEntry> &list = scratch_alias_list();
+      assert(svc.ListAliases(list).ok());
+      const ApiAliasEntry *l = find_alias(list, "tstalias");
+      assert(l != 0);
+      assert(strcmp(l->value, c.expected) == 0);
+      if(c.secret)
+         assert(!strstr(l->value, c.secret));
+
+      Alias::Del("tstalias");
+      if(c.pre_name)
+         Alias::Del(c.pre_name);
+   }
+}
+
+
+static void expect_set_alias(BookmarkAliasCacheService &svc, const char *name, const char *value,
+                             lftp_api_err_t code)
+{
+   ApiStatus st = svc.SetAlias(name, value);
+   if(st.code != code) {
+      (void)fprintf(stderr, "SetAlias(%s, %s): code %d expected %d\n", name, value, st.code, code);
+      abort();
+   }
+   if(code == LFTP_API_OK)
+      assert(svc.DeleteAlias(name).ok());
+   else
+      assert(Alias::Find(name) == 0);
+}
+
+static void test_alias_crud_policy_and_redaction()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   assert(svc.SetAlias("ll", "cls -la").ok());
+   assert(svc.SetAlias("myopen", "open ftp://bob:pw123@example.com/pub").ok());
+   ApiAliasEntry e;
+   assert(svc.GetAlias("myopen", &e).ok());
+   assert(!strcmp(e.value, "open ftp://bob:***@example.com/pub"));
+   assert(!strcmp(Alias::Find("myopen"), "open ftp://bob:pw123@example.com/pub"));
+   xarray_p<ApiAliasEntry> &list = scratch_alias_list();
+   assert(svc.ListAliases(list).ok());
+   const ApiAliasEntry *l = find_alias(list, "myopen");
+   assert(l && !strcmp(l->value, "open ftp://bob:***@example.com/pub"));
+   l = find_alias(list, "ll");
+   assert(l && !strcmp(l->value, "cls -la"));
+   assert(svc.GetAlias("nonesuch", &e).code == LFTP_API_ERR_NOT_FOUND);
+
+   // scheme-less credentials are masked on read
+   assert(svc.SetAlias("o2", "open -u alice,pw host").ok());
+   assert(svc.GetAlias("o2", &e).ok());
+   assert(!strcmp(e.value, "open -u alice,*** host"));
+   assert(svc.DeleteAlias("o2").ok());
+
+   assert(svc.DeleteAlias("ll").ok());
+   assert(svc.DeleteAlias("ll").code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.DeleteAlias("myopen").ok());
+
+   // Brief and addendum A/B denials (Tier 1 default)
+   static const char *const denied[] = {
+      "!id", "shell id", "source /tmp/rc", "edit foo", "module evil", "eval !id",
+      "cls; !id", "cls | cat", "cls > /tmp/x", "cls &", "(cls)", "cls < x", "cls `id`",
+      // B1 quoting and backslash in the leading token
+      "\"shell\" id", "'shell' id", "sh\\ell id", "\\!id",
+      // B2 abbreviations
+      "sh id", "she id", "sou f", "so f", "ed foo", "ev x", "mod x", "SHELL id", "Sh id",
+      // B3 wrappers
+      "command shell id", "command !id", "command sh id", "command 'x'", "local ed f",
+      "queue sh x", "queue !id", "repeat 5 !id", "at now sou f", "glob !id", "alias x shell",
+      "co sh x", "qu ed x",
+      // B4 open/connect/lftp options
+      "open -e id host", "open -ce id", "open -f x", "open -Be id", "o -e id", "c -e id", "connect -c x",
+      "lftp --execute id", "lftp --exec=id", "lftp --e id", "open --execute=id host",
+      "open -u 'a,b' host", "open \"host\"", "open -u a\\,b host",
+      // B5 bookmark edit
+      "bookmark edit", "bo e", "boo ed", "bookmark edi",
+      // B6 set
+      "set sftp:connect-program ssh", "set sftp:connect-prog x", "set fish:shell sh", "set -d x y",
+      "set \"sftp:connect-program\" x", "set nosuch:var x", "set 'a' b", "se sftp:connect-program x",
+      "set xfer:verify-command x", "set cmd:at-exit x", "set ssl:ca-file /x"
+   };
+   for(size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); i++)
+      expect_set_alias(svc, "pwn", denied[i], LFTP_API_ERR_POLICY_DENIED);
+
+   static const char *const allowed[] = {
+      "get source.txt", "mirror src dst", "more f", "set ftp:passive-mode on", "cls -la", "set",
+      "open ftp://bob:pw@example.com/pub", "open -u alice,pw host", "open -p 21 host", "command get f",
+      "bookmark add x", "bookmark list", "e", "ls module", "put edit.txt"
+   };
+   for(size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+      expect_set_alias(svc, "ok", allowed[i], LFTP_API_OK);
+
+   // validation errors
+   expect_set_alias(svc, "bad name", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "a;b", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "a\"b", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "a'b", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "a(b", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "", "cls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "x", "cls\nshell id", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "x", "cls\r", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "x", "cls\x01", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc, "x", "", LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetAlias("x", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.SetAlias(0, "cls").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // Errors never echo the value
+   ApiStatus st = svc.SetAlias("pwn", "open ftp://u:topsecret@h; !id");
+   assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!strstr(st.message, "topsecret") && (!st.field || !strstr(st.field, "topsecret")));
+
+   // Host-exec unlocked policy
+   ApiPolicy hx;
+   assert(hx.SetAllowHostExec(true).ok());
+   BookmarkAliasCacheService svc2(hx);
+   expect_set_alias(svc2, "sh_ls", "shell ls", LFTP_API_OK);
+   expect_set_alias(svc2, "sh_ls", "!ls", LFTP_API_OK);
+   expect_set_alias(svc2, "sh_ls", "cls; !id", LFTP_API_OK);
+   expect_set_alias(svc2, "sh_ls", "shell ls\n", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc2, "sh_ls", "shell ls\r", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc2, "sh\n_ls", "shell ls", LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_set_alias(svc2, "sh\r_ls", "shell ls", LFTP_API_ERR_INVALID_ARGUMENT);
+}
+
+static void test_lscache_status_flush_and_atomic_config()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   FileAccess::cache->Flush();
+   SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "lscache2.example.com"));
+   assert(fa.get() != 0);
+   static const char kListing[] = "drwxr-xr-x 2 ftp ftp 4096 Jan 01 00:00 pub\r\n";
+   FileAccess::cache->Add(fa, "", FileAccess::LONG_LIST, FileAccess::OK, kListing,
+                          static_cast<int>(sizeof(kListing) - 1));
+
+   ApiCacheStatus s;
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(s.entry_count >= 1);
+   assert(s.bytes_used > 0);
+   assert(s.enabled);
+
+   assert(svc.ConfigureCache(0, 4096, "10m", "30s", 1).ok());
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(!s.enabled);
+   assert(s.max_bytes == 4096);
+   assert(!strcmp(s.expire, "10m"));
+   assert(!strcmp(s.expire_negative, "30s"));
+   assert(s.cache_empty_listings);
+
+   // invalid values must not partially mutate anything
+   assert(svc.ConfigureCache(1, 8192, "bad-interval", "5m", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ConfigureCache(1, 8192, "5m", "bad-interval", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ConfigureCache(1, -5, "5m", "5m", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ConfigureCache(2, 8192, "5m", "5m", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.ConfigureCache(1, 8192, "5m", "5m", 7).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(!s.enabled);
+   assert(s.max_bytes == 4096);
+   assert(!strcmp(s.expire, "10m"));
+   assert(!strcmp(s.expire_negative, "30s"));
+   assert(s.cache_empty_listings);
+
+   // unchanged markers
+   assert(svc.ConfigureCache(-1, -1, 0, 0, -1).ok());
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(!s.enabled && s.max_bytes == 4096 && !strcmp(s.expire, "10m"));
+
+   // restore defaults
+   assert(svc.ConfigureCache(1, 16L * 1024 * 1024, "60m", "1m", 0).ok());
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(s.enabled && s.max_bytes == 16L * 1024 * 1024 && !s.cache_empty_listings);
+
+   assert(svc.FlushCache().ok());
+   assert(svc.GetCacheStatus(&s).ok());
+   assert(s.entry_count == 0);
+   assert(s.bytes_used == 0);
+}
+
+int main(int argc, char **argv)
+{
+   static char fallback_prog[] = "api-bookmarks-cache";
+   program_name = argc > 0 ? argv[0] : fallback_prog;
+   FileAccess::ClassInit();
+   // Never touch ~/.local/share/lftp/bookmarks from unit tests.
+   assert(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
+
+   test_bookmark_crud_and_password_hygiene();
+   test_bookmark_injection_recursion_and_confinement_guards();
+   test_alias_redaction();
+   test_alias_crud_policy_and_redaction();
+   test_lscache_status_flush_and_atomic_config();
+
+   SMTask::CollectGarbage();
+   return 0;
+}

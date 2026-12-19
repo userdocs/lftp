@@ -177,7 +177,7 @@ Expected: `PASS: api-policy`, `FAIL: 0`, 0 sanitizer errors/leaks, 0 `clang-tidy
     - `ApiStatus FlushCache();`
     - `ApiStatus ConfigureCache(int enable_tri, long max_bytes, const char *expire, const char *expire_negative, int cache_empty_tri = -1);`
 
-- [ ] **Step 1: Wire `BookmarkAliasCacheService` into `Makefile.am` and write failing tests in `tests/api-bookmarks-cache.cc`**
+- [x] **Step 1: Wire `BookmarkAliasCacheService` into `Makefile.am` and write failing tests in `tests/api-bookmarks-cache.cc`**
 
 1. Add `api/BookmarkAliasCacheService.h api/BookmarkAliasCacheService.cc` to `liblftp_api_la_SOURCES` in `src/Makefile.am`, and add `api-bookmarks-cache` (`api_bookmarks_cache_SOURCES`, `CXXFLAGS`, `LDADD`) under `if WITH_API` in `tests/Makefile.am`.
 2. Create `tests/api-bookmarks-cache.cc` (setting `ResMgr::Set("bmk:auto-sync", 0, "no")` in setup so unit tests never touch `~/.local/share/lftp/bookmarks`) testing:
@@ -202,7 +202,7 @@ Expected: `PASS: api-policy`, `FAIL: 0`, 0 sanitizer errors/leaks, 0 `clang-tidy
      - Verify `ConfigureCache(/*enable_tri=*/0, /*max_bytes=*/4096, /*expire=*/"10m", /*expire_negative=*/"30s", /*cache_empty_tri=*/1)` updates all settings; verify invalid `expire = "bad-interval"` or `max_bytes = -5` returns `LFTP_API_ERR_INVALID_ARGUMENT` without partially mutating the other fields.
      - Verify `FlushCache()` resets `entry_count` and `bytes_used` to `0`.
 
-- [ ] **Step 2: Bootstrap and run build to verify failure**
+- [x] **Step 2: Bootstrap and run build to verify failure**
 
 Run:
 ```powershell
@@ -210,7 +210,7 @@ docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu
 ```
 Expected: FAIL because `src/api/BookmarkAliasCacheService.{h,cc}` does not exist yet.
 
-- [ ] **Step 3: Implement `BookmarkAliasCacheService` in `src/api/BookmarkAliasCacheService.{h,cc}`**
+- [x] **Step 3: Implement `BookmarkAliasCacheService` in `src/api/BookmarkAliasCacheService.{h,cc}`**
 
 1. Bookmark validation rules (shared by `SetBookmark` and `LookupValidatedBookmarkRawUrl`):
    - Reject raw URLs containing ASCII control chars (`< 0x20` or `0x7f`), unencoded whitespace, case-insensitive `"%00"`, or unencoded `;`, `|`, `&`, `` ` ``, `$`, `<`, `>` (`LFTP_API_ERR_INVALID_ARGUMENT`, `field = "url"`).
@@ -227,7 +227,7 @@ Expected: FAIL because `src/api/BookmarkAliasCacheService.{h,cc}` does not exist
 3. Cache configuration (`ConfigureCache`):
    - Validate `max_bytes >= -1` (`max_bytes == -1` means unchanged; `>= 0` formats `"%ld"`), validate `expire` and `expire_negative` via `ResMgr::TimeIntervalValidate` before mutating any setting, then apply via `ResMgr::Set` and call `FileAccess::cache->Trim()`.
 
-- [ ] **Step 4: Verify `api-bookmarks-cache` across static, ASan+UBSan, and `clang-tidy` gates**
+- [x] **Step 4: Verify `api-bookmarks-cache` across static, ASan+UBSan, and `clang-tidy` gates**
 
 Run:
 ```powershell
@@ -235,7 +235,7 @@ docker run --rm --network=none -v "C:/git/userdocs/lftp:/work" -w /work lftp-api
 ```
 Expected: `PASS: api-bookmarks-cache` and all prior tests, `FAIL: 0`, 0 leaks/UB, 0 `clang-tidy` warnings.
 
-- [ ] **Step 5: Update Task 2 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
+- [x] **Step 5: Update Task 2 checkboxes & `STATUS.md`, verify `LF` endings, and commit under `userdocs`**
 
 1. Mark Task 2 steps `- [x]` in this plan and update `docs/superpowers/STATUS.md` (`Last Completed Task: Milestone 2, Task 2`, `Next Task Up: Milestone 2, Task 3`).
 2. Verify clean `git status` (no untracked bootstrap artifacts) and `CRLF=0`.
