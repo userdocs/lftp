@@ -191,9 +191,9 @@ Expected: `FAIL cmake` at `proto-ftp.so`.
 - Consumes: `liblftp_api` and its dependencies.
 - Produces: exported targets `lftp::api`, `lftp::jobs`, `lftp::tasks`.
 
-- [ ] **Step 1: Write the consumer.** `project(consumer C CXX)`, `find_package(lftp CONFIG REQUIRED)`, link `lftp::api`. `main.c` creates and frees an API context using the calls at the start of `tests/api-c-abi.cc`, and returns 0 on success. C++ is enabled because the static libraries need its runtime.
+- [x] **Step 1: Write the consumer.** `project(consumer C CXX)`, `find_package(lftp CONFIG REQUIRED)`, link `lftp::api`. `main.c` creates and frees an API context using the calls at the start of `tests/api-c-abi.cc`, and returns 0 on success. C++ is enabled because the static libraries need its runtime.
 
-- [ ] **Step 2: Extend the gate (failing).** Install both builds and compare with Autotools:
+- [x] **Step 2: Extend the gate (failing).** Install both builds and compare with Autotools:
 
 ```bash
 make -j "$jobs" >/dev/null && make install DESTDIR="$PWD/inst-auto" >/dev/null
@@ -218,15 +218,15 @@ env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c 'module proto-htt
 
 Restore the real `lib/config.h` (Task 1 replaced it with `#error`) by saving it before that step. Expected: `FAIL cmake` at `diff`.
 
-- [ ] **Step 3: Implement the install rules.** Match the installed files of the Autotools build: scripts, man pages, desktop file, icon, zsh completion, `include/lftp/api.h`. Use `GNUInstallDirs`. Install `lftp.conf` only if it does not exist under `$ENV{DESTDIR}`. Set the install RPATH to the full library directory for programs and libraries, and to `$ORIGIN` plus that directory for files in `<libdir>/lftp/<version>/`.
+- [x] **Step 3: Implement the install rules.** Match the installed files of the Autotools build: scripts, man pages, desktop file, icon, zsh completion, `include/lftp/api.h`. Use `GNUInstallDirs`. Install `lftp.conf` only if it does not exist under `$ENV{DESTDIR}`. Set the install RPATH to the full library directory for programs and libraries, and to `$ORIGIN` plus that directory for files in `<libdir>/lftp/<version>/`.
 
-- [ ] **Step 4: Implement translations.** With `LFTP_ENABLE_NLS`, compile each `po/*.po` with `msgfmt` and install it as `<localedir>/<lang>/LC_MESSAGES/lftp.mo`.
+- [x] **Step 4: Implement translations.** With `LFTP_ENABLE_NLS`, compile each `po/*.po` with `msgfmt` and install it as `<localedir>/<lang>/LC_MESSAGES/lftp.mo`.
 
-- [ ] **Step 5: Implement the package.** Install the export set, `lftp-config.cmake` and a version file to `<libdir>/cmake/lftp`. Use the leading numeric part of `LFTP_VERSION` as the version, or `0.0.0`. The config file calls `find_dependency` for each library the static build linked, and recreates the `libidn2` pkg-config target.
+- [x] **Step 5: Implement the package.** Install the export set, `lftp-config.cmake` and a version file to `<libdir>/cmake/lftp`. Use the leading numeric part of `LFTP_VERSION` as the version, or `0.0.0`. The config file calls `find_dependency` for each library the static build linked, and recreates the `libidn2` pkg-config target.
 
-- [ ] **Step 6: Run the gate.** Expected: `PASS cmake`.
+- [x] **Step 6: Run the gate.** Expected: `PASS cmake`.
 
-- [ ] **Step 7: Commit:** `build(cmake): install lftp and export lftp::api`
+- [x] **Step 7: Commit:** `build(cmake): install lftp and export lftp::api`
 
 ---
 
