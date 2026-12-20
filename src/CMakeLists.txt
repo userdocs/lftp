@@ -43,6 +43,52 @@ lftp_object_library(lftp_cmd_torrent cmd_torrent_la_SOURCES)
 # library too, listed first, as libtool puts SOURCES before LIBADD.
 lftp_object_library(lftp_tasks_core liblftp_tasks_la_SOURCES)
 lftp_object_library(lftp_jobs_core liblftp_jobs_la_SOURCES)
+# What a program must link besides the static libraries, as seen from an
+# installed package: library names, imported targets and the commands that
+# create those targets in lftp-config.cmake (lftp_package_deps, written to the
+# parent scope for the package file). Shared libraries link their own
+# dependencies, so this is empty with LFTP_WITH_MODULES.
+set(lftp_install_items "")
+set(lftp_package_deps "")
+if(NOT LFTP_WITH_MODULES)
+  foreach(lftp_lib IN LISTS lftp_syslib_list)
+    list(APPEND lftp_install_items ${lftp_lib})
+  endforeach()
+  if(lftp_terminfo_lib)
+    list(APPEND lftp_install_items ${lftp_terminfo_lib})
+  endif()
+  list(APPEND lftp_install_items ZLIB::ZLIB)
+  string(APPEND lftp_package_deps "find_dependency(ZLIB)\n")
+  if(USE_GNUTLS)
+    list(APPEND lftp_install_items PkgConfig::LFTP_DEP_GNUTLS)
+    string(APPEND lftp_package_deps "lftp_find_pkgconfig(LFTP_DEP_GNUTLS gnutls)\n")
+  elseif(USE_OPENSSL)
+    list(APPEND lftp_install_items OpenSSL::SSL OpenSSL::Crypto)
+    string(APPEND lftp_package_deps "find_dependency(OpenSSL)\n")
+  endif()
+  if(EXPAT_FOUND)
+    list(APPEND lftp_install_items EXPAT::EXPAT)
+    string(APPEND lftp_package_deps "find_dependency(EXPAT)\n")
+  endif()
+  if(LFTP_IDN2_FOUND)
+    list(APPEND lftp_install_items PkgConfig::LFTP_DEP_IDN2)
+    string(APPEND lftp_package_deps "lftp_find_pkgconfig(LFTP_DEP_IDN2 libidn2)\n")
+  endif()
+endif()
+set(LFTP_PACKAGE_DEPENDENCIES "${lftp_package_deps}" PARENT_SCOPE)
+
+# lftp_static_private(<library> <target>...): link a static library privately
+# to build-tree targets. They are not exported (they carry build and source
+# paths); the installed package gets lftp_install_items instead.
+function(lftp_static_private library)
+  foreach(item IN LISTS ARGN)
+    target_link_libraries(${library} PRIVATE "$<BUILD_INTERFACE:${item}>")
+  endforeach()
+  foreach(item IN LISTS lftp_install_items)
+    target_link_libraries(${library} INTERFACE "$<INSTALL_INTERFACE:${item}>")
+  endforeach()
+endfunction()
+
 if(NOT LFTP_WITH_MODULES)
 add_library(liblftp_tasks STATIC
   $<TARGET_OBJECTS:lftp_tasks_core>
@@ -55,7 +101,7 @@ add_library(liblftp_tasks STATIC
   $<TARGET_OBJECTS:lftp_proto_sftp>
   $<TARGET_OBJECTS:lftp_gnulib>)
 set_target_properties(liblftp_tasks PROPERTIES OUTPUT_NAME lftp-tasks)
-target_link_libraries(liblftp_tasks PRIVATE
+lftp_static_private(liblftp_tasks
   lftp_config lftp_syslibs lftp_terminfo lftp_zlib lftp_tls lftp_expat lftp_idn2)
 
 add_library(liblftp_jobs STATIC
@@ -64,9 +110,8 @@ add_library(liblftp_jobs STATIC
   $<TARGET_OBJECTS:lftp_cmd_sleep>
   $<TARGET_OBJECTS:lftp_cmd_torrent>)
 set_target_properties(liblftp_jobs PROPERTIES OUTPUT_NAME lftp-jobs)
-target_link_libraries(liblftp_jobs
-  PUBLIC liblftp_tasks
-  PRIVATE lftp_config)
+target_link_libraries(liblftp_jobs PUBLIC liblftp_tasks)
+target_link_libraries(liblftp_jobs PRIVATE "$<BUILD_INTERFACE:lftp_config>")
 else()
 # Modular build: the libraries are shared (libtool 0:0:0, like Autotools) and
 # every protocol and command is a module that lftp loads with dlopen. The core
@@ -135,9 +180,20 @@ if(LFTP_WITH_API)
   set_target_properties(liblftp_api PROPERTIES OUTPUT_NAME lftp-api)
   target_compile_options(liblftp_api PRIVATE
     -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow)
-  target_link_libraries(liblftp_api
-    PUBLIC liblftp_jobs liblftp_tasks
-    PRIVATE lftp_config)
+  target_link_libraries(liblftp_api PRIVATE "$<BUILD_INTERFACE:lftp_config>")
+  if(LFTP_WITH_MODULES)
+    target_link_libraries(liblftp_api PUBLIC liblftp_jobs liblftp_tasks)
+  else()
+    # As in the lftp program and the tests, a program that uses the static
+    # API links every object of the archives, in archive order: that order
+    # decides static initialisation (see above), and which objects a linker
+    # picks from an archive depends on what the program calls. In the build
+    # tree the programs name the archives themselves.
+    target_link_libraries(liblftp_api PUBLIC "$<BUILD_INTERFACE:liblftp_jobs>")
+    target_link_libraries(liblftp_api PUBLIC "$<BUILD_INTERFACE:liblftp_tasks>")
+    target_link_libraries(liblftp_api INTERFACE
+      "$<INSTALL_INTERFACE:$<LINK_LIBRARY:WHOLE_ARCHIVE,lftp::jobs,lftp::tasks>>")
+  endif()
 endif()
 
 lftp_source_list(lftp_files lftp_SOURCES)
@@ -145,3 +201,61 @@ add_executable(lftp ${lftp_files})
 set_target_properties(lftp PROPERTIES ENABLE_EXPORTS ON)
 target_link_libraries(lftp PRIVATE
   lftp_config lftp_readline lftp_syslibs lftp_terminfo ${LFTP_WHOLE_LIBS})
+
+# ---- Installation ----------------------------------------------------------
+# What `make install` of src/Makefile.am installs: the program, the libraries
+# (static archives, or shared libraries and modules with LFTP_WITH_MODULES),
+# the scripts and, with the API, include/lftp/api.h. Everything is exported as
+# lftp::<name> (see the package rules in the top-level CMakeLists.txt).
+# libtool installs shared libraries and modules as 755; Debian's CMake makes
+# them 644 (CMAKE_INSTALL_SO_NO_EXE), and the gate checks the modes. Static
+# archives stay 644, so only the modular build gets explicit permissions.
+set(lftp_shared_perms "")
+if(LFTP_WITH_MODULES)
+  set(lftp_shared_perms PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE
+      GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()
+set(lftp_installed_libs liblftp_tasks liblftp_jobs)
+if(LFTP_WITH_API)
+  list(APPEND lftp_installed_libs liblftp_api)
+endif()
+foreach(lib IN LISTS lftp_installed_libs)
+  string(REGEX REPLACE "^liblftp_" "" export_name "${lib}")
+  set_target_properties(${lib} PROPERTIES EXPORT_NAME ${export_name})
+endforeach()
+install(TARGETS ${lftp_installed_libs} EXPORT lftp-targets ${lftp_shared_perms}
+  ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+  RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+  INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+install(TARGETS lftp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(PROGRAMS lftpget DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(PROGRAMS import-ncftp import-netscape verify-file
+                 convert-mozilla-cookies xdg-move
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/lftp")
+if(LFTP_WITH_API)
+  install(FILES "${CMAKE_SOURCE_DIR}/include/lftp/api.h"
+          DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/lftp")
+endif()
+
+if(LFTP_WITH_MODULES)
+  # Modules and the libraries only they use: <libdir>/lftp/<version>/. The
+  # libraries and modules there find their siblings through $ORIGIN, and
+  # liblftp-tasks/-jobs, which they link, in the main library directory two
+  # levels up. The relative paths keep the installation relocatable
+  # (`cmake --install --prefix` elsewhere) and never point into the build tree.
+  set(lftp_module_dir "${CMAKE_INSTALL_LIBDIR}/lftp/${LFTP_VERSION}")
+  install(TARGETS liblftp-pty liblftp-network
+          proto-ftp proto-http proto-file proto-fish proto-sftp
+          cmd-mirror cmd-sleep cmd-torrent
+          LIBRARY DESTINATION "${lftp_module_dir}" ${lftp_shared_perms})
+  set_target_properties(liblftp-pty liblftp-network
+    proto-ftp proto-http proto-file proto-fish proto-sftp
+    cmd-mirror cmd-sleep cmd-torrent
+    PROPERTIES INSTALL_RPATH "$ORIGIN;$ORIGIN/../..")
+  set_target_properties(${lftp_installed_libs} PROPERTIES INSTALL_RPATH "$ORIGIN")
+  file(RELATIVE_PATH lftp_bin_to_lib
+       "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+  set_target_properties(lftp PROPERTIES
+    INSTALL_RPATH "$ORIGIN/${lftp_bin_to_lib}")
+endif()

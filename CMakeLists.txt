@@ -69,4 +69,50 @@ add_subdirectory(src)
 if(LFTP_BUILD_TESTS)
   add_subdirectory(tests)
 endif()
-# Later tasks add the install rules, translations and package files.
+add_subdirectory(po)
+
+# ---- Installation (the rest is in src/ and po/) ---------------------------
+# lftp.conf is a user's file: install it only when it is absent, so a reinstall
+# never overwrites an edited one. The check runs at install time, on the
+# DESTDIR the user gives (and not at all relative to the build tree).
+if(IS_ABSOLUTE "${CMAKE_INSTALL_SYSCONFDIR}")
+  set(lftp_conf_dir "${CMAKE_INSTALL_SYSCONFDIR}")
+else()
+  set(lftp_conf_dir "\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SYSCONFDIR}")
+endif()
+install(CODE "
+  set(lftp_conf_dir \"${lftp_conf_dir}\")
+  if(EXISTS \"\$ENV{DESTDIR}\${lftp_conf_dir}/lftp.conf\")
+    message(STATUS \"Keeping existing: \$ENV{DESTDIR}\${lftp_conf_dir}/lftp.conf\")
+  else()
+    # file(INSTALL) adds DESTDIR itself.
+    file(INSTALL \"${CMAKE_CURRENT_SOURCE_DIR}/lftp.conf\"
+         DESTINATION \"\${lftp_conf_dir}\"
+         PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
+  endif()
+")
+install(FILES doc/lftp.1 doc/lftpget.1 DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
+install(FILES doc/lftp.conf.5 DESTINATION "${CMAKE_INSTALL_MANDIR}/man5")
+install(FILES contrib/lftp.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
+install(FILES contrib/lftp-icon.png
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/48x48/apps")
+install(FILES contrib/_lftp DESTINATION "${CMAKE_INSTALL_DATADIR}/zsh/site-functions")
+
+# ---- The package: find_package(lftp CONFIG) --------------------------------
+# <libdir>/cmake/lftp holds the exported targets lftp::api, lftp::jobs and
+# lftp::tasks, lftp-config.cmake and a version file. The version is the leading
+# numeric part of LFTP_VERSION (0.0.0 if there is none).
+include(CMakePackageConfigHelpers)
+set(lftp_package_dir "${CMAKE_INSTALL_LIBDIR}/cmake/lftp")
+string(REGEX MATCH "^[0-9]+(\\.[0-9]+)*" lftp_package_version "${LFTP_VERSION}")
+if(lftp_package_version STREQUAL "")
+  set(lftp_package_version "0.0.0")
+endif()
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/lftp-config.cmake.in"
+               "${CMAKE_BINARY_DIR}/lftp-config.cmake" @ONLY)
+write_basic_package_version_file("${CMAKE_BINARY_DIR}/lftp-config-version.cmake"
+  VERSION "${lftp_package_version}" COMPATIBILITY SameMajorVersion)
+install(EXPORT lftp-targets NAMESPACE lftp:: DESTINATION "${lftp_package_dir}")
+install(FILES "${CMAKE_BINARY_DIR}/lftp-config.cmake"
+              "${CMAKE_BINARY_DIR}/lftp-config-version.cmake"
+        DESTINATION "${lftp_package_dir}")

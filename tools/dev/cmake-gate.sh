@@ -24,7 +24,9 @@ build_variant() {
 run_tests() {
   local name=$1 want_total=$2 want_skips=$3 total skips
   [ -x "build/$name/src/lftp" ] || die "build/$name/src/lftp is missing or not executable"
-  total=$(ctest --test-dir "build/$name" -N | sed -n 's/^Total Tests: //p')
+  ctest --test-dir "build/$name" -N > "ctest-N-$name.txt" 2>&1 \
+    || { cat "ctest-N-$name.txt"; die "$name: 'ctest -N' failed, so the tests cannot be counted"; }
+  total=$(sed -n 's/^Total Tests: //p' "ctest-N-$name.txt")
   [ "$total" = "$want_total" ] || die "$name: $total tests, expected $want_total"
   ctest --test-dir "build/$name" --output-on-failure -j "$jobs" > "ctest-$name.txt" 2>&1 \
     || { cat "ctest-$name.txt"; die "$name: ctest failed"; }
@@ -65,6 +67,122 @@ check_ndebug() {
   done
 }
 
+# ldd_of <file>: ldd output in $ldd_out; a failing ldd is an error of its own.
+ldd_of() {
+  ldd_out=$(ldd "$1" 2>&1) || die "ldd failed on $1: $ldd_out"
+  case "$ldd_out" in *libc.so*) ;; *) die "ldd printed nothing usable for $1" ;; esac
+}
+
+# soname_of <file>: the SONAME of a shared library, empty if it has none.
+soname_of() { readelf -d "$1" | sed -n 's/.*(SONAME).*\[\(.*\)\].*/\1/p'; }
+
+# check_shared_names <dir> <module dir>: the shared libraries of the modular
+# build, in the build tree (both directories are build/modules/src) or
+# installed (the library directory, and <libdir>/lftp/<version>). As in
+# Autotools (src/Makefile.am), tasks, jobs and api are libtool 0:0:0
+# (lib<n>.so.0.0.0, SONAME lib<n>.so.0, symlinks .so.0 and .so); pty and
+# network use -avoid-version (lib<n>.so only, SONAME lib<n>.so).
+check_shared_names() {
+  local dir=$1 moddir=$2 n f
+  for n in tasks jobs api; do
+    f="$dir/liblftp-$n.so"
+    [ -f "$f.0.0.0" ] && [ ! -L "$f.0.0.0" ] || die "$f.0.0.0 is missing or not a regular file"
+    [ "$(readlink "$f.0")" = "liblftp-$n.so.0.0.0" ] || die "$f.0 is not a link to liblftp-$n.so.0.0.0"
+    [ "$(readlink "$f")" = "liblftp-$n.so.0" ] || die "$f is not a link to liblftp-$n.so.0"
+    [ "$(soname_of "$f.0.0.0")" = "liblftp-$n.so.0" ] \
+      || die "$f.0.0.0 has SONAME '$(soname_of "$f.0.0.0")', expected liblftp-$n.so.0"
+  done
+  for n in pty network; do
+    f="$moddir/liblftp-$n.so"
+    [ -f "$f" ] && [ ! -L "$f" ] || die "$f is missing or not a regular file"
+    [ -z "$(ls "$f".* 2>/dev/null)" ] || die "liblftp-$n has versioned files: $(ls "$f".*)"
+    [ "$(soname_of "$f")" = "liblftp-$n.so" ] \
+      || die "$f has SONAME '$(soname_of "$f")', expected liblftp-$n.so"
+  done
+}
+
+# list_install <root>: "mode path" of every installed file and link except
+# libtool .la files and CMake package files, sorted by path.
+list_install() {
+  [ -d "$1" ] || die "$1 does not exist: nothing was installed there"
+  (cd "$1" && find . \( -type f -o -type l \) ! -name '*.la' ! -path '*/cmake/*' \
+     -printf '%m %p\n' | sort -k2)
+}
+
+# elf_files <root>: every ELF file below <root> except static archives.
+elf_files() {
+  local f
+  find "$1" -type f ! -name '*.a' | while IFS= read -r f; do
+    if readelf -h "$f" > /dev/null 2>&1; then printf '%s\n' "$f"; fi
+  done
+}
+
+# rpath_of <file>: the RPATH or RUNPATH entries of an ELF file, one per line.
+rpath_of() {
+  readelf -d "$1" | sed -n 's/.*(R\(UN\)\{0,1\}PATH).*\[\(.*\)\].*/\2/p' | tr ':' '\n'
+}
+
+# check_rpaths <root>: no installed ELF file may point into the build or source
+# tree: every RPATH entry must start with $ORIGIN. At least one ELF file must
+# have been found, so that an empty scan cannot pass.
+check_rpaths() {
+  local root=$1 f entry n=0
+  while IFS= read -r f; do
+    n=$((n + 1))
+    while IFS= read -r entry; do
+      [ -z "$entry" ] && continue
+      case "$entry" in
+        '$ORIGIN'|'$ORIGIN/'*) ;;
+        *) die "$f has RPATH entry '$entry', which is not relative to \$ORIGIN" ;;
+      esac
+    done < <(rpath_of "$f")
+  done < <(elf_files "$root")
+  [ "$n" -gt 0 ] || die "no ELF file found below $root"
+}
+
+# need_rpath <file> <entry>...: the file's RPATH must contain every entry.
+need_rpath() {
+  local f=$1 entry; shift
+  for entry in "$@"; do
+    rpath_of "$f" | grep -qxF -- "$entry" \
+      || die "$f: RPATH '$(rpath_of "$f" | tr '\n' ':')' lacks '$entry'"
+  done
+}
+
+# check_package_files <prefix>: the exported CMake files must not mention the
+# build, source or install directory: the package must work from its prefix
+# alone. Returns the directory of lftp-config.cmake in $package_dir.
+check_package_files() {
+  local prefix=$1
+  package_dir=$(dirname "$(find "$prefix" -name lftp-config.cmake)")
+  [ -f "$package_dir/lftp-config.cmake" ] || die "no lftp-config.cmake below $prefix"
+  [ -f "$package_dir/lftp-config-version.cmake" ] || die "no lftp-config-version.cmake in $package_dir"
+  ls "$package_dir"/lftp-targets*.cmake > /dev/null 2>&1 || die "no lftp-targets*.cmake in $package_dir"
+  if grep -rnF -e "$PWD" "$package_dir"; then
+    die "exported CMake files in $package_dir mention $PWD (build, source or install tree)"
+  fi
+}
+
+# consume <name> <prefix>: build tests/cmake-consumer against the package in
+# <prefix> and run it. Only <prefix> is searched; the program must find its
+# libraries without LD_LIBRARY_PATH, and every liblftp library it loads must
+# come from <prefix>.
+consume() {
+  local name=$1 prefix=$2
+  cmake -S tests/cmake-consumer -B "build/consumer-$name" -G Ninja \
+    -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
+    -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
+  grep -q "^lftp_DIR:PATH=$prefix/.*/cmake/lftp\$" "build/consumer-$name/CMakeCache.txt" \
+    || die "consumer-$name did not find lftp in $prefix: $(grep '^lftp_DIR' "build/consumer-$name/CMakeCache.txt")"
+  cmake --build "build/consumer-$name"
+  env -u LD_LIBRARY_PATH -u LFTP_MODULE_PATH "build/consumer-$name/consumer" \
+    || die "consumer-$name exited with status $?"
+  ldd_of "build/consumer-$name/consumer"
+  if printf '%s\n' "$ldd_out" | grep 'liblftp' | grep -vF -e "$prefix/"; then
+    die "consumer-$name loads a liblftp library from outside $prefix"
+  fi
+}
+
 rm -f lib/config.h
 build_variant static
 bash tools/dev/compare-sources.sh
@@ -77,6 +195,7 @@ build_variant modules -DLFTP_WITH_MODULES=ON
 for m in proto-ftp proto-http proto-file proto-fish proto-sftp cmd-mirror cmd-sleep cmd-torrent; do
   [ -f "build/modules/src/$m.so" ] || die "build/modules/src/$m.so was not built"
 done
+check_shared_names build/modules/src build/modules/src
 [ -f build/modules/tests/.libs/module1.so ] || die "build/modules/tests/.libs/module1.so was not built"
 if grep -q -- -DNDEBUG build/modules/build.ninja; then die "build/modules defines NDEBUG"; fi
 run_tests modules 12 "$skips_common"
@@ -102,16 +221,19 @@ run_tests noapi 7 "$skips_common module1"
 
 # TLS variants: configure and build only.
 build_variant openssl -DLFTP_TLS=openssl -DLFTP_BUILD_TESTS=OFF
-ldd_out=$(ldd build/openssl/src/lftp)
-case "$ldd_out" in *libc.so*) ;; *) die "ldd printed nothing usable for build/openssl/src/lftp" ;; esac
+ldd_of build/openssl/src/lftp
 case "$ldd_out" in *libssl*) ;; *) die "build/openssl/src/lftp is not linked with libssl" ;; esac
 build_variant notls -DLFTP_TLS=none -DLFTP_BUILD_TESTS=OFF
-ldd_out=$(ldd build/notls/src/lftp)
-case "$ldd_out" in *libc.so*) ;; *) die "ldd printed nothing usable for build/notls/src/lftp" ;; esac
+ldd_of build/notls/src/lftp
 case "$ldd_out" in *libssl*|*libgnutls*) die "build/notls/src/lftp is linked with a TLS library" ;; esac
 
 ./configure --with-api >/dev/null
 bash tools/dev/compare-config.sh lib/config.h build/static/config.h
+# What Autotools installs, to compare with CMake's installation below. It needs
+# the real lib/config.h, so it comes before the stale header is put there.
+make -j "$jobs" > make-auto.log 2>&1 || { tail -30 make-auto.log; die "the Autotools build failed"; }
+make install DESTDIR="$PWD/inst-auto" > make-install-auto.log 2>&1 \
+  || { tail -30 make-install-auto.log; die "make install failed"; }
 # Stale in-tree headers (configure just made lib/config.h) must not be used.
 printf '#error stale in-tree header used\n' > lib/config.h
 cmake --build build/static --clean-first -j "$jobs"
@@ -131,3 +253,81 @@ check_ndebug build/ndebug-modules src/CMakeFiles/lftp.dir/lftp.cc.o \
   src/CMakeFiles/lftp_proto_ftp.dir/ftpclass.cc.o src/CMakeFiles/lftp_cmd_mirror.dir/MirrorJob.cc.o \
   src/CMakeFiles/lftp_network.dir/NetAccess.cc.o src/CMakeFiles/liblftp_api.dir/api/ApiPolicy.cc.o \
   tests/CMakeFiles/module1.dir/module1.cc.o tests/CMakeFiles/api-c-abi.dir/api-c-abi.cc.o
+
+# ---- Installation ----------------------------------------------------------
+# The installed files of the static build must equal what Autotools installs
+# (paths and modes; .la files and CMake package files left out).
+DESTDIR="$PWD/inst-cmake" cmake --install build/static > install-static.log 2>&1 \
+  || { tail -30 install-static.log; die "cmake --install of build/static failed"; }
+list_install inst-auto > list-auto.txt
+list_install inst-cmake > list-cmake.txt
+[ "$(wc -l < list-auto.txt)" -ge 30 ] \
+  || die "inst-auto has only $(wc -l < list-auto.txt) files: Autotools installed too little to compare against"
+[ -s list-cmake.txt ] || die "cmake --install installed no files (inst-cmake)"
+diff -u --label autotools --label cmake list-auto.txt list-cmake.txt \
+  || die "the installed files differ ('-' only in Autotools, '+' only in CMake; format: mode path)"
+# An edited configuration file survives a reinstall, with DESTDIR and without.
+conf=$(sed -n 's/^[0-9]* \.\(.*\/lftp\.conf\)$/\1/p' list-cmake.txt)
+[ -n "$conf" ] && [ "$(printf '%s\n' "$conf" | wc -l)" -eq 1 ] \
+  || die "expected one lftp.conf in the installed files, found: $conf"
+echo '# mine' > "inst-cmake$conf"
+DESTDIR="$PWD/inst-cmake" cmake --install build/static > /dev/null
+grep -qx '# mine' "inst-cmake$conf" || die "a reinstall with DESTDIR overwrote the edited $conf"
+check_rpaths inst-cmake
+
+# Installs under a prefix of their own, and the package used from there alone.
+cmake --install build/static --prefix "$PWD/pfx-static" > /dev/null
+pconf="$PWD/pfx-static/etc/lftp.conf"
+[ -f "$pconf" ] || die "cmake --install did not install $pconf"
+echo '# mine' > "$pconf"
+cmake --install build/static --prefix "$PWD/pfx-static" > /dev/null
+grep -qx '# mine' "$pconf" || die "a reinstall without DESTDIR overwrote the edited $pconf"
+cmake --install build/modules --prefix "$PWD/pfx-modules" > /dev/null
+check_rpaths pfx-static
+check_rpaths pfx-modules
+for v in static modules; do
+  check_package_files "$PWD/pfx-$v"
+done
+# The modular build installs relative RPATHs, so it needs neither the prefix it
+# was configured for nor its build tree: use it from another prefix with the
+# build tree gone.
+mv build/modules build/modules.moved
+libdir=$(dirname "$(find pfx-modules -name 'liblftp-tasks.so.0.0.0')")
+[ -d "$libdir" ] && [ "$(find pfx-modules -name 'liblftp-tasks.so.0.0.0' | wc -l)" -eq 1 ] \
+  || die "expected exactly one liblftp-tasks.so.0.0.0 below pfx-modules"
+version=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' build/modules.moved/config.h)
+[ -n "$version" ] || die "no VERSION in build/modules/config.h"
+check_shared_names "$libdir" "$libdir/lftp/$version"
+for m in proto-ftp proto-http proto-file proto-fish proto-sftp cmd-mirror cmd-sleep cmd-torrent \
+         liblftp-pty liblftp-network; do
+  [ -f "$libdir/lftp/$version/$m.so" ] || die "module $m.so is not installed in $libdir/lftp/$version"
+  need_rpath "$libdir/lftp/$version/$m.so" '$ORIGIN'
+done
+for m in proto-http cmd-mirror; do
+  need_rpath "$libdir/lftp/$version/$m.so" '$ORIGIN/../..'
+done
+for n in tasks jobs api; do
+  need_rpath "$libdir/liblftp-$n.so.0.0.0" '$ORIGIN'
+done
+# libtool installs shared libraries and modules as 755.
+for f in "$libdir"/liblftp-*.so.0.0.0 "$libdir/lftp/$version"/*.so; do
+  [ "$(stat -c %a "$f")" = 755 ] || die "$f is installed with mode $(stat -c %a "$f"), Autotools installs 755"
+done
+need_rpath pfx-modules/bin/lftp '$ORIGIN/../lib'
+consume static "$PWD/pfx-static"
+consume modules "$PWD/pfx-modules"
+mv build/modules.moved build/modules
+
+# An installed modular lftp loads a module with no environment help. It needs
+# the prefix it was configured for, so reconfigure build/modules for pfx-mod
+# (only the files that read the install directories are rebuilt).
+cmake -S . -B build/modules -DCMAKE_INSTALL_PREFIX="$PWD/pfx-mod" > /dev/null
+cmake --build build/modules -j "$jobs" > /dev/null
+cmake --install build/modules > /dev/null
+check_rpaths pfx-mod
+mv build/modules build/modules.moved
+env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c 'module proto-http; open file:///; ls' \
+  > installed-lftp.txt 2>&1 || { cat installed-lftp.txt; die "the installed modular lftp failed to load proto-http"; }
+env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c 'module cmd-mirror; module proto-sftp; exit' \
+  > installed-lftp.txt 2>&1 || { cat installed-lftp.txt; die "the installed modular lftp failed to load cmd-mirror and proto-sftp"; }
+mv build/modules.moved build/modules
