@@ -630,6 +630,28 @@ static void test_lscache_status_flush_and_atomic_config()
    assert(s.bytes_used == 0);
 }
 
+static void test_alias_set_refuses_bookmark_and_slot_proxy_values()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   lftp_bookmarks.Add("loop", "bm:loop");   // self-referential: ParsedURL expansion never terminates
+
+   assert(ResType::types_by_name && ResType::types_by_name->lookup("http:proxy") != 0);
+   assert(svc.SetAlias("px", "set http:proxy http://proxy.example.com:3128").ok());   // control: the setting resolves
+   assert(svc.DeleteAlias("px").ok());
+   static const char *const bad[] = {
+      "set http:proxy bm:loop", "set https:proxy BM:loop", "set ftp:proxy bm://loop/x", "set hftp:proxy slot:main",
+      "set http:proxy SLOT://main"
+   };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      ApiStatus st = svc.SetAlias("px", bad[i]);
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(Alias::Find("px") == 0);
+   }
+   lftp_bookmarks.Remove("loop");
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-bookmarks-cache";
@@ -645,6 +667,7 @@ int main(int argc, char **argv)
    test_fix1_bookmark_cases();
    test_fix2_hosts_and_aliases();
    test_lscache_status_flush_and_atomic_config();
+   test_alias_set_refuses_bookmark_and_slot_proxy_values();
 
    SMTask::CollectGarbage();
    return 0;

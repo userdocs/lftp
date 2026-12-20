@@ -756,6 +756,21 @@ static void test_check_host_and_default_protocol()
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "gopher").code == LFTP_API_ERR_POLICY_DENIED);
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "bm").code == LFTP_API_ERR_POLICY_DENIED);
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "../x").code == LFTP_API_ERR_POLICY_DENIED);
+
+   // proxy settings never carry bookmark or slot references (stored credentials, unbounded expansion)
+   static const char *const proxy_names[] = {"ftp:proxy", "http:proxy", "https:proxy", "hftp:proxy"};
+   static const char *const refs[] = {"bm:x", "BM:x", "Bm://x", "slot:x", "SLOT://x/y", "\t slot:x"};
+   for(size_t n = 0; n < sizeof(proxy_names) / sizeof(proxy_names[0]); n++) {
+      for(size_t v = 0; v < sizeof(refs) / sizeof(refs[0]); v++) {
+         ApiStatus st = policy.CheckSettingWrite(proxy_names[n], 0, refs[v]);
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+         assert(!strstr(st.message.get(), "x/y") && !strstr(st.message.get(), "bm:"));
+      }
+      assert(policy.CheckSettingWrite(proxy_names[n], 0, "http://proxy.example.com:3128").ok());
+      assert(policy.CheckSettingWrite(proxy_names[n], 0, "bmx.example.com").ok());
+      assert(policy.CheckSettingWrite(proxy_names[n], 0, 0).ok());
+   }
+   assert(policy.CheckSettingWrite("net:no-proxy", 0, "bm:x").ok());
 }
 
 int main(int argc, char **argv) {

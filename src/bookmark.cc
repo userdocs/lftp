@@ -112,6 +112,10 @@ void Bookmark::PostModify()
    if(!auto_sync)
       return;
 
+   // PreModify could not open or lock the file: do not truncate what it did not read.
+   if(bm_fd==-1)
+      return;
+
    // the file is already locked in PreModify.
    lseek(bm_fd,0,SEEK_SET);
 

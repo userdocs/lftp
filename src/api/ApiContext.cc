@@ -635,7 +635,10 @@ lftp_api_ctx_t *lftp_api_ctx_create(void)
 
 void lftp_api_ctx_destroy(lftp_api_ctx_t *ctx)
 {
+   if(!ctx)
+      return;
    delete ctx;
+   SMTask::CollectGarbage();   // release the deleted sessions' sockets and children now, not on the next Step
 }
 
 const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx)

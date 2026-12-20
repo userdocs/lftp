@@ -1166,6 +1166,98 @@ static void test_m2_bookmarks_aliases_cache_c_abi()
    lftp_api_ctx_destroy(ctx);
 }
 
+static int task_count(lftp_api_ctx_t *ctx)
+{
+   lftp_api_system_info_t info;
+   memset(&info, 0, sizeof(info));
+   assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+   return info.active_sm_tasks;
+}
+
+// Destroying a context releases the tasks it deleted at once, not at somebody else's next step.
+static void test_m2_ctx_destroy_collects_deleted_tasks()
+{
+   lftp_api_ctx_destroy(0);   // still a no-op
+
+   lftp_api_ctx_t *observer = lftp_api_ctx_create();
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(observer != 0 && ctx != 0);
+   (void)lftp_api_ctx_step(observer);
+   int before = task_count(observer);
+
+   lftp_api_session_open_params_t p;
+   lftp_api_session_info_t *info = 0;
+   for(int i = 0; i < 3; i++) {
+      memset(&p, 0, sizeof(p));
+      p.url_or_host = "127.0.0.1";
+      p.proto = "ftp";
+      p.user = "u";
+      p.password = "pw";
+      assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+      lftp_api_session_info_free(info);
+      info = 0;
+   }
+   assert(task_count(observer) > before);
+
+   lftp_api_ctx_destroy(ctx);
+   assert(task_count(observer) == before);   // no Step() or Schedule() ran in between
+   lftp_api_ctx_destroy(observer);
+}
+
+// Step() must tick verifications: a refused connection ends in ERROR without anybody else's help.
+static void test_m2_step_ticks_verification_to_error()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_settings_set(ctx, "net:max-retries", 0, "1") == LFTP_API_OK);
+   assert(lftp_api_settings_set(ctx, "net:reconnect-interval-base", 0, "1") == LFTP_API_OK);
+   assert(lftp_api_settings_set(ctx, "net:reconnect-interval-max", 0, "1") == LFTP_API_OK);
+   assert(lftp_api_settings_set(ctx, "net:timeout", 0, "5") == LFTP_API_OK);
+
+   lftp_api_session_open_params_t p;
+   lftp_api_session_info_t *info = 0;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "ftp://u:vpw@127.0.0.1:1/";   // nothing listens on port 1
+   p.verify = 1;
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_VERIFYING);
+   char id[64];
+   copy_text(id, sizeof(id), info->session_id);
+   lftp_api_session_info_free(info);
+   info = 0;
+
+   int state = LFTP_API_SESSION_VERIFYING;
+   for(int i = 0; i < 400 && state == LFTP_API_SESSION_VERIFYING; i++) {
+      (void)lftp_api_ctx_step(ctx);
+      assert(lftp_api_session_get(ctx, id, &info) == LFTP_API_OK);
+      state = info->state;
+      if(state == LFTP_API_SESSION_VERIFYING) {
+         lftp_api_session_info_free(info);
+         info = 0;
+         usleep(25 * 1000);   // at most about ten seconds in all
+      }
+   }
+   assert(state == LFTP_API_SESSION_ERROR);
+   assert(info->last_error_code != LFTP_API_OK);
+   assert(info->last_error[0] != '\0');
+   assert(!contains(info->last_error, "vpw") && !session_has(info, "vpw"));
+   lftp_api_session_info_free(info);
+   info = 0;
+
+   // the session accepts changes again
+   assert(lftp_api_session_cd(ctx, id, "/pub", 0, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_READY);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_close(ctx, id, 1) == LFTP_API_OK);
+
+   assert(lftp_api_settings_unset(ctx, "net:max-retries", 0) == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "net:reconnect-interval-base", 0) == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "net:reconnect-interval-max", 0) == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "net:timeout", 0) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -1179,5 +1271,7 @@ int main(int argc, char **argv)
    test_m2_bookmarks_aliases_cache_null_guards();
    test_m2_outputs_zeroed_on_refusal();
    test_m2_bookmarks_aliases_cache_c_abi();
+   test_m2_ctx_destroy_collects_deleted_tasks();
+   test_m2_step_ticks_verification_to_error();
    return 0;
 }

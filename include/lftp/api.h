@@ -98,6 +98,8 @@ typedef struct lftp_api_system_info {
 
 lftp_api_ctx_t *lftp_api_ctx_create(void);
 void lftp_api_ctx_destroy(lftp_api_ctx_t *ctx);
+/* Never NULL ("" for a NULL ctx or no error). The pointer stays valid until the
+   next call that takes the same ctx; copy the text if it must live longer. */
 const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx);
 
 /* Policy configuration (must be called before lftp_api_ctx_seal) */

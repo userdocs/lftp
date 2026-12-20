@@ -752,6 +752,15 @@ ApiStatus SessionSlotService::BuildAccess(const OpenTarget &t, FileAccess **out_
    if(!fa)
       return bad_arg("protocol is not supported", "proto");
 
+   // FileAccess::New may substitute another protocol (ftp -> hftp behind an http
+   // proxy); the allowlist covers the class that will really run.
+   ApiStatus pst = policy.CheckProtocol(nz(fa->GetProto()));
+   if(!pst.ok()) {
+      SMTaskRef<FileAccess> unused;
+      unused = fa;
+      return pst;
+   }
+
    if(t.is_file) {
       // never leave LocalAccess with its default xgetcwd()
       fa->SetCwd(FileAccess::Path(t.local_dir.get()));
@@ -1232,6 +1241,9 @@ void SessionSlotService::PushToSlot(SessionEntry *e)
 ApiStatus SessionSlotService::CheckForeignAccess(const FileAccess *fa, xstring_c *file_dir) const
 {
    ApiStatus st = policy.CheckProtocol(nz(fa->GetVisualProto()));
+   if(!st.ok())
+      return st;
+   st = policy.CheckProtocol(nz(fa->GetProto()));   // the class that really runs, after any substitution
    if(!st.ok())
       return st;
 

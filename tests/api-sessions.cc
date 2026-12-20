@@ -2077,6 +2077,78 @@ static void test_foreign_slots_and_cache_entries_are_rechecked()
    ConnectionSlot::Cleanup();
 }
 
+// FileAccess::New returns an hftp object for ftp/ftps behind an http(s) ftp:proxy; the
+// allowlist applies to the class that runs, not only to the scheme that was asked for.
+static void test_protocol_substitution_respects_allowlist()
+{
+   static const char *const schemes[] = {"ftp", "ftps"};
+   for(size_t k = 0; k < sizeof(schemes) / sizeof(schemes[0]); k++) {
+      const char *scheme = schemes[k];
+      xstring url;
+      url.setf("%s://u:pw@127.0.0.1:2121/", scheme);
+      SessionPool::CloseAllNonBlocking();
+      ConnectionSlot::Cleanup();
+
+      FileAccess *probe = FileAccess::New(scheme, "127.0.0.1", 0);
+      if(!probe)
+         continue;   // this build has no such protocol
+      SMTask::Delete(probe);
+
+      assert(ResMgr::Set("ftp:proxy", 0, "http://127.0.0.1:3128") == 0);
+
+      ApiPolicy allow_all;
+      allow_all.Seal();
+      BookmarkAliasCacheService bm_all(allow_all);
+      SessionSlotService all(allow_all, bm_all);
+
+      ApiPolicy only;
+      assert(only.ClearAllowedProtocols().ok());
+      assert(only.AddAllowedProtocol(scheme).ok());
+      only.Seal();
+      BookmarkAliasCacheService bm_only(only);
+      SessionSlotService svc(only, bm_only);
+
+      // the default allowlist names hftp, so the substituted object opens there
+      ApiSessionInfo info;
+      assert(open_url(all, url, &info).ok());
+      assert(!strcmp(S(info.proto), scheme));
+      assert(all.CloseSession(info.session_id.get(), false).ok());
+
+      assert(open_url(svc, url, 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(open_slot(svc, url, "subst", 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(svc.SetSlotUrl("subst2", url, 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(session_count(svc) == 0);
+      assert(slot_count(svc) == 0);
+
+      // objects the CLI made: a slot and a pooled session whose class is hftp
+      FileAccess *in_slot = cli_access(scheme, "127.0.0.1", "u", "pw");
+      assert(!strcmp(in_slot->GetProto(), "hftp") && !strcmp(in_slot->GetVisualProto(), scheme));
+      cli_set_slot("subst-cli", in_slot);
+      FileAccess *pooled = cli_access(scheme, "127.0.0.1", "u", "poolpw");
+      int pool_idx = cli_pool(pooled);
+      assert(pool_idx >= 0);
+
+      assert(svc.OpenSessionFromSlot("subst-cli", 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(svc.AdoptCachedSession(pool_idx, 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(SessionPool::PeekSession(pool_idx) == pooled);   // refusal leaves the pool alone
+      assert(session_count(svc) == 0);
+
+      assert(all.OpenSessionFromSlot("subst-cli", &info).ok());
+      assert(all.CloseSession(info.session_id.get(), false).ok());
+      assert(all.AdoptCachedSession(pool_idx, &info).ok());
+      assert(all.CloseSession(info.session_id.get(), false).ok());
+
+      // without the proxy the same allowlist opens the scheme
+      assert(ResMgr::Set("ftp:proxy", 0, (const char *)0) == 0);
+      assert(open_url(svc, url, &info).ok());
+      assert(svc.CloseSession(info.session_id.get(), false).ok());
+
+      SessionPool::CloseAllNonBlocking();
+      ConnectionSlot::Cleanup();
+   }
+   assert(ResMgr::Set("ftp:proxy", 0, (const char *)0) == 0);
+}
+
 // ConnectionSlot::Set() skips the update when SameLocationAs() is true, and the
 // protocols compare different things: every kind of change must still reach the slot.
 static void test_slot_propagation_per_protocol()
@@ -2508,6 +2580,7 @@ int main(int argc, char **argv)
    test_slot_propagation_per_protocol();
    test_slot_binding_follows_live_verification();
    test_cd_refuses_url_forms_without_expanding_them();
+   test_protocol_substitution_respects_allowlist();
    test_remote_cwd_redaction_and_plain_paths();
    test_borrow_refuses_an_object_left_open();
    test_http_cwd_url_after_login();

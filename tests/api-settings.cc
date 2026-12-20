@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <string.h>
 #include "ResMgr.h"
+#include "bookmark.h"
 #include "api/ApiPolicy.h"
 #include "api/SettingsService.h"
 
@@ -344,6 +345,47 @@ static void test_unlocked_tier2_policy()
    assert(svc.Set("sftp:connect-program", 0, "/bin/false").code == LFTP_API_ERR_POLICY_DENIED);
 }
 
+static void test_proxy_settings_refuse_bookmark_and_slot_references()
+{
+   using namespace lftp_api;
+   ApiPolicy policy;
+   policy.Seal();
+   SettingsService svc(policy);
+   // a bookmark that names itself: ParsedURL expansion recurses without end
+   lftp_bookmarks.Add("loop", "bm:loop");
+
+   static const char *const names[] = {"http:proxy", "https:proxy", "hftp:proxy", "ftp:proxy"};
+   static const char *const values[] = {
+      "bm:loop", "BM:loop", "Bm://loop", "bm:loop/x", " bm:loop", "slot:main", "SLOT:main", "slot://main/x"
+   };
+   for(size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+      for(size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+         ApiStatus st = svc.Set(names[n], 0, values[v]);
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+         assert(!strstr(st.message.get(), "loop") && !strstr(st.message.get(), "main"));
+
+         ApiSettingMutation item[2];
+         item[0].name.set("net:max-retries");
+         item[0].value.set("9");
+         item[1].name.set(names[n]);
+         item[1].value.set(values[v]);
+         assert(svc.ApplyBatch(item, 2).code == LFTP_API_ERR_POLICY_DENIED);
+      }
+   }
+   // nothing was applied
+   ApiSettingEntry e;
+   assert(svc.Get("http:proxy", 0, &e).ok());
+   assert(!e.is_overridden);
+   assert(svc.Get("net:max-retries", 0, &e).ok());
+   assert(strcmp(e.effective_value, "9") != 0);
+
+   // ordinary proxies and a bookmark-like word that is not a prefix still work
+   assert(svc.Set("http:proxy", 0, "http://proxy.example.com:3128").ok());
+   assert(svc.Set("http:proxy", 0, "bmx.example.com:3128").ok());
+   assert(svc.Unset("http:proxy", 0).ok());
+   lftp_bookmarks.Remove("loop");
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-settings";
@@ -352,5 +394,6 @@ int main(int argc, char **argv)
    test_review_focus_security_guards();
    test_atomic_batch_rollback();
    test_unlocked_tier2_policy();
+   test_proxy_settings_refuse_bookmark_and_slot_references();
    return 0;
 }

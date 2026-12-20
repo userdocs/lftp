@@ -342,6 +342,21 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
          canonical_name);
    }
 
+   // The proxy validators and users of these settings expand "bm:" and "slot:"
+   // references (stored credentials, and a self-referential bookmark never
+   // terminates). Refuse them by text before any ParsedURL is built.
+   if(IsUrlCredentialSetting(canonical_name) && new_value) {
+      const char *v = new_value;
+      while(*v == ' ' || (*v >= '\t' && *v <= '\r'))
+         v++;
+      if(strncasecmp(v, "bm:", 3) == 0 || strncasecmp(v, "slot:", 5) == 0) {
+         return ApiStatus::Error(
+            LFTP_API_ERR_POLICY_DENIED,
+            "bookmark and slot references are not allowed in proxy settings",
+            canonical_name);
+      }
+   }
+
    if(strcmp(canonical_name, "cmd:default-protocol") == 0 && new_value) {
       if(strcasecmp(new_value, "file") == 0 || !CheckProtocol(new_value).ok()) {
          return ApiStatus::Error(
