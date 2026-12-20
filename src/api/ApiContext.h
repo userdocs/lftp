@@ -23,6 +23,8 @@
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
 #include "api/ApiStatus.h"
+#include "api/BookmarkAliasCacheService.h"
+#include "api/SessionSlotService.h"
 #include "api/SettingsService.h"
 
 namespace lftp_api {
@@ -30,6 +32,8 @@ namespace lftp_api {
 class ApiContext {
    ApiPolicy policy;
    SettingsService settings;
+   BookmarkAliasCacheService bookmarks_cache;   // before sessions: SessionSlotService refers to it
+   SessionSlotService sessions;
    ApiStatus last_status;
    int debug_level;
 
@@ -44,6 +48,10 @@ public:
    const ApiPolicy &Policy() const { return policy; }
    SettingsService &Settings() { return settings; }
    const SettingsService &Settings() const { return settings; }
+   BookmarkAliasCacheService &BookmarksAliasesCache() { return bookmarks_cache; }
+   const BookmarkAliasCacheService &BookmarksAliasesCache() const { return bookmarks_cache; }
+   SessionSlotService &Sessions() { return sessions; }
+   const SessionSlotService &Sessions() const { return sessions; }
 
    const ApiStatus &LastStatus() const { return last_status; }
    const char *LastErrorMessage() const;
@@ -53,6 +61,8 @@ public:
    ApiStatus AllowHostExec(bool allow);
    ApiStatus ClearAllowedLocalDirs();
    ApiStatus AddAllowedLocalDir(const char *dir_path);
+   ApiStatus ClearAllowedProtocols();
+   ApiStatus AddAllowedProtocol(const char *proto);
 
    void Seal();
    int Step();
@@ -66,6 +76,24 @@ public:
    ApiStatus SetSetting(const char *name, const char *closure, const char *value);
    ApiStatus UnsetSetting(const char *name, const char *closure);
    ApiStatus ApplySettingsBatch(const ApiSettingMutation *items, int count);
+
+   // Every state-changing session, slot and scache call seals the policy first.
+   // Reads go through Sessions() directly and do not seal.
+   ApiStatus OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out);
+   ApiStatus LoginSession(const char *session_id, const char *user, const char *password, bool verify,
+                          ApiSessionInfo *out);
+   ApiStatus AnonymousLoginSession(const char *session_id, bool verify, ApiSessionInfo *out);
+   ApiStatus ChangeRemoteDir(const char *session_id, const char *remote_path, bool verify, ApiSessionInfo *out);
+   ApiStatus SetLocalDir(const char *session_id, const char *local_path, ApiSessionInfo *out);
+   ApiStatus DisconnectIdleSession(const char *session_id, bool all_sessions);
+   ApiStatus CloseSession(const char *session_id, bool disconnect);
+   ApiStatus AssignSlotFromSession(const char *slot_name, const char *session_id, ApiSlotEntry *out);
+   ApiStatus SetSlotUrl(const char *slot_name, const char *url, ApiSlotEntry *out);
+   ApiStatus OpenSessionFromSlot(const char *slot_name, ApiSessionInfo *out);
+   ApiStatus DeleteSlot(const char *slot_name);
+   ApiStatus AdoptCachedSession(int pool_index, ApiSessionInfo *out);
+   ApiStatus CloseCachedSession(int pool_index);
+   ApiStatus ClearCachedSessions(int *out_closed_count);
 };
 
 } // namespace lftp_api

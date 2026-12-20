@@ -19,7 +19,10 @@
 
 #include <config.h>
 #include <assert.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "lftp/api.h"
 
 char *program_name;
@@ -326,6 +329,527 @@ static void test_auto_seal_on_operational_calls()
    }
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 2: protocol policy, sessions, slots and the connection cache
+// ---------------------------------------------------------------------------
+
+static int is_sealed(lftp_api_ctx_t *ctx)
+{
+   lftp_api_system_info_t info;
+   assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+   return info.policy_sealed;
+}
+
+static int contains(const char *haystack, const char *needle)
+{
+   return haystack != 0 && strstr(haystack, needle) != 0;
+}
+
+// Text fields of returned structs are never NULL.
+static void check_session_text(const lftp_api_session_info_t *i)
+{
+   assert(i->session_id && i->proto && i->host && i->port && i->user && i->connect_url);
+   assert(i->remote_cwd && i->local_cwd && i->slot_name && i->last_error);
+   assert(i->has_password == 0 || i->has_password == 1);
+   assert(i->is_connected == 0 || i->is_connected == 1);
+}
+
+static int session_has(const lftp_api_session_info_t *i, const char *needle)
+{
+   return contains(i->session_id, needle) || contains(i->proto, needle) || contains(i->host, needle)
+       || contains(i->port, needle) || contains(i->user, needle) || contains(i->connect_url, needle)
+       || contains(i->remote_cwd, needle) || contains(i->local_cwd, needle)
+       || contains(i->slot_name, needle) || contains(i->last_error, needle);
+}
+
+static void test_m2_null_guards_and_free_helpers()
+{
+   // a NULL context is refused everywhere
+   lftp_api_session_info_t *info = 0;
+   lftp_api_session_info_t *infos = 0;
+   lftp_api_slot_entry_t *slot = 0;
+   lftp_api_slot_entry_t *slots = 0;
+   lftp_api_scache_entry_t *cached = 0;
+   size_t count = 0;
+   int closed = 0;
+   lftp_api_session_open_params_t params;
+   memset(&params, 0, sizeof(params));
+   params.url_or_host = "ftp://127.0.0.1/";
+
+   assert(lftp_api_policy_clear_allowed_protocols(0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_policy_add_allowed_protocol(0, "ftp") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_open(0, &params, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_get(0, "s1", &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_list(0, &infos, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_login(0, "s1", "u", "p", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_anon(0, "s1", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_cd(0, "s1", "x", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_lcd(0, "s1", "x", &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_disconnect_idle(0, "s1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_close(0, "s1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_list(0, &slots, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_get(0, "a", &slot) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_assign_session(0, "a", "s1", &slot) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_set_url(0, "a", "ftp://h/", &slot) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_open_session(0, "a", &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_delete(0, "a") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_list(0, &cached, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_adopt(0, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_close(0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_clear(0, &closed) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // free helpers are no-ops on NULL
+   lftp_api_session_info_free(0);
+   lftp_api_session_info_array_free(0, 0);
+   lftp_api_session_info_array_free(0, 5);
+   lftp_api_slot_entry_free(0);
+   lftp_api_slot_entry_array_free(0, 0);
+   lftp_api_scache_entry_array_free(0, 0);
+
+   // NULL params or outputs are refused before anything is changed (the policy stays unsealed)
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_session_info_t dummy_info;
+   lftp_api_slot_entry_t dummy_slot;
+   lftp_api_scache_entry_t dummy_cache;
+   info = &dummy_info;
+   assert(lftp_api_session_open(ctx, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(lftp_api_session_open(ctx, &params, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_get(ctx, "s1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_login(ctx, "s1", "u", "p", 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_anon(ctx, "s1", 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_cd(ctx, "s1", "x", 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_lcd(ctx, "s1", "x", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_get(ctx, "a", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_assign_session(ctx, "a", "s1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_set_url(ctx, "a", "ftp://h/", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_open_session(ctx, "a", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_adopt(ctx, 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_clear(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   infos = &dummy_info;
+   slots = &dummy_slot;
+   cached = &dummy_cache;
+   count = 7;
+   assert(lftp_api_session_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   assert(lftp_api_session_list(ctx, &infos, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(infos == 0);
+   assert(lftp_api_slot_list(ctx, &slots, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(slots == 0);
+   assert(lftp_api_slot_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_list(ctx, &cached, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(cached == 0);
+   assert(lftp_api_scache_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!is_sealed(ctx));
+
+   // plain reads do not seal; mutations do
+   assert(lftp_api_session_list(ctx, &infos, &count) == LFTP_API_OK);
+   lftp_api_session_info_array_free(infos, count);
+   assert(lftp_api_session_get(ctx, "nosuch", &info) == LFTP_API_ERR_NOT_FOUND);
+   assert(info == 0);
+   assert(lftp_api_slot_get(ctx, "nosuch", &slot) == LFTP_API_ERR_NOT_FOUND);
+   assert(slot == 0);
+   assert(lftp_api_slot_list(ctx, &slots, &count) == LFTP_API_OK);
+   lftp_api_slot_entry_array_free(slots, count);
+   assert(lftp_api_scache_list(ctx, &cached, &count) == LFTP_API_OK);
+   lftp_api_scache_entry_array_free(cached, count);
+   assert(!is_sealed(ctx));
+   assert(lftp_api_session_close(ctx, "nosuch", 1) == LFTP_API_ERR_NOT_FOUND);
+   assert(is_sealed(ctx));
+
+   // invalid arguments of the remaining entrypoints
+   assert(lftp_api_session_close(ctx, 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_delete(ctx, "nosuch") == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_scache_close(ctx, -1) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_scache_adopt(ctx, -1, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+
+   lftp_api_ctx_destroy(ctx);
+}
+
+// Bounded copies (clang-tidy rejects strcpy/strcat); every use is size-checked.
+static void copy_text(char *dst, size_t size, const char *src)
+{
+   size_t n = 0;
+   while(src[n]) {
+      assert(n + 1 < size);
+      dst[n] = src[n];
+      n++;
+   }
+   dst[n] = '\0';
+}
+
+static void join_path(char *dst, size_t size, const char *dir, const char *name)
+{
+   copy_text(dst, size, dir);
+   size_t dl = strlen(dst);
+   assert(dl + 1 < size);
+   dst[dl] = '/';
+   dst[dl + 1] = '\0';
+   copy_text(dst + dl + 1, size - dl - 1, name);
+}
+
+static const char *const m2_sandbox_dirs[] = { "dir_a", "dir_a/sub", "dir_b" };
+
+static void make_m2_sandbox(char *root_out, size_t size)
+{
+   char tmpl[] = "/tmp/lftp-c-abi-m2-XXXXXX";
+   assert(mkdtemp(tmpl) != 0);
+   char *resolved = realpath(tmpl, 0);
+   assert(resolved != 0);
+   copy_text(root_out, size, resolved);
+   free(resolved);
+   for(size_t i = 0; i < sizeof(m2_sandbox_dirs) / sizeof(m2_sandbox_dirs[0]); i++) {
+      char path[512];
+      join_path(path, sizeof(path), root_out, m2_sandbox_dirs[i]);
+      assert(mkdir(path, 0700) == 0);
+   }
+}
+
+static void remove_m2_sandbox(const char *root)
+{
+   for(size_t i = sizeof(m2_sandbox_dirs) / sizeof(m2_sandbox_dirs[0]); i-- > 0; ) {
+      char path[512];
+      join_path(path, sizeof(path), root, m2_sandbox_dirs[i]);
+      assert(rmdir(path) == 0);
+   }
+   assert(rmdir(root) == 0);
+}
+
+static void test_m2_sessions_slots_scache_c_abi()
+{
+   char root[256];
+   char dir_a[300];
+   char dir_a_sub[320];
+   make_m2_sandbox(root, sizeof(root));
+   join_path(dir_a, sizeof(dir_a), root, "dir_a");
+   join_path(dir_a_sub, sizeof(dir_a_sub), dir_a, "sub");
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_local_dir(ctx, root) == LFTP_API_OK);
+   assert(lftp_api_policy_clear_allowed_protocols(ctx) == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_protocol(ctx, "ftp") == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_protocol(ctx, "file") == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_protocol(ctx, "bad/proto") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_policy_add_allowed_protocol(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // start from an empty process-global connection cache
+   int closed = -1;
+   assert(lftp_api_scache_clear(ctx, &closed) == LFTP_API_OK);
+   assert(closed >= 0);
+   assert(is_sealed(ctx));   // scache_clear is a mutation and sealed the policy
+   assert(lftp_api_policy_add_allowed_protocol(ctx, "http") == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_policy_clear_allowed_protocols(ctx) == LFTP_API_ERR_POLICY_DENIED);
+
+   lftp_api_session_open_params_t p;
+   lftp_api_session_info_t *info = 0;
+
+   // a protocol outside the allowlist is denied; no output, no secret in the message
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "http://example.com";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_ERR_POLICY_DENIED);
+   assert(info == 0);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "gopher://alice:s3cr3t@127.0.0.1/";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_ERR_POLICY_DENIED);
+   assert(info == 0);
+   assert(!contains(lftp_api_last_error_message(ctx), "s3cr3t"));
+
+   // a user without a password is refused (never resolved from ~/.netrc); "" is an explicit blank
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "127.0.0.1";
+   p.proto = "ftp";
+   p.user = "alice";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+   p.password = "";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info != 0 && info->has_password == 0);   // a blank password is not "a password"
+   check_session_text(info);
+   assert(lftp_api_session_close(ctx, info->session_id, 1) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+
+   // open an ftp session bound to a slot (nothing is contacted: verify is off)
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "127.0.0.1";
+   p.proto = "ftp";
+   p.port = "2121";
+   p.user = "alice";
+   p.password = "s3cr3t";
+   p.slot_name = "s_main";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info != 0);
+   check_session_text(info);
+   char main_id[64];
+   copy_text(main_id, sizeof(main_id), info->session_id);
+   assert(!strcmp(info->proto, "ftp"));
+   assert(!strcmp(info->host, "127.0.0.1"));
+   assert(!strcmp(info->port, "2121"));
+   assert(!strcmp(info->user, "alice"));
+   assert(info->has_password == 1);
+   assert(contains(info->connect_url, "***"));
+   assert(!session_has(info, "s3cr3t"));
+   assert(!strcmp(info->slot_name, "s_main"));
+   assert(!strcmp(info->local_cwd, root));
+   assert(info->is_connected == 0);
+   assert(info->state == LFTP_API_SESSION_READY);
+   assert(info->last_error_code == LFTP_API_OK);
+   assert(!strcmp(info->last_error, ""));
+   lftp_api_session_info_free(info);
+   info = 0;
+
+   // get and list
+   assert(lftp_api_session_get(ctx, main_id, &info) == LFTP_API_OK);
+   assert(!strcmp(info->session_id, main_id));
+   lftp_api_session_info_free(info);
+   info = 0;
+   {
+      lftp_api_session_info_t *items = 0;
+      size_t n = 0;
+      size_t found = 0;
+      assert(lftp_api_session_list(ctx, &items, &n) == LFTP_API_OK);
+      assert(n >= 1 && items != 0);
+      for(size_t i = 0; i < n; i++) {
+         check_session_text(&items[i]);
+         assert(!session_has(&items[i], "s3cr3t"));
+         if(!strcmp(items[i].session_id, main_id))
+            found++;
+      }
+      assert(found == 1);
+      lftp_api_session_info_array_free(items, n);
+   }
+
+   // cd (unverified), propagated to the bound slot; lcd confined
+   assert(lftp_api_session_cd(ctx, main_id, "pub", 0, &info) == LFTP_API_OK);
+   assert(!strcmp(info->remote_cwd, "~/pub"));
+   assert(info->state == LFTP_API_SESSION_READY);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_lcd(ctx, main_id, "dir_a", &info) == LFTP_API_OK);
+   assert(!strcmp(info->local_cwd, dir_a));
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_lcd(ctx, main_id, "/etc", &info) == LFTP_API_ERR_POLICY_DENIED);
+   assert(info == 0);
+   assert(lftp_api_session_lcd(ctx, main_id, "..", &info) == LFTP_API_ERR_POLICY_DENIED);
+
+   lftp_api_slot_entry_t *slot = 0;
+   assert(lftp_api_slot_get(ctx, "s_main", &slot) == LFTP_API_OK);
+   assert(!strcmp(slot->name, "s_main"));
+   assert(!strcmp(slot->proto, "ftp"));
+   assert(!strcmp(slot->user, "alice"));
+   assert(slot->has_password == 1);
+   assert(!strcmp(slot->remote_cwd, "~/pub"));
+   assert(contains(slot->connect_url, "***") && !contains(slot->connect_url, "s3cr3t"));
+   lftp_api_slot_entry_free(slot);
+   slot = 0;
+   {
+      lftp_api_slot_entry_t *items = 0;
+      size_t n = 0;
+      assert(lftp_api_slot_list(ctx, &items, &n) == LFTP_API_OK);
+      size_t found = 0;
+      for(size_t i = 0; i < n; i++) {
+         assert(items[i].name && items[i].connect_url && items[i].remote_cwd && items[i].host);
+         assert(!contains(items[i].connect_url, "s3cr3t"));
+         if(!strcmp(items[i].name, "s_main"))
+            found++;
+      }
+      assert(found == 1);
+      lftp_api_slot_entry_array_free(items, n);
+   }
+
+   // a slot opens an independent, unbound session
+   assert(lftp_api_slot_open_session(ctx, "s_main", &info) == LFTP_API_OK);
+   char clone_id[64];
+   copy_text(clone_id, sizeof(clone_id), info->session_id);
+   assert(strcmp(clone_id, main_id) != 0);
+   assert(!strcmp(info->slot_name, ""));
+   assert(!strcmp(info->remote_cwd, "~/pub"));
+   assert(info->has_password == 1 && !session_has(info, "s3cr3t"));
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_slot_open_session(ctx, "missing_slot", &info) == LFTP_API_ERR_NOT_FOUND);
+   assert(info == 0);
+
+   // slot set_url goes through the validated pipeline; assign, delete
+   assert(lftp_api_slot_set_url(ctx, "s_url", "ftp://bob:pw2@127.0.0.1:2222/x", &slot) == LFTP_API_OK);
+   assert(!strcmp(slot->port, "2222"));
+   assert(!strcmp(slot->user, "bob"));
+   assert(slot->has_password == 1);
+   assert(!contains(slot->connect_url, "pw2") && contains(slot->connect_url, "***"));
+   lftp_api_slot_entry_free(slot);
+   slot = 0;
+   assert(lftp_api_slot_set_url(ctx, "s_bad", "gopher://127.0.0.1/", &slot) == LFTP_API_ERR_POLICY_DENIED);
+   assert(slot == 0);
+   assert(lftp_api_slot_get(ctx, "s_bad", &slot) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_slot_assign_session(ctx, "s_two", clone_id, &slot) == LFTP_API_OK);
+   assert(!strcmp(slot->name, "s_two"));
+   lftp_api_slot_entry_free(slot);
+   slot = 0;
+   assert(lftp_api_slot_assign_session(ctx, "s_two", "nosuch", &slot) == LFTP_API_ERR_NOT_FOUND);
+   assert(slot == 0);
+   assert(lftp_api_slot_delete(ctx, "s_url") == LFTP_API_OK);
+   assert(lftp_api_slot_delete(ctx, "s_url") == LFTP_API_ERR_NOT_FOUND);
+
+   // login (explicit password required) and anonymous login, both unverified
+   assert(lftp_api_session_login(ctx, clone_id, "carol", 0, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+   assert(lftp_api_session_login(ctx, clone_id, "carol", "pw3", 0, &info) == LFTP_API_OK);
+   assert(!strcmp(info->user, "carol") && info->has_password == 1);
+   assert(!session_has(info, "pw3"));
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_anon(ctx, clone_id, 0, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_READY);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_disconnect_idle(ctx, clone_id, 0) == LFTP_API_OK);
+   assert(lftp_api_session_disconnect_idle(ctx, 0, 1) == LFTP_API_OK);
+   assert(lftp_api_session_disconnect_idle(ctx, "nosuch", 0) == LFTP_API_ERR_NOT_FOUND);
+
+   // file: sessions are confined; a verified open and cd are READY at once
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "file://";
+   p.verify = 1;
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_READY);
+   assert(!strcmp(info->remote_cwd, root));
+   char file_id[64];
+   copy_text(file_id, sizeof(file_id), info->session_id);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_cd(ctx, file_id, "dir_a/sub", 1, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_READY);
+   assert(!strcmp(info->remote_cwd, dir_a_sub));
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_cd(ctx, file_id, "/etc", 1, &info) == LFTP_API_ERR_POLICY_DENIED);
+   assert(info == 0);
+   assert(lftp_api_session_close(ctx, file_id, 0) == LFTP_API_OK);   // a file: session is never pooled
+
+   // connection cache: close without disconnect pools the session; list, adopt, close, clear
+   assert(lftp_api_session_close(ctx, main_id, 0) == LFTP_API_OK);
+   assert(lftp_api_session_get(ctx, main_id, &info) == LFTP_API_ERR_NOT_FOUND);
+   lftp_api_scache_entry_t *cached = 0;
+   size_t cached_n = 0;
+   assert(lftp_api_scache_list(ctx, &cached, &cached_n) == LFTP_API_OK);
+   assert(cached_n == 1 && cached != 0);
+   assert(cached[0].pool_index >= 0);
+   assert(!strcmp(cached[0].proto, "ftp") && !strcmp(cached[0].user, "alice"));
+   assert(cached[0].has_password == 1 && cached[0].is_connected == 0);
+   assert(contains(cached[0].connect_url, "***"));
+   assert(!contains(cached[0].connect_url, "s3cr3t") && !contains(cached[0].remote_cwd, "s3cr3t"));
+   assert(cached[0].host && cached[0].port && cached[0].remote_cwd);
+   int pool_index = cached[0].pool_index;
+   lftp_api_scache_entry_array_free(cached, cached_n);
+   cached = 0;
+
+   assert(lftp_api_scache_adopt(ctx, pool_index, &info) == LFTP_API_OK);
+   assert(strcmp(info->session_id, main_id) != 0);   // ids are never reused
+   assert(!strcmp(info->slot_name, ""));
+   assert(!strcmp(info->user, "alice") && info->state == LFTP_API_SESSION_READY);
+   assert(!session_has(info, "s3cr3t"));
+   char adopted_id[64];
+   copy_text(adopted_id, sizeof(adopted_id), info->session_id);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_scache_adopt(ctx, pool_index, &info) == LFTP_API_ERR_NOT_FOUND);
+   assert(info == 0);
+   assert(lftp_api_scache_list(ctx, &cached, &cached_n) == LFTP_API_OK);
+   assert(cached_n == 0 && cached == 0);
+
+   assert(lftp_api_session_close(ctx, adopted_id, 0) == LFTP_API_OK);
+   assert(lftp_api_scache_list(ctx, &cached, &cached_n) == LFTP_API_OK);
+   assert(cached_n == 1);
+   pool_index = cached[0].pool_index;
+   lftp_api_scache_entry_array_free(cached, cached_n);
+   assert(lftp_api_scache_close(ctx, pool_index) == LFTP_API_OK);
+   assert(lftp_api_scache_close(ctx, pool_index) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_session_close(ctx, clone_id, 0) == LFTP_API_OK);
+   closed = -1;
+   assert(lftp_api_scache_clear(ctx, &closed) == LFTP_API_OK);
+   assert(closed == 1);
+   assert(lftp_api_scache_clear(ctx, &closed) == LFTP_API_OK && closed == 0);
+
+   // a verifying session (loopback port 1: nothing listens) progresses only through
+   // lftp_api_ctx_step, refuses changes while busy, and close cancels it
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "ftp://u:vpw@127.0.0.1:1/";
+   p.verify = 1;
+   p.slot_name = "s_verify";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_VERIFYING);
+   assert(!session_has(info, "vpw"));
+   char verify_id[64];
+   copy_text(verify_id, sizeof(verify_id), info->session_id);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_cd(ctx, verify_id, "x", 0, &info) == LFTP_API_ERR_CONFLICT);
+   assert(info == 0);
+   for(int i = 0; i < 20; i++)
+      assert(lftp_api_ctx_step(ctx) >= 0);
+   assert(lftp_api_session_get(ctx, verify_id, &info) == LFTP_API_OK);
+   assert(info->state != LFTP_API_SESSION_READY);   // the host never answers
+   assert(!session_has(info, "vpw"));
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(lftp_api_session_close(ctx, verify_id, 0) == LFTP_API_OK);
+   assert(lftp_api_scache_list(ctx, &cached, &cached_n) == LFTP_API_OK);
+   assert(cached_n == 0);   // a session that never verified is not pooled
+   assert(lftp_api_slot_get(ctx, "s_verify", &slot) == LFTP_API_ERR_NOT_FOUND);   // and never bound
+
+   // leave one bound session, one open session and one verifying session behind
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "ftp://u:vpw@127.0.0.1:1/";
+   p.verify = 1;
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   assert(info->state == LFTP_API_SESSION_VERIFYING);
+   lftp_api_session_info_free(info);
+   info = 0;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "ftp://127.0.0.1:2121/";
+   p.slot_name = "s_bound";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "ftp://127.0.0.1:2121/";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+   for(int i = 0; i < 5; i++)
+      assert(lftp_api_ctx_step(ctx) >= 0);
+   lftp_api_ctx_destroy(ctx);
+
+   // slots and the connection cache are process-global: a new context sees and cleans them
+   ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   {
+      lftp_api_slot_entry_t *items = 0;
+      size_t n = 0;
+      assert(lftp_api_slot_list(ctx, &items, &n) == LFTP_API_OK);
+      size_t seen_bound = 0;
+      for(size_t i = 0; i < n; i++) {
+         if(!strcmp(items[i].name, "s_bound"))
+            seen_bound++;
+      }
+      assert(seen_bound == 1);
+      for(size_t i = 0; i < n; i++)
+         assert(lftp_api_slot_delete(ctx, items[i].name) == LFTP_API_OK);
+      lftp_api_slot_entry_array_free(items, n);
+   }
+   assert(lftp_api_scache_clear(ctx, &closed) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   remove_m2_sandbox(root);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -334,5 +858,7 @@ int main(int argc, char **argv)
    test_null_guards_and_free_helpers();
    test_policy_system_and_crud();
    test_auto_seal_on_operational_calls();
+   test_m2_null_guards_and_free_helpers();
+   test_m2_sessions_slots_scache_c_abi();
    return 0;
 }

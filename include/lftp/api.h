@@ -137,6 +137,160 @@ lftp_api_err_t lftp_api_settings_unset(
 lftp_api_err_t lftp_api_settings_apply_batch(
    lftp_api_ctx_t *ctx, const lftp_api_setting_mutation_t *items, size_t count);
 
+/*
+ * Sessions, named slots and the connection cache (scache).
+ *
+ * Ownership: every struct or array returned through an out parameter belongs
+ * to the caller and goes to the matching *_free function; the free functions
+ * accept NULL (and a NULL array with any count). Out parameters are mandatory:
+ * a NULL one yields LFTP_API_ERR_INVALID_ARGUMENT before anything is changed,
+ * and every out parameter is set to 0 on entry, so a failed call never leaves
+ * garbage behind. Text fields in returned structs are never NULL (absent text
+ * is ""); boolean fields are 0 or 1.
+ *
+ * Redaction: connect_url, remote_cwd and last_error never contain a password
+ * (it is shown as "***"); has_password only says that one is stored.
+ *
+ * Operations that change anything (open, login, anon, cd, lcd, close,
+ * disconnect_idle, slot assign/set/open/delete, scache adopt/close/clear) seal
+ * the policy first, like the settings mutators. Plain reads (get, list) do not.
+ *
+ * Verification: with verify != 0 a session returns in state
+ * LFTP_API_SESSION_VERIFYING and progresses only through lftp_api_ctx_step().
+ * Verification has no deadline of its own: a silent host stays VERIFYING until
+ * lftp's own retry limits (net:max-retries, net:timeout) run out, and
+ * lftp_api_session_close() cancels it. While a session is VERIFYING it is busy
+ * and refuses further changes with LFTP_API_ERR_CONFLICT.
+ *
+ * Slots, the connection cache, bookmarks, aliases and the listing cache are
+ * process-global: all contexts and the lftp command line share them. A slot
+ * that is edited, replaced or deleted from elsewhere unbinds the API session
+ * that was bound to it (the session keeps working; the slot is never
+ * re-created behind the editor's back).
+ *
+ * A NULL password means "not supplied" (a user without a password is
+ * refused: ~/.netrc and other sessions' passwords are never consulted);
+ * "" is an explicit blank password.
+ */
+
+/* Protocol allowlist. Startup configuration only: LFTP_API_ERR_POLICY_DENIED
+ * once the policy is sealed. An empty allowlist denies every protocol. */
+lftp_api_err_t lftp_api_policy_clear_allowed_protocols(lftp_api_ctx_t *ctx);
+lftp_api_err_t lftp_api_policy_add_allowed_protocol(lftp_api_ctx_t *ctx, const char *proto);
+
+typedef struct lftp_api_session_open_params {
+   const char *url_or_host;
+   const char *proto;
+   const char *port;
+   const char *user;
+   const char *password;   /* NULL: not supplied; "": blank password */
+   int anonymous;
+   int no_bookmark;
+   const char *slot_name;  /* bind the new session to this slot (after verification succeeds) */
+   int verify;
+} lftp_api_session_open_params_t;
+
+typedef struct lftp_api_session_info {
+   const char *session_id;
+   const char *proto;
+   const char *host;
+   const char *port;
+   const char *user;
+   int has_password;
+   const char *connect_url;
+   const char *remote_cwd;
+   const char *local_cwd;
+   const char *slot_name;
+   int is_connected;
+   lftp_api_session_state_t state;
+   lftp_api_err_t last_error_code;
+   const char *last_error;
+} lftp_api_session_info_t;
+
+typedef struct lftp_api_slot_entry {
+   const char *name;
+   const char *proto;
+   const char *host;
+   const char *port;
+   const char *user;
+   int has_password;
+   const char *connect_url;
+   const char *remote_cwd;
+   int is_connected;
+} lftp_api_slot_entry_t;
+
+typedef struct lftp_api_scache_entry {
+   int pool_index;
+   const char *proto;
+   const char *host;
+   const char *port;
+   const char *user;
+   int has_password;
+   const char *connect_url;
+   const char *remote_cwd;
+   int is_connected;
+} lftp_api_scache_entry_t;
+
+lftp_api_err_t lftp_api_session_open(
+   lftp_api_ctx_t *ctx, const lftp_api_session_open_params_t *params,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_get(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_list(
+   lftp_api_ctx_t *ctx,
+   lftp_api_session_info_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_session_login(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const char *user, const char *password, int verify,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_anon(
+   lftp_api_ctx_t *ctx, const char *session_id, int verify,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_cd(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const char *remote_path, int verify,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_lcd(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const char *local_path,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_session_disconnect_idle(
+   lftp_api_ctx_t *ctx, const char *session_id, int all_sessions);
+lftp_api_err_t lftp_api_session_close(
+   lftp_api_ctx_t *ctx, const char *session_id, int disconnect);
+void lftp_api_session_info_free(lftp_api_session_info_t *info);
+void lftp_api_session_info_array_free(lftp_api_session_info_t *items, size_t count);
+
+lftp_api_err_t lftp_api_slot_list(
+   lftp_api_ctx_t *ctx,
+   lftp_api_slot_entry_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_slot_get(
+   lftp_api_ctx_t *ctx, const char *slot_name,
+   lftp_api_slot_entry_t **out_entry);
+lftp_api_err_t lftp_api_slot_assign_session(
+   lftp_api_ctx_t *ctx, const char *slot_name, const char *session_id,
+   lftp_api_slot_entry_t **out_entry);
+lftp_api_err_t lftp_api_slot_set_url(
+   lftp_api_ctx_t *ctx, const char *slot_name, const char *url,
+   lftp_api_slot_entry_t **out_entry);
+lftp_api_err_t lftp_api_slot_open_session(
+   lftp_api_ctx_t *ctx, const char *slot_name,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_slot_delete(lftp_api_ctx_t *ctx, const char *slot_name);
+void lftp_api_slot_entry_free(lftp_api_slot_entry_t *entry);
+void lftp_api_slot_entry_array_free(lftp_api_slot_entry_t *items, size_t count);
+
+lftp_api_err_t lftp_api_scache_list(
+   lftp_api_ctx_t *ctx,
+   lftp_api_scache_entry_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_scache_adopt(
+   lftp_api_ctx_t *ctx, int pool_index,
+   lftp_api_session_info_t **out_info);
+lftp_api_err_t lftp_api_scache_close(lftp_api_ctx_t *ctx, int pool_index);
+lftp_api_err_t lftp_api_scache_clear(lftp_api_ctx_t *ctx, int *out_closed_count);
+void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t count);
+
 #ifdef __cplusplus
 }
 #endif
