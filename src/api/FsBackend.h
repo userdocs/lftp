@@ -1,0 +1,74 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_FS_BACKEND_H
+#define API_FS_BACKEND_H
+
+#include <sys/types.h>
+#include "api/ApiStatus.h"
+#include "FileSet.h"
+#include "xstring.h"
+
+class FileAccess;
+
+namespace lftp_api {
+
+enum fs_poll_t { FS_PENDING, FS_READY, FS_FAILED };
+
+// One change to the file system, in the resolved form the backends take.
+struct FsMutation {
+   enum kind_t { MAKE_DIR, REMOVE_FILE, REMOVE_DIR, RENAME, HARD_LINK, SYM_LINK, CHANGE_MODE };
+   kind_t kind;
+   xstring_c path;    // resolved; for links the target (text as given for SYM_LINK)
+   xstring_c path2;   // resolved; RENAME, HARD_LINK and SYM_LINK: the new name
+   bool parents;
+   mode_t mode;
+   FsMutation() : kind(MAKE_DIR), parents(false), mode(0) {}
+};
+
+// What the filesystem operations need from a file system, local or remote. One
+// operation at a time: a Start* call replaces whatever ran before, and Poll
+// advances it a little without blocking.
+class FsBackend {
+public:
+   virtual ~FsBackend() {}
+   virtual bool IsLocal() const = 0;
+   // follow_leaf: reads that may act on a symlink's target. No network access.
+   virtual ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved) = 0;
+   // need: FileInfo bits the caller cannot do without; the backend may ask the server for each missing one
+   virtual ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need) = 0;
+   virtual ApiStatus StartRead(const char *resolved, long long offset) = 0;
+   virtual ApiStatus StartMutation(const FsMutation &m) = 0;
+   virtual fs_poll_t Poll(ApiStatus *error) = 0;
+   // After FS_READY of a list: the caller owns the set (0 when there is none).
+   // Names are raw, without lftp's "./". *was_directory tells whether the listed
+   // path itself is a directory (a symlink is not one when listed as itself).
+   virtual FileSet *TakeList(bool *was_directory) = 0;
+   // Bytes copied to buf; 0 with *eof false means "nothing yet".
+   virtual int Read(char *buf, int size, bool *eof) = 0;
+   virtual void Abort() = 0;
+   // Current cwd and home; home is "" while unknown.
+   virtual void GetLocation(xstring_c *cwd, xstring_c *home) const = 0;
+   // Aborts and hands the connection to the caller, who owns it; 0 for backends without one.
+   virtual FileAccess *TakeAccess() { return 0; }
+};
+
+} // namespace lftp_api
+
+#endif // API_FS_BACKEND_H

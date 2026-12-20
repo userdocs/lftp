@@ -1,0 +1,74 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_LOCAL_FS_BACKEND_H
+#define API_LOCAL_FS_BACKEND_H
+
+#include <dirent.h>
+#include "api/ApiPolicy.h"
+#include "api/FsBackend.h"
+
+namespace lftp_api {
+
+// The `file:` backend. It never uses LocalAccess, which works on path strings
+// and chdir()s. Every access starts at the outermost allowed root and walks down
+// with ConfinedDir, so a component swapped for a symlink after Resolve() is
+// refused (POLICY_DENIED) and never followed. A listing is read at most 256
+// entries per Poll().
+class LocalFsBackend : public FsBackend {
+   enum state_t { IDLE, LIST_START, LIST_READ, READY, FAILED };
+
+   const ApiPolicy &policy;
+   xstring_c cwd;
+   state_t state;
+   xstring_c path;       // resolved path of the running listing
+   bool list_itself;
+   bool is_directory;
+   DIR *dir;
+   FileSet *set;
+   ApiStatus last_error;
+
+   LocalFsBackend(const LocalFsBackend &);
+   LocalFsBackend &operator=(const LocalFsBackend &);
+
+   void Reset();
+   fs_poll_t Fail(const ApiStatus &st);
+   fs_poll_t OpenList();
+   fs_poll_t ReadEntries();
+
+public:
+   LocalFsBackend(const ApiPolicy &pol, const char *session_cwd);
+   ~LocalFsBackend();
+
+   bool IsLocal() const { return true; }
+   ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
+   ApiStatus StartList(const char *resolved, bool only_itself, bool refresh, unsigned need);
+   ApiStatus StartRead(const char *resolved, long long offset);
+   ApiStatus StartMutation(const FsMutation &m);
+   fs_poll_t Poll(ApiStatus *err);
+   FileSet *TakeList(bool *was_directory);
+   int Read(char *buf, int size, bool *eof);
+   void Abort();
+   // The home directory of a local session is not known: "".
+   void GetLocation(xstring_c *cwd, xstring_c *home) const;
+};
+
+} // namespace lftp_api
+
+#endif // API_LOCAL_FS_BACKEND_H

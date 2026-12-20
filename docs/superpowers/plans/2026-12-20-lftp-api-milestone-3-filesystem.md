@@ -376,21 +376,21 @@ Four leaks exist today:
     ```
   - `class LocalFsBackend : public FsBackend { public: LocalFsBackend(const ApiPolicy &policy, const char *session_cwd); ... };` — `StartRead` and `StartMutation` return `LFTP_API_ERR_INTERNAL`, "not implemented", until Tasks 6 and 7.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
   - `test_local_listing()`: file, directory, symlink, dangling symlink, FIFO, names `"a\nb"`, `"~tilde"` and `"-dash"`. `TakeList` returns them all by raw name with size, mtime, mode, link count and symlink target; the FIFO has no `TYPE` bit. `StartList(link, itself = true)` returns the symlink; with `itself = false` after `Resolve(follow_leaf = true)` it returns the target's contents. `itself = true` on the allowed root returns one `DIRECTORY` entry. `..` in an operand gives `POLICY_DENIED`.
   - `test_local_listing_swap()` (Review Focus 1): `StartList(root/a)`, then swap `a` for a symlink to `outside` before the first `Poll`: `FS_FAILED` with `POLICY_DENIED`, the sentinel name never appears. Then a forked child alternates `a` between a directory and a symlink with `rename()` for two seconds while the parent lists; every result is either the real contents or an error, never the sentinel. The child is killed and reaped.
   - `test_local_listing_is_batched()`: 600 files need at least 3 `Poll` calls.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing `FsBackend.h`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing `FsBackend.h`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
   - Listing: `fdopendir` on the released descriptor, at most 256 entries per `Poll`, `fstatat(AT_SYMLINK_NOFOLLOW)` and `readlinkat`. User and group names come from `PasswdCache` and `GroupCache`, as in `FileInfo::LocalFile`. The local backend ignores `need` and always fills every field.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 13/5, 13/4, 7/5, 13/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 13/5, 13/4, 7/5, 13/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add the filesystem backend interface and local listings`
+- [x] **Step 5: Commit** — `feat(api): add the filesystem backend interface and local listings`
 
 ---
 

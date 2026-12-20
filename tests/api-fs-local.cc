@@ -22,15 +22,21 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
 #include "api/ConfinedDir.h"
+#include "api/FsBackend.h"
 #include "api/FsPath.h"
+#include "api/LocalFsBackend.h"
+#include "FileSet.h"
 #include "xstring.h"
 
 char *program_name;
@@ -503,6 +509,496 @@ static void test_confined_dir_walk()
    assert(rmdir(base) == 0);
 }
 
+// ---- local backend ---------------------------------------------------------
+
+static void make_base(xstring &base)
+{
+   char tmpl[] = "/tmp/lftp-api-fsb-XXXXXX";
+   char *made = mkdtemp(tmpl);
+   assert(made != 0);
+   char *real = realpath(made, 0);
+   assert(real != 0);
+   base.set(real);
+   free(real);
+}
+
+static void join_path(xstring &out, const xstring &dir, const char *name)
+{
+   out.setf("%s/%s", dir.get(), name);
+}
+
+static void write_text(const xstring &path, const char *text)
+{
+   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+   assert(fd >= 0);
+   size_t n = strlen(text);
+   assert(write(fd, text, n) == static_cast<ssize_t>(n));
+   assert(close(fd) == 0);
+}
+
+// Removes a tree without ever following a symlink. Test clean-up only.
+static void remove_all(const char *path)
+{
+   struct stat st;
+   if(lstat(path, &st) != 0)
+      return;
+   if(S_ISDIR(st.st_mode)) {
+      DIR *dir = opendir(path);
+      if(dir) {
+         while(struct dirent *e = readdir(dir)) {
+            if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+               continue;
+            xstring child;
+            child.setf("%s/%s", path, e->d_name);
+            remove_all(child);
+         }
+         closedir(dir);
+      }
+      (void)rmdir(path);
+   } else {
+      (void)unlink(path);
+   }
+}
+
+static fs_poll_t run_poll(FsBackend &b, ApiStatus *err, int *polls = 0)
+{
+   int n = 0;
+   fs_poll_t r;
+   do {
+      r = b.Poll(err);
+      n++;
+   } while(r == FS_PENDING && n < 100000);
+   if(polls)
+      *polls = n;
+   return r;
+}
+
+// Resolves, lists and returns the set (the caller deletes it).
+static FileSet *list_path(LocalFsBackend &be, const char *operand, bool follow_leaf, bool itself, bool *was_dir)
+{
+   xstring resolved;
+   assert(be.Resolve(operand, follow_leaf, &resolved).ok());
+   assert(be.StartList(resolved, itself, false, 0).ok());
+   ApiStatus err;
+   fs_poll_t r = run_poll(be, &err);
+   if(r != FS_READY)
+      (void)fprintf(stderr, "listing '%s' failed: %s\n", operand, err.message.get());
+   assert(r == FS_READY);
+   FileSet *set = be.TakeList(was_dir);
+   assert(set != 0);
+   return set;
+}
+
+static void test_local_listing()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "file");
+   write_text(p, "hello");
+   assert(chmod(p, 0640) == 0);
+   join_path(p, root, "dir");
+   make_dir(p);
+   join_path(p, root, "dir/inner");
+   write_text(p, "x");
+   join_path(p, root, "link");
+   make_link("dir", p);
+   join_path(p, root, "dangling");
+   make_link("nowhere", p);
+   join_path(p, root, "fifo");
+   assert(mkfifo(p, 0600) == 0);
+   join_path(p, root, "a\nb");
+   write_text(p, "");
+   join_path(p, root, "~tilde");
+   write_text(p, "");
+   join_path(p, root, "-dash");
+   write_text(p, "");
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   int before = count_open_descriptors();
+   {
+      LocalFsBackend be(policy, root);
+      FsBackend &fb = be;
+      assert(fb.IsLocal());
+      assert(fb.TakeAccess() == 0);
+      xstring_c cwd, home;
+      fb.GetLocation(&cwd, &home);
+      assert(!strcmp(cwd, root));
+      assert(!home || !*home);
+
+      // A call without a started operation fails.
+      ApiStatus err;
+      assert(be.Poll(&err) == FS_FAILED);
+      assert(!err.ok());
+
+      // The session directory, with every kind of entry.
+      bool was_dir = false;
+      FileSet *set = list_path(be, ".", true, false, &was_dir);
+      assert(was_dir);
+      assert(set->count() == 8);
+      struct stat st;
+      FileInfo *fi = set->FindByName("file");
+      assert(fi);
+      join_path(p, root, "file");
+      assert(stat(p, &st) == 0);
+      assert(fi->Has(FileInfo::TYPE) && fi->filetype == FileInfo::NORMAL);
+      assert(fi->Has(FileInfo::SIZE) && fi->size == 5);
+      assert(fi->Has(FileInfo::MODE) && (fi->mode & 07777) == 0640);
+      assert(fi->Has(FileInfo::NLINKS) && fi->nlinks == 1);
+      assert(fi->Has(FileInfo::DATE) && fi->date.ts == st.st_mtime);
+      assert(fi->Has(FileInfo::USER) && fi->Has(FileInfo::GROUP));
+      assert(fi->user && *fi->user && fi->group && *fi->group);
+      fi = set->FindByName("dir");
+      assert(fi && fi->Has(FileInfo::TYPE) && fi->filetype == FileInfo::DIRECTORY);
+      fi = set->FindByName("link");
+      assert(fi && fi->Has(FileInfo::TYPE) && fi->filetype == FileInfo::SYMLINK);
+      assert(fi->Has(FileInfo::SYMLINK_DEF) && !strcmp(fi->symlink, "dir"));
+      fi = set->FindByName("dangling");
+      assert(fi && fi->Has(FileInfo::TYPE) && fi->filetype == FileInfo::SYMLINK);
+      assert(!strcmp(fi->symlink, "nowhere"));
+      fi = set->FindByName("fifo");
+      assert(fi && !fi->Has(FileInfo::TYPE));
+      assert(fi->Has(FileInfo::SIZE) && fi->Has(FileInfo::MODE) && fi->Has(FileInfo::DATE));
+      assert(set->FindByName("a\nb"));
+      assert(set->FindByName("~tilde"));
+      assert(set->FindByName("-dash"));
+      assert(!set->FindByName("."));
+      assert(!set->FindByName(".."));
+      assert(!set->FindByName("./file"));
+      delete set;
+      // The set is handed over once.
+      assert(be.TakeList(&was_dir) == 0);
+
+      // A symlink listed as itself is the link; its target is listed after
+      // resolving with follow_leaf.
+      set = list_path(be, "link", false, true, &was_dir);
+      assert(!was_dir);
+      assert(set->count() == 1);
+      fi = set->FindByName("link");
+      assert(fi && fi->filetype == FileInfo::SYMLINK && !strcmp(fi->symlink, "dir"));
+      delete set;
+      set = list_path(be, "link", true, false, &was_dir);
+      assert(was_dir);
+      assert(set->count() == 1);
+      assert(set->FindByName("inner"));
+      delete set;
+
+      // A directory as itself, a file as a plain listing.
+      set = list_path(be, "dir", false, true, &was_dir);
+      assert(was_dir && set->count() == 1);
+      fi = set->FindByName("dir");
+      assert(fi && fi->filetype == FileInfo::DIRECTORY);
+      delete set;
+      set = list_path(be, "file", true, false, &was_dir);
+      assert(!was_dir && set->count() == 1);
+      assert(set->FindByName("file"));
+      delete set;
+
+      // The allowed root as itself: one directory entry, from its own descriptor.
+      set = list_path(be, root, false, true, &was_dir);
+      assert(was_dir && set->count() == 1);
+      fi = set->FindByName("root");
+      assert(fi && fi->filetype == FileInfo::DIRECTORY);
+      delete set;
+      set = list_path(be, root, true, false, &was_dir);
+      assert(was_dir && set->count() == 8);
+      delete set;
+
+      // Operands that are not allowed or not there.
+      xstring resolved;
+      assert(be.Resolve("../x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.Resolve("dir/..", false, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.Resolve("dir/../file", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.Resolve("/etc", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.Resolve("/etc", false, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.Resolve("", true, &resolved).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(be.Resolve("dangling", true, &resolved).code != LFTP_API_OK);
+      assert(be.Resolve("missing", true, &resolved).ok());
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err) == FS_FAILED);
+      assert(err.code == LFTP_API_ERR_NOT_FOUND);
+      assert(be.TakeList(&was_dir) == 0);
+      // Outside the roots even when started by hand.
+      assert(be.StartList("/etc", false, false, 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.StartList("relative", false, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+      // Reads and mutations come in later tasks.
+      FsMutation m;
+      m.kind = FsMutation::REMOVE_FILE;
+      m.path.set(resolved);
+      assert(be.StartMutation(m).code == LFTP_API_ERR_INTERNAL);
+      assert(be.StartRead(resolved, 0).code == LFTP_API_ERR_INTERNAL);
+
+      // Aborting in the middle of a listing closes everything.
+      be.Abort();
+      assert(be.Poll(&err) == FS_FAILED);
+   }
+   assert(count_open_descriptors() == before);
+
+   remove_all(base);
+}
+
+static void test_local_listing_is_batched()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   for(int i = 0; i < 600; i++) {
+      xstring name;
+      name.setf("f%03d", i);
+      join_path(p, root, name);
+      make_file(p);
+   }
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   int before = count_open_descriptors();
+   {
+      LocalFsBackend be(policy, root);
+      xstring resolved;
+      assert(be.Resolve(".", true, &resolved).ok());
+      assert(be.StartList(resolved, false, false, 0).ok());
+      ApiStatus err;
+      int polls = 0;
+      assert(run_poll(be, &err, &polls) == FS_READY);
+      assert(polls >= 3);
+      bool was_dir = false;
+      FileSet *set = be.TakeList(&was_dir);
+      assert(set && was_dir && set->count() == 600);
+      assert(set->FindByName("f000") && set->FindByName("f599"));
+      delete set;
+
+      // Abort after the first batch: nothing leaks, and nothing is left to take.
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(be.Poll(&err) == FS_PENDING);
+      be.Abort();
+      assert(be.TakeList(&was_dir) == 0);
+      assert(be.Poll(&err) == FS_FAILED);
+      // Starting again while a listing runs replaces it.
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(be.Poll(&err) == FS_PENDING);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY);
+      assert(polls >= 3);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 600);
+      delete set;
+   }
+   assert(count_open_descriptors() == before);
+   remove_all(base);
+}
+
+static pid_t swapper_pid = -1;
+
+// An assertion that fails while the swapper runs must not leave it behind.
+static void kill_swapper_on_abort(int sig)
+{
+   if(swapper_pid > 0)
+      kill(swapper_pid, SIGKILL);
+   (void)signal(sig, SIG_DFL);
+   (void)raise(sig);
+}
+
+static double seconds_since(const struct timespec &t0)
+{
+   struct timespec t;
+   clock_gettime(CLOCK_MONOTONIC, &t);
+   return static_cast<double>(t.tv_sec - t0.tv_sec) + static_cast<double>(t.tv_nsec - t0.tv_nsec) / 1e9;
+}
+
+// Alternates `a` between a directory and a symlink with rename(). Only libc
+// calls, then _exit. Ends by itself after three seconds or when its parent is
+// gone, so a killed test leaves nothing running.
+static void swapper_main(const char *a, const char *a_dir, const char *a_link, pid_t parent)
+{
+   struct timespec t0;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   for(;;) {
+      if(seconds_since(t0) > 3.0 || getppid() != parent)
+         _exit(0);
+      if(rename(a, a_dir) != 0 || rename(a_link, a) != 0)   // a is a symlink now
+         _exit(1);
+      if(rename(a, a_link) != 0 || rename(a_dir, a) != 0)   // a is a directory again
+         _exit(1);
+   }
+}
+
+static void swap_to_link(const xstring &a, const xstring &a_dir, const char *target)
+{
+   rename_to(a, a_dir);
+   make_link(target, a);
+}
+
+static void swap_back(const xstring &a, const xstring &a_dir)
+{
+   remove_name(a);
+   rename_to(a_dir, a);
+}
+
+static void test_local_listing_swap()
+{
+   xstring base, root, outside, a, a_dir, a_link, other, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(outside, base, "outside");
+   join_path(a, root, "a");
+   join_path(a_dir, root, "a.d");
+   join_path(a_link, root, "a.l");
+   join_path(other, root, "other");
+   make_dir(root);
+   make_dir(outside);
+   make_dir(a);
+   make_dir(other);
+   for(int i = 1; i <= 5; i++) {
+      xstring name;
+      name.setf("real%d", i);
+      join_path(p, a, name);
+      make_file(p);
+   }
+   join_path(p, outside, "sentinel");
+   make_file(p);
+   join_path(p, other, "other-file");
+   make_file(p);
+   // outside/q and root/p/q: a component in the middle of the path
+   join_path(q, outside, "q");
+   make_dir(q);
+   join_path(p, q, "sentinel");
+   make_file(p);
+   xstring pdir, pq, pdir_moved;
+   join_path(pdir, root, "p");
+   join_path(pdir_moved, root, "p.d");
+   join_path(pq, pdir, "q");
+   make_dir(pdir);
+   make_dir(pq);
+   join_path(p, pq, "real1");
+   make_file(p);
+   make_link(outside, a_link);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   int before = count_open_descriptors();
+   {
+      LocalFsBackend be(policy, root);
+      ApiStatus err;
+      bool was_dir = false;
+
+      // Control: nothing swapped.
+      FileSet *set = list_path(be, "a", true, false, &was_dir);
+      assert(was_dir && set->count() == 5 && set->FindByName("real3"));
+      delete set;
+
+      // The last component becomes a symlink to another directory, outside the
+      // root and then inside it, after the path was checked and before the
+      // first Poll.
+      xstring resolved;
+      assert(be.Resolve("a", true, &resolved).ok());
+      assert(!strcmp(resolved, a));
+      const char *const targets[] = { outside.get(), other.get() };
+      for(size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+         assert(be.StartList(resolved, false, false, 0).ok());
+         swap_to_link(a, a_dir, targets[i]);
+         assert(run_poll(be, &err) == FS_FAILED);
+         assert(err.code == LFTP_API_ERR_POLICY_DENIED);
+         assert(be.TakeList(&was_dir) == 0);
+         swap_back(a, a_dir);
+      }
+
+      // A component in the middle becomes a symlink.
+      assert(be.Resolve("p/q", true, &resolved).ok());
+      assert(!strcmp(resolved, pq));
+      assert(be.StartList(resolved, false, false, 0).ok());
+      swap_to_link(pdir, pdir_moved, outside);
+      assert(run_poll(be, &err) == FS_FAILED);
+      assert(err.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.TakeList(&was_dir) == 0);
+      // Started after the swap: the same.
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err) == FS_FAILED);
+      assert(err.code == LFTP_API_ERR_POLICY_DENIED);
+      swap_back(pdir, pdir_moved);
+
+      // An `itself` listing of a leaf swapped for a symlink returns the link
+      // and never looks at its target.
+      assert(be.Resolve("a", false, &resolved).ok());
+      assert(be.StartList(resolved, true, false, 0).ok());
+      swap_to_link(a, a_dir, outside);
+      assert(run_poll(be, &err) == FS_READY);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 1 && !was_dir);
+      FileInfo *fi = set->FindByName("a");
+      assert(fi && fi->filetype == FileInfo::SYMLINK && !strcmp(fi->symlink, outside));
+      assert(!set->FindByName("sentinel"));
+      delete set;
+      swap_back(a, a_dir);
+
+      // A forked process swaps `a` between a directory and a symlink to the
+      // outside, as fast as it can, while listings run.
+      assert(be.Resolve("a", true, &resolved).ok());
+      void (*old_abort)(int) = signal(SIGABRT, kill_swapper_on_abort);
+      const pid_t parent = getpid();
+      pid_t pid = fork();
+      assert(pid >= 0);
+      if(pid == 0)
+         swapper_main(a, a_dir, a_link, parent);
+      swapper_pid = pid;
+
+      long ok = 0, denied = 0, not_found = 0, other_errors = 0, bad = 0;
+      struct timespec t0;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      while(seconds_since(t0) < 2.0) {
+         if(!be.StartList(resolved, false, false, 0).ok()) {
+            bad++;
+            continue;
+         }
+         fs_poll_t r = run_poll(be, &err);
+         if(r == FS_READY) {
+            FileSet *got = be.TakeList(&was_dir);
+            if(!got || !was_dir || got->count() != 5 || got->FindByName("sentinel"))
+               bad++;
+            else
+               ok++;
+            delete got;
+         } else if(r == FS_FAILED) {
+            if(err.code == LFTP_API_ERR_POLICY_DENIED)
+               denied++;
+            else if(err.code == LFTP_API_ERR_NOT_FOUND)
+               not_found++;
+            else
+               other_errors++;
+            if(be.TakeList(&was_dir) != 0)
+               bad++;
+         } else {
+            bad++;
+         }
+      }
+      kill(pid, SIGKILL);
+      int status = 0;
+      pid_t waited = waitpid(pid, &status, 0);
+      swapper_pid = -1;
+      (void)signal(SIGABRT, old_abort);
+      (void)fprintf(stderr, "swap race: real=%ld symlink=%ld missing=%ld other=%ld bad=%ld\n",
+         ok, denied, not_found, other_errors, bad);
+      assert(waited == pid);
+      assert(bad == 0);
+      // The test has raced only if the listing met both states.
+      assert(ok > 0);
+      assert(denied > 0);
+   }
+   assert(count_open_descriptors() == before);
+   remove_all(base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -510,5 +1006,8 @@ int main(int argc, char **argv)
    test_operand_rules();
    test_errno_mapping();
    test_confined_dir_walk();
+   test_local_listing();
+   test_local_listing_is_batched();
+   test_local_listing_swap();
    return 0;
 }

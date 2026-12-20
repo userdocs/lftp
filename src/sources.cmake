@@ -48,6 +48,9 @@ set(liblftp_api_la_SOURCES
   api/FsPath.cc
   api/ConfinedDir.h
   api/ConfinedDir.cc
+  api/FsBackend.h
+  api/LocalFsBackend.h
+  api/LocalFsBackend.cc
   api/SessionSlotService.h
   api/SessionSlotService.cc
   api/ApiContext.h
