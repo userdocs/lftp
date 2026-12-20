@@ -2,7 +2,7 @@
 
 - **Active Branch:** `feat/native-api`
 - **Design Specification:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`
-- **Active Milestone:** Milestone 2b — CMake build alongside Autotools (in progress, Task 1 of 5)
+- **Active Milestone:** Milestone 2b — CMake build alongside Autotools (in progress, 1/5 tasks)
 - **Active Plan:** `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`
 - **Execution Mode:** Subagent-driven (`superpowers:subagent-driven-development`)
 - **Build Image:** `lftp-api-builder:ubuntu-26.04` (`tools/dev/Dockerfile`)
@@ -11,13 +11,14 @@
 
 ## Current State
 
-- **Last Completed Task:** Milestone 2, Task 4 — `ApiContext` integration and C99 ABI (`b8d9de7c`, `5e91a521`, `49b19c7c`, review fixes `54378d85`), then the final milestone review (fixes `27cfe054`) and its leftovers (`b3141187`, `dc4e086f`, `02cf25aa`: absolute `xfer:destination-directory`, full teardown drain, control characters refused in every API setting write). **Milestone 2 is complete.**
-- **Next Task Up:** Milestone 2b Task 1 (configuration header and gnulib subset) is implemented and awaiting review; then Task 2 (static targets and tests) of `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
+- **Last Completed Task:** Milestone 2b, Task 1 — CMake configuration header and gnulib subset, `cmake` gate (`cba8e4a9`, review fix `599e2ccd`).
+- **Next Task Up:** Milestone 2b, Task 2 (static build and tests) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md` (design `docs/superpowers/specs/2026-12-19-lftp-cmake-build-design.md`).
 - **Queued After Milestone 2b:** Milestone 3 plan authoring (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations).
 - **Carry Forward (Milestone 3):** Define how long a borrowed `FileAccess` stays valid; re-validate `file:` paths on every operation (symlink swaps); `LsCache::IsDirectory` stores clones holding credentials in the global cache (a verified `cd` already reaches it, and they outlive the context); add an http mock, an sftp/fish open test and a foreign-entry `-user` test.
 - **Carry Forward (later):** Core `mirror --script` (`src/MirrorJob.cc:380`) and the `set` dump write newlines raw; check whether a server-supplied directory name can reach the script (before Milestone 5). `torrent:retracker` reaches `ParsedURL` unvalidated (before Milestone 6). Rule on saved passwords reaching a client-chosen proxy through Tier 1 proxy settings (before Milestone 7). `sftp:auto-confirm`/`fish:auto-confirm` should be Tier 2. Spec 5.1 `lftp_api_poll_fds()` is in no plan.
+- **Carry Forward (Milestone 2b):** `-DNDEBUG` in user `CFLAGS`/`CXXFLAGS` is not stripped (Task 2); `compare-config.sh` does not scan the copied gnulib headers, so `ENABLE_NLS` drift is unseen (Task 4). `cmake-gate.sh` overwrites `lib/config.h`, so run it only through `verify.sh`. Other review minors: CMake paths containing spaces or used as a subproject, two-part GnuTLS versions and an empty `.tarball-version`.
 - **Deferred Minor:** `lftp_api_bookmark_set` returns OK when the file could not be written, and lock contention blocks up to 5 s. Core `SFtp.cc`/`Fish.cc` still pass a host starting with `-` to `ssh` (the API refuses such hosts). Not masked: percent-encoded nested URLs (`next=ftp%3A%2F%2Fu%3Apw%40h`) and a lower-case percent-encoded echo of the session password. Milestone 1 C functions do not zero outputs on a NULL ctx.
-- **Latest Verification:** Milestone 2b Task 1: `cmake` gate and `static` gate pass; the other gates last passed at `02cf25aa`.
+- **Latest Verification:** `599e2ccd`: all gates pass (c99, static, modules, noapi, ASan+UBSan, clang-tidy, cmake); 0 failures.
 
 ---
 
@@ -34,7 +35,7 @@
 | :--- | :--- | :--- |
 | **Milestone 1** | Cross-Agent Repo Tooling, GitHub Actions CI, `--with-api` Skeleton, `ApiPolicy`, `SettingsService` (`ResMgr`), System Diagnostics & C ABI | **Complete** (5/5 tasks) |
 | **Milestone 2** | Sessions, Slots, Connection Cache (`SessionSlotService`) & Bookmarks/Aliases/Cache (`BookmarkAliasCacheService`) | **Complete** (4/4 tasks) |
-| **Milestone 2b** | CMake build alongside Autotools: presets, `find_package(lftp)`, drift gates | In progress (1/5 implemented, awaiting review) |
+| **Milestone 2b** | CMake build alongside Autotools: presets, `find_package(lftp)`, drift gates | In progress (1/5 tasks) |
 | **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | Planned |
 | **Milestone 4** | Jobs, Typed `QueueAction` Engine (`QueueFeeder`), Scheduling & `ApiEventBus` | Planned |
 | **Milestone 5** | Transfers & Recursive Mirror Sync (`TransferSyncService`: `get`, `put`, `mget`, `mput`, `pget`, `MirrorJob`) | Planned |
