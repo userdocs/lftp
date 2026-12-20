@@ -484,7 +484,7 @@ Expected: `PASS: api-sessions` in static, `--with-modules`, and ASan+UBSan build
          lftp_api_ctx_t *ctx, const lftp_api_cache_config_t *config);
       ```
 
-- [ ] **Step 1: Extend `tests/api-c-abi.cc` with black-box C ABI tests for all Milestone 2 entrypoints**
+- [x] **Step 1: Extend `tests/api-c-abi.cc` with black-box C ABI tests for all Milestone 2 entrypoints**
 
 Add test functions in `tests/api-c-abi.cc` (including **only** `"lftp/api.h"`, `<sys/stat.h>`, `<unistd.h>`, `<stdlib.h>`, `<string.h>`, `<assert.h>`):
 1. `test_m2_null_guards_and_free_helpers()`:
@@ -496,7 +496,7 @@ Add test functions in `tests/api-c-abi.cc` (including **only** `"lftp/api.h"`, `
 3. `test_m2_bookmarks_aliases_cache_c_abi()`:
    - Disable `bmk:auto-sync` via `lftp_api_settings_set(ctx, "bmk:auto-sync", 0, "no")`, exercise `lftp_api_bookmark_set` (`save_password = 1`), `lftp_api_bookmark_get` / `list` (asserting `"***"` redaction), `lftp_api_bookmark_delete`, `lftp_api_alias_set` (safe alias `LFTP_API_OK`, Tier-3 `"!id"` `LFTP_API_ERR_POLICY_DENIED`), `lftp_api_alias_get` / `list` / `delete`, and `lftp_api_cache_get_status` / `lftp_api_cache_configure` / `lftp_api_cache_flush`.
 
-- [ ] **Step 2: Run build to verify `tests/api-c-abi.cc` fails to compile**
+- [x] **Step 2: Run build to verify `tests/api-c-abi.cc` fails to compile**
 
 Run:
 ```powershell
@@ -504,14 +504,14 @@ docker run --rm -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu
 ```
 Expected: FAIL with undeclared Milestone 2 C ABI types and functions.
 
-- [ ] **Step 3: Declare C99 ABI in `include/lftp/api.h` and implement wrappers in `src/api/ApiContext.{h,cc}`**
+- [x] **Step 3: Declare C99 ABI in `include/lftp/api.h` and implement wrappers in `src/api/ApiContext.{h,cc}`**
 
 1. Add all structs and function prototypes to `include/lftp/api.h` using pure C99 types (`int` booleans, `size_t` counts, zero trailing commas in enums, zero C++-only syntax).
 2. Wire `BookmarkAliasCacheService bookmarks_cache;` and `SessionSlotService sessions;` into `ApiContext` (constructed with `policy` and `bookmarks_cache`).
 3. Ensure every state-mutating runtime method on `ApiContext` (session open/login/anon/cd/lcd/disconnect/close, slot assign/set/open/delete, `scache` adopt/close/clear, bookmark set/delete, alias set/delete, cache flush/configure) seals `policy` first (`if(!policy.IsSealed()) policy.Seal();`) so startup policy cannot be mutated after API operations begin.
 4. Allocate all C ABI returned structs and arrays via `xmalloc`/`xstrdup` with overflow checks matching Milestone 1's `lftp_api_settings_list` pattern, and free via `xfree`.
 
-- [ ] **Step 4: Execute strict C99 header check and full 5-way verification matrix**
+- [x] **Step 4: Execute strict C99 header check and full 5-way verification matrix**
 
 Run inside `lftp-api-builder:ubuntu-26.04` (`--network=none`):
 ```powershell

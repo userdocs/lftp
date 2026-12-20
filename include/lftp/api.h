@@ -291,6 +291,83 @@ lftp_api_err_t lftp_api_scache_close(lftp_api_ctx_t *ctx, int pool_index);
 lftp_api_err_t lftp_api_scache_clear(lftp_api_ctx_t *ctx, int *out_closed_count);
 void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t count);
 
+/*
+ * Bookmarks, aliases and the directory listing cache.
+ *
+ * Ownership, NULL out parameters, "" for absent text and 0/1 booleans work as
+ * described for sessions above; the matching *_free functions accept NULL.
+ * These stores are process-global and shared with the lftp command line and
+ * every other context. Changes (bookmark set/delete, alias set/delete, cache
+ * flush/configure) seal the policy first; get/list/status do not.
+ *
+ * Redaction: URL passwords in bookmark urls and alias values are returned as
+ * "***". lftp_api_bookmark_set stores no password unless save_password is
+ * non-zero or the setting bmk:save-passwords is true. Aliases that would run
+ * host commands (and bookmarks that would recurse or inject) are refused.
+ */
+typedef struct lftp_api_bookmark_entry {
+   const char *name;
+   const char *url;     /* password redacted */
+} lftp_api_bookmark_entry_t;
+
+typedef struct lftp_api_alias_entry {
+   const char *name;
+   const char *value;   /* passwords redacted */
+} lftp_api_alias_entry_t;
+
+typedef struct lftp_api_cache_status {
+   int enabled;
+   long bytes_used;
+   int entry_count;
+   long max_bytes;               /* byte limit; -1 means unlimited */
+   const char *expire;           /* cache:expire */
+   const char *expire_negative;  /* cache:expire-negative */
+   int cache_empty_listings;
+} lftp_api_cache_status_t;
+
+/* Tri-state and "unchanged" values: enable_tri and cache_empty_tri are
+ * -1 (leave unchanged), 0 (off) or 1 (on); max_bytes is -1 (leave unchanged)
+ * or >= 0; expire and expire_negative are NULL (leave unchanged) or an lftp
+ * time interval. Everything is validated before any of it is applied. */
+typedef struct lftp_api_cache_config {
+   int enable_tri;
+   long max_bytes;
+   const char *expire;
+   const char *expire_negative;
+   int cache_empty_tri;
+} lftp_api_cache_config_t;
+
+lftp_api_err_t lftp_api_bookmark_list(
+   lftp_api_ctx_t *ctx,
+   lftp_api_bookmark_entry_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_bookmark_get(
+   lftp_api_ctx_t *ctx, const char *name,
+   lftp_api_bookmark_entry_t **out_entry);
+lftp_api_err_t lftp_api_bookmark_set(
+   lftp_api_ctx_t *ctx, const char *name, const char *url, int save_password);
+lftp_api_err_t lftp_api_bookmark_delete(lftp_api_ctx_t *ctx, const char *name);
+void lftp_api_bookmark_entry_free(lftp_api_bookmark_entry_t *entry);
+void lftp_api_bookmark_entry_array_free(lftp_api_bookmark_entry_t *items, size_t count);
+
+lftp_api_err_t lftp_api_alias_list(
+   lftp_api_ctx_t *ctx,
+   lftp_api_alias_entry_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_alias_get(
+   lftp_api_ctx_t *ctx, const char *name,
+   lftp_api_alias_entry_t **out_entry);
+lftp_api_err_t lftp_api_alias_set(
+   lftp_api_ctx_t *ctx, const char *name, const char *value);
+lftp_api_err_t lftp_api_alias_delete(lftp_api_ctx_t *ctx, const char *name);
+void lftp_api_alias_entry_free(lftp_api_alias_entry_t *entry);
+void lftp_api_alias_entry_array_free(lftp_api_alias_entry_t *items, size_t count);
+
+lftp_api_err_t lftp_api_cache_get_status(
+   lftp_api_ctx_t *ctx, lftp_api_cache_status_t **out_status);
+void lftp_api_cache_status_free(lftp_api_cache_status_t *status);
+lftp_api_err_t lftp_api_cache_flush(lftp_api_ctx_t *ctx);
+lftp_api_err_t lftp_api_cache_configure(
+   lftp_api_ctx_t *ctx, const lftp_api_cache_config_t *config);
+
 #ifdef __cplusplus
 }
 #endif

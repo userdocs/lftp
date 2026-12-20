@@ -184,6 +184,47 @@ void clear_c(lftp_api_scache_entry_t *item)
    free_text(item->remote_cwd);
 }
 
+void fill_c(const ApiBookmarkEntry &src, lftp_api_bookmark_entry_t *dst)
+{
+   dst->name = dup_text(src.name);
+   dst->url = dup_text(src.url);
+}
+
+void clear_c(lftp_api_bookmark_entry_t *item)
+{
+   free_text(item->name);
+   free_text(item->url);
+}
+
+void fill_c(const ApiAliasEntry &src, lftp_api_alias_entry_t *dst)
+{
+   dst->name = dup_text(src.name);
+   dst->value = dup_text(src.value);
+}
+
+void clear_c(lftp_api_alias_entry_t *item)
+{
+   free_text(item->name);
+   free_text(item->value);
+}
+
+void fill_c(const ApiCacheStatus &src, lftp_api_cache_status_t *dst)
+{
+   dst->enabled = src.enabled ? 1 : 0;
+   dst->bytes_used = src.bytes_used;
+   dst->entry_count = src.entry_count;
+   dst->max_bytes = src.max_bytes;
+   dst->expire = dup_text(src.expire);
+   dst->expire_negative = dup_text(src.expire_negative);
+   dst->cache_empty_listings = src.cache_empty_listings ? 1 : 0;
+}
+
+void clear_c(lftp_api_cache_status_t *item)
+{
+   free_text(item->expire);
+   free_text(item->expire_negative);
+}
+
 // Shared marshalling of one object or one array into a caller-owned C copy.
 template<typename C, typename Cpp>
 void export_one(const Cpp &src, C **out)
@@ -482,6 +523,43 @@ ApiStatus ApiContext::ClearCachedSessions(int *out_closed_count)
    return sessions.ClearCachedSessions(out_closed_count);
 }
 
+ApiStatus ApiContext::SetBookmark(const char *name, const char *url, bool save_password)
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.SetBookmark(name, url, save_password);
+}
+
+ApiStatus ApiContext::DeleteBookmark(const char *name)
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.DeleteBookmark(name);
+}
+
+ApiStatus ApiContext::SetAlias(const char *name, const char *value)
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.SetAlias(name, value);
+}
+
+ApiStatus ApiContext::DeleteAlias(const char *name)
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.DeleteAlias(name);
+}
+
+ApiStatus ApiContext::FlushCache()
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.FlushCache();
+}
+
+ApiStatus ApiContext::ConfigureCache(int enable_tri, long max_bytes, const char *expire,
+                                     const char *expire_negative, int cache_empty_tri)
+{
+   API_SEAL_FIRST();
+   return bookmarks_cache.ConfigureCache(enable_tri, max_bytes, expire, expire_negative, cache_empty_tri);
+}
+
 #undef API_SEAL_FIRST
 
 } // namespace lftp_api
@@ -511,6 +589,14 @@ lftp_api_err_t return_slot(lftp_api_ctx_t *ctx, const lftp_api::ApiStatus &st,
 {
    if(st.ok())
       lftp_api::export_one(entry, out);
+   return ctx->impl.RecordStatus(st);
+}
+
+template<typename C, typename Cpp>
+lftp_api_err_t return_one(lftp_api_ctx_t *ctx, const lftp_api::ApiStatus &st, const Cpp &src, C **out)
+{
+   if(st.ok())
+      lftp_api::export_one(src, out);
    return ctx->impl.RecordStatus(st);
 }
 
@@ -1113,6 +1199,156 @@ lftp_api_err_t lftp_api_scache_clear(lftp_api_ctx_t *ctx, int *out_closed_count)
 void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t count)
 {
    lftp_api::free_array(items, count);
+}
+
+lftp_api_err_t lftp_api_bookmark_list(
+   lftp_api_ctx_t *ctx, lftp_api_bookmark_entry_t **out_items, size_t *out_count)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(out_items)
+      *out_items = 0;
+   if(out_count)
+      *out_count = 0;
+   if(!out_items || !out_count)
+      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   xarray_p<lftp_api::ApiBookmarkEntry> items;
+   lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().ListBookmarks(items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_bookmark_get(
+   lftp_api_ctx_t *ctx, const char *name, lftp_api_bookmark_entry_t **out_entry)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(out_entry)
+      *out_entry = 0;
+   if(!out_entry)
+      return reject_null_out(ctx, "out_entry");
+   lftp_api::ApiBookmarkEntry entry;
+   lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetBookmark(name, &entry);
+   return return_one(ctx, st, entry, out_entry);
+}
+
+lftp_api_err_t lftp_api_bookmark_set(
+   lftp_api_ctx_t *ctx, const char *name, const char *url, int save_password)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.SetBookmark(name, url, save_password != 0));
+}
+
+lftp_api_err_t lftp_api_bookmark_delete(lftp_api_ctx_t *ctx, const char *name)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.DeleteBookmark(name));
+}
+
+void lftp_api_bookmark_entry_free(lftp_api_bookmark_entry_t *entry)
+{
+   lftp_api::free_one(entry);
+}
+
+void lftp_api_bookmark_entry_array_free(lftp_api_bookmark_entry_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+lftp_api_err_t lftp_api_alias_list(
+   lftp_api_ctx_t *ctx, lftp_api_alias_entry_t **out_items, size_t *out_count)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(out_items)
+      *out_items = 0;
+   if(out_count)
+      *out_count = 0;
+   if(!out_items || !out_count)
+      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   xarray_p<lftp_api::ApiAliasEntry> items;
+   lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().ListAliases(items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_alias_get(
+   lftp_api_ctx_t *ctx, const char *name, lftp_api_alias_entry_t **out_entry)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(out_entry)
+      *out_entry = 0;
+   if(!out_entry)
+      return reject_null_out(ctx, "out_entry");
+   lftp_api::ApiAliasEntry entry;
+   lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetAlias(name, &entry);
+   return return_one(ctx, st, entry, out_entry);
+}
+
+lftp_api_err_t lftp_api_alias_set(
+   lftp_api_ctx_t *ctx, const char *name, const char *value)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.SetAlias(name, value));
+}
+
+lftp_api_err_t lftp_api_alias_delete(lftp_api_ctx_t *ctx, const char *name)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.DeleteAlias(name));
+}
+
+void lftp_api_alias_entry_free(lftp_api_alias_entry_t *entry)
+{
+   lftp_api::free_one(entry);
+}
+
+void lftp_api_alias_entry_array_free(lftp_api_alias_entry_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+lftp_api_err_t lftp_api_cache_get_status(
+   lftp_api_ctx_t *ctx, lftp_api_cache_status_t **out_status)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(out_status)
+      *out_status = 0;
+   if(!out_status)
+      return reject_null_out(ctx, "out_status");
+   lftp_api::ApiCacheStatus status;
+   lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetCacheStatus(&status);
+   return return_one(ctx, st, status, out_status);
+}
+
+void lftp_api_cache_status_free(lftp_api_cache_status_t *status)
+{
+   lftp_api::free_one(status);
+}
+
+lftp_api_err_t lftp_api_cache_flush(lftp_api_ctx_t *ctx)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.FlushCache());
+}
+
+lftp_api_err_t lftp_api_cache_configure(
+   lftp_api_ctx_t *ctx, const lftp_api_cache_config_t *config)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!config) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "config pointer is null", "config"));
+   }
+   return ctx->impl.RecordStatus(ctx->impl.ConfigureCache(
+      config->enable_tri, config->max_bytes, config->expire, config->expire_negative,
+      config->cache_empty_tri));
 }
 
 } // extern "C"

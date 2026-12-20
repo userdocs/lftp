@@ -850,6 +850,229 @@ static void test_m2_sessions_slots_scache_c_abi()
    remove_m2_sandbox(root);
 }
 
+static void test_m2_bookmarks_aliases_cache_null_guards()
+{
+   lftp_api_bookmark_entry_t *bm = 0;
+   lftp_api_bookmark_entry_t *bms = 0;
+   lftp_api_alias_entry_t *al = 0;
+   lftp_api_alias_entry_t *als = 0;
+   lftp_api_cache_status_t *status = 0;
+   lftp_api_cache_config_t config;
+   size_t count = 0;
+   memset(&config, 0, sizeof(config));
+   config.enable_tri = -1;
+   config.max_bytes = -1;
+   config.cache_empty_tri = -1;
+
+   // a NULL context is refused everywhere
+   assert(lftp_api_bookmark_list(0, &bms, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_bookmark_get(0, "a", &bm) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_bookmark_set(0, "a", "ftp://h/", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_bookmark_delete(0, "a") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_list(0, &als, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_get(0, "a", &al) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_set(0, "a", "cls") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_delete(0, "a") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_cache_get_status(0, &status) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_cache_flush(0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_cache_configure(0, &config) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // free helpers are no-ops on NULL
+   lftp_api_bookmark_entry_free(0);
+   lftp_api_bookmark_entry_array_free(0, 0);
+   lftp_api_bookmark_entry_array_free(0, 5);
+   lftp_api_alias_entry_free(0);
+   lftp_api_alias_entry_array_free(0, 0);
+   lftp_api_alias_entry_array_free(0, 5);
+   lftp_api_cache_status_free(0);
+
+   // NULL outputs and NULL config are refused before anything is changed
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_bookmark_entry_t dummy_bm;
+   lftp_api_alias_entry_t dummy_al;
+   lftp_api_cache_status_t dummy_status;
+   bm = &dummy_bm;
+   bms = &dummy_bm;
+   al = &dummy_al;
+   als = &dummy_al;
+   status = &dummy_status;
+   count = 7;
+   assert(lftp_api_bookmark_get(ctx, "a", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_bookmark_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   assert(lftp_api_bookmark_list(ctx, &bms, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(bms == 0);
+   assert(lftp_api_alias_get(ctx, "a", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_alias_list(ctx, &als, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(als == 0);
+   assert(lftp_api_cache_get_status(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_cache_configure(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(!is_sealed(ctx));
+
+   // reads do not seal; mutations do
+   assert(lftp_api_bookmark_get(ctx, "nosuch-bm", &bm) == LFTP_API_ERR_NOT_FOUND);
+   assert(bm == 0);
+   assert(lftp_api_alias_get(ctx, "nosuch-al", &al) == LFTP_API_ERR_NOT_FOUND);
+   assert(al == 0);
+   assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);
+   assert(status != 0);
+   lftp_api_cache_status_free(status);
+   assert(!is_sealed(ctx));
+   assert(lftp_api_bookmark_delete(ctx, "nosuch-bm") == LFTP_API_ERR_NOT_FOUND);
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   ctx = lftp_api_ctx_create();
+   assert(lftp_api_alias_delete(ctx, "nosuch-al") == LFTP_API_ERR_NOT_FOUND);
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+   ctx = lftp_api_ctx_create();
+   assert(lftp_api_cache_flush(ctx) == LFTP_API_OK);
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+   ctx = lftp_api_ctx_create();
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_OK);   // all "unchanged"
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+}
+
+static const lftp_api_bookmark_entry_t *find_bookmark(const lftp_api_bookmark_entry_t *v, size_t n, const char *name)
+{
+   for(size_t i = 0; i < n; i++)
+      if(!strcmp(v[i].name, name))
+         return &v[i];
+   return 0;
+}
+
+static const lftp_api_alias_entry_t *find_alias_entry(const lftp_api_alias_entry_t *v, size_t n, const char *name)
+{
+   for(size_t i = 0; i < n; i++)
+      if(!strcmp(v[i].name, name))
+         return &v[i];
+   return 0;
+}
+
+static void test_m2_bookmarks_aliases_cache_c_abi()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   // keep the test from writing the user's bookmark file
+   assert(lftp_api_settings_set(ctx, "bmk:auto-sync", 0, "no") == LFTP_API_OK);
+
+   // bookmarks: the password is redacted on every read
+   lftp_api_bookmark_entry_t *bm = 0;
+   assert(lftp_api_bookmark_set(ctx, "c-abi-bm", "ftp://alice:s3cr3t@127.0.0.1:2121/pub", 1) == LFTP_API_OK);
+   assert(lftp_api_bookmark_get(ctx, "c-abi-bm", &bm) == LFTP_API_OK);
+   assert(bm && !strcmp(bm->name, "c-abi-bm"));
+   assert(contains(bm->url, "alice") && contains(bm->url, "***") && !contains(bm->url, "s3cr3t"));
+   lftp_api_bookmark_entry_free(bm);
+   bm = 0;
+
+   lftp_api_bookmark_entry_t *bms = 0;
+   size_t count = 0;
+   assert(lftp_api_bookmark_list(ctx, &bms, &count) == LFTP_API_OK);
+   const lftp_api_bookmark_entry_t *found = find_bookmark(bms, count, "c-abi-bm");
+   assert(found && !contains(found->url, "s3cr3t") && contains(found->url, "***"));
+   for(size_t i = 0; i < count; i++)
+      assert(bms[i].name && bms[i].url && !contains(bms[i].url, "s3cr3t"));
+   lftp_api_bookmark_entry_array_free(bms, count);
+
+   // a refused mutation leaves the output NULL and the message free of secrets
+   assert(lftp_api_bookmark_set(ctx, "bad", "bm:c-abi-bm", 0) == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_bookmark_set(ctx, "bad name", "ftp://u:topsecret@h/", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(!contains(lftp_api_last_error_message(ctx), "topsecret"));
+   assert(lftp_api_bookmark_get(ctx, "bad", &bm) == LFTP_API_ERR_NOT_FOUND);
+   assert(bm == 0);
+
+   assert(lftp_api_bookmark_delete(ctx, "c-abi-bm") == LFTP_API_OK);
+   assert(lftp_api_bookmark_get(ctx, "c-abi-bm", &bm) == LFTP_API_ERR_NOT_FOUND);
+   assert(bm == 0);
+   assert(lftp_api_bookmark_delete(ctx, "c-abi-bm") == LFTP_API_ERR_NOT_FOUND);
+
+   // aliases: a safe alias is stored, a host-execution alias is denied
+   lftp_api_alias_entry_t *al = 0;
+   assert(lftp_api_alias_set(ctx, "c-abi-ll", "cls -la") == LFTP_API_OK);
+   assert(lftp_api_alias_set(ctx, "c-abi-id", "!id") == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_alias_get(ctx, "c-abi-id", &al) == LFTP_API_ERR_NOT_FOUND);
+   assert(al == 0);
+   assert(lftp_api_alias_set(ctx, "c-abi-pw", "open ftp://bob:pw123@example.com/pub") == LFTP_API_OK);
+   assert(lftp_api_alias_get(ctx, "c-abi-ll", &al) == LFTP_API_OK);
+   assert(al && !strcmp(al->name, "c-abi-ll") && !strcmp(al->value, "cls -la"));
+   lftp_api_alias_entry_free(al);
+   al = 0;
+   assert(lftp_api_alias_get(ctx, "c-abi-pw", &al) == LFTP_API_OK);
+   assert(al && contains(al->value, "bob") && contains(al->value, "***") && !contains(al->value, "pw123"));
+   lftp_api_alias_entry_free(al);
+
+   lftp_api_alias_entry_t *als = 0;
+   count = 0;
+   assert(lftp_api_alias_list(ctx, &als, &count) == LFTP_API_OK);
+   const lftp_api_alias_entry_t *afound = find_alias_entry(als, count, "c-abi-ll");
+   assert(afound && !strcmp(afound->value, "cls -la"));
+   afound = find_alias_entry(als, count, "c-abi-pw");
+   assert(afound && !contains(afound->value, "pw123"));
+   assert(find_alias_entry(als, count, "c-abi-id") == 0);
+   lftp_api_alias_entry_array_free(als, count);
+   assert(lftp_api_alias_delete(ctx, "c-abi-ll") == LFTP_API_OK);
+   assert(lftp_api_alias_delete(ctx, "c-abi-pw") == LFTP_API_OK);
+   assert(lftp_api_alias_delete(ctx, "c-abi-ll") == LFTP_API_ERR_NOT_FOUND);
+
+   // listing cache: configure, read back, keep unchanged values, reject bad ones
+   lftp_api_cache_config_t config;
+   lftp_api_cache_status_t *status = 0;
+   memset(&config, 0, sizeof(config));
+   config.enable_tri = 0;
+   config.max_bytes = 4096;
+   config.expire = "10m";
+   config.expire_negative = "30s";
+   config.cache_empty_tri = 1;
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_OK);
+   assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);
+   assert(status->enabled == 0 && status->max_bytes == 4096 && status->cache_empty_listings == 1);
+   assert(status->expire && status->expire_negative && status->entry_count >= 0 && status->bytes_used >= 0);
+   lftp_api_cache_status_free(status);
+   status = 0;
+
+   memset(&config, 0, sizeof(config));
+   config.enable_tri = 1;
+   config.max_bytes = -1;      // unchanged
+   config.cache_empty_tri = -1;   // unchanged
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_OK);
+   assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);
+   assert(status->enabled == 1 && status->max_bytes == 4096 && status->cache_empty_listings == 1);
+   lftp_api_cache_status_free(status);
+   status = 0;
+
+   config.enable_tri = 7;
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_ERR_INVALID_ARGUMENT);
+   config.enable_tri = -1;
+   config.expire = "not-an-interval";
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);   // nothing was applied
+   assert(status->enabled == 1 && status->max_bytes == 4096);
+   lftp_api_cache_status_free(status);
+
+   assert(lftp_api_cache_flush(ctx) == LFTP_API_OK);
+   status = 0;
+   assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);
+   assert(status->entry_count == 0 && status->bytes_used == 0);
+   lftp_api_cache_status_free(status);
+
+   // restore the process-global defaults for later tests
+   memset(&config, 0, sizeof(config));
+   config.enable_tri = 1;
+   config.max_bytes = 16L * 1024 * 1024;
+   config.expire = "60m";
+   config.expire_negative = "1m";
+   config.cache_empty_tri = 0;
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -860,5 +1083,7 @@ int main(int argc, char **argv)
    test_auto_seal_on_operational_calls();
    test_m2_null_guards_and_free_helpers();
    test_m2_sessions_slots_scache_c_abi();
+   test_m2_bookmarks_aliases_cache_null_guards();
+   test_m2_bookmarks_aliases_cache_c_abi();
    return 0;
 }

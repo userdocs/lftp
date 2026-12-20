@@ -94,6 +94,15 @@ public:
    ApiStatus AdoptCachedSession(int pool_index, ApiSessionInfo *out);
    ApiStatus CloseCachedSession(int pool_index);
    ApiStatus ClearCachedSessions(int *out_closed_count);
+
+   // Bookmark, alias and listing-cache changes also seal the policy first.
+   ApiStatus SetBookmark(const char *name, const char *url, bool save_password);
+   ApiStatus DeleteBookmark(const char *name);
+   ApiStatus SetAlias(const char *name, const char *value);
+   ApiStatus DeleteAlias(const char *name);
+   ApiStatus FlushCache();
+   ApiStatus ConfigureCache(int enable_tri, long max_bytes, const char *expire, const char *expire_negative,
+                            int cache_empty_tri);
 };
 
 } // namespace lftp_api
