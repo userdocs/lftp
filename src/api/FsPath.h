@@ -61,18 +61,31 @@ bool fs_has_dotdot_component(const char *path);
 //  - Windows, when any of the three has a drive ("X:", one ASCII letter) as its
 //    first component, with or without a leading '/'. All three are reduced to one
 //    form: '\' becomes '/', empty and "." components go, a leading '/' and the
-//    drive go, ASCII letters are lowered, and the ".." scan runs again. So
+//    drive go, trailing dots and spaces of each component go, ASCII letters are
+//    lowered, bytes >= 0x80 are all equal, and the ".." scan runs again. So
 //    "D:/Users/alice" is the home "C:/Users/alice" too. A relative target is
-//    joined to the cwd, "~" and "~/x" to the home.
+//    joined to the cwd, "~" and "~/x" to the home. A target component of only
+//    dots and spaces is INVALID_ARGUMENT. CONFLICT: a ':' after the drive
+//    ("a::$DATA"), "C:name", two leading separators, a short name ("ALICE~1").
+//    A plain name such as "a:" is a drive too: it selects this mode and is
+//    refused, also on a Unix server. "/srv/a:" works there.
 //  - Unix, when the cwd starts with '/', is "~"-based or empty, and the home
-//    starts with '/' or is empty. Case matters and '\' is an ordinary character.
-//  - Unknown, anything else (for example "DISK$USER:[ALICE]").
+//    starts with '/' or is empty. Case matters, and '\' and trailing dots and
+//    spaces are ordinary characters.
+//  - Unknown, anything else (for example "DISK$USER:[ALICE]"). The cwd and the
+//    home as typed are refused; any other target with one of :[]<>\ is CONFLICT.
+// A ".." in the cwd or the home is collapsed by text, after "~" is expanded: the
+// cwd "~/.." with the home "/home/alice" is "/home". If it climbs above a base
+// that is not known ("~/.." without a home, "~bob/.."), every target is CONFLICT.
+// The same goes for a Windows cwd or home with a ':' after the drive or with a
+// component of only dots and spaces.
 // The target is refused when it is empty after reduction, or equals or is an
 // ancestor of the cwd or of the home. It gives CONFLICT when its base cannot be
 // compared: a "~" target while the home is not known (unless the cwd is "~"-based
 // too); an absolute target (leading '/' or a drive) while the cwd is "~"-based
 // with an unknown home, is "~user", or the mode is unknown; and a "~" target in
-// the unknown mode. An ordinary relative name stays accepted in every mode.
+// the unknown mode. An ordinary relative name is accepted in every mode.
+// Aliases that only the server knows (symlinks, mounts) are not seen here.
 ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field);
 
 } // namespace lftp_api

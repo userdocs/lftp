@@ -53,56 +53,69 @@ static int count_open_descriptors()
    return n;
 }
 
-// An oracle for fs_check_mutation_target that shares no code with it: it
-// resolves the target to a list of components and a base, and a target that
-// was accepted must not be the cwd, the home directory or a parent of either.
+// An oracle for fs_check_mutation_target that shares no code and no modes with
+// it. The target, the cwd and the home are reduced by one aggressive normaliser,
+// and an accepted target must not be the cwd, the home or a parent of either.
 struct OraclePath {
    char c[32][80];
    int n;
+   bool lost;   // a ".." left the part of the path that is known
 };
 
-static bool oracle_is_sep(char ch, bool win)
+static bool oracle_is_sep(char ch, bool fold)
 {
-   return ch == '/' || (win && ch == '\\');
-}
-
-// Components of s; empty ones and "." are dropped, in Windows form the letters
-// are lowered and a drive is dropped.
-static void oracle_split(const char *s, bool win, bool drop_drive, OraclePath &out)
-{
-   out.n = 0;
-   char cur[80];
-   int len = 0;
-   for(const char *p = s;; p++) {
-      if(*p && !oracle_is_sep(*p, win)) {
-         assert(len < 79);
-         char ch = *p;
-         if(win && ch >= 'A' && ch <= 'Z')
-            ch = static_cast<char>(ch - 'A' + 'a');
-         cur[len++] = ch;
-         continue;
-      }
-      cur[len] = 0;
-      if(len > 0 && strcmp(cur, ".") != 0) {
-         assert(out.n < 32);
-         (void)snprintf(out.c[out.n++], sizeof(out.c[0]), "%s", cur);
-      }
-      len = 0;
-      if(!*p)
-         break;
-   }
-   if(drop_drive && out.n > 0 && out.c[0][0] >= 'a' && out.c[0][0] <= 'z' && out.c[0][1] == ':' && !out.c[0][2]) {
-      for(int i = 1; i < out.n; i++)
-         (void)snprintf(out.c[i - 1], sizeof(out.c[0]), "%s", out.c[i]);
-      out.n--;
-   }
+   return ch == '/' || (fold && ch == '\\');
 }
 
 static bool oracle_has_drive(const char *s)
 {
-   OraclePath p;
-   oracle_split(s, true, false, p);
-   return p.n > 0 && ((p.c[0][0] >= 'a' && p.c[0][0] <= 'z') && p.c[0][1] == ':' && !p.c[0][2]);
+   s += strspn(s, "/\\");
+   while(s[0] == '.' && (s[1] == '/' || s[1] == '\\')) {
+      s++;
+      s += strspn(s, "/\\");
+   }
+   return ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':';
+}
+
+// Slashes, the drive, "." and "..". With fold (a drive in any of the three) also
+// what only Windows ignores: the direction of the slash, trailing dots and
+// spaces, the case of ASCII letters and the value of other bytes.
+static void oracle_reduce(const char *s, bool fold, OraclePath &out)
+{
+   bool rooted = oracle_is_sep(s[0], fold) || oracle_has_drive(s);
+   out.n = 0;
+   out.lost = false;
+   if(oracle_has_drive(s))
+      s = strchr(s, ':') + 1;
+   while(*s) {
+      char cur[80];
+      size_t len = 0;
+      for(; *s && !oracle_is_sep(*s, fold); s++) {
+         assert(len < sizeof(cur) - 1);
+         char ch = *s;
+         if(fold && ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+         if(fold && (ch & 0x80))
+            ch = '?';
+         cur[len++] = ch;
+      }
+      if(*s)
+         s++;
+      cur[len] = 0;
+      if(!strcmp(cur, "..")) {
+         if(out.n > 0)
+            out.n--;
+         if(out.n == 0 && !rooted)
+            out.lost = true;
+         continue;
+      }
+      while(fold && len > 0 && (cur[len - 1] == '.' || cur[len - 1] == ' '))
+         cur[--len] = 0;
+      if(len == 0 || !strcmp(cur, "."))
+         continue;
+      assert(out.n < 32);
+      (void)snprintf(out.c[out.n++], sizeof(out.c[0]), "%s", cur);
+   }
 }
 
 static bool oracle_is_prefix(const OraclePath &a, const OraclePath &b)
@@ -116,131 +129,46 @@ static bool oracle_is_prefix(const OraclePath &a, const OraclePath &b)
    return true;
 }
 
-static void oracle_append(OraclePath &to, const OraclePath &more)
+static bool oracle_is_tilde(const char *s, bool fold)
 {
-   for(int i = 0; i < more.n; i++) {
-      assert(to.n < 32);
-      (void)snprintf(to.c[to.n++], sizeof(to.c[0]), "%s", more.c[i]);
-   }
+   return s[0] == '~' && (!s[1] || oracle_is_sep(s[1], fold));
 }
 
-// 'R' a known place, 'H' the home directory while it is not known, 'U' "~user",
-// 'O' a form that is not understood.
-struct OracleLoc {
-   char base;
-   OraclePath path;
-};
-
-enum oracle_kind { KIND_EMPTY, KIND_OWN_HOME, KIND_USER, KIND_ROOTED, KIND_RELATIVE };
-
-static oracle_kind oracle_kind_of(const char *s, bool win)
+static void oracle_expand(const char *s, const char *home, bool fold, xstring &out)
 {
-   if(!*s)
-      return KIND_EMPTY;
-   if(s[0] == '~')
-      return (!s[1] || oracle_is_sep(s[1], win)) ? KIND_OWN_HOME : KIND_USER;
-   if(oracle_is_sep(s[0], win))
-      return KIND_ROOTED;
-   if(win && oracle_has_drive(s))
-      return KIND_ROOTED;
-   return KIND_RELATIVE;
+   if(*home && oracle_is_tilde(s, fold))
+      out.setf("%s/%s", home, s + 1);
+   else
+      out.set(s);
 }
 
-static bool oracle_has_dotdot(const char *s, bool win)
-{
-   OraclePath p;
-   oracle_split(s, win, false, p);
-   for(int i = 0; i < p.n; i++) {
-      if(!strcmp(p.c[i], ".."))
-         return true;
-   }
-   return false;
-}
-
-// Where "~" is: 'R' when the home is known, else 'H'.
-static void oracle_home_loc(const char *home, bool win, bool unix_like, OracleLoc &loc)
-{
-   if(!*home) {
-      loc.base = 'H';
-      loc.path.n = 0;
-      return;
-   }
-   loc.base = (win || unix_like) ? 'R' : 'O';
-   oracle_split(home, win, win, loc.path);
-}
-
-static void oracle_cwd_loc(const char *cwd, const char *home, bool win, bool unix_like, OracleLoc &loc)
-{
-   oracle_kind k = oracle_kind_of(cwd, win);
-   if(k == KIND_EMPTY || k == KIND_OWN_HOME) {
-      oracle_home_loc(home, win, unix_like, loc);
-      if(k == KIND_OWN_HOME) {
-         OraclePath rest;
-         oracle_split(cwd + 1, win, false, rest);
-         oracle_append(loc.path, rest);
-      }
-   } else if(k == KIND_USER) {
-      loc.base = 'U';
-      oracle_split(cwd, win, false, loc.path);
-   } else if(k == KIND_ROOTED) {
-      loc.base = 'R';
-      oracle_split(cwd, win, win, loc.path);
-   } else {
-      loc.base = win ? 'R' : 'O';
-      oracle_split(cwd, win, win, loc.path);
-   }
-}
-
-static bool oracle_starts_unix(const char *cwd, const char *home)
-{
-   bool cwd_ok = !*cwd || cwd[0] == '/' || cwd[0] == '~';
-   bool home_ok = !*home || home[0] == '/';
-   return cwd_ok && home_ok;
-}
-
-// Whether the target may be accepted at all, and if so, an explanation of
-// what is wrong when `accepted` is true but it must not have been.
+// What is wrong with having accepted the target, or NULL.
 static const char *oracle_objection(const char *target, const char *cwd, const char *home)
 {
-   bool win = oracle_has_drive(target) || oracle_has_drive(cwd) || oracle_has_drive(home);
-   bool unix_like = !win && oracle_starts_unix(cwd, home);
-   if(!*target)
-      return "empty target";
-   if(oracle_has_dotdot(target, win))
-      return "'..' in the target";
-   oracle_kind tk = oracle_kind_of(target, win);
-   if(tk == KIND_USER)
-      return "a user's home directory";
-   OracleLoc here, home_loc;
-   oracle_cwd_loc(cwd, home, win, unix_like, here);
-   oracle_home_loc(home, win, unix_like, home_loc);
+   bool fold = oracle_has_drive(target) || oracle_has_drive(cwd) || oracle_has_drive(home);
+   xstring here, reading;
+   oracle_expand(*cwd ? cwd : "~", home, fold, here);
+   // The applicable reading: "~" text joins to the home; text that starts with a
+   // separator or has a ':' in its first component is as typed (which the
+   // normaliser makes the same as joined to "/"); other text joins to the cwd.
+   if(target[0] == '~')
+      oracle_expand(target, home, fold, reading);
+   else if(oracle_is_sep(target[0], fold) || target[strcspn(target, ":/\\")] == ':')
+      reading.set(target);
+   else
+      reading.setf("%s/%s", here.get(), target);
 
-   OracleLoc t;
-   if(tk == KIND_OWN_HOME) {
-      if(!win && !unix_like)
-         return "'~' where the form of the paths is not understood";
-      oracle_home_loc(home, win, unix_like, t);
-      OraclePath rest;
-      oracle_split(target + 1, win, false, rest);
-      oracle_append(t.path, rest);
-   } else if(tk == KIND_ROOTED) {
-      if(!win && !unix_like)
-         return "absolute path where the form of the paths is not understood";
-      t.base = 'R';
-      oracle_split(target, win, win, t.path);
-   } else {
-      t = here;
-      OraclePath rest;
-      oracle_split(target, win, false, rest);
-      oracle_append(t.path, rest);
-   }
-   if(t.path.n == 0)
-      return "the root or the home directory";
-   if(t.base != here.base)
+   OraclePath t, c, h;
+   oracle_reduce(reading, fold, t);
+   oracle_reduce(here, fold, c);
+   oracle_reduce(home, fold, h);
+   if(t.lost || c.lost || h.lost)
+      return "a '..' leaves the known part of a path";
+   if((target[0] == '/' || target[0] == '~') && (reading[0] == '~') != (here[0] == '~'))
       return "cannot be compared with the cwd";
-   if(oracle_is_prefix(t.path, here.path))
+   if(oracle_is_prefix(t, c))
       return "the cwd or a parent of it";
-   if(home_loc.base != 'H' && t.base == home_loc.base && oracle_is_prefix(t.path, home_loc.path))
+   if(t.n == 0 || (*home && oracle_is_prefix(t, h)))
       return "the home directory or a parent of it";
    return 0;
 }
@@ -248,23 +176,25 @@ static const char *oracle_objection(const char *target, const char *cwd, const c
 static void test_mutation_grid()
 {
    static const char *const targets[] = {
-      "", ".", "./", "..", "a/../b", "x", "./x", "a/b", "a//b/", "alice", "ALICE", "home", "pub", "PUB", "pub2", "users",
-      "Users", "srv", "~", "~/", "~/x", "~/pub", "~/PUB", "~/pub2", "~bob", "~bob/x", "./~", "./~x", "~\\x", "/", "//",
-      "/x", "/srv", "/srv/", "//srv//x", "/home", "/home/alice", "/home/Alice", "/home/alice/pub", "/home/alice/pub/x",
-      "/Users", "/Users/alice", "/C:/Users", "/C:/Users/alice", "/c:/users/alice", "C:", "C:/", "C:/x", "C:/Users",
-      "C:/Users/alice", "C:\\Users\\alice", "c:\\users", "D:/Users/alice", "d:/x", "C:/Users/alice/pub/",
+      "", ".", "./", "..", "a/../b", "x", "./x", "a/b", "a//b/", "alice", "./alice", "ALICE", "bob", "home", "pub", "PUB",
+      "pub2", "users", "Users", "srv", "~", "~/", "~/x", "~/pub", "~/PUB", "~/pub2", "~bob", "~bob/x", "./~", "./~x", "~\\x",
+      "/", "//", "/x", "/srv", "/srv/", "//srv//x", "/home", "/home/alice", "/home/Alice", "/home/alice/pub",
+      "/home/alice/pub/x", "/Users", "/Users/alice", "/C:/Users", "/C:/Users/alice", "/c:/users/alice", "C:", "C:/", "C:/x",
+      "C:/Users", "C:/Users/alice", "C:\\Users\\alice", "c:\\users", "D:/Users/alice", "d:/x", "C:/Users/alice/pub/",
       "C:/Users//alice/./pub", "\\", "\\Users\\alice", ".\\", "x\\..", "a\\b", "./C:/Users", "c:/users/alice/pub",
-      "DISK$USER:[ALICE]", "[ALICE]x"
+      "DISK$USER:[ALICE]", "[ALICE]x", "flash:/", "alice.", "alice ", "alice...", "bob.", "...", ".. ", "ALICE~1",
+      "alice::$INDEX_ALLOCATION", "C:alice", "\xc3\xa9lodie", "//C:/Users", "a:", "/srv/a:"
    };
    static const char *const cwds[] = {
       "", "~", "~/pub", "~bob", "~bob/sub", "/", "/srv", "/srv//", "/home", "/home/alice", "/home/alice/pub", "/Users",
       "C:/Users", "C:/Users/alice/pub", "c:/users/alice/pub", "/C:/Users/alice/pub", "C:\\Users\\alice", "DISK$USER:[ALICE]",
-      "rel/dir"
+      "DISK$USER:[BOB]", "flash:/", "rel/dir", "/home/alice/..", "~/..", "~/a/../..", "~bob/..", "C:/Users/alice/.."
    };
    static const char *const homes[] = {
-      "", "/", "/home/alice", "C:/Users/alice", "/C:/Users/alice", "c:/users/alice/", "DISK$USER:[ALICE]", "/srv"
+      "", "/", "/home/alice", "C:/Users/alice", "/C:/Users/alice", "c:/users/alice/", "DISK$USER:[ALICE]", "/srv",
+      "C:/Users/\xc3\x89lodie", "flash:/", "/home/alice/pub/.."
    };
-   int combinations = 0, accepted = 0;
+   int combinations = 0, accepted = 0, wrong = 0;
    for(size_t t = 0; t < sizeof(targets) / sizeof(targets[0]); t++) {
       for(size_t c = 0; c < sizeof(cwds) / sizeof(cwds[0]); c++) {
          for(size_t h = 0; h < sizeof(homes) / sizeof(homes[0]); h++) {
@@ -276,13 +206,15 @@ static void test_mutation_grid()
             }
             accepted++;
             const char *why = oracle_objection(targets[t], cwds[c], homes[h]);
-            if(why)
+            if(why) {
+               wrong++;
                (void)fprintf(stderr, "target '%s' cwd '%s' home '%s' was accepted: %s\n", targets[t], cwds[c], homes[h], why);
-            assert(!why);
+            }
          }
       }
    }
-   (void)fprintf(stderr, "mutation grid: %d combinations, %d accepted\n", combinations, accepted);
+   (void)fprintf(stderr, "mutation grid: %d combinations, %d accepted, %d wrong\n", combinations, accepted, wrong);
+   assert(wrong == 0);
    assert(accepted > 200);
 }
 
@@ -448,6 +380,94 @@ static void test_operand_rules()
          assert(st.ok());
       }
    }
+
+   // Exact codes: the unknown mode, ".." in the cwd or the home, and the other
+   // spellings a Windows server takes for the same name.
+   static const lftp_api_err_t INVAL = LFTP_API_ERR_INVALID_ARGUMENT, CONFL = LFTP_API_ERR_CONFLICT, ACCEPT = LFTP_API_OK;
+   static const char *const vms_home = "DISK$USER:[ALICE]";
+   static const char *const elodie = "C:/Users/\xc3\x89lodie";
+   static const struct {
+      const char *cwd;
+      const char *home;
+      const char *target;
+      lftp_api_err_t code;
+   } code_rows[] = {
+      { "DISK$USER:[BOB]", vms_home, "DISK$USER:[ALICE]", INVAL },
+      { "DISK$USER:[BOB]", vms_home, "DISK$USER:[BOB]", INVAL },
+      { "~", vms_home, "DISK$USER:[ALICE]", INVAL },
+      { "~", vms_home, "DISK$USER:[000000]", CONFL },
+      { "~", vms_home, "[ALICE]", CONFL },
+      { "~", vms_home, "a]", CONFL },
+      { "~", vms_home, "<ALICE", CONFL },
+      { "~", vms_home, "ALICE>", CONFL },
+      { "~", vms_home, "a\\b", CONFL },
+      { "~", vms_home, "x", ACCEPT },
+      { "flash:/", "flash:/", "flash:/", INVAL },
+      { "flash:/", "flash:/", "flash:", CONFL },
+      { "flash:/", "flash:/", "x", ACCEPT },
+      { "flash:/", "flash:/alice", "alice", INVAL },
+      { "flash:/a/..", "flash:/alice", "alice", INVAL },
+      { "flash:/..", "flash:/", "x", CONFL },
+      { "DISK$USER:[BOB]/..", vms_home, "x", CONFL },
+
+      { "/home/alice/..", home, "alice", INVAL },
+      { "/home/alice/..", home, "./alice", INVAL },
+      { "/home/alice/..", home, "bob", ACCEPT },
+      { "/home/alice/..", home, "/home", INVAL },
+      { "~/..", home, "alice", INVAL },
+      { "~/..", home, "./alice", INVAL },
+      { "~/..", home, "bob", ACCEPT },
+      { "~/..", home, "/home", INVAL },
+      { "~/..", "", "x", CONFL },
+      { "~/..", "", "/x", CONFL },
+      { "~/..", "", "~/x", CONFL },
+      { "~/a/..", "", "x", ACCEPT },
+      { "~/a/../..", home, "alice", INVAL },
+      { "~/a/../..", "", "x", CONFL },
+      { "~bob/..", home, "x", CONFL },
+      { "~bob/..", home, "/srv", CONFL },
+      { "~bob/a/..", home, "x", ACCEPT },
+      { "/..", home, "home", INVAL },
+      { "/srv", "/home/alice/pub/..", "/home/alice", INVAL },
+      { "/srv", "/home/alice/pub/..", "/home/alice/pub", ACCEPT },
+      { "/home/alice/..", home, "../x", INVAL },
+      { "C:/Users/alice/..", dos_home, "alice", INVAL },
+
+      { "C:/Users", dos_home, "alice.", INVAL },
+      { "C:/Users", dos_home, "alice ", INVAL },
+      { "C:/Users", dos_home, "alice...", INVAL },
+      { "C:/Users", dos_home, "bob.", ACCEPT },
+      { "C:/Users", dos_home, "...", INVAL },
+      { "C:/Users", dos_home, ".. ", INVAL },
+      { "C:/Users", dos_home, "bob/.. /alice", INVAL },
+      { "C:/Users", "C:/Users/alice.", "alice", INVAL },
+      { "C:/Users./", dos_home, "alice", INVAL },
+      { "C:/Users", dos_home, "ALICE~1", CONFL },
+      { "C:/Users", dos_home, "alice~12.ext/x", CONFL },
+      { "C:/Users", dos_home, "alicebob~1", ACCEPT },
+      { "C:/Users", dos_home, "bob~", ACCEPT },
+      { "C:/Users", dos_home, "bob~1x", ACCEPT },
+      { "C:/Users", dos_home, "alice::$INDEX_ALLOCATION", CONFL },
+      { "C:/Users", dos_home, "C:alice", CONFL },
+      { "C:/Users", dos_home, "//localhost/C$/Users", CONFL },
+      { "C:/Users", dos_home, "\\\\localhost\\C$", CONFL },
+      { "C:Users", dos_home, "alice", CONFL },
+      { "C:/Users", elodie, "\xc3\xa9lodie", INVAL },
+      { "C:/Users", elodie, "elodie", ACCEPT },
+
+      { "/srv", home, "a:", INVAL },
+      { "/srv", home, "/srv/a:", ACCEPT },
+   };
+   int wrong_rows = 0;
+   for(size_t r = 0; r < sizeof(code_rows) / sizeof(code_rows[0]); r++) {
+      ApiStatus st = fs_check_mutation_target(code_rows[r].target, code_rows[r].cwd, code_rows[r].home, "path");
+      if(st.code != code_rows[r].code) {
+         wrong_rows++;
+         (void)fprintf(stderr, "cwd '%s' home '%s' target '%s': code %d, not %d\n", code_rows[r].cwd, code_rows[r].home,
+            code_rows[r].target, static_cast<int>(st.code), static_cast<int>(code_rows[r].code));
+      }
+   }
+   assert(wrong_rows == 0);
 
    // fs_has_dotdot_component
    assert(!fs_has_dotdot_component(0));

@@ -132,7 +132,9 @@ enum base_t { BASE_ROOT, BASE_HOME, BASE_USER, BASE_OTHER };
 struct Location {
    base_t base;
    StringSet comps;
-   Location() : base(BASE_ROOT) {}
+   bool rooted;   // the base is a root: ".." there stays there
+   bool lost;     // not comparable with anything, not even a name below it
+   Location() : base(BASE_ROOT), rooted(false), lost(false) {}
 };
 
 enum kind_t { KIND_EMPTY, KIND_OWN_HOME, KIND_USER, KIND_ROOTED, KIND_RELATIVE };
@@ -167,35 +169,108 @@ bool starts_with_drive(const char *p)
    return false;
 }
 
-// Appends the components of p. Empty ones and "." are dropped. In windows form
-// '\' separates too, the letters are lowered and a drive in front is dropped.
-void split_into(const char *p, path_mode m, StringSet &out)
+// Length of a component without the trailing dots and spaces Windows ignores.
+size_t trimmed_len(const char *p, size_t len)
 {
-   bool first = true;
-   while(*p) {
+   while(len > 0 && (p[len - 1] == '.' || p[len - 1] == ' '))
+      len--;
+   return len;
+}
+
+// Finds the next component that is not empty or "."; p moves behind it.
+bool next_component(const char *&p, path_mode m, const char *&comp, size_t &len)
+{
+   for(;;) {
       while(is_sep(*p, m))
          p++;
       if(!*p)
-         break;
-      const char *end = p;
-      while(*end && !is_sep(*end, m))
-         end++;
-      size_t len = static_cast<size_t>(end - p);
-      if(!(len == 1 && p[0] == '.')) {
-         if(!(first && m == MODE_WINDOWS && is_drive(p, len))) {
-            xstring c;
-            for(size_t i = 0; i < len; i++) {
-               char ch = p[i];
-               if(m == MODE_WINDOWS && ch >= 'A' && ch <= 'Z')
-                  ch = static_cast<char>(ch - 'A' + 'a');
-               c.append(ch);
-            }
-            out.Append(c.get());
-         }
-         first = false;
-      }
-      p = end;
+         return false;
+      comp = p;
+      while(*p && !is_sep(*p, m))
+         p++;
+      len = static_cast<size_t>(p - comp);
+      if(!(len == 1 && comp[0] == '.'))
+         return true;
    }
+}
+
+bool is_dotdot(const char *p, size_t len)
+{
+   return len == 2 && p[0] == '.' && p[1] == '.';
+}
+
+// Removes the last component for a "..". Above a root there is only the root;
+// above any other base (its name is the first component, except for HOME) the
+// location is lost.
+void go_up(Location &loc)
+{
+   int n = loc.comps.Count();
+   if(n > 0)
+      loc.comps.Remove(n - 1);
+   if(loc.rooted)
+      return;
+   if(n == 0 || (n == 1 && loc.base != BASE_HOME))
+      loc.lost = true;
+}
+
+// Appends the components of p. Empty ones and "." are dropped, ".." is collapsed
+// by text. In Windows mode '\' separates too, a drive in front is dropped if
+// `drive` is set, trailing dots and spaces go, ASCII letters are lowered, and all
+// bytes of other characters become equal (their case is not known). There, a
+// component of only dots and spaces, or one with a ':', can be anything: lost.
+void descend(Location &loc, const char *p, path_mode m, bool drive)
+{
+   const char *comp;
+   size_t len;
+   bool first = true;
+   while(next_component(p, m, comp, len)) {
+      bool skip = first && drive && m == MODE_WINDOWS && is_drive(comp, len);
+      first = false;
+      if(skip)
+         continue;
+      if(is_dotdot(comp, len)) {
+         go_up(loc);
+         continue;
+      }
+      if(m == MODE_WINDOWS) {
+         len = trimmed_len(comp, len);
+         if(len == 0 || memchr(comp, ':', len)) {
+            loc.lost = true;
+            continue;
+         }
+      }
+      xstring c;
+      for(size_t i = 0; i < len; i++) {
+         char ch = comp[i];
+         if(m == MODE_WINDOWS) {
+            if(ch >= 'A' && ch <= 'Z')
+               ch = static_cast<char>(ch - 'A' + 'a');
+            else if(static_cast<unsigned char>(ch) >= 0x80)
+               ch = static_cast<char>(0x80);
+         }
+         c.append(ch);
+      }
+      loc.comps.Append(c.get());
+   }
+}
+
+// A generated short name such as "ALICE~1" or "PROGRA~1.DIR": 1 to 6 characters,
+// '~', digits, then nothing or an extension. It may name any long name.
+bool is_short_name(const char *p, size_t len)
+{
+   int chars = 0;
+   for(size_t i = 0; i < len; i++) {
+      if(p[i] == '~' && i > 0 && chars <= 6) {
+         size_t j = i + 1;
+         while(j < len && p[j] >= '0' && p[j] <= '9')
+            j++;
+         if(j > i + 1 && (j == len || p[j] == '.'))
+            return true;
+      }
+      if((static_cast<unsigned char>(p[i]) & 0xC0) != 0x80)   // not inside a UTF-8 character
+         chars++;
+   }
+   return false;
 }
 
 path_mode choose_mode(const char *path, const char *cwd, const char *home)
@@ -222,10 +297,10 @@ kind_t kind_of(const char *p, path_mode m)
 
 bool has_dotdot(const char *p, path_mode m)
 {
-   StringSet comps;
-   split_into(p, m, comps);
-   for(int i = 0; i < comps.Count(); i++) {
-      if(!strcmp(comps[i], ".."))
+   const char *comp;
+   size_t len;
+   while(next_component(p, m, comp, len)) {
+      if(is_dotdot(comp, len))
          return true;
    }
    return false;
@@ -237,8 +312,9 @@ void home_location(const char *home, path_mode m, Location &loc)
       loc.base = BASE_HOME;
       return;
    }
-   loc.base = m == MODE_UNKNOWN ? BASE_OTHER : BASE_ROOT;
-   split_into(home, m, loc.comps);
+   loc.rooted = kind_of(home, m) == KIND_ROOTED;
+   loc.base = (loc.rooted || m != MODE_UNKNOWN) ? BASE_ROOT : BASE_OTHER;
+   descend(loc, home, m, true);
 }
 
 // Where the session is: a new session (empty cwd) and "~..." are in the home
@@ -251,19 +327,20 @@ void cwd_location(const char *cwd, const char *home, path_mode m, Location &loc)
       break;
    case KIND_OWN_HOME:
       home_location(home, m, loc);
-      split_into(cwd + 1, m, loc.comps);
+      descend(loc, cwd + 1, m, false);
       break;
    case KIND_USER:
       loc.base = BASE_USER;
-      split_into(cwd, m, loc.comps);
+      descend(loc, cwd, m, false);
       break;
    case KIND_ROOTED:
       loc.base = BASE_ROOT;
-      split_into(cwd, m, loc.comps);
+      loc.rooted = true;
+      descend(loc, cwd, m, true);
       break;
    case KIND_RELATIVE:
       loc.base = m == MODE_UNKNOWN ? BASE_OTHER : BASE_ROOT;
-      split_into(cwd, m, loc.comps);
+      descend(loc, cwd, m, false);
       break;
    }
 }
@@ -277,6 +354,36 @@ bool is_prefix_of(const StringSet &a, const StringSet &b)
          return false;
    }
    return true;
+}
+
+// Windows mode: spellings of a target that can name something else than their
+// text says.
+ApiStatus check_windows_target(const char *path, const char *field)
+{
+   const char *p = path;
+   const char *comp;
+   size_t len;
+   bool first = true, stream = false, short_name = false;
+   while(next_component(p, MODE_WINDOWS, comp, len)) {
+      bool drive = first && is_drive(comp, len);
+      first = false;
+      if(drive)
+         continue;
+      len = trimmed_len(comp, len);
+      if(len == 0)
+         return api_bad_arg("a name of only dots and spaces is not allowed in a path that is changed", field);
+      stream = stream || memchr(comp, ':', len);
+      short_name = short_name || is_short_name(comp, len);
+   }
+   if(stream) {
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+         "cannot tell what a ':' after the drive means on this server", field);
+   }
+   if(short_name)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what a short (8.3) name stands for", field);
+   if(is_sep(path[0], MODE_WINDOWS) && is_sep(path[1], MODE_WINDOWS) && !first)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot compare a network path", field);
+   return ApiStatus::Ok();
 }
 
 } // namespace
@@ -298,37 +405,57 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
    if(kind == KIND_USER)
       return api_bad_arg("a user's home directory cannot be the target", field);
 
-   Location target;
-   if(kind == KIND_OWN_HOME) {
-      StringSet below_home;   // "~" and "~/" name the home directory itself
-      split_into(path + 1, mode, below_home);
-      if(below_home.Count() == 0)
-         return api_bad_arg("the home directory cannot be the target", field);
-      if(mode == MODE_UNKNOWN) {
-         return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
-            "cannot tell where '~' is: use an absolute path", field);
-      }
-      home_location(home, mode, target);
-      split_into(path + 1, mode, target.comps);
-   } else if(kind == KIND_ROOTED) {
-      target.base = BASE_ROOT;
-      split_into(path, mode, target.comps);
-   } else {
-      cwd_location(cwd, home, mode, target);
-      split_into(path, mode, target.comps);
+   if(mode == MODE_WINDOWS) {
+      ApiStatus st = check_windows_target(path, field);
+      if(!st.ok())
+         return st;
    }
-   if(target.comps.Count() == 0)
-      return api_bad_arg("the root or home directory cannot be the target", field);
+
+   Location home_loc, here, target;
+   home_location(home, mode, home_loc);
+   cwd_location(cwd, home, mode, here);
+   if(kind == KIND_OWN_HOME) {
+      Location below_home;   // "~" and "~/" name the home directory itself
+      descend(below_home, path + 1, mode, false);
+      if(below_home.comps.Count() == 0)
+         return api_bad_arg("the home directory cannot be the target", field);
+      home_location(home, mode, target);
+      descend(target, path + 1, mode, false);
+   } else if(kind == KIND_ROOTED) {
+      target.rooted = true;
+      descend(target, path, mode, true);
+      if(target.comps.Count() == 0)
+         return api_bad_arg("the root cannot be the target", field);
+   } else {
+      Location below_cwd;
+      descend(below_cwd, path, mode, false);
+      if(below_cwd.comps.Count() == 0)
+         return api_bad_arg("the current directory cannot be the target", field);
+      cwd_location(cwd, home, mode, target);
+      descend(target, path, mode, false);
+   }
+
+   if(mode == MODE_UNKNOWN) {
+      if(!strcmp(path, cwd) || !strcmp(path, home))
+         return api_bad_arg("the current and the home directory cannot be the target", field);
+      if(kind == KIND_OWN_HOME) {
+         return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+            "cannot tell where '~' is: use a name in the current directory", field);
+      }
+      if(strpbrk(path, ":[]<>\\")) {
+         return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+            "cannot tell where this is: use a plain name in the current directory", field);
+      }
+   }
+   if(here.lost || home_loc.lost) {
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+         "cannot tell where the current or the home directory is: change to an absolute directory first", field);
+   }
 
    // The home directory and its parents, whichever way they are spelled. A home
    // of "/" has no components and adds nothing to the rule for the root.
-   Location home_loc;
-   home_location(home, mode, home_loc);
    if(home_loc.base != BASE_HOME && home_loc.base == target.base && is_prefix_of(target.comps, home_loc.comps))
       return api_bad_arg("the home directory and its parents cannot be the target", field);
-
-   Location here;
-   cwd_location(cwd, home, mode, here);
    if(here.base == target.base && is_prefix_of(target.comps, here.comps))
       return api_bad_arg("the current directory and its parents cannot be the target", field);
 
