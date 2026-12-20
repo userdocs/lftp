@@ -149,18 +149,22 @@ lftp_api_err_t lftp_api_settings_apply_batch(
  * is ""); boolean fields are 0 or 1.
  *
  * Redaction: connect_url, remote_cwd and last_error never contain a password
- * (it is shown as "***"); has_password only says that one is stored.
+ * (it is shown as "***"); has_password is 1 when a non-blank password is
+ * stored and 0 otherwise, including for a blank ("") password.
  *
  * Operations that change anything (open, login, anon, cd, lcd, close,
  * disconnect_idle, slot assign/set/open/delete, scache adopt/close/clear) seal
  * the policy first, like the settings mutators. Plain reads (get, list) do not.
  *
- * Verification: with verify != 0 a session returns in state
- * LFTP_API_SESSION_VERIFYING and progresses only through lftp_api_ctx_step().
- * Verification has no deadline of its own: a silent host stays VERIFYING until
- * lftp's own retry limits (net:max-retries, net:timeout) run out, and
- * lftp_api_session_close() cancels it. While a session is VERIFYING it is busy
- * and refuses further changes with LFTP_API_ERR_CONFLICT.
+ * Verification: with verify != 0 a network session returns in state
+ * LFTP_API_SESSION_VERIFYING and progresses only through lftp_api_ctx_step();
+ * a file: session is checked at once and returns READY. Verification has no
+ * deadline of its own: a silent host stays VERIFYING until lftp's own retry
+ * limits (net:max-retries, net:timeout) run out, and lftp_api_session_close()
+ * cancels it. While a session is VERIFYING it is busy: login, anon, cd, slot
+ * assignment, disconnect_idle on that session and the like are refused with
+ * LFTP_API_ERR_CONFLICT. lcd does not touch the connection and is accepted, and
+ * disconnect_idle with all_sessions skips busy sessions.
  *
  * Slots, the connection cache, bookmarks, aliases and the listing cache are
  * process-global: all contexts and the lftp command line share them. A slot
@@ -319,7 +323,7 @@ typedef struct lftp_api_cache_status {
    int enabled;
    long bytes_used;
    int entry_count;
-   long max_bytes;               /* byte limit; -1 means unlimited */
+   long max_bytes;               /* byte limit (cache:size), always >= 0; there is no unlimited value */
    const char *expire;           /* cache:expire */
    const char *expire_negative;  /* cache:expire-negative */
    int cache_empty_listings;

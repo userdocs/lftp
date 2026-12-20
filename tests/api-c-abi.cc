@@ -850,6 +850,99 @@ static void test_m2_sessions_slots_scache_c_abi()
    remove_m2_sandbox(root);
 }
 
+// api.h promises that every output is zeroed first, whatever else is wrong with the call.
+static void test_m2_outputs_zeroed_on_refusal()
+{
+   lftp_api_session_info_t dummy_info;
+   lftp_api_slot_entry_t dummy_slot;
+   lftp_api_scache_entry_t dummy_cache;
+   lftp_api_bookmark_entry_t dummy_bm;
+   lftp_api_alias_entry_t dummy_al;
+   lftp_api_cache_status_t dummy_status;
+   lftp_api_session_info_t *info;
+   lftp_api_slot_entry_t *slot;
+   lftp_api_scache_entry_t *cached;
+   lftp_api_bookmark_entry_t *bm;
+   lftp_api_alias_entry_t *al;
+   lftp_api_cache_status_t *status;
+   size_t count;
+   int closed;
+   lftp_api_session_open_params_t params;
+   memset(&params, 0, sizeof(params));
+   params.url_or_host = "ftp://127.0.0.1/";
+
+#define PRESET_ALL() do { info = &dummy_info; slot = &dummy_slot; cached = &dummy_cache; bm = &dummy_bm; \
+      al = &dummy_al; status = &dummy_status; count = 7; closed = 7; } while(0)
+
+   // NULL ctx
+   PRESET_ALL();
+   assert(lftp_api_session_open(0, &params, &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_get(0, "s1", &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_list(0, &info, &count) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0 && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_login(0, "s1", "u", "p", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_anon(0, "s1", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_cd(0, "s1", "x", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_lcd(0, "s1", "x", &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_list(0, &slot, &count) == LFTP_API_ERR_INVALID_ARGUMENT && slot == 0 && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_get(0, "a", &slot) == LFTP_API_ERR_INVALID_ARGUMENT && slot == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_assign_session(0, "a", "s1", &slot) == LFTP_API_ERR_INVALID_ARGUMENT && slot == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_set_url(0, "a", "ftp://h/", &slot) == LFTP_API_ERR_INVALID_ARGUMENT && slot == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_open_session(0, "a", &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_scache_list(0, &cached, &count) == LFTP_API_ERR_INVALID_ARGUMENT && cached == 0 && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_scache_adopt(0, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_scache_clear(0, &closed) == LFTP_API_ERR_INVALID_ARGUMENT && closed == 0);
+   PRESET_ALL();
+   assert(lftp_api_bookmark_list(0, &bm, &count) == LFTP_API_ERR_INVALID_ARGUMENT && bm == 0 && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_bookmark_get(0, "a", &bm) == LFTP_API_ERR_INVALID_ARGUMENT && bm == 0);
+   PRESET_ALL();
+   assert(lftp_api_alias_list(0, &al, &count) == LFTP_API_ERR_INVALID_ARGUMENT && al == 0 && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_alias_get(0, "a", &al) == LFTP_API_ERR_INVALID_ARGUMENT && al == 0);
+   PRESET_ALL();
+   assert(lftp_api_cache_get_status(0, &status) == LFTP_API_ERR_INVALID_ARGUMENT && status == 0);
+
+   // a list call where only one output is NULL zeroes the other one
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   PRESET_ALL();
+   assert(lftp_api_session_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_session_list(ctx, &info, 0) == LFTP_API_ERR_INVALID_ARGUMENT && info == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_slot_list(ctx, &slot, 0) == LFTP_API_ERR_INVALID_ARGUMENT && slot == 0);
+   PRESET_ALL();
+   assert(lftp_api_scache_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_scache_list(ctx, &cached, 0) == LFTP_API_ERR_INVALID_ARGUMENT && cached == 0);
+   PRESET_ALL();
+   assert(lftp_api_bookmark_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_bookmark_list(ctx, &bm, 0) == LFTP_API_ERR_INVALID_ARGUMENT && bm == 0);
+   PRESET_ALL();
+   assert(lftp_api_alias_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT && count == 0);
+   PRESET_ALL();
+   assert(lftp_api_alias_list(ctx, &al, 0) == LFTP_API_ERR_INVALID_ARGUMENT && al == 0);
+#undef PRESET_ALL
+   lftp_api_ctx_destroy(ctx);
+}
+
 static void test_m2_bookmarks_aliases_cache_null_guards()
 {
    lftp_api_bookmark_entry_t *bm = 0;
@@ -1084,6 +1177,7 @@ int main(int argc, char **argv)
    test_m2_null_guards_and_free_helpers();
    test_m2_sessions_slots_scache_c_abi();
    test_m2_bookmarks_aliases_cache_null_guards();
+   test_m2_outputs_zeroed_on_refusal();
    test_m2_bookmarks_aliases_cache_c_abi();
    return 0;
 }

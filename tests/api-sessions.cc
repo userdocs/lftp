@@ -810,7 +810,9 @@ static void test_literal_credentials_and_login_arguments()
    // "/~user" makes Path::Change drop the URL form; the cwd must stay a URL
    assert(svc.ChangeRemoteDir(hid, "/~user", false, &info).ok());
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
-   assert(fa->GetCwd().url && !strncmp(fa->GetCwd().url, "http://127.0.0.1:8080/", 22));
+   assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/~user/"));
+   assert(svc.GetSession(hid, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "/~user");
 
    // DisconnectIdleSession on idle sessions that have nothing to disconnect
    assert(svc.DisconnectIdleSession(cid, false).ok());
@@ -1047,12 +1049,20 @@ class MockFtpServer {
             msg.setf("530 Login incorrect: %s is not valid for dave", arg);
             Reply(c, msg);
          } else if(!strcmp(user, "frank") || !strcmp(user, "gina")) {
-            // frank echoes the password raw, gina percent-encoded, both next to a
-            // URL that carries somebody else's password
+            // frank echoes the password raw, gina percent-encoded, both next to URLs
+            // that carry somebody else's password, some right after a delimiter
             xstring pw;
             pw.set(!strcmp(user, "gina") ? url::encode(arg, URL_PASS_UNSAFE).get() : arg);
             xstring msg;
-            msg.setf("530 Login incorrect: [%s] see ftp://bob:hunter2@h/x and http://zed:hunter3@h2/", pw.get());
+            msg.setf("530 Login incorrect: [%s] see ftp://bob:hunter2@h/x and http://zed:hunter3@h2/"
+                     " or (ftp://yan:hunter4@h4/) =http://xi:hunter5@h5/", pw.get());
+            Reply(c, msg);
+         } else if(!strcmp(user, "iris")) {
+            // the URL follows a percent-encoded space, as in the encoded form of " ftp"
+            xstring pw;
+            pw.set(url::encode(arg, URL_PASS_UNSAFE).get());
+            xstring msg;
+            msg.setf("530 Login incorrect: see%%20ftp://bob:hunter2@h/x and [%s]", pw.get());
             Reply(c, msg);
          } else if(mock_credentials_ok(user, arg)) {
             c.logged_in = true;
@@ -1486,14 +1496,18 @@ static void test_loopback_mock_ftp_live_verification()
 
    // a password that is also URL structure must not hide or expose another URL's password
    {
-      static const char *const pws[] = { "ftp", "http", "@", "/", ":", "//", "x://y", "a b%c", "a:b@c/d e", "ftp:" };
-      static const char *const users[] = { "frank", "gina" };   // frank: raw echo, gina: percent-encoded echo
+      static const char *const pws[] = { "ftp", "http", "@", "/", ":", "//", "x://y", "a b%c", "a:b@c/d e", "ftp:",
+                                         " ftp", "see ftp", "(ftp", "=http", "see ftp:", "a ftp", "%20ftp" };
+      // frank: raw echo, gina: percent-encoded echo, iris: URL after an encoded space
+      static const char *const users[] = { "frank", "gina", "iris" };
       for(size_t k = 0; k < sizeof(pws) / sizeof(pws[0]); k++) {
-         for(size_t u = 0; u < 2; u++) {
+         for(size_t u = 0; u < 3; u++) {
             assert(login_user(svc, s2, users[u], pws[k], true, 0).ok());
             wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
             assert(!info_contains(info, "hunter2"));
             assert(!info_contains(info, "hunter3"));
+            assert(!info_contains(info, "hunter4"));
+            assert(!info_contains(info, "hunter5"));
             assert(!strstr(S(info.last_error), "c:d e") && !strstr(S(info.last_error), "a%20b%25c"));
             assert(strstr(S(info.last_error), "***") != 0);
          }

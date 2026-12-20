@@ -260,23 +260,22 @@ void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstr
    is_connected = fa->IsConnected() != 0;
 }
 
-// Replaces every occurrence of secret in text, appending the result to out.
-bool is_scheme_char(char c)
+// True when "://" follows text[end], possibly after more scheme characters.
+bool scheme_delimiter_follows(const char *text, size_t end)
 {
-   return is_alpha_char(c) || is_digit_char(c) || c == '+' || c == '.' || c == '-';
+   while(is_scheme_body(text[end]))
+      end++;
+   return !strncmp(text + end, "://", 3);
 }
 
 // True when text[pos, pos+len) lies wholly inside the scheme token of a "scheme://".
 bool inside_scheme_token(const char *text, size_t pos, size_t len)
 {
    for(size_t i = 0; i < len; i++) {
-      if(!is_scheme_char(text[pos + i]))
+      if(!is_scheme_body(text[pos + i]))
          return false;
    }
-   size_t end = pos + len;
-   while(is_scheme_char(text[end]))
-      end++;
-   return !strncmp(text + end, "://", 3);
+   return scheme_delimiter_follows(text, pos + len);
 }
 
 bool has_url_delimiter(const char *s)
@@ -286,7 +285,8 @@ bool has_url_delimiter(const char *s)
 
 // Replaces every occurrence of secret in text (appending to out), except a match
 // that is only part of a URL scheme. Sets *delimiter_hit when a secret that
-// contains URL delimiters occurs at all: such a match may have hidden a URL.
+// contains URL delimiters occurs at all, or any match is directly followed by
+// "://": such a match may have hidden a URL.
 void mask_secret(const char *text, const char *secret, xstring &out, bool *delimiter_hit)
 {
    size_t secret_len = has(secret) ? strlen(secret) : 0;
@@ -296,7 +296,7 @@ void mask_secret(const char *text, const char *secret, xstring &out, bool *delim
    while(*s) {
       if(secret_len > 0 && !strncmp(s, secret, secret_len)
       && !inside_scheme_token(base, s - base, secret_len)) {
-         if(delim && delimiter_hit)
+         if(delimiter_hit && (delim || scheme_delimiter_follows(base, s - base + secret_len)))
             *delimiter_hit = true;
          out.append("***");
          s += secret_len;

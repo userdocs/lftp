@@ -576,20 +576,33 @@ lftp_api_err_t reject_null_out(lftp_api_ctx_t *ctx, const char *field)
       lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "output pointer must not be null", field));
 }
 
-lftp_api_err_t return_session(lftp_api_ctx_t *ctx, const lftp_api::ApiStatus &st,
-                              const lftp_api::ApiSessionInfo &info, lftp_api_session_info_t **out)
+// Prologue of a C function with one output: zero it first (even for a NULL ctx,
+// as api.h promises), then refuse a NULL ctx or NULL output.
+template<typename T>
+lftp_api_err_t begin_one(lftp_api_ctx_t *ctx, T *out, const char *field)
 {
-   if(st.ok())
-      lftp_api::export_one(info, out);
-   return ctx->impl.RecordStatus(st);
+   if(out)
+      *out = 0;
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!out)
+      return reject_null_out(ctx, field);
+   return LFTP_API_OK;
 }
 
-lftp_api_err_t return_slot(lftp_api_ctx_t *ctx, const lftp_api::ApiStatus &st,
-                           const lftp_api::ApiSlotEntry &entry, lftp_api_slot_entry_t **out)
+// The same for a function returning a list: every non-NULL output is zeroed.
+template<typename T>
+lftp_api_err_t begin_list(lftp_api_ctx_t *ctx, T **out_items, size_t *out_count)
 {
-   if(st.ok())
-      lftp_api::export_one(entry, out);
-   return ctx->impl.RecordStatus(st);
+   if(out_items)
+      *out_items = 0;
+   if(out_count)
+      *out_count = 0;
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!out_items || !out_count)
+      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   return LFTP_API_OK;
 }
 
 template<typename C, typename Cpp>
@@ -911,12 +924,9 @@ lftp_api_err_t lftp_api_session_open(
    lftp_api_ctx_t *ctx, const lftp_api_session_open_params_t *params,
    lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    if(!params) {
       return ctx->impl.RecordStatus(
          lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "params pointer is null", "params"));
@@ -935,34 +945,26 @@ lftp_api_err_t lftp_api_session_open(
 
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.OpenSession(p, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_get(
    lftp_api_ctx_t *ctx, const char *session_id, lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.Sessions().GetSession(session_id, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_list(
    lftp_api_ctx_t *ctx, lftp_api_session_info_t **out_items, size_t *out_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_items)
-      *out_items = 0;
-   if(out_count)
-      *out_count = 0;
-   if(!out_items || !out_count)
-      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
    xarray_p<lftp_api::ApiSessionInfo> items;
    lftp_api::ApiStatus st = ctx->impl.Sessions().ListSessions(items);
    return return_array(ctx, st, items, out_items, out_count);
@@ -973,30 +975,24 @@ lftp_api_err_t lftp_api_session_login(
    const char *user, const char *password, int verify,
    lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.LoginSession(session_id, user, password, verify != 0, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_anon(
    lftp_api_ctx_t *ctx, const char *session_id, int verify,
    lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.AnonymousLoginSession(session_id, verify != 0, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_cd(
@@ -1004,15 +1000,12 @@ lftp_api_err_t lftp_api_session_cd(
    const char *remote_path, int verify,
    lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.ChangeRemoteDir(session_id, remote_path, verify != 0, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_lcd(
@@ -1020,15 +1013,12 @@ lftp_api_err_t lftp_api_session_lcd(
    const char *local_path,
    lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.SetLocalDir(session_id, local_path, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_session_disconnect_idle(
@@ -1060,14 +1050,9 @@ void lftp_api_session_info_array_free(lftp_api_session_info_t *items, size_t cou
 lftp_api_err_t lftp_api_slot_list(
    lftp_api_ctx_t *ctx, lftp_api_slot_entry_t **out_items, size_t *out_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_items)
-      *out_items = 0;
-   if(out_count)
-      *out_count = 0;
-   if(!out_items || !out_count)
-      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
    xarray_p<lftp_api::ApiSlotEntry> items;
    lftp_api::ApiStatus st = ctx->impl.Sessions().ListSlots(items);
    return return_array(ctx, st, items, out_items, out_count);
@@ -1076,59 +1061,47 @@ lftp_api_err_t lftp_api_slot_list(
 lftp_api_err_t lftp_api_slot_get(
    lftp_api_ctx_t *ctx, const char *slot_name, lftp_api_slot_entry_t **out_entry)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_entry)
-      *out_entry = 0;
-   if(!out_entry)
-      return reject_null_out(ctx, "out_entry");
+   lftp_api_err_t rc = begin_one(ctx, out_entry, "out_entry");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSlotEntry entry;
    lftp_api::ApiStatus st = ctx->impl.Sessions().GetSlot(slot_name, &entry);
-   return return_slot(ctx, st, entry, out_entry);
+   return return_one(ctx, st, entry, out_entry);
 }
 
 lftp_api_err_t lftp_api_slot_assign_session(
    lftp_api_ctx_t *ctx, const char *slot_name, const char *session_id,
    lftp_api_slot_entry_t **out_entry)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_entry)
-      *out_entry = 0;
-   if(!out_entry)
-      return reject_null_out(ctx, "out_entry");
+   lftp_api_err_t rc = begin_one(ctx, out_entry, "out_entry");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSlotEntry entry;
    lftp_api::ApiStatus st = ctx->impl.AssignSlotFromSession(slot_name, session_id, &entry);
-   return return_slot(ctx, st, entry, out_entry);
+   return return_one(ctx, st, entry, out_entry);
 }
 
 lftp_api_err_t lftp_api_slot_set_url(
    lftp_api_ctx_t *ctx, const char *slot_name, const char *url,
    lftp_api_slot_entry_t **out_entry)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_entry)
-      *out_entry = 0;
-   if(!out_entry)
-      return reject_null_out(ctx, "out_entry");
+   lftp_api_err_t rc = begin_one(ctx, out_entry, "out_entry");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSlotEntry entry;
    lftp_api::ApiStatus st = ctx->impl.SetSlotUrl(slot_name, url, &entry);
-   return return_slot(ctx, st, entry, out_entry);
+   return return_one(ctx, st, entry, out_entry);
 }
 
 lftp_api_err_t lftp_api_slot_open_session(
    lftp_api_ctx_t *ctx, const char *slot_name, lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.OpenSessionFromSlot(slot_name, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_slot_delete(lftp_api_ctx_t *ctx, const char *slot_name)
@@ -1151,14 +1124,9 @@ void lftp_api_slot_entry_array_free(lftp_api_slot_entry_t *items, size_t count)
 lftp_api_err_t lftp_api_scache_list(
    lftp_api_ctx_t *ctx, lftp_api_scache_entry_t **out_items, size_t *out_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_items)
-      *out_items = 0;
-   if(out_count)
-      *out_count = 0;
-   if(!out_items || !out_count)
-      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
    xarray_p<lftp_api::ApiCachedSessionEntry> items;
    lftp_api::ApiStatus st = ctx->impl.Sessions().ListCachedSessions(items);
    return return_array(ctx, st, items, out_items, out_count);
@@ -1167,15 +1135,12 @@ lftp_api_err_t lftp_api_scache_list(
 lftp_api_err_t lftp_api_scache_adopt(
    lftp_api_ctx_t *ctx, int pool_index, lftp_api_session_info_t **out_info)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_info)
-      *out_info = 0;
-   if(!out_info)
-      return reject_null_out(ctx, "out_info");
+   lftp_api_err_t rc = begin_one(ctx, out_info, "out_info");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiSessionInfo info;
    lftp_api::ApiStatus st = ctx->impl.AdoptCachedSession(pool_index, &info);
-   return return_session(ctx, st, info, out_info);
+   return return_one(ctx, st, info, out_info);
 }
 
 lftp_api_err_t lftp_api_scache_close(lftp_api_ctx_t *ctx, int pool_index)
@@ -1187,12 +1152,9 @@ lftp_api_err_t lftp_api_scache_close(lftp_api_ctx_t *ctx, int pool_index)
 
 lftp_api_err_t lftp_api_scache_clear(lftp_api_ctx_t *ctx, int *out_closed_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_closed_count)
-      *out_closed_count = 0;
-   if(!out_closed_count)
-      return reject_null_out(ctx, "out_closed_count");
+   lftp_api_err_t rc = begin_one(ctx, out_closed_count, "out_closed_count");
+   if(rc != LFTP_API_OK)
+      return rc;
    return ctx->impl.RecordStatus(ctx->impl.ClearCachedSessions(out_closed_count));
 }
 
@@ -1204,14 +1166,9 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
 lftp_api_err_t lftp_api_bookmark_list(
    lftp_api_ctx_t *ctx, lftp_api_bookmark_entry_t **out_items, size_t *out_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_items)
-      *out_items = 0;
-   if(out_count)
-      *out_count = 0;
-   if(!out_items || !out_count)
-      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
    xarray_p<lftp_api::ApiBookmarkEntry> items;
    lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().ListBookmarks(items);
    return return_array(ctx, st, items, out_items, out_count);
@@ -1220,12 +1177,9 @@ lftp_api_err_t lftp_api_bookmark_list(
 lftp_api_err_t lftp_api_bookmark_get(
    lftp_api_ctx_t *ctx, const char *name, lftp_api_bookmark_entry_t **out_entry)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_entry)
-      *out_entry = 0;
-   if(!out_entry)
-      return reject_null_out(ctx, "out_entry");
+   lftp_api_err_t rc = begin_one(ctx, out_entry, "out_entry");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiBookmarkEntry entry;
    lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetBookmark(name, &entry);
    return return_one(ctx, st, entry, out_entry);
@@ -1259,14 +1213,9 @@ void lftp_api_bookmark_entry_array_free(lftp_api_bookmark_entry_t *items, size_t
 lftp_api_err_t lftp_api_alias_list(
    lftp_api_ctx_t *ctx, lftp_api_alias_entry_t **out_items, size_t *out_count)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_items)
-      *out_items = 0;
-   if(out_count)
-      *out_count = 0;
-   if(!out_items || !out_count)
-      return reject_null_out(ctx, !out_items ? "out_items" : "out_count");
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
    xarray_p<lftp_api::ApiAliasEntry> items;
    lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().ListAliases(items);
    return return_array(ctx, st, items, out_items, out_count);
@@ -1275,12 +1224,9 @@ lftp_api_err_t lftp_api_alias_list(
 lftp_api_err_t lftp_api_alias_get(
    lftp_api_ctx_t *ctx, const char *name, lftp_api_alias_entry_t **out_entry)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_entry)
-      *out_entry = 0;
-   if(!out_entry)
-      return reject_null_out(ctx, "out_entry");
+   lftp_api_err_t rc = begin_one(ctx, out_entry, "out_entry");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiAliasEntry entry;
    lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetAlias(name, &entry);
    return return_one(ctx, st, entry, out_entry);
@@ -1314,12 +1260,9 @@ void lftp_api_alias_entry_array_free(lftp_api_alias_entry_t *items, size_t count
 lftp_api_err_t lftp_api_cache_get_status(
    lftp_api_ctx_t *ctx, lftp_api_cache_status_t **out_status)
 {
-   if(!ctx)
-      return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(out_status)
-      *out_status = 0;
-   if(!out_status)
-      return reject_null_out(ctx, "out_status");
+   lftp_api_err_t rc = begin_one(ctx, out_status, "out_status");
+   if(rc != LFTP_API_OK)
+      return rc;
    lftp_api::ApiCacheStatus status;
    lftp_api::ApiStatus st = ctx->impl.BookmarksAliasesCache().GetCacheStatus(&status);
    return return_one(ctx, st, status, out_status);
