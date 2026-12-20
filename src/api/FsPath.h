@@ -46,11 +46,20 @@ void fs_split(const char *path, xstring &parent, xstring &leaf);
 // '%' is an ordinary character.
 ApiStatus fs_check_operand(const char *path, bool local, const char *field);
 
-// Refuses what rm, rmdir, chmod and the source of mv must never act on: the
-// root, the home directory, "~user", any ".." component, and the session's cwd
-// or any ancestor of it (INVALID_ARGUMENT). `cwd` and `home` may be empty. When
-// the target cannot be compared with the cwd because the home directory is not
-// known (one is "~..." and the other absolute), the result is CONFLICT.
+// True when a component of the path is "..". Slashes only separate; NULL has none.
+bool fs_has_dotdot_component(const char *path);
+
+// Refuses what rm, rmdir, chmod and the source of mv must never act on
+// (INVALID_ARGUMENT): the root, the home directory and its parents whatever the
+// cwd, "~user", any ".." component, and the session's cwd or any ancestor of it.
+// `cwd` and `home` may be empty ("~" and "" in the cwd mean the home directory).
+// When the target cannot be compared with the cwd because they are counted from
+// different places the result is CONFLICT: the home directory is not known and
+// one of them is "~..." and the other absolute; the cwd is "~user"; or the cwd
+// or the home does not start with '/' (an FTP server may report "C:/Users/a")
+// and the target is "/..." or "~...". For such a cwd or home the target is also
+// compared with them as if they were absolute, and a match or an ancestor is
+// INVALID_ARGUMENT.
 ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field);
 
 } // namespace lftp_api

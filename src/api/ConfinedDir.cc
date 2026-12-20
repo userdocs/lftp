@@ -29,11 +29,10 @@
 #ifndef O_CLOEXEC
 # define O_CLOEXEC 0
 #endif
-#ifndef O_DIRECTORY
-# define O_DIRECTORY 0
-#endif
-#ifndef O_NOFOLLOW
-# define O_NOFOLLOW 0
+// gnulib defines a flag the system lacks as 0. Without these two a symlink
+// cannot be refused, so there is no fallback.
+#if !O_NOFOLLOW || !O_DIRECTORY
+# error "O_NOFOLLOW and O_DIRECTORY are required: the confined walk cannot work without them"
 #endif
 
 // O_PATH is an optimisation: a descriptor that only serves as a starting point
@@ -77,6 +76,25 @@ ApiStatus fs_errno_status(int err, const char *what, const char *field)
    return ApiStatus::Error(code, what, field, err);
 }
 
+int fs_open_dir_step(int parent_fd, const char *name, int access, int *err)
+{
+   int fd = openat(parent_fd, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | access);
+   if(fd >= 0)
+      return fd;
+   *err = errno;
+   // O_DIRECTORY | O_NOFOLLOW on a symlink fails with ENOTDIR on some systems
+   // (and always with O_PATH), with ELOOP on others, and the name can change
+   // between the failure and now: look at what is there. A link is ELOOP, and
+   // so is a directory after ENOTDIR (it was a link a moment ago).
+   if(*err != ENOENT) {
+      struct stat st;
+      if(fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0
+      && (S_ISLNK(st.st_mode) || (*err == ENOTDIR && S_ISDIR(st.st_mode))))
+         *err = ELOOP;
+   }
+   return -1;
+}
+
 ConfinedDir::ConfinedDir()
    : fd(-1)
 {
@@ -113,7 +131,6 @@ ApiStatus ConfinedDir::Open(const ApiPolicy &policy, const char *canonical, bool
 
    const int last_access = for_reading ? O_RDONLY : LFTP_API_O_PATHISH;
    const int dir_flags = O_DIRECTORY | O_CLOEXEC;
-   const int step_flags = dir_flags | O_NOFOLLOW;
 
    // What is left of the path below the root. The root is trusted (it was made
    // canonical when it was allowed), so it is the one place a link is not
@@ -140,16 +157,9 @@ ApiStatus ConfinedDir::Open(const ApiPolicy &policy, const char *canonical, bool
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
       }
 
-      int next = openat(cur, comp.get(), step_flags | (*p ? LFTP_API_O_PATHISH : last_access));
+      int err = 0;
+      int next = fs_open_dir_step(cur, comp.get(), *p ? LFTP_API_O_PATHISH : last_access, &err);
       if(next < 0) {
-         int err = errno;
-         // O_DIRECTORY | O_NOFOLLOW on a symlink fails with ENOTDIR on some
-         // systems and with ELOOP on others: both mean "a link was found".
-         if(err == ENOTDIR) {
-            struct stat st;
-            if(fstatat(cur, comp.get(), &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
-               err = ELOOP;
-         }
          close(cur);
          if(err == ELOOP)
             return fs_errno_status(err, "a symbolic link was found in the path", "path");

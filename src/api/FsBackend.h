@@ -59,6 +59,9 @@ public:
    // After FS_READY of a list: the caller owns the set (0 when there is none).
    // Names are raw, without lftp's "./". *was_directory tells whether the listed
    // path itself is a directory (a symlink is not one when listed as itself).
+   // A FileInfo with neither TYPE nor MODE is an entry that could not be
+   // inspected: only its name is known. The reason (the errno) comes from listing
+   // that path with `itself`. A FIFO or device has MODE but no TYPE.
    virtual FileSet *TakeList(bool *was_directory) = 0;
    // Bytes copied to buf; 0 with *eof false means "nothing yet".
    virtual int Read(char *buf, int size, bool *eof) = 0;

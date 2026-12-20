@@ -137,6 +137,58 @@ static void test_operand_rules()
    assert(fs_check_mutation_target("/home/bob", "~bob", home, "path").code == LFTP_API_ERR_CONFLICT);
    assert(fs_check_mutation_target("x", "~bob", home, "path").ok());
 
+   // The home directory is refused whatever the cwd and however it is spelled.
+   assert(fs_check_mutation_target("/home/alice", "/srv", home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("/home", "/srv", home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("alice", "/home", home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("/home/alice/", "/srv", home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("/home/alice/x", "/srv", home, "path").ok());
+   assert(fs_check_mutation_target("/home/alicex", "/srv", home, "path").ok());
+   assert(fs_check_mutation_target("/srv/x", "/srv", home, "path").ok());
+   assert(fs_check_mutation_target("/home/alice", "~bob", home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   // A home of "/" adds nothing to the rule for the root.
+   assert(fs_check_mutation_target("/x", "/srv", "/", "path").ok());
+   assert(fs_check_mutation_target("x", "/", "/", "path").ok());
+   assert(fs_check_mutation_target("/", "/srv", "/", "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // A cwd or home that does not start with '/' (an FTP server may report
+   // "C:/Users/alice/pub") is a place that cannot be compared with "/..." or
+   // "~...": nothing that names it, its parents or the home may be accepted.
+   const char *dos_home = "C:/Users/alice";
+   const char *dos_cwd = "C:/Users/alice/pub";
+   static const char *const dos_refused[] = { "~/pub", "C:/Users/alice", "C:/Users/alice/pub", "C:/", "C:", "./C:/Users" };
+   for(size_t i = 0; i < sizeof(dos_refused) / sizeof(dos_refused[0]); i++) {
+      ApiStatus st = fs_check_mutation_target(dos_refused[i], dos_cwd, dos_home, "path");
+      if(st.code != LFTP_API_ERR_INVALID_ARGUMENT)
+         (void)fprintf(stderr, "dos target '%s' gave code %d\n", dos_refused[i], static_cast<int>(st.code));
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   assert(fs_check_mutation_target("x", dos_cwd, dos_home, "path").ok());
+   assert(fs_check_mutation_target("~/pub/x", dos_cwd, dos_home, "path").ok());
+   assert(fs_check_mutation_target("/x", dos_cwd, dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("~/x", dos_cwd, "", "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("/C:/Users/alice/pub", dos_cwd, dos_home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   // The home alone is not absolute: a new session sits in it.
+   assert(fs_check_mutation_target("C:/Users/alice", "", dos_home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("~", "", dos_home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("x", "", dos_home, "path").ok());
+   assert(fs_check_mutation_target("~/x", "~", dos_home, "path").ok());
+   assert(fs_check_mutation_target("/x", "~", dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+   // "~bob" is somewhere else, not the home.
+   assert(fs_check_mutation_target("~/bob", "~bob", "", "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("~/bob", "~bob", home, "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("~/bob", "~bob", dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+
+   // fs_has_dotdot_component
+   assert(!fs_has_dotdot_component(0));
+   assert(!fs_has_dotdot_component(""));
+   assert(!fs_has_dotdot_component("/a/b..c/.../d/.e/..f"));
+   assert(fs_has_dotdot_component(".."));
+   assert(fs_has_dotdot_component("/a/../b"));
+   assert(fs_has_dotdot_component("a//../b"));
+   assert(fs_has_dotdot_component("a/.."));
+   assert(fs_has_dotdot_component("a/../"));
+
    // fs_join
    xstring out;
    fs_join("", "~x", out);
@@ -560,6 +612,32 @@ static void remove_all(const char *path)
    }
 }
 
+// Sets HOME for one test (NULL unsets it) and puts the old value back.
+class HomeGuard {
+   char *saved;
+   HomeGuard(const HomeGuard &);
+   HomeGuard &operator=(const HomeGuard &);
+public:
+   explicit HomeGuard(const char *value)
+   {
+      const char *old = getenv("HOME");
+      saved = old ? strdup(old) : 0;
+      Set(value);
+   }
+   ~HomeGuard()
+   {
+      Set(saved);
+      free(saved);
+   }
+   static void Set(const char *value)
+   {
+      if(value)
+         assert(setenv("HOME", value, 1) == 0);
+      else
+         assert(unsetenv("HOME") == 0);
+   }
+};
+
 static fs_poll_t run_poll(FsBackend &b, ApiStatus *err, int *polls = 0)
 {
    int n = 0;
@@ -571,6 +649,40 @@ static fs_poll_t run_poll(FsBackend &b, ApiStatus *err, int *polls = 0)
    if(polls)
       *polls = n;
    return r;
+}
+
+// The one place that turns a failed openat() of a path component into an errno.
+static void test_open_dir_step()
+{
+   xstring base, p;
+   make_base(base);
+   join_path(p, base, "dir");
+   make_dir(p);
+   join_path(p, base, "file");
+   make_file(p);
+   join_path(p, base, "link");
+   make_link("dir", p);
+   join_path(p, base, "dangling");
+   make_link("nowhere", p);
+   const int parent = open(base, O_RDONLY | O_DIRECTORY);
+   assert(parent >= 0);
+#ifdef O_PATH
+   static const int accesses[] = { O_RDONLY, O_PATH };
+#else
+   static const int accesses[] = { O_RDONLY };
+#endif
+   for(size_t i = 0; i < sizeof(accesses) / sizeof(accesses[0]); i++) {
+      int err = 0;
+      int fd = fs_open_dir_step(parent, "dir", accesses[i], &err);
+      assert(fd >= 0);
+      assert(close(fd) == 0);
+      assert(fs_open_dir_step(parent, "missing", accesses[i], &err) == -1 && err == ENOENT);
+      assert(fs_open_dir_step(parent, "file", accesses[i], &err) == -1 && err == ENOTDIR);
+      assert(fs_open_dir_step(parent, "link", accesses[i], &err) == -1 && err == ELOOP);
+      assert(fs_open_dir_step(parent, "dangling", accesses[i], &err) == -1 && err == ELOOP);
+   }
+   assert(close(parent) == 0);
+   remove_all(base);
 }
 
 // Resolves, lists and returns the set (the caller deletes it).
@@ -627,9 +739,10 @@ static void test_local_listing()
       assert(fb.IsLocal());
       assert(fb.TakeAccess() == 0);
       xstring_c cwd, home;
+      HomeGuard guard(0);   // no HOME: the home of the session is not known
       fb.GetLocation(&cwd, &home);
       assert(!strcmp(cwd, root));
-      assert(!home || !*home);
+      assert(home && !*home);
 
       // A call without a started operation fails.
       ApiStatus err;
@@ -740,6 +853,234 @@ static void test_local_listing()
    }
    assert(count_open_descriptors() == before);
 
+   remove_all(base);
+}
+
+// "~" and "~/x" go through $HOME as `cd` does; "~tilde" is a plain name and a
+// file called "~" is reached as "./~".
+static void test_local_home_expansion()
+{
+   xstring base, root, outside, p, home_link;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(outside, base, "outside");
+   join_path(home_link, base, "homelink");
+   make_dir(root);
+   make_dir(outside);
+   make_link(root, home_link);
+   join_path(p, root, "x");
+   write_text(p, "x");
+   join_path(p, root, "~");
+   write_text(p, "tilde");
+   join_path(p, root, "~tilde");
+   write_text(p, "t");
+   join_path(p, root, "sub");
+   make_dir(p);
+   join_path(p, root, "sub/inner");
+   write_text(p, "i");
+   join_path(p, outside, "o");
+   write_text(p, "o");
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   int before = count_open_descriptors();
+   {
+      xstring resolved;
+      xstring_c cwd, home;
+      LocalFsBackend be(policy, root);
+
+      // HOME inside the root: "~" is the home, "~/x" a file below it.
+      {
+         HomeGuard guard(root);
+         assert(be.Resolve("~", true, &resolved).ok());
+         assert(!strcmp(resolved, root));
+         assert(be.Resolve("~/", true, &resolved).ok());
+         assert(!strcmp(resolved, root));
+         assert(be.Resolve("~/x", true, &resolved).ok());
+         xstring want;
+         join_path(want, root, "x");
+         assert(!strcmp(resolved, want));
+         assert(be.Resolve("~/x", false, &resolved).ok());
+         assert(!strcmp(resolved, want));
+         assert(be.Resolve("~/sub/inner", true, &resolved).ok());
+         join_path(want, root, "sub/inner");
+         assert(!strcmp(resolved, want));
+         // A listing of "~" is the home directory.
+         bool was_dir = false;
+         FileSet *set = list_path(be, "~", true, false, &was_dir);
+         assert(was_dir && set->count() == 4);
+         assert(set->FindByName("x") && set->FindByName("~") && set->FindByName("~tilde"));
+         delete set;
+         // The session reports the home it expands to.
+         be.GetLocation(&cwd, &home);
+         assert(!strcmp(cwd, root));
+         assert(!strcmp(home, root));
+
+         // "~tilde" is a name below the cwd, not a user's home.
+         assert(be.Resolve("~tilde", true, &resolved).ok());
+         join_path(want, root, "~tilde");
+         assert(!strcmp(resolved, want));
+         // A file called "~" is reached as "./~".
+         assert(be.Resolve("./~", true, &resolved).ok());
+         join_path(want, root, "~");
+         assert(!strcmp(resolved, want));
+         set = list_path(be, "./~", true, false, &was_dir);
+         assert(!was_dir && set->count() == 1 && set->FindByName("~"));
+         assert(set->FindByName("~")->size == 5);
+         delete set;
+         // ".." after the home is refused as everywhere else.
+         assert(be.Resolve("~/../x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      }
+
+      // HOME is a symlink to a directory inside the root: the session reports the real path.
+      {
+         HomeGuard guard(home_link);
+         be.GetLocation(&cwd, &home);
+         assert(!strcmp(home, root));
+         assert(be.Resolve("~/x", true, &resolved).ok());
+      }
+
+      // HOME outside every allowed root: the confinement refuses it.
+      {
+         HomeGuard guard(outside);
+         assert(be.Resolve("~", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+         assert(be.Resolve("~/o", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+         assert(be.Resolve("~/o", false, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+         // The session cwd still works.
+         assert(be.Resolve("x", true, &resolved).ok());
+         be.GetLocation(&cwd, &home);
+         assert(!strcmp(home, outside));
+      }
+
+      // HOME unset, empty or not absolute: "~" cannot be expanded and no home is reported.
+      static const char *const bad_homes[] = { 0, "", "relative/home" };
+      for(size_t i = 0; i < sizeof(bad_homes) / sizeof(bad_homes[0]); i++) {
+         HomeGuard guard(bad_homes[i]);
+         assert(be.Resolve("~", true, &resolved).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(be.Resolve("~/x", true, &resolved).code == LFTP_API_ERR_INVALID_ARGUMENT);
+         // Plain names do not need HOME.
+         assert(be.Resolve("~tilde", true, &resolved).ok());
+         assert(be.Resolve("x", true, &resolved).ok());
+         be.GetLocation(&cwd, &home);
+         assert(home && !*home);
+      }
+   }
+
+   // A session without a cwd: a relative operand is refused, never taken from
+   // the process directory; an absolute one and "~" still work.
+   {
+      xstring resolved;
+      xstring_c cwd, home;
+      HomeGuard guard(root);
+      LocalFsBackend empty(policy, "");
+      assert(empty.Resolve("x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(empty.Resolve("./x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(empty.Resolve("~tilde", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(empty.Resolve(".", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      // Not even when the process happens to be inside an allowed root.
+      char *process_cwd = getcwd(0, 0);
+      assert(process_cwd != 0);
+      assert(chdir(root) == 0);
+      assert(empty.Resolve("x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(empty.Resolve(".", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(chdir(process_cwd) == 0);
+      free(process_cwd);
+      xstring want;
+      join_path(want, root, "x");
+      assert(empty.Resolve(want, true, &resolved).ok());
+      assert(!strcmp(resolved, want));
+      assert(empty.Resolve("~/x", true, &resolved).ok());
+      assert(!strcmp(resolved, want));
+      empty.GetLocation(&cwd, &home);
+      assert(!cwd || !*cwd);
+      assert(!strcmp(home, root));
+   }
+   assert(count_open_descriptors() == before);
+   remove_all(base);
+}
+
+// What a listing does with an entry that cannot be inspected.
+static void check_unreadable_entry(const ApiPolicy &policy, const char *root, const char *dir_name)
+{
+   LocalFsBackend be(policy, root);
+   bool was_dir = false;
+   xstring resolved;
+   assert(be.Resolve(dir_name, true, &resolved).ok());
+   assert(be.StartList(resolved, false, false, 0).ok());
+   ApiStatus err;
+   fs_poll_t r = run_poll(be, &err);
+   if(r != FS_READY)
+      (void)fprintf(stderr, "listing failed: %s\n", err.message.get());
+   assert(r == FS_READY);
+   FileSet *set = be.TakeList(&was_dir);
+   assert(set && was_dir && set->count() == 2);
+   for(int i = 0; i < set->count(); i++) {
+      FileInfo *fi = (*set)[i];
+      assert(!strcmp(fi->name, "a") || !strcmp(fi->name, "b"));
+      // Only the name: neither a type nor a mode, no size, no date.
+      assert(!fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::MODE));
+      assert(!fi->Has(FileInfo::SIZE) && !fi->Has(FileInfo::DATE));
+   }
+   delete set;
+
+   // The reason comes from listing the entry itself.
+   xstring entry;
+   join_path(entry, resolved, "a");
+   assert(be.StartList(entry, true, false, 0).ok());
+   assert(run_poll(be, &err) == FS_FAILED);
+   assert(err.sys_errno == EACCES);
+   assert(err.code == LFTP_API_ERR_POLICY_DENIED);
+}
+
+// A directory that can be read but not searched: readdir works and fstatat of
+// every entry fails with EACCES. One such entry must not discard the listing.
+static void test_local_listing_unreadable_entry()
+{
+   xstring base, root, ro, p;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(ro, root, "ro");
+   make_dir(root);
+   make_dir(ro);
+   join_path(p, ro, "a");
+   make_file(p);
+   join_path(p, ro, "b");
+   make_file(p);
+   // The test may have to run as another user: let it walk down to `ro`.
+   assert(chmod(base, 0755) == 0);
+   assert(chmod(root, 0755) == 0);
+   assert(chmod(ro, 0444) == 0);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   if(getuid() == 0) {
+      // root ignores the missing search permission: do it as nobody, in a child.
+      pid_t pid = fork();
+      assert(pid >= 0);
+      if(pid == 0) {
+         if(setgid(65534) != 0 || setuid(65534) != 0)
+            _exit(77);
+         check_unreadable_entry(policy, root, "ro");
+         _exit(0);
+      }
+      int status = 0;
+      assert(waitpid(pid, &status, 0) == pid);
+      assert(WIFEXITED(status));
+      if(WEXITSTATUS(status) == 77) {
+         (void)fprintf(stderr, "unreadable entry: cannot drop root privileges, not run\n");
+      } else {
+         assert(WEXITSTATUS(status) == 0);
+      }
+   } else {
+      check_unreadable_entry(policy, root, "ro");
+   }
+   assert(chmod(ro, 0700) == 0);
    remove_all(base);
 }
 
@@ -990,6 +1331,9 @@ static void test_local_listing_swap()
       (void)fprintf(stderr, "swap race: real=%ld symlink=%ld missing=%ld other=%ld bad=%ld\n",
          ok, denied, not_found, other_errors, bad);
       assert(waited == pid);
+      // The swapper ran until our SIGKILL: it did not stop by itself, and a
+      // failed rename() in it (exit code 1) is not mistaken for the end.
+      assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
       assert(bad == 0);
       // The test has raced only if the listing met both states.
       assert(ok > 0);
@@ -1006,7 +1350,10 @@ int main(int argc, char **argv)
    test_operand_rules();
    test_errno_mapping();
    test_confined_dir_walk();
+   test_open_dir_step();
    test_local_listing();
+   test_local_home_expansion();
+   test_local_listing_unreadable_entry();
    test_local_listing_is_batched();
    test_local_listing_swap();
    return 0;

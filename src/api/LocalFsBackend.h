@@ -65,7 +65,8 @@ public:
    FileSet *TakeList(bool *was_directory);
    int Read(char *buf, int size, bool *eof);
    void Abort();
-   // The home directory of a local session is not known: "".
+   // The home is what "~" expands to: $HOME when it is absolute, made canonical
+   // when that works; "" when HOME is unset or not absolute.
    void GetLocation(xstring_c *cwd, xstring_c *home) const;
 };
 

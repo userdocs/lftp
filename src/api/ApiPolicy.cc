@@ -25,29 +25,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "api/ApiPolicy.h"
+#include "api/FsPath.h"
 #include "misc.h"
 #include "url.h"
 
 namespace lftp_api {
-
-static bool path_has_dotdot_segment(const char *path)
-{
-   if(!path)
-      return false;
-   const char *p = path;
-   while(*p) {
-      while(*p == '/')
-         p++;
-      if(!*p)
-         break;
-      const char *seg_end = strchr(p, '/');
-      size_t len = seg_end ? static_cast<size_t>(seg_end - p) : strlen(p);
-      if(len == 2 && p[0] == '.' && p[1] == '.')
-         return true;
-      p += len;
-   }
-   return false;
-}
 
 static bool is_ascii_alnum_char(char c)
 {
@@ -492,7 +474,7 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
    if(!input_path || !*input_path)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is empty", "path");
 
-   if(path_has_dotdot_segment(input_path))
+   if(fs_has_dotdot_component(input_path))
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
 
    xstring abs_raw;
@@ -503,7 +485,7 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
       cwd.set_allocated(xgetcwd());
       if(!cwd)
          return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "failed to resolve current working directory", "path", errno);
-      if(path_has_dotdot_segment(cwd))
+      if(fs_has_dotdot_component(cwd))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
       if(cwd.last_char() == '/')
          abs_raw.setf("%s%s", cwd.get(), input_path);

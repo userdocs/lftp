@@ -20,43 +20,20 @@
 #include <config.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "api/LocalFsBackend.h"
 #include "api/ConfinedDir.h"
+#include "api/ApiText.h"
 #include "api/FsPath.h"
 #include "IdNameCache.h"
-
-#ifndef O_CLOEXEC
-# define O_CLOEXEC 0
-#endif
-#ifndef O_DIRECTORY
-# define O_DIRECTORY 0
-#endif
-#ifndef O_NOFOLLOW
-# define O_NOFOLLOW 0
-#endif
 
 namespace lftp_api {
 
 // Entries read per Poll(): keeps one listing from starving the event loop.
 static const int entries_per_poll = 256;
-
-static bool has_dotdot_component(const char *path)
-{
-   const char *p = path;
-   while(*p) {
-      while(*p == '/')
-         p++;
-      const char *end = strchr(p, '/');
-      size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
-      if(len == 2 && p[0] == '.' && p[1] == '.')
-         return true;
-      p += len;
-   }
-   return false;
-}
 
 // What is left of a typed path after dropping trailing slashes and "/." parts.
 static void strip_trailing(xstring &path)
@@ -99,22 +76,6 @@ static FileInfo *make_info(const char *info_name, const struct stat &st, int dir
    return fi;
 }
 
-// Opens a subdirectory without following a symlink. On failure returns -1 with
-// *err set; a link met under O_NOFOLLOW is ELOOP whatever the system reports.
-static int open_subdir(int parent_fd, const char *name, int *err)
-{
-   int fd = openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-   if(fd >= 0)
-      return fd;
-   *err = errno;
-   if(*err == ENOTDIR) {
-      struct stat st;
-      if(fstatat(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode))
-         *err = ELOOP;
-   }
-   return -1;
-}
-
 LocalFsBackend::LocalFsBackend(const ApiPolicy &pol, const char *session_cwd)
    : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), set(0)
 {
@@ -148,8 +109,16 @@ void LocalFsBackend::GetLocation(xstring_c *cwd_out, xstring_c *home) const
 {
    if(cwd_out)
       cwd_out->set(cwd);
-   if(home)
+   if(home) {
+      // What "~" expands to: $HOME, made canonical when that is possible.
       home->set("");
+      const char *h = getenv("HOME");
+      if(h && h[0] == '/') {
+         char *real = realpath(h, 0);
+         home->set(real ? real : h);
+         free(real);
+      }
+   }
 }
 
 ApiStatus LocalFsBackend::Resolve(const char *operand, bool follow_leaf, xstring *resolved)
@@ -158,12 +127,13 @@ ApiStatus LocalFsBackend::Resolve(const char *operand, bool follow_leaf, xstring
    if(!st.ok())
       return st;
 
+   // "~" and "~/..." through $HOME as `cd` does, "~name" and "./~" as plain
+   // names, a relative operand below the session cwd (never the process cwd).
    xstring joined;
-   if(operand[0] == '/' || !cwd || !*cwd)
-      joined.set(operand);
-   else
-      fs_join(cwd, operand, joined);
-   if(has_dotdot_component(joined))
+   st = api_join_local(cwd, operand, "path", joined);
+   if(!st.ok())
+      return st;
+   if(fs_has_dotdot_component(joined))
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
    strip_trailing(joined);
 
@@ -331,7 +301,7 @@ fs_poll_t LocalFsBackend::OpenList()
       return Fail(fs_errno_status(ELOOP, "a symbolic link was found in the path", "path"));
 
    int err = 0;
-   int fd = open_subdir(pd.Fd(), leaf, &err);
+   int fd = fs_open_dir_step(pd.Fd(), leaf, O_RDONLY, &err);
    if(fd < 0)
       return Fail(fs_errno_status(err, err == ELOOP ? "a symbolic link was found in the path" : "cannot open directory", "path"));
    is_directory = true;
@@ -367,7 +337,10 @@ fs_poll_t LocalFsBackend::ReadEntries()
       if(fstatat(dir_fd, e->d_name, &sb, AT_SYMLINK_NOFOLLOW) != 0) {
          if(errno == ENOENT)   // removed since it was read
             continue;
-         return Fail(fs_errno_status(errno, "cannot inspect directory entry", "path"));
+         // Not inspectable: the name alone. One such entry must not discard the
+         // rest; the reason comes from listing the entry itself.
+         set->Add(new FileInfo(e->d_name));
+         continue;
       }
       set->Add(make_info(e->d_name, sb, dir_fd, e->d_name));
    }

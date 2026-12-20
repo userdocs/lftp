@@ -59,6 +59,14 @@ public:
 // INVALID_ARGUMENT; anything else INTERNAL.
 ApiStatus fs_errno_status(int err, const char *what, const char *field);
 
+// Opens the directory `name` below parent_fd without following a symlink:
+// openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | access), access being O_RDONLY
+// or O_PATH. Returns the descriptor, or -1 with *err set. After any failure but
+// ENOENT the name is looked at again: a symlink is ELOOP whatever the system
+// reported, and so is a directory that is there after an ENOTDIR (it was a
+// link when the call failed).
+int fs_open_dir_step(int parent_fd, const char *name, int access, int *err);
+
 } // namespace lftp_api
 
 #endif // API_CONFINED_DIR_H
