@@ -36,7 +36,7 @@ jobs:
             gnulib build-essential autoconf automake autopoint libtool pkg-config \
             bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
             libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang libclang-rt-dev clang-tidy bear git
+            clang libclang-rt-dev clang-tidy git
 
       - name: Bootstrap autotools
         run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
@@ -51,6 +51,46 @@ jobs:
           ./configure "${flags[@]}"
           make -j"$(nproc)"
           make check
+
+  cmake:
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { cc: gcc, cxx: g++ }
+          - { cc: clang, cxx: clang++ }
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gnulib build-essential cmake ninja-build pkg-config bison gettext \
+            libncurses-dev libreadline-dev libssl-dev libgnutls28-dev \
+            libexpat1-dev zlib1g-dev libidn2-dev clang libclang-rt-dev
+
+      - name: Configure, build, and test the static and modules presets
+        env:
+          CC: ${{ matrix.compiler.cc }}
+          CXX: ${{ matrix.compiler.cxx }}
+        run: |
+          for preset in static modules; do
+            cmake --preset "$preset"
+            cmake --build --preset "$preset" -j"$(nproc)"
+            ctest --preset "$preset" -j"$(nproc)"
+          done
+
+      - name: Configure, build, and test the asan preset (clang)
+        if: ${{ matrix.compiler.cc == 'clang' }}
+        run: |
+          cmake --preset asan
+          cmake --build --preset asan -j"$(nproc)"
+          ctest --preset asan -j"$(nproc)"
 
   asan-ubsan:
     runs-on: ubuntu-26.04
@@ -67,7 +107,7 @@ jobs:
             gnulib build-essential autoconf automake autopoint libtool pkg-config \
             bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
             libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang libclang-rt-dev clang-tidy bear git
+            clang libclang-rt-dev clang-tidy git
 
       - name: Bootstrap autotools
         run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
@@ -98,31 +138,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gnulib build-essential autoconf automake autopoint libtool pkg-config \
-            bison gettext gperf libncurses-dev libreadline-dev libssl-dev \
-            libgnutls28-dev libexpat1-dev zlib1g-dev libidn2-dev \
-            clang libclang-rt-dev clang-tidy bear git
+            gnulib build-essential cmake ninja-build pkg-config bison gettext \
+            libncurses-dev libreadline-dev libssl-dev libgnutls28-dev \
+            libexpat1-dev zlib1g-dev libidn2-dev clang libclang-rt-dev clang-tidy
 
-      - name: Bootstrap autotools
-        run: ./bootstrap --copy --no-git --gnulib-srcdir=/usr/share/gnulib --skip-po
-
-      - name: Build compilation database and run clang-tidy
-        env:
-          CC: clang
-          CXX: clang++
-        run: |
-          ./configure --with-api
-          bear -- make -j"$(nproc)"
-          shopt -s nullglob
-          files=(src/api/*.cc tests/api-*.cc)
-          if [ "${#files[@]}" -gt 0 ]; then
-            clang-tidy -p compile_commands.json \
-              --checks="bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters" \
-              --warnings-as-errors="*" \
-              "${files[@]}"
-          else
-            echo "No src/api/*.cc or tests/api-*.cc files present yet; skipping clang-tidy."
-          fi
+      - name: Build with the tidy preset and run clang-tidy
+        run: bash tools/dev/tidy-gate.sh "$(nproc)"
 
   sonarqube:
     runs-on: ubuntu-26.04

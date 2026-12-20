@@ -41,7 +41,7 @@ docker build -t lftp-api-builder:ubuntu-26.04 -f tools/dev/Dockerfile tools/dev
 ### Verification Gates
 
 ```bash
-bash tools/dev/verify.sh            # all gates: c99 static modules noapi asan tidy
+bash tools/dev/verify.sh            # all gates: c99 static modules noapi asan tidy cmake
 bash tools/dev/verify.sh static     # fast inner loop; any subset works
 ```
 
@@ -50,6 +50,8 @@ The script runs the gates in parallel, each in its own copy of the working tree 
 ```powershell
 docker run --rm --network=none -e LFTP_VERIFY_INNER=1 -v "C:/git/userdocs/lftp:/work" -w /work lftp-api-builder:ubuntu-26.04 bash tools/dev/verify.sh static
 ```
+
+The `cmake` gate builds the CMake presets in `CMakePresets.json` (`static`, `modules`, `noapi`, `asan`) and compares them with Autotools; `tidy` uses the `tidy` preset (`tools/dev/tidy-gate.sh`). A new source file must be added to both `Makefile.am` and `src/sources.cmake` (the gate fails if they differ).
 
 **Output discipline:** never stream raw `configure`/`make` output into an agent's context. For one-off container commands, redirect to a file under `.superpowers/` and grep it.
 

@@ -26,8 +26,10 @@ Run the gates with the script; do not run `configure`/`make` by hand or stream t
 
 ```bash
 bash tools/dev/verify.sh static     # while iterating
-bash tools/dev/verify.sh            # all gates, before completing a task
+bash tools/dev/verify.sh            # all gates (c99 static modules noapi asan tidy cmake), before completing a task
 ```
+
+The `cmake` gate builds the presets in `CMakePresets.json` and compares them with Autotools. A new source file must be added to both `Makefile.am` and `src/sources.cmake`.
 
 See `AGENTS.md` section 3 for the PowerShell form. On `FAIL`, grep the named log in `.superpowers/verify/`. Plans that spell out the older manual matrix are satisfied by the matching gates.
 

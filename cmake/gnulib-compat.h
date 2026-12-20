@@ -72,6 +72,9 @@ typedef struct tm_zone *timezone_t;
 
 #ifdef IN_LIBGNU
 
+/* static_assert and alignof are macros of <assert.h> and <stdalign.h> in C before C23, which clang uses. */
+#include <assert.h>
+#include <stdalign.h>
 #include <string.h>
 #include <time.h>
 #include <stdbool.h>

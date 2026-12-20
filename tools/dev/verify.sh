@@ -69,7 +69,7 @@ finish prepare
 [ "$fail" -eq 0 ] || exit 1
 
 # Slow gates get more CPU shares so that all gates finish close together.
-shares() { case $1 in c99) echo 0 ;; asan) echo 3 ;; tidy|cmake) echo 2 ;; *) echo 1 ;; esac; }
+shares() { case $1 in c99) echo 0 ;; asan|cmake) echo 3 ;; *) echo 1 ;; esac; }
 builds=0
 for g in $GATES; do builds=$((builds + $(shares "$g"))); done
 JOBS=$(($(nproc) / (builds > 0 ? builds : 1)))
@@ -97,11 +97,7 @@ for g in $GATES; do
         ./configure --with-api
       $BUILD_CHECK" ;;
     cmake)   cmd="bash tools/dev/cmake-gate.sh \$jobs" ;;
-    tidy)    cmd="CC=clang CXX=clang++ ./configure --with-api
-      bear -- make -j\$jobs
-      printf '%s\0' src/api/*.cc tests/api-*.cc | xargs -0 -n1 -P\$jobs clang-tidy -p compile_commands.json \
-        --checks='bugprone-*,clang-analyzer-*,cert-*,security-*,-bugprone-easily-swappable-parameters' \
-        --warnings-as-errors='*'" ;;
+    tidy)    cmd="bash tools/dev/tidy-gate.sh \$jobs" ;;
   esac
   run "$g" "$cmd" &
 done

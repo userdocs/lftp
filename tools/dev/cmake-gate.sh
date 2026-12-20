@@ -10,7 +10,8 @@ die() { echo "error: $*" >&2; exit 1; }
 # tests missing. module1 skips only when no module is built.
 skips_common="ftp-cls-l ftp-list http-get lftp-https-get"
 
-# build_variant <name> <cmake option>...: configure and build build/<name>.
+# build_variant <name> <cmake option>...: configure and build build/<name>
+# without a preset (the variants that have none).
 build_variant() {
   local name=$1; shift
   cmake -S . -B "build/$name" -G Ninja "$@"
@@ -19,16 +20,28 @@ build_variant() {
     || die "build/$name/src/lftp is missing or not executable"
 }
 
-# run_tests <name> <total> <skipped test names, sorted>: run ctest in build/<name>
-# and check the number of tests, that none failed, and the exact list of skips.
+# build_preset <name>: configure and build with the preset of that name, in
+# build/<name> (CMakePresets.json).
+build_preset() {
+  local name=$1
+  cmake --preset "$name"
+  cmake --build --preset "$name" -j "$jobs"
+  [ -f "build/$name/src/lftp" ] && [ -x "build/$name/src/lftp" ] \
+    || die "build/$name/src/lftp is missing or not executable"
+}
+
+# run_tests <name> <total> <skipped test names, sorted>: run ctest with the test
+# preset <name> (its environment, such as the sanitizer options, applies only
+# through the preset, not through --test-dir) and check the number of tests,
+# that none failed, and the exact list of skips.
 run_tests() {
   local name=$1 want_total=$2 want_skips=$3 total skips
   [ -x "build/$name/src/lftp" ] || die "build/$name/src/lftp is missing or not executable"
-  ctest --test-dir "build/$name" -N > "ctest-N-$name.txt" 2>&1 \
+  ctest --preset "$name" -N > "ctest-N-$name.txt" 2>&1 \
     || { cat "ctest-N-$name.txt"; die "$name: 'ctest -N' failed, so the tests cannot be counted"; }
   total=$(sed -n 's/^Total Tests: //p' "ctest-N-$name.txt")
   [ "$total" = "$want_total" ] || die "$name: $total tests, expected $want_total"
-  ctest --test-dir "build/$name" --output-on-failure -j "$jobs" > "ctest-$name.txt" 2>&1 \
+  ctest --preset "$name" -j "$jobs" > "ctest-$name.txt" 2>&1 \
     || { cat "ctest-$name.txt"; die "$name: ctest failed"; }
   cat "ctest-$name.txt"
   grep -q "tests passed, 0 tests failed out of $want_total\$" "ctest-$name.txt" \
@@ -163,19 +176,23 @@ check_package_files() {
   fi
 }
 
-# consume <name> <prefix>: build tests/cmake-consumer against the package in
-# <prefix> and run it. Only <prefix> is searched; the program must find its
-# libraries without LD_LIBRARY_PATH, and every liblftp library it loads must
-# come from <prefix>.
+# consume <name> <prefix> [module dir]: build tests/cmake-consumer against the
+# package in <prefix> and run it. Only <prefix> is searched; the program must
+# find its libraries without LD_LIBRARY_PATH, and every liblftp library it loads
+# must come from <prefix>. The consumer opens an ftp session, which a modular
+# build loads from the directory compiled into it: that is the prefix the
+# build was configured for, not <prefix>, so the modular consumer gets the
+# installed module directory as [module dir] (LFTP_MODULE_PATH).
 consume() {
-  local name=$1 prefix=$2
+  local name=$1 prefix=$2 modenv=()
+  if [ -n "${3:-}" ]; then modenv=("LFTP_MODULE_PATH=$3"); fi
   cmake -S tests/cmake-consumer -B "build/consumer-$name" -G Ninja \
     -DCMAKE_PREFIX_PATH="$prefix" -DCMAKE_FIND_USE_PACKAGE_REGISTRY=OFF \
     -DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=OFF
   grep -q "^lftp_DIR:PATH=$prefix/.*/cmake/lftp\$" "build/consumer-$name/CMakeCache.txt" \
     || die "consumer-$name did not find lftp in $prefix: $(grep '^lftp_DIR' "build/consumer-$name/CMakeCache.txt")"
   cmake --build "build/consumer-$name"
-  env -u LD_LIBRARY_PATH -u LFTP_MODULE_PATH "build/consumer-$name/consumer" \
+  env -u LD_LIBRARY_PATH -u LFTP_MODULE_PATH "${modenv[@]}" "build/consumer-$name/consumer" \
     || die "consumer-$name exited with status $?"
   ldd_of "build/consumer-$name/consumer"
   if printf '%s\n' "$ldd_out" | grep 'liblftp' | grep -vF -e "$prefix/"; then
@@ -184,14 +201,14 @@ consume() {
 }
 
 rm -f lib/config.h
-build_variant static
+build_preset static
 bash tools/dev/compare-sources.sh
 # Assertions must be live: a false one has to abort.
 if grep -q -- -DNDEBUG build/static/build.ninja; then die "build/static defines NDEBUG"; fi
 run_tests static 12 "$skips_common module1"
 
 # Modules: shared libraries and one module per protocol and command.
-build_variant modules -DLFTP_WITH_MODULES=ON
+build_preset modules
 for m in proto-ftp proto-http proto-file proto-fish proto-sftp cmd-mirror cmd-sleep cmd-torrent; do
   [ -f "build/modules/src/$m.so" ] || die "build/modules/src/$m.so was not built"
 done
@@ -215,9 +232,22 @@ build/modules/src/lftp -c "$all exit" > module-run.txt 2>&1 \
 unset LFTP_MODULE_PATH
 
 # No API: no archive, and 7 tests.
-build_variant noapi -DLFTP_WITH_API=OFF
+build_preset noapi
 test ! -e build/noapi/src/liblftp-api.a || die "build/noapi has liblftp-api.a"
 run_tests noapi 7 "$skips_common module1"
+
+# AddressSanitizer and UBSan (clang): the tests run with the preset's
+# ASAN_OPTIONS and UBSAN_OPTIONS. The code must really be instrumented: an
+# instrumented object refers to the runtime (undefined __asan_ and __ubsan_handle_
+# symbols). The linked program always has them, so the objects are checked.
+build_preset asan
+for o in src/CMakeFiles/lftp.dir/lftp.cc.o tests/CMakeFiles/api-c-abi.dir/api-c-abi.cc.o; do
+  nm "build/asan/$o" > nm-asan.txt 2>&1 || { cat nm-asan.txt; die "nm failed on build/asan/$o"; }
+  grep -q ' U __asan_' nm-asan.txt || die "build/asan/$o is not compiled with AddressSanitizer"
+  grep -q ' U __ubsan_handle_' nm-asan.txt || die "build/asan/$o is not compiled with UBSan"
+done
+if grep -q -- -DNDEBUG build/asan/build.ninja; then die "build/asan defines NDEBUG"; fi
+run_tests asan 12 "$skips_common module1"
 
 # TLS variants: configure and build only.
 build_variant openssl -DLFTP_TLS=openssl -DLFTP_BUILD_TESTS=OFF
@@ -336,7 +366,7 @@ for f in "$libdir"/liblftp-*.so.0.0.0 "$libdir/lftp/$version"/*.so; do
 done
 need_rpath pfx-modules/bin/lftp '$ORIGIN/../lib'
 consume static "$PWD/pfx-static"
-consume modules "$PWD/pfx-modules"
+consume modules "$PWD/pfx-modules" "$PWD/$libdir/lftp/$version"
 mv build/modules.moved build/modules
 
 # An installed modular lftp loads a module with no environment help. It needs
