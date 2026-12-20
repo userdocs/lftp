@@ -40,7 +40,12 @@ get_property(lftp_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
 if(NOT lftp_multi_config AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
-# lftp's tests rely on assert(); no build type may compile it out.
+# lftp's tests rely on assert(); nothing may compile it out. Two steps:
+# - Strip -DNDEBUG from the build-type flags, so default builds never define it.
+# - Add -UNDEBUG for a -DNDEBUG in the user's own CFLAGS/CXXFLAGS, which are
+#   left unedited. Compile options follow CMAKE_<LANG>_FLAGS, so it wins. It
+#   must come before anything that creates targets.
+add_compile_options(-UNDEBUG)
 foreach(lang C CXX)
   foreach(cfg RELEASE RELWITHDEBINFO MINSIZEREL)
     string(REGEX REPLACE "(^| )[-/]DNDEBUG( |$)" " "
