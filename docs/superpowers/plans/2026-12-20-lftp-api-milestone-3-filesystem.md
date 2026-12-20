@@ -624,7 +624,7 @@ Four leaks exist today:
 
 - [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartFind`.
 
-- [ ] **Step 3: Implement.** The walk keeps one `FileSet` per level and lists one directory at a time. Patterns are matched one component at a time with `fnmatch(FNM_PERIOD)`; leading components without wildcards are unquoted (`Glob::UnquoteWildcards`) and become the base, resolved like any operand. From the first wildcard on, every component is matched against a listing, and a symlink is never entered: it can only be the last component of a match. Every scanned entry counts towards `max_entries`, including entries that do not match. A local entry with neither `TYPE` nor `MODE` could not be inspected: it is reported through `Failed` (code and errno from an `itself` listing) and never entered.
+- [ ] **Step 3: Implement.** The walk keeps one `FileSet` per level and lists one directory at a time. Before each listing it calls `FsBackend::SetScanLimit` with what is left of the operation's entry and memory limits (local backend; remote listings are read whole by core). Patterns are matched one component at a time with `fnmatch(FNM_PERIOD)`; leading components without wildcards are unquoted (`Glob::UnquoteWildcards`) and become the base, resolved like any operand. From the first wildcard on, every component is matched against a listing, and a symlink is never entered: it can only be the last component of a match. Every scanned entry counts towards `max_entries`, including entries that do not match. A local entry with neither `TYPE` nor `MODE` could not be inspected: it is reported through `Failed` (code and errno from an `itself` listing) and never entered.
 
 - [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
@@ -721,7 +721,7 @@ Four leaks exist today:
   } lftp_api_fs_chmod_params_t;
   ```
   - `StartMkdir` and `StartRmdir` (`lftp_api_fs_paths_params_t`), `StartRm`, `StartMv`, `StartLn`, `StartChmod` on `FilesystemService`, each `ApiStatus (const char *session_id, const <params> &p, ApiFsOperation *out)`. Until Task 8, `patterns` and `recursive` give `LFTP_API_ERR_INTERNAL`.
-  - `class FsMutateOperation : public FsOperation` with `void Append(const FsMutation &m)`; runs its list in order under the rules of D6.
+  - `class FsMutateOperation : public FsOperation` with `void Append(const FsMutation &m)`; runs its list in order under the rules of D6. A tick takes a finished result before it checks the timeout, so `items_ok` never misses a confirmed change.
 
 - [ ] **Step 1: Write the failing local tests**
 
