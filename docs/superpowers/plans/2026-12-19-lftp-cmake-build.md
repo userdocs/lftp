@@ -120,7 +120,7 @@ Expected: `PASS cmake`.
 - Consumes: `lftp_config`, `lftp_gnulib`.
 - Produces: targets `liblftp_tasks`, `liblftp_jobs`, `liblftp_api` (output names `lftp-tasks`, `lftp-jobs`, `lftp-api`), `lftp`; list variables in `src/sources.cmake` with the Makefile.am names, for example `liblftp_tasks_la_SOURCES` and `proto_ftp_la_SOURCES`.
 
-- [ ] **Step 1: Extend the gate (failing).** After the first build step add:
+- [x] **Step 1: Extend the gate (failing).** After the first build step add:
 
 ```bash
 bash tools/dev/compare-sources.sh
@@ -133,20 +133,20 @@ test "$(ctest --test-dir build/static -N | sed -n 's/^Total Tests: //p')" -ge 11
 Run: `bash tools/dev/verify.sh cmake`
 Expected: `FAIL cmake` at `compare-sources.sh`.
 
-- [ ] **Step 2: Write `src/sources.cmake` and `compare-sources.sh`.** The script compares each `*_SOURCES` variable in `src/Makefile.am` with the same-named variable in `sources.cmake`, as sorted sets, and compares test programs in `tests/Makefile.am` with those in `tests/CMakeLists.txt`. It handles backslash continuations and exits 1 naming the variable and the file that differs.
+- [x] **Step 2: Write `src/sources.cmake` and `compare-sources.sh`.** The script compares each `*_SOURCES` variable in `src/Makefile.am` with the same-named variable in `sources.cmake`, as sorted sets, and compares test programs in `tests/Makefile.am` with those in `tests/CMakeLists.txt`. It handles backslash continuations and exits 1 naming the variable and the file that differs.
 
-- [ ] **Step 3: Write the static targets.** Each protocol and command module is an `OBJECT` library. As in Autotools, `liblftp_tasks` contains pty, network, `proto-*` and gnulib objects, and `liblftp_jobs` contains `cmd-*`. Add them as `$<TARGET_OBJECTS:...>` sources, not linked targets, so they don't appear in the exported package. `lftp` sets `ENABLE_EXPORTS ON`, outputs to `build/<preset>/src/lftp`, and is the only target that links readline.
+- [x] **Step 3: Write the static targets.** Each protocol and command module is an `OBJECT` library. As in Autotools, `liblftp_tasks` contains pty, network, `proto-*` and gnulib objects, and `liblftp_jobs` contains `cmd-*`. Add them as `$<TARGET_OBJECTS:...>` sources, not linked targets, so they don't appear in the exported package. `lftp` sets `ENABLE_EXPORTS ON`, outputs to `build/<preset>/src/lftp`, and is the only target that links readline.
 
-- [ ] **Step 4: Write the tests.** Register every program and script listed in `tests/Makefile.am`. Test programs go in `build/<preset>/tests`, which is also the working directory, because the scripts run `../src/lftp`. Set `SKIP_RETURN_CODE 77`.
+- [x] **Step 4: Write the tests.** Register every program and script listed in `tests/Makefile.am`. Test programs go in `build/<preset>/tests`, which is also the working directory, because the scripts run `../src/lftp`. Set `SKIP_RETURN_CODE 77`.
 
-- [ ] **Step 5: Run the gate.**
+- [x] **Step 5: Run the gate.**
 
 Run: `bash tools/dev/verify.sh cmake`
 Expected: `PASS cmake`. The log shows 0 failed, with only `ftp-list`, `ftp-cls-l`, `http-get`, `lftp-https-get` and `module1` skipped.
 
-- [ ] **Step 6: Prove that drift is caught.** Delete `GetJob.cc` from `sources.cmake`, run `compare-sources.sh`, and check that it exits 1 naming `liblftp_jobs_la_SOURCES` and `GetJob.cc`. Restore it.
+- [x] **Step 6: Prove that drift is caught.** Delete `GetJob.cc` from `sources.cmake`, run `compare-sources.sh`, and check that it exits 1 naming `liblftp_jobs_la_SOURCES` and `GetJob.cc`. Restore it.
 
-- [ ] **Step 7: Commit:** `build(cmake): build and test static lftp and liblftp-api`
+- [x] **Step 7: Commit:** `build(cmake): build and test static lftp and liblftp-api`
 
 ---
 
