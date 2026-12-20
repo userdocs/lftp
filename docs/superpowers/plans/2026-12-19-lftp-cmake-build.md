@@ -56,9 +56,9 @@
 **Interfaces:**
 - Produces: cache options from the spec; variable `LFTP_VERSION` (string); interface target `lftp_config` (include paths, `HAVE_CONFIG_H`, forced include of `gnulib-compat.h`, common compile flags); object target `lftp_gnulib`; `compare-config.sh <autotools config.h> <cmake config.h>` (exit 0 when equal, 1 with a diff).
 
-- [ ] **Step 1: Add the tools.** Add `cmake ninja-build` to `tools/dev/Dockerfile` and `/build/` to `.gitignore`. Rebuild the image with the command in `AGENTS.md` section 3.
+- [x] **Step 1: Add the tools.** Add `cmake ninja-build` to `tools/dev/Dockerfile` and `/build/` to `.gitignore`. Rebuild the image with the command in `AGENTS.md` section 3.
 
-- [ ] **Step 2: Add the failing gate.** In `verify.sh`, add `cmake` to `ALL` with a CPU share of 2 and the command `bash tools/dev/cmake-gate.sh $jobs`. The gate script uses `set -euo pipefail`. Write negative checks as `if cmd; then exit 1; fi`, because `set -e` ignores a failing `! cmd`. It begins with:
+- [x] **Step 2: Add the failing gate.** In `verify.sh`, add `cmake` to `ALL` with a CPU share of 2 and the command `bash tools/dev/cmake-gate.sh $jobs`. The gate script uses `set -euo pipefail`. Write negative checks as `if cmd; then exit 1; fi`, because `set -e` ignores a failing `! cmd`. It begins with:
 
 ```bash
 jobs=$1
@@ -78,9 +78,9 @@ grep -q LFTP_GNULIB_DIR err.txt
 Run: `bash tools/dev/verify.sh cmake`
 Expected: `FAIL cmake`, because there is no `CMakeLists.txt`.
 
-- [ ] **Step 3: Write `CMakeLists.txt` and `LftpVersion.cmake`.** Project `lftp`, languages C and CXX. Stop with `FATAL_ERROR` unless the system is Linux with glibc (`__GLIBC__`). Version order: `.tarball-version` file; then `git describe --tags --match "v[0-9]*"` with the leading `v` removed and the first `-` changed to `.`; then `UNKNOWN`. Default `CMAKE_BUILD_TYPE` to `Release` for single-config generators. Remove `-DNDEBUG` from `CMAKE_<C|CXX>_FLAGS_<RELEASE|RELWITHDEBINFO|MINSIZEREL>`. Common C++ warnings: `-Wall -Wwrite-strings -Woverloaded-virtual`.
+- [x] **Step 3: Write `CMakeLists.txt` and `LftpVersion.cmake`.** Project `lftp`, languages C and CXX. Stop with `FATAL_ERROR` unless the system is Linux with glibc (`__GLIBC__`). Version order: `.tarball-version` file; then `git describe --tags --match "v[0-9]*"` with the leading `v` removed and the first `-` changed to `.`; then `UNKNOWN`. Default `CMAKE_BUILD_TYPE` to `Release` for single-config generators. Remove `-DNDEBUG` from `CMAKE_<C|CXX>_FLAGS_<RELEASE|RELWITHDEBINFO|MINSIZEREL>`. Common C++ warnings: `-Wall -Wwrite-strings -Woverloaded-virtual`.
 
-- [ ] **Step 4: Write `LftpConfig.cmake` and `config.h.in`.** Probe every macro that `src/` or the 18 gnulib files refer to and that Autotools defines (about 120; `compare-config.sh` reports what is missing). Fixed requirements:
+- [x] **Step 4: Write `LftpConfig.cmake` and `config.h.in`.** Probe every macro that `src/` or the 18 gnulib files refer to and that Autotools defines (about 120; `compare-config.sh` reports what is missing). Fixed requirements:
   - `_GNU_SOURCE` and `_FILE_OFFSET_BITS 64` at the top.
   - `DEFAULT_PAGER "exec more"`, `PACKAGE "lftp"`, `VERSION` from `LFTP_VERSION`.
   - `LFTP_TLS` sets `USE_GNUTLS` or `USE_OPENSSL`. `LFTP_LIBGNUTLS_VERSION_CODE` is `0xMMmmpp` in hex.
@@ -88,7 +88,7 @@ Expected: `FAIL cmake`, because there is no `CMakeLists.txt`.
   - Read the text of the `AH_BOTTOM([ ... ])` block from `configure.ac` at configure time and append it. Stop with `FATAL_ERROR` if the block is not found. Add `configure.ac` to `CMAKE_CONFIGURE_DEPENDS`.
   - `configmake.h` defines `LOCALEDIR`, `PKGLIBDIR`, `PKGDATADIR` and `SYSCONFDIR` from the `GNUInstallDirs` full paths.
 
-- [ ] **Step 5: Write `LftpGnulib.cmake` and `gnulib-compat.h`.** Compile these from `${LFTP_GNULIB_DIR}/lib`, with `-DIN_LIBGNU`, position-independent, and warnings off: `argmatch exitfail filemode gettime human localcharset mbswidth md5 memcasecmp modechange passfd quotearg sha1 time_rz xalloc-die xmalloc xstrtoumax`, plus `parse-datetime.y` through `bison`. Copy only the needed headers into the build tree and include that directory; gnulib's own `lib/` contains a `regex.h` that would hide the system one. Check that every listed file exists and name any missing file and `LFTP_GNULIB_DIR` in the `FATAL_ERROR`.
+- [x] **Step 5: Write `LftpGnulib.cmake` and `gnulib-compat.h`.** Compile these from `${LFTP_GNULIB_DIR}/lib`, with `-DIN_LIBGNU`, position-independent, and warnings off: `argmatch exitfail filemode gettime human localcharset mbswidth md5 memcasecmp modechange passfd quotearg sha1 time_rz xalloc-die xmalloc xstrtoumax`, plus `parse-datetime.y` through `bison`. Copy only the needed headers into the build tree and include that directory; gnulib's own `lib/` contains a `regex.h` that would hide the system one. Check that every listed file exists and name any missing file and `LFTP_GNULIB_DIR` in the `FATAL_ERROR`.
 
   The shim is force-included after `config.h` and must declare exactly what system headers lack:
 
@@ -97,14 +97,14 @@ Expected: `FAIL cmake`, because there is no `CMakeLists.txt`.
 | all files | `S_IRWXUGO`; `S_ISCTG S_ISDOOR S_ISMPB S_ISMPC S_ISMPX S_ISNWK S_ISPORT S_ISWHT S_ISOFD S_ISOFL S_TYPEISTMO` as 0; `typedef struct tm_zone *timezone_t;` |
 | `IN_LIBGNU` only | `streq`, `memeq`, `mbszero` as static inline; `c32width`, `c32isprint`, `c32iscntrl` mapped to `wcwidth`, `iswprint`, `iswcntrl`; prototypes of `tzalloc`, `tzfree`, `localtime_rz`, `mktime_z`; `#include "setlocale_null.h"` |
 
-- [ ] **Step 6: Write `compare-config.sh`.** Expand each header with `gcc -E -dM -x c`, keep macros whose names appear in `src/` or the 18 gnulib files, and diff them. Ignore only `VERSION`, `bool`, `true`, `false`, `restrict`, names starting `GNULIB_` or `_GL_`, and `HAVE_COMPOUND_LITERALS`. Any other ignored name needs a comment in the script giving the reason.
+- [x] **Step 6: Write `compare-config.sh`.** Expand each header with `gcc -E -dM -x c`, keep macros whose names appear in `src/` or the 18 gnulib files, and diff them. Ignore only `VERSION`, `bool`, `true`, `false`, `restrict`, names starting `GNULIB_` or `_GL_`, and `HAVE_COMPOUND_LITERALS`. Any other ignored name needs a comment in the script giving the reason.
 
-- [ ] **Step 7: Run the gate.**
+- [x] **Step 7: Run the gate.**
 
 Run: `bash tools/dev/verify.sh cmake`
 Expected: `PASS cmake`.
 
-- [ ] **Step 8: Commit:** `build(cmake): add configuration header and gnulib subset`
+- [x] **Step 8: Commit:** `build(cmake): add configuration header and gnulib subset`
 
 ---
 

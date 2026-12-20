@@ -1,12 +1,12 @@
 #!/bin/bash
 # Run verification gates in the builder image and print only a short summary.
-# Usage: bash tools/dev/verify.sh [c99 static modules noapi asan tidy]   (default: all)
+# Usage: bash tools/dev/verify.sh [c99 static modules noapi asan tidy cmake]   (default: all)
 # Gates run in parallel, each in its own copy of the working tree inside the
 # container, so the checkout stays clean. CPU jobs are divided between gates.
 # Full logs: .superpowers/verify/<gate>.log
 set -u
 IMAGE=lftp-api-builder:ubuntu-26.04
-ALL="c99 static modules noapi asan tidy"
+ALL="c99 static modules noapi asan tidy cmake"
 GATES="${*:-$ALL}"
 for g in $GATES; do
   case " $ALL " in *" $g "*) ;; *) echo "unknown gate: $g (valid: $ALL)" >&2; exit 2;; esac
@@ -69,7 +69,7 @@ finish prepare
 [ "$fail" -eq 0 ] || exit 1
 
 # Slow gates get more CPU shares so that all gates finish close together.
-shares() { case $1 in c99) echo 0 ;; asan) echo 3 ;; tidy) echo 2 ;; *) echo 1 ;; esac; }
+shares() { case $1 in c99) echo 0 ;; asan) echo 3 ;; tidy|cmake) echo 2 ;; *) echo 1 ;; esac; }
 builds=0
 for g in $GATES; do builds=$((builds + $(shares "$g"))); done
 JOBS=$(($(nproc) / (builds > 0 ? builds : 1)))
@@ -96,6 +96,7 @@ for g in $GATES; do
       CC=clang CXX=clang++ CFLAGS='$SAN' CXXFLAGS='$SAN' LDFLAGS='-fsanitize=address,undefined' \
         ./configure --with-api
       $BUILD_CHECK" ;;
+    cmake)   cmd="bash tools/dev/cmake-gate.sh \$jobs" ;;
     tidy)    cmd="CC=clang CXX=clang++ ./configure --with-api
       bear -- make -j\$jobs
       printf '%s\0' src/api/*.cc tests/api-*.cc | xargs -0 -n1 -P\$jobs clang-tidy -p compile_commands.json \

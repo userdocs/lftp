@@ -1,0 +1,59 @@
+# CMake build for lftp and liblftp-api, next to the Autotools build.
+# See docs/superpowers/specs/2026-12-19-lftp-cmake-build-design.md.
+cmake_minimum_required(VERSION 3.28)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+project(lftp LANGUAGES C CXX)
+include(LftpVersion)
+lftp_read_version(LFTP_VERSION)
+message(STATUS "lftp version: ${LFTP_VERSION}")
+
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  message(FATAL_ERROR "This CMake build supports Linux with glibc only "
+          "(found ${CMAKE_SYSTEM_NAME}). Use the Autotools build instead.")
+endif()
+include(CheckSymbolExists)
+check_symbol_exists(__GLIBC__ features.h LFTP_HAVE_GLIBC)
+if(NOT LFTP_HAVE_GLIBC)
+  message(FATAL_ERROR "This CMake build supports Linux with glibc only "
+          "(__GLIBC__ is not defined by <features.h>). "
+          "Use the Autotools build instead.")
+endif()
+
+# ---- Options ---------------------------------------------------------------
+option(LFTP_WITH_API "Build liblftp-api" ON)
+option(LFTP_WITH_MODULES "Build modular lftp (protocols become shared modules)" OFF)
+set(LFTP_TLS "gnutls" CACHE STRING "TLS library: gnutls, openssl or none")
+set_property(CACHE LFTP_TLS PROPERTY STRINGS gnutls openssl none)
+option(LFTP_ENABLE_IPV6 "Enable IPv6 code" ON)
+option(LFTP_ENABLE_NLS "Enable translations" ON)
+option(LFTP_BUILD_TESTS "Build the tests" ON)
+set(LFTP_GNULIB_DIR "/usr/share/gnulib" CACHE PATH
+    "Directory of the gnulib sources (contains lib/ and m4/)")
+if(NOT LFTP_TLS MATCHES "^(gnutls|openssl|none)$")
+  message(FATAL_ERROR "LFTP_TLS must be gnutls, openssl or none (got '${LFTP_TLS}')")
+endif()
+
+# ---- Build type and compiler flags ----------------------------------------
+get_property(lftp_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(NOT lftp_multi_config AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+# lftp's tests rely on assert(); no build type may compile it out.
+foreach(lang C CXX)
+  foreach(cfg RELEASE RELWITHDEBINFO MINSIZEREL)
+    string(REGEX REPLACE "(^| )[-/]DNDEBUG( |$)" " "
+           CMAKE_${lang}_FLAGS_${cfg} "${CMAKE_${lang}_FLAGS_${cfg}}")
+    string(STRIP "${CMAKE_${lang}_FLAGS_${cfg}}" CMAKE_${lang}_FLAGS_${cfg})
+  endforeach()
+endforeach()
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# The gnulib check comes first so that a wrong LFTP_GNULIB_DIR fails at once.
+include(LftpGnulib)
+include(LftpConfig)
+
+# Subdirectories are added by later tasks.
