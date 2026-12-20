@@ -159,7 +159,7 @@ Expected: `PASS cmake`. The log shows 0 failed, with only `ftp-list`, `ftp-cls-l
 - Consumes: the targets and source lists from Task 2.
 - Produces: with `LFTP_WITH_MODULES`, `MODULE` targets `proto-ftp proto-http proto-file proto-fish proto-sftp cmd-mirror cmd-sleep cmd-torrent` and shared targets `liblftp-pty`, `liblftp-network`.
 
-- [ ] **Step 1: Extend the gate (failing).** Configure, build and run `ctest` in `build/modules` (`-DLFTP_WITH_MODULES=ON`) and `build/noapi` (`-DLFTP_WITH_API=OFF`). Configure and build only in `build/openssl` (`-DLFTP_TLS=openssl`) and `build/notls` (`-DLFTP_TLS=none`). Run the builds one after another with all of the gate's jobs. Add:
+- [x] **Step 1: Extend the gate (failing).** Configure, build and run `ctest` in `build/modules` (`-DLFTP_WITH_MODULES=ON`) and `build/noapi` (`-DLFTP_WITH_API=OFF`). Configure and build only in `build/openssl` (`-DLFTP_TLS=openssl`) and `build/notls` (`-DLFTP_TLS=none`). Run the builds one after another with all of the gate's jobs. Add:
 
 ```bash
 test -f build/modules/src/proto-ftp.so
@@ -171,13 +171,13 @@ if ldd build/notls/src/lftp | grep -qE 'libssl|libgnutls'; then exit 1; fi
 
 Expected: `FAIL cmake` at `proto-ftp.so`.
 
-- [ ] **Step 2: Implement modules.** Define `WITH_MODULES`. Make `liblftp-tasks`, `-jobs` and `-api` shared with `VERSION 0.0.0` and `SOVERSION 0`, matching libtool. Modules have no `lib` prefix. gnulib objects go into `liblftp-tasks` whole, so every module can use them. Link dependencies follow the `*_la_LIBADD` lines in `src/Makefile.am`.
+- [x] **Step 2: Implement modules.** Define `WITH_MODULES`. Make `liblftp-tasks`, `-jobs` and `-api` shared with `VERSION 0.0.0` and `SOVERSION 0`, matching libtool. Modules have no `lib` prefix. gnulib objects go into `liblftp-tasks` whole, so every module can use them. Link dependencies follow the `*_la_LIBADD` lines in `src/Makefile.am`.
 
-- [ ] **Step 3: Implement the test setup.** Build `module1.so` in `build/<preset>/tests/.libs`, where the script looks for it. Set `LFTP_MODULE_PATH` to `<build>/src:<build>/tests/.libs` for all tests. Build the API targets and `api-*` tests only with `LFTP_WITH_API`.
+- [x] **Step 3: Implement the test setup.** Build `module1.so` in `build/<preset>/tests/.libs`, where the script looks for it. Set `LFTP_MODULE_PATH` to `<build>/src:<build>/tests/.libs` for all tests. Build the API targets and `api-*` tests only with `LFTP_WITH_API`.
 
-- [ ] **Step 4: Run the gate.** Expected: `PASS cmake`.
+- [x] **Step 4: Run the gate.** Expected: `PASS cmake`.
 
-- [ ] **Step 5: Commit:** `build(cmake): support modules, no-API and TLS variants`
+- [x] **Step 5: Commit:** `build(cmake): support modules, no-API and TLS variants`
 
 ---
 
