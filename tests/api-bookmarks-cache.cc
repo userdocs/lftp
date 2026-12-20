@@ -608,6 +608,17 @@ static void test_lscache_status_flush_and_atomic_config()
    assert(svc.ConfigureCache(1, -5, "5m", "5m", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(svc.ConfigureCache(2, 8192, "5m", "5m", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(svc.ConfigureCache(1, 8192, "5m", "5m", 7).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   // the interval parser ignores trailing text: a newline there would become a second
+   // command in a sourced "set" dump
+   static const char *const injected[] = { "inf\n!id #", "1h\n!id", "1h\r", "1h\x7f" };
+   for(size_t i = 0; i < sizeof(injected) / sizeof(injected[0]); i++) {
+      ApiStatus st = svc.ConfigureCache(1, 8192, injected[i], "5m", 0);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(!strstr(st.message.get(), "!id"));
+      st = svc.ConfigureCache(1, 8192, "5m", injected[i], 0);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(!strstr(st.message.get(), "!id"));
+   }
    assert(svc.GetCacheStatus(&s).ok());
    assert(!s.enabled);
    assert(s.max_bytes == 4096);

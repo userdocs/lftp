@@ -968,6 +968,16 @@ ApiStatus BookmarkAliasCacheService::ConfigureCache(int enable_tri, long max_byt
    if(cache_empty_tri >= 0)
       changes[4].value.set(cache_empty_tri ? "yes" : "no");
 
+   // The same guard as every other setting write (TimeIntervalValidate ignores trailing
+   // text, so it lets a newline through). All items are checked before any is applied.
+   for(int i = 0; i < 5; i++) {
+      if(!changes[i].value)
+         continue;
+      ApiStatus st = policy.CheckSettingWrite(changes[i].name, 0, changes[i].value.get());
+      if(!st.ok())
+         return st;
+   }
+
    const char *err = 0;
    int failed_idx = -1;
    for(int i = 0; i < 5 && !err; i++) {

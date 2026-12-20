@@ -1145,6 +1145,8 @@ static void test_m2_bookmarks_aliases_cache_c_abi()
    config.enable_tri = -1;
    config.expire = "not-an-interval";
    assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_ERR_INVALID_ARGUMENT);
+   config.expire = "inf\n!id #";
+   assert(lftp_api_cache_configure(ctx, &config) == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(lftp_api_cache_get_status(ctx, &status) == LFTP_API_OK);   // nothing was applied
    assert(status->enabled == 1 && status->max_bytes == 4096);
    lftp_api_cache_status_free(status);
