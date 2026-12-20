@@ -4,11 +4,11 @@
 
 **Start condition:** Milestone 2 is complete. Its Tasks 3 and 4 add source files, so take file lists from `src/Makefile.am` and `tests/Makefile.am` as they are when you start, not from this plan.
 
-**Goal:** Build, test and install `lftp` and `liblftp-api` with CMake on Linux/glibc, next to the unchanged Autotools build.
+**Goal:** Build, test and install `lftp` and `liblftp-api` with CMake on Linux, next to the unchanged Autotools build: glibc first (Tasks 1-5), then native Alpine/musl hosts (Task 6).
 
 **Architecture:** CMake compiles 18 gnulib files straight from the installed gnulib package against system headers plus a shim header. Object libraries are merged into the same `liblftp-*` libraries Autotools makes. Two comparison scripts keep the source lists and configuration macros in step.
 
-**Tech Stack:** CMake >= 3.28, Ninja, CTest, bison, pkg-config, gnulib, Docker image `lftp-api-builder:ubuntu-26.04`.
+**Tech Stack:** CMake >= 3.28, Ninja, CTest, bison, pkg-config, gnulib, Docker images `lftp-api-builder:ubuntu-26.04` and, for Task 6, `lftp-api-builder:alpine-3.25`.
 
 **Spec:** `docs/superpowers/specs/2026-12-19-lftp-cmake-build-design.md`
 
@@ -30,6 +30,7 @@
 3. **Existing `lftp.conf`:** `cmake --install` must not overwrite a config file the user has edited. *(Task 4)*
 4. **Installed modules not found:** an installed modular `lftp` must load `proto-*.so`, and each module must find `liblftp-network.so`, without environment variables. *(Task 4)*
 5. **gnulib missing or a different version:** configure must stop with a message naming the missing file and `LFTP_GNULIB_DIR`, not fail later in the compiler. *(Task 1)*
+6. **glibc build changed by musl support:** Task 6 must not add gnulib files or change macros on Ubuntu. `compare-config.sh` and the full gate run must still pass. *(Task 6)*
 
 ## File Structure
 
@@ -44,6 +45,7 @@
 - `po/CMakeLists.txt`: translations.
 - `tools/dev/cmake-gate.sh`: everything the `cmake` gate runs.
 - `tools/dev/compare-config.sh`, `tools/dev/compare-sources.sh`: drift checks.
+- `tools/dev/Dockerfile.alpine`, `tools/dev/verify-alpine.sh`, `tools/dev/alpine-gate.sh`: the Alpine builder and gate.
 
 ---
 
@@ -254,3 +256,53 @@ Run: `bash tools/dev/verify.sh`
 Expected: `PASS` for `c99 static modules noapi asan tidy cmake`.
 
 - [ ] **Step 7: Commit:** `build(cmake): add presets, CI and documentation`
+
+---
+
+### Task 6: Native Alpine (musl) Builds
+
+Starts only when Tasks 1-5 are complete, and does not block Milestone 3: if it runs into trouble, record the findings in `STATUS.md` and continue with the API. A fully static binary is **not** part of this task.
+
+**Files:**
+- Create: `tools/dev/Dockerfile.alpine`, `tools/dev/verify-alpine.sh`, `tools/dev/alpine-gate.sh`
+- Modify: `CMakeLists.txt`, `cmake/LftpConfig.cmake`, `cmake/LftpGnulib.cmake`, `cmake/gnulib-compat.h`, `.github/workflows/ci.yml`, `README.md`, `AGENTS.md`, `docs/superpowers/STATUS.md`; `tests/` only where a test assumes glibc or GNU tools
+
+**Interfaces:**
+- Consumes: the `static` and `modules` presets from Task 5 and `tests/cmake-consumer` from Task 4.
+- Produces: image `lftp-api-builder:alpine-3.25`; `bash tools/dev/verify-alpine.sh` (prints `PASS alpine` or `FAIL alpine`, log in `.superpowers/verify/alpine.log`).
+
+- [ ] **Step 1: Make the image.** `FROM alpine:3.25` with `build-base bash git cmake bison gettext gettext-dev pkgconf linux-headers readline-dev ncurses-dev gnutls-dev openssl-dev expat-dev zlib-dev libidn2-dev tzdata`, and `samurai` or `ninja-build`, whichever puts `ninja` on `PATH`. Alpine has no gnulib package: fetch a pinned gnulib commit in the Dockerfile to `/usr/share/gnulib`. Choose the commit that Ubuntu 26.04's `gnulib` package was made from, so both platforms compile the same files.
+
+- [ ] **Step 2: Write the failing gate.** `verify-alpine.sh` runs the image with `--network=none`, copies the tracked and untracked non-ignored files as `verify.sh` does, and runs `alpine-gate.sh`. It does not run `bootstrap`. The gate uses `set -euo pipefail` and contains:
+
+```bash
+for p in static modules; do
+  cmake --preset "$p"
+  cmake --build --preset "$p" -j "$jobs"
+  ctest --preset "$p" -j "$jobs"
+  # Really musl, not a glibc compatibility layer.
+  readelf -l "build/$p/src/lftp" | grep -q 'ld-musl'
+done
+cmake --install build/static --prefix "$PWD/pfx"
+cmake -S tests/cmake-consumer -B build/consumer -G Ninja -DCMAKE_PREFIX_PATH="$PWD/pfx"
+cmake --build build/consumer
+build/consumer/consumer
+```
+
+Run: `bash tools/dev/verify-alpine.sh`
+Expected: `FAIL alpine` with "supports Linux with glibc only".
+
+- [ ] **Step 3: Accept musl.** musl defines no identifying macro. When `__GLIBC__` is missing, accept the system only if `${CMAKE_C_COMPILER} -dumpmachine` contains `musl`; otherwise stop with an error naming glibc and musl as the supported C libraries.
+
+- [ ] **Step 4: Fix configuration and gnulib.** Let probes decide; do not add a "musl" branch where a feature test works. Check these first: whether `gettext()` needs `-lintl` (use `find_package(Intl)`), what `setlocale_null.h` needs, the `iconv`, `openpty` and `res_search` probes, and the file-type macros in `gnulib-compat.h`. If musl needs an additional gnulib file, compile it only when its probe fails, so the glibc build stays at 18 files. The message for a missing gnulib must also say how to get it on Alpine.
+
+- [ ] **Step 5: Make the tests pass.** Fix assumptions about GNU tools or glibc in the tests themselves. Do not skip a test that runs on Ubuntu without giving the reason in the task report. Core `src/` changes must be small and correct on both C libraries.
+
+- [ ] **Step 6: Run both platforms.**
+
+Run: `bash tools/dev/verify-alpine.sh`, then `bash tools/dev/verify.sh`
+Expected: `PASS alpine`, and `PASS` for `c99 static modules noapi asan tidy cmake`.
+
+- [ ] **Step 7: CI and documentation.** Add an `alpine` job that builds `Dockerfile.alpine` and runs the gate. `README.md`: the Alpine packages, how to get the pinned gnulib commit, and that the result is linked dynamically. `AGENTS.md` section 3: the Alpine gate.
+
+- [ ] **Step 8: Commit:** `build(cmake): support native Alpine (musl) builds`

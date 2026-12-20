@@ -1,6 +1,6 @@
 # CMake Build for `lftp` — Design
 
-**Status:** Approach and scope approved 2026-12-19. Runs as its own milestone (2b), after Milestone 2 and before Milestone 3.
+**Status:** Approach and scope approved 2026-12-19; native Alpine (musl) hosts added to the scope 2026-12-20. Runs as its own milestone (2b), after Milestone 2 and before Milestone 3.
 
 ## Intent
 
@@ -9,6 +9,7 @@ Add a CMake build next to the existing Autotools build. The assumed reason, not 
 ## Goals
 
 - `cmake --preset static && cmake --build --preset static && ctest --preset static` works on Ubuntu 26.04 from a clean checkout, without running `bootstrap`.
+- The `static` and `modules` presets build and pass their tests natively on Alpine Linux (musl), linked dynamically to the system libraries. This comes last, after the glibc build is complete, and does not hold up the API milestones.
 - The same programs, libraries, modules, data files and translations are installed to the same places as with Autotools.
 - An external project can link the installed API with `find_package(lftp CONFIG REQUIRED)` and the target `lftp::api`.
 - A gate fails when the two builds list different source files or produce different configuration macros.
@@ -16,7 +17,9 @@ Add a CMake build next to the existing Autotools build. The assumed reason, not 
 ## Non-Goals
 
 - Removing Autotools. It stays the reference build for packagers, release tarballs and upstream merges.
-- Platforms other than Linux/glibc. musl, macOS and BSD come later. CMake stops with a clear error on other systems.
+- Platforms other than Linux with glibc or musl. macOS and BSD come later. CMake stops with a clear error on other systems.
+- A fully static binary (no dynamic dependencies). It is wanted, but comes after the API and CMake work. Here `static` means that `lftp`'s own libraries and protocols are linked in.
+- Cross-compiling. musl builds run on an Alpine host or container.
 - SOCKS, DNSSEC validation, `trio`, profiling and AppImage. These stay Autotools-only.
 - Native Windows builds. `lftp` is POSIX-only.
 
@@ -43,6 +46,14 @@ A throwaway build on 2026-12-19 in `lftp-api-builder:ubuntu-26.04` compiled all 
 The test used the `config.h` made by Autotools, and only the static GnuTLS build. Generating `config.h` from CMake, modules, OpenSSL and sanitizers are still unproven.
 
 **Change from the approved outline:** gnulib files are read directly from the installed gnulib package instead of being imported by `gnulib-tool`. This removes the need for `bootstrap`.
+
+## Alpine: What Is Known
+
+Checked on 2026-12-20 against the Alpine 3.25 package index; nothing has been compiled on musl yet.
+
+- All required tools and libraries are packaged, including CMake 4.3.4.
+- **gnulib is not packaged.** Alpine users fetch a gnulib checkout at a documented, pinned commit and pass `LFTP_GNULIB_DIR`. CMake itself never downloads it.
+- The 18-file gnulib subset and its shim were chosen against glibc's headers. musl may need more files or different shims.
 
 ## Design
 
