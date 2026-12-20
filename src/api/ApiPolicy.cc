@@ -366,8 +366,18 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
       }
    }
 
-   if(strcmp(canonical_name, "xfer:destination-directory") == 0 && new_value && *new_value)
+   if(strcmp(canonical_name, "xfer:destination-directory") == 0 && new_value && *new_value) {
+      // The stored string is read later by get/mirror as a URL (file:, ftp:, bm:, slot:)
+      // or with "~" expanded, not as a path relative to this process. Accept only a value
+      // that begins with "/" so it means the same thing as stored as it did when checked.
+      if(new_value[0] != '/') {
+         return ApiStatus::Error(
+            LFTP_API_ERR_INVALID_ARGUMENT,
+            "destination directory must be an absolute path",
+            canonical_name);
+      }
       return ValidateLocalPath(new_value);
+   }
 
    return ApiStatus::Ok();
 }

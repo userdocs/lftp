@@ -19,7 +19,11 @@
 
 #include <config.h>
 #include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "ResMgr.h"
 #include "bookmark.h"
 #include "api/ApiPolicy.h"
@@ -386,6 +390,74 @@ static void test_proxy_settings_refuse_bookmark_and_slot_references()
    lftp_bookmarks.Remove("loop");
 }
 
+static void test_destination_directory_requires_absolute_path()
+{
+   using namespace lftp_api;
+   char tmpl[] = "/tmp/lftp-api-dd-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   assert(dir != 0);
+   char *canon = realpath(dir, 0);
+   assert(canon != 0);
+   xstring sub;
+   sub.setf("%s/sub", canon);
+   assert(mkdir(sub, 0700) == 0);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(canon).ok());
+   policy.Seal();
+   SettingsService svc(policy);
+
+   // the CLI reads the stored value as a URL or expands "~", so a relative name that
+   // resolves inside the allowed root (the cwd) must still be refused
+   char *saved_cwd = getcwd(0, 0);
+   assert(saved_cwd != 0);
+   assert(chdir(canon) == 0);
+
+   static const char *const bad[] = {
+      "file:/etc", "file:sub", "ftp://host/x", "bm:loop", "slot:x", "~/x", "~root", "sub", "./sub", " /etc", "x"
+   };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      ApiStatus st = svc.Set("xfer:destination-directory", 0, bad[i]);
+      if(st.code != LFTP_API_ERR_INVALID_ARGUMENT) {
+         (void)fprintf(stderr, "Set destination-directory %s: code %d\n", bad[i], st.code);
+         abort();
+      }
+      assert(strlen(bad[i]) < 4 || strstr(st.message.get(), bad[i]) == 0);   // short values match any message
+
+      ApiSettingMutation item[2];
+      item[0].name.set("net:max-retries");
+      item[0].value.set("7");
+      item[1].name.set("xfer:destination-directory");
+      item[1].value.set(bad[i]);
+      assert(svc.ApplyBatch(item, 2).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   ApiSettingEntry e;
+   assert(svc.Get("xfer:destination-directory", 0, &e).ok());
+   assert(!e.is_overridden);
+   assert(svc.Get("net:max-retries", 0, &e).ok());
+   assert(strcmp(e.effective_value, "7") != 0);
+
+   // an absolute value outside the root is policy-denied; inside works; empty and unset work
+   assert(svc.Set("xfer:destination-directory", 0, "/etc").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.Set("xfer:destination-directory", 0, sub).ok());
+   assert(svc.Get("xfer:destination-directory", 0, &e).ok());
+   assert(!strcmp(e.effective_value, sub));
+   assert(svc.Set("xfer:destination-directory", 0, "").ok());
+   assert(svc.Set("xfer:destination-directory", 0, sub).ok());
+   ApiSettingMutation ok_item;
+   ok_item.name.set("xfer:destination-directory");
+   ok_item.value.set(sub);
+   assert(svc.ApplyBatch(&ok_item, 1).ok());
+   assert(svc.Unset("xfer:destination-directory", 0).ok());
+
+   assert(chdir(saved_cwd) == 0);
+   free(saved_cwd);
+   assert(rmdir(sub) == 0);
+   assert(rmdir(canon) == 0);
+   free(canon);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-settings";
@@ -395,5 +467,6 @@ int main(int argc, char **argv)
    test_atomic_batch_rollback();
    test_unlocked_tier2_policy();
    test_proxy_settings_refuse_bookmark_and_slot_references();
+   test_destination_directory_requires_absolute_path();
    return 0;
 }

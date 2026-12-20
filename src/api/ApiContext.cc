@@ -638,7 +638,12 @@ void lftp_api_ctx_destroy(lftp_api_ctx_t *ctx)
    if(!ctx)
       return;
    delete ctx;
-   SMTask::CollectGarbage();   // release the deleted sessions' sockets and children now, not on the next Step
+   // Release the deleted sessions' sockets and children now, not on the next Step. Freeing a
+   // connected FTP session (ftp:use-quit) happens inside the pass, and ~Connection then queues
+   // its send/receive buffers (they may hold PASS bytes) behind the pass's saved list position,
+   // so one pass misses them. Collect until a pass deletes nothing; running or referenced tasks
+   // are skipped, so this ends.
+   while(SMTask::CollectGarbage() > 0) {}
 }
 
 const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx)

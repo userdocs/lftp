@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
@@ -652,6 +653,50 @@ static void test_alias_set_refuses_bookmark_and_slot_proxy_values()
    lftp_bookmarks.Remove("loop");
 }
 
+static void test_alias_set_destination_directory_requires_absolute_path()
+{
+   char tmpl[] = "/tmp/lftp-api-dd-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   assert(dir != 0);
+   char *canon = realpath(dir, 0);
+   assert(canon != 0);
+   xstring sub;
+   sub.setf("%s/sub", canon);
+   assert(mkdir(sub, 0700) == 0);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(canon).ok());
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   char *saved_cwd = getcwd(0, 0);
+   assert(saved_cwd != 0);
+   assert(chdir(canon) == 0);
+
+   assert(ResType::types_by_name && ResType::types_by_name->lookup("xfer:destination-directory") != 0);
+   static const char *const bad[] = {
+      "set xfer:destination-directory file:/etc", "set xfer:destination-directory ftp://host/x",
+      "set xfer:destination-directory bm:loop", "set xfer:destination-directory slot:x",
+      "set xfer:destination-directory ~/x", "set xfer:destination-directory ~root",
+      "set xfer:destination-directory sub", "set xfer:destination-directory ./sub",
+      "set xfer:destination-directory /etc"
+   };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+      expect_set_alias(svc, "dd", bad[i], LFTP_API_ERR_POLICY_DENIED);
+
+   xstring good;
+   good.setf("set xfer:destination-directory %s", sub.get());
+   expect_set_alias(svc, "dd", good, LFTP_API_OK);
+   expect_set_alias(svc, "dd", "set xfer:destination-directory", LFTP_API_OK);
+
+   assert(chdir(saved_cwd) == 0);
+   free(saved_cwd);
+   assert(rmdir(sub) == 0);
+   assert(rmdir(canon) == 0);
+   free(canon);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-bookmarks-cache";
@@ -668,6 +713,7 @@ int main(int argc, char **argv)
    test_fix2_hosts_and_aliases();
    test_lscache_status_flush_and_atomic_config();
    test_alias_set_refuses_bookmark_and_slot_proxy_values();
+   test_alias_set_destination_directory_requires_absolute_path();
 
    SMTask::CollectGarbage();
    return 0;

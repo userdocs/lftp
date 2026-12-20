@@ -2562,6 +2562,78 @@ static void test_slot_changes_never_feed_the_connection_cache()
    assert(pool_occupied() == base);
 }
 
+static int observed_task_count(lftp_api_ctx_t *observer)
+{
+   lftp_api_system_info_t info;
+   memset(&info, 0, sizeof(info));
+   assert(lftp_api_system_get_info(observer, &info) == LFTP_API_OK);
+   return info.active_sm_tasks;
+}
+
+// With ftp:use-quit on, ~Connection of a connected session queues its buffers (they may hold
+// PASS bytes) behind the position of the running garbage pass, so the destroy of a context
+// must collect until a pass deletes nothing.
+static void test_ctx_destroy_drains_garbage_of_a_connected_session()
+{
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:timeout", 0, "20");
+   (void)ResMgr::Set("ftp:ssl-allow", 0, "no");
+   (void)ResMgr::Set("ftp:use-feat", 0, "no");
+   (void)ResMgr::Set("ftp:use-quit", 0, "yes");
+   // the directory check stores a clone of the session in the listing cache, which outlives the context
+   (void)ResMgr::Set("cache:enable", 0, "no");
+
+   MockFtpServer srv;
+   lftp_api_ctx_t *observer = lftp_api_ctx_create();
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(observer != 0 && ctx != 0);
+   (void)lftp_api_ctx_step(observer);
+   int before = observed_task_count(observer);
+
+   xstring url;
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d/pub", srv.Port());
+   lftp_api_session_open_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = url;
+   p.verify = 1;
+   lftp_api_session_info_t *info = 0;
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   xstring sid(info->session_id);
+   lftp_api_session_info_free(info);
+   info = 0;
+
+   bool ready = false;
+   for(int i = 0; i < PUMP_LIMIT && !ready; i++) {
+      srv.Step();
+      (void)lftp_api_ctx_step(ctx);
+      srv.Step();
+      usleep(300);
+      assert(lftp_api_session_get(ctx, sid, &info) == LFTP_API_OK);
+      assert(info->state == LFTP_API_SESSION_VERIFYING || info->state == LFTP_API_SESSION_READY);
+      ready = info->state == LFTP_API_SESSION_READY;
+      if(ready)
+         assert(info->is_connected);
+      lftp_api_session_info_free(info);
+      info = 0;
+   }
+   if(!ready)
+      fail_wait("a connected session");
+   assert(srv.OpenClients() == 1);
+   assert(observed_task_count(observer) > before);
+
+   lftp_api_ctx_destroy(ctx);
+   // no Step() or Schedule() ran in between
+   if(observed_task_count(observer) != before) {
+      (void)fprintf(stderr, "api-sessions: %d tasks after destroy, %d before\n", observed_task_count(observer), before);
+      abort();
+   }
+   lftp_api_ctx_destroy(observer);
+   (void)ResMgr::Set("cache:enable", 0, "yes");
+   for(int i = 0; i < 20; i++)
+      srv.Step();
+   SessionPool::CloseAllNonBlocking();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2585,6 +2657,7 @@ int main(int argc, char **argv)
    test_borrow_refuses_an_object_left_open();
    test_http_cwd_url_after_login();
    test_slot_changes_never_feed_the_connection_cache();
+   test_ctx_destroy_drains_garbage_of_a_connected_session();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 

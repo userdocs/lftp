@@ -286,6 +286,53 @@ static void test_local_path_confinement() {
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, sibling_dir).code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, allowed_dir).ok());
 
+   // The CLI treats the stored value as a URL (file:, ftp:, bm:, slot:) or expands "~", so
+   // a non-empty value must start with "/" even when the cwd is an allowed root.
+   {
+      char *saved_cwd2 = getcwd(0, 0);
+      assert(saved_cwd2 != 0);
+      assert(chdir(allowed_dir) == 0);
+      static const char *const not_absolute[] = {
+         "file:/etc", "file:///etc", "ftp://host/x", "bm:loop", "slot:x", "~/x", "~root", "subdir/x", "real_sub",
+         "./real_sub", " /etc", " ", "\t/x", "x", "http://u:pw@h/x"
+      };
+      for(size_t i = 0; i < sizeof(not_absolute) / sizeof(not_absolute[0]); i++) {
+         ApiStatus st = p.CheckSettingWrite("xfer:destination-directory", 0, not_absolute[i]);
+         if(st.code != LFTP_API_ERR_INVALID_ARGUMENT) {
+            (void)fprintf(stderr, "destination-directory %s: code %d\n", not_absolute[i], st.code);
+            abort();
+         }
+         assert(strlen(not_absolute[i]) < 4 || strstr(st.message, not_absolute[i]) == 0);
+         assert(strstr(st.message, "pw") == 0);
+      }
+      assert(chdir(saved_cwd2) == 0);
+      free(saved_cwd2);
+
+      // an absolute value outside the roots stays POLICY_DENIED; empty stays accepted
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, "/etc").code == LFTP_API_ERR_POLICY_DENIED);
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, "").ok());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, 0).ok());
+
+      // an accepted absolute value must mean the same thing when stored raw: ".." after a
+      // symlink or a missing directory, which would resolve elsewhere, is refused
+      xstring dd;
+      dd.setf("%s/escape/../real_sub", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).code == LFTP_API_ERR_POLICY_DENIED);
+      dd.setf("%s/in_link/../real_sub", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).code == LFTP_API_ERR_POLICY_DENIED);
+      dd.setf("%s/missing/../real_sub", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).code == LFTP_API_ERR_POLICY_DENIED);
+      dd.setf("%s/real_sub/..", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).code == LFTP_API_ERR_POLICY_DENIED);
+      // plain accepted forms: a symlink inside the root, "." segments, a not yet existing directory
+      dd.setf("%s/in_link", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).ok());
+      dd.setf("%s/./real_sub//", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).ok());
+      dd.setf("%s/not-yet/created", allowed_dir.get());
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).ok());
+   }
+
    assert(unlink(sym_inside) == 0);
    assert(unlink(base_dangling) == 0);
    assert(unlink(sib_dangling) == 0);
