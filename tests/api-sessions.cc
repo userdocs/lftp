@@ -35,6 +35,7 @@
 #include "api/SessionSlotService.h"
 #include "ConnectionSlot.h"
 #include "FileAccess.h"
+#include "GetFileInfo.h"
 #include "LsCache.h"
 #include "ResMgr.h"
 #include "SMTask.h"
@@ -2903,6 +2904,43 @@ static void test_foreign_entries_with_option_like_user()
    ConnectionSlot::Cleanup();
 }
 
+// A listing error read from the cache keeps its status: GetFileInfo::ErrorCode
+// is the status the listing failed with, not OK.
+static void test_cached_listing_error_keeps_its_code()
+{
+   assert(ResMgr::Set("cache:enable", 0, "yes") == 0);
+   FileAccess::cache->Flush();
+   SessionPool::CloseAllNonBlocking();
+
+   ParsedURL u("ftp://127.0.0.1:2121/", true);
+   FileAccessRef fa(FileAccess::New(&u));
+   assert(fa != 0);
+
+   // "x" is known to be a directory, and listing it failed with NO_FILE
+   FileAccess::cache->SetDirectory(fa, "x", true);
+   FileAccess::Path home(fa->GetCwd());
+   fa->Chdir("x", false);
+   const char *const text = "550 no such directory";
+   FileAccess::cache->Add(fa, "", FileAccess::MP_LIST, FileAccess::NO_FILE, text, (int)strlen(text));
+   FileAccess::cache->Add(fa, "", FileAccess::LONG_LIST, FileAccess::NO_FILE, text, (int)strlen(text));
+   fa->Close();
+   fa->SetCwd(home);
+
+   SMTaskRef<GetFileInfo> gfi(new GetFileInfo(fa, "x", false));
+   gfi->UseCache(true);
+   for(int i = 0; i < 100 && !gfi->Done(); i++)
+      SMTask::Schedule();
+   assert(gfi->Done());
+   assert(gfi->Error());
+   assert(strstr(gfi->ErrorText(), "[cached]") != 0);
+   if(gfi->ErrorCode() != FileAccess::NO_FILE) {
+      (void)fprintf(stderr, "api-sessions: cached listing error code %d, want %d\n", gfi->ErrorCode(), (int)FileAccess::NO_FILE);
+      abort();
+   }
+   gfi = 0;
+   FileAccess::cache->Flush();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2931,6 +2969,7 @@ int main(int argc, char **argv)
    test_clone_for_operation_protocol_policy();
    test_cache_credentials_end_with_the_session();
    test_foreign_entries_with_option_like_user();
+   test_cached_listing_error_keeps_its_code();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 

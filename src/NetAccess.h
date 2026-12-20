@@ -176,6 +176,10 @@ class GenericParseListInfo : public ListInfo
    Ref<FileSet> redir_fs;
    bool ResolveRedirect(const FileInfo *fi);
 
+   // redir_session keeps a pointer to redir_fs, which dies with this object,
+   // so the request is closed first (Close drops that pointer).
+   void PrepareToDie();
+
 protected:
    int mode;
    SMTaskRef<IOBuffer> ubuf;

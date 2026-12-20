@@ -486,7 +486,7 @@ do_again:
 	       mode=FA::LONG_LIST;
 	       goto do_again;
 	    }
-	    SetErrorCached(cache_buffer);
+	    SetErrorCached(cache_buffer,err);
 	    return MOVED;
 	 }
 	 if(cache_fset) {
@@ -516,7 +516,8 @@ do_again:
    {
       if(ubuf->Error())
       {
-	 FileAccess::cache->Add(session,"",mode,session->GetErrorCode(),ubuf);
+	 int ec=session->GetErrorCode();
+	 FileAccess::cache->Add(session,"",mode,ec,ubuf);
 	 if(mode==FA::MP_LIST)
 	 {
 	    mode=FA::LONG_LIST;
@@ -524,7 +525,7 @@ do_again:
 	    m=MOVED;
 	    goto do_again;
 	 }
-	 SetError(ubuf->ErrorText());
+	 SetError(ubuf->ErrorText(),ec);
 	 ubuf=0;
 	 return MOVED;
       }
@@ -621,12 +622,39 @@ got_fileset:
    return m;
 }
 
+// The port a URL of this protocol uses when it names none.
+static const char *default_port(const char *proto)
+{
+   if(!proto)
+      return "";
+   if(!strcasecmp(proto,"http"))
+      return "80";
+   if(!strcasecmp(proto,"https"))
+      return "443";
+   if(!strcasecmp(proto,"ftp") || !strcasecmp(proto,"hftp"))
+      return "21";
+   return "";
+}
+
+static const char *effective_port(const char *port,const char *proto)
+{
+   return port && *port ? port : default_port(proto);
+}
+
 bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
 {
    if(fi->filetype!=fi->REDIRECT || redir_count>=max_redir)
       return false;
 
    xstring loc(fi->GetRedirect());
+
+   // ParsedURL expands bm: and slot: through the local bookmarks and slots (and
+   // a bookmark naming itself recurses without end), so a restricted session
+   // never hands it such text.
+   if(session->RedirectsRestricted()
+   && (!strncasecmp(loc,"bm:",3) || !strncasecmp(loc,"slot:",5)))
+      return false;
+
    ParsedURL u(loc,true);
 
    // A restricted session follows an absolute URL only when it names the
@@ -636,11 +664,13 @@ bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
    bool own_site=false;
    if(u.proto && session->RedirectsRestricted()) {
       const char *sh=session->GetHostName();
-      const char *sp=session->GetPort();
+      // hftp is shown as ftp, so either name of the protocol is the session's.
       own_site=u.host && sh && *sh
-	 && !strcasecmp(u.proto,session->GetVisualProto())
+	 && (!strcasecmp(u.proto,session->GetVisualProto())
+	     || !strcasecmp(u.proto,session->GetProto()))
 	 && !strcasecmp(u.host,sh)
-	 && !strcmp(u.port?u.port.get():"",sp?sp:"");
+	 && !strcmp(effective_port(u.port,u.proto),
+		    effective_port(session->GetPort(),session->GetVisualProto()));
       if(!own_site)
 	 return false;
       const char *p=url::path_ptr(u.orig_url);
@@ -697,6 +727,13 @@ GenericParseListInfo::GenericParseListInfo(FileAccess *s,const char *p)
    get_time_for_dirs=true;
    can_get_prec_time=true;
    mode=FA::MP_LIST;
+}
+
+void GenericParseListInfo::PrepareToDie()
+{
+   if(redir_session)
+      redir_session->Close();
+   ListInfo::PrepareToDie();
 }
 
 const char *GenericParseListInfo::Status()

@@ -470,20 +470,25 @@ protected:
    FileAccessRefS session;
    bool done;
    xstring error_text;
-   void SetError(const char *);
-   void SetErrorCached(const char *);
+   // FileAccess::status behind error_text; FileAccess::OK when unknown.
+   int error_code;
+   void SetError(const char *,int code=FileAccess::OK);
+   void SetErrorCached(const char *,int code=FileAccess::OK);
 
    bool use_cache;
 
    void PrepareToDie() { if(session) session->Close(); }
 
 public:
-   FileAccessOperation(FileAccess *s) : session(s), done(false), use_cache(true) {}
+   FileAccessOperation(FileAccess *s)
+      : session(s), done(false), error_code(FileAccess::OK), use_cache(true) {}
 
    virtual int Do() = 0;
    bool Done() { return done; }
    bool Error() { return error_text!=0; }
    const char *ErrorText() { return error_text; }
+   // The status behind ErrorText(), or FileAccess::OK when none is known.
+   int ErrorCode() const { return error_code; }
 
    virtual const char *Status() = 0;
 

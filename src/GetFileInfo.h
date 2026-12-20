@@ -63,13 +63,13 @@ class GetFileInfo : public ListInfo
    xstring_c saved_error_text;
    // FileAccess::status values behind saved_error_text and the final error.
    int saved_error_code;
-   int error_code;
 
    FileSet get_info;
 
    void PrepareToDie();
 
    void MakeVerifyFileName();
+   int ListErrorCode();
 
 public:
    GetFileInfo(const FileAccessRef& a, const char *path, bool showdir);
@@ -78,9 +78,6 @@ public:
    int Do();
    const char *Status();
    bool WasDirectory() const { return was_directory; }
-   // The FileAccess::status behind ErrorText(); FileAccess::OK if none is
-   // known (for example when the text came from the listing cache).
-   int ErrorCode() const { return error_code; }
    void DontPrependPath() { prepend_path=false; }
 };
 

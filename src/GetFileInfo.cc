@@ -93,7 +93,6 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    was_directory=false;
    prepend_path=true;
    saved_error_code=FA::OK;
-   error_code=FA::OK;
 
    const char *bn=basename_ptr(dir);
    if((bn[0]=='.' && (bn[1]==0 || bn[1]=='/' ||
@@ -114,6 +113,14 @@ void GetFileInfo::PrepareToDie()
       session->Close();
       session->SetCwd(origdir);
    }
+}
+
+// The status behind a failed listing: the one the listing recorded (it also
+// holds a cached error's), else the session's.
+int GetFileInfo::ListErrorCode()
+{
+   int c=li->ErrorCode();
+   return c!=FA::OK ? c : session->GetErrorCode();
 }
 
 void GetFileInfo::MakeVerifyFileName()
@@ -175,8 +182,7 @@ int GetFileInfo::Do()
 	 /* We tried everything; no luck.  Fail. */
 	 if(saved_error_text)
 	 {
-	    error_code=saved_error_code;
-	    SetError(saved_error_text);
+	    SetError(saved_error_text,saved_error_code);
 	    state=DONE;
 	    return MOVED;
 	 }
@@ -275,8 +281,7 @@ int GetFileInfo::Do()
 	    state=CHANGE_DIR;
 	    return MOVED;
 	 }
-	 error_code=saved_error_code;
-	 SetError(saved_error_text);
+	 SetError(saved_error_text,saved_error_code);
 	 state=DONE;
 	 return MOVED;
       }
@@ -336,15 +341,14 @@ int GetFileInfo::Do()
 	  * a path (as a directory), fail: */
 	 if(!showdir && was_directory)
 	 {
-	    error_code=session->GetErrorCode();
-	    SetError(li->ErrorText());
+	    SetError(li->ErrorText(),ListErrorCode());
 	    return MOVED;
 	 }
 
 	 if(!saved_error_text)
 	 {
 	    saved_error_text.set(li->ErrorText());
-	    saved_error_code=session->GetErrorCode();
+	    saved_error_code=ListErrorCode();
 	 }
 
 	 /* Otherwise, go on to try the next mode. */
@@ -385,8 +389,7 @@ int GetFileInfo::Do()
 	    result=0;
 	    if(saved_error_text)
 	    {
-	       error_code=saved_error_code;
-	       SetError(saved_error_text);
+	       SetError(saved_error_text,saved_error_code);
 	       goto done;
 	    }
 	    tried_file=true;

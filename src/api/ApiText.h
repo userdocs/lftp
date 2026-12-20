@@ -76,7 +76,7 @@ struct ApiSchemeProbe {
 ApiSchemeProbe api_probe_scheme(const char *text);
 bool api_is_alpha_char(char c);
 bool api_is_digit_char(char c);
-// Appends nothing to out: it is set to the lower-cased first n characters of s.
+// Replaces out with the lower-cased first n characters of s.
 void api_lower_into(const char *s, size_t n, xstring &out);
 // "bm" or "slot" (lower case): names that ParsedURL expands.
 bool api_is_pseudo_scheme(const char *lower_scheme);

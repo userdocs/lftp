@@ -892,14 +892,15 @@ FileAccess *FileAccess::Protocol::NewSession(const char *proto)
 }
 
 // FileAccessOperation implementation
-void FileAccessOperation::SetError(const char *e)
+void FileAccessOperation::SetError(const char *e,int code)
 {
    error_text.set(e);
+   error_code=code;
    done=true;
 }
-void FileAccessOperation::SetErrorCached(const char *e)
+void FileAccessOperation::SetErrorCached(const char *e,int code)
 {
-   SetError(e);
+   SetError(e,code);
    error_text.append(_(" [cached]"));
 }
 
