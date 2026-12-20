@@ -107,7 +107,7 @@ void xml_context::process_chardata()
    log_data();
    if(in("DAV:href","DAV:response"))
    {
-      ParsedURL u(chardata,true);
+      ParsedURL u(chardata,true,true,false);
       xstring& s=u.path;
       bool is_directory=false;
       if(s.last_char()=='/')

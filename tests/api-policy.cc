@@ -37,6 +37,7 @@
 #include "StringSet.h"
 #include "alias.h"
 #include "bookmark.h"
+#include "url.h"
 
 char *program_name;
 
@@ -873,6 +874,49 @@ static void test_redirect_restriction_is_inherited() {
    SMTask::CollectGarbage();
 }
 
+// Text that came from a server (Location, HTML links, DAV:href, tracker URLs) never names a
+// local bookmark or slot: ParsedURL with local_aliases=false parses bm:/slot: like plain text.
+static void test_server_text_does_not_expand_local_aliases()
+{
+   FileAccess::ClassInit();
+   ResMgr::Set("bmk:auto-sync", 0, "no");
+   lftp_bookmarks.Add("self", "bm:self");
+   lftp_bookmarks.Add("priv", "http://h/private/");
+   {
+      SMTaskRef<FileAccess> slot_fa(FileAccess::New("ftp", "slot.example.com"));
+      assert(slot_fa.get() != 0);
+      ConnectionSlot::Set("NAME", slot_fa);
+   }
+
+   static const char *const texts[] = {
+      "bm:self", "bm:priv", "bm:priv/x", "slot:NAME", "slot:NAME/x", "BM:priv",
+      "bm://priv/x", "slot://NAME/x"
+   };
+   for(size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
+      ParsedURL u(texts[i], true, true, false);
+      assert(!u.proto);
+      assert(u.path && !strcmp(u.path, texts[i]));
+      assert(!url::is_url(texts[i], false));
+      // without a required protocol it still names no protocol, host or bookmark
+      ParsedURL v(texts[i], false, true, false);
+      assert(!v.proto);
+   }
+   assert(url::is_url("http://h/x", false));
+   assert(url::is_url("http://h/x"));
+
+   // the default still expands, for text the user typed
+   ParsedURL e("bm:priv", true);
+   assert(e.proto && !strcmp(e.proto, "http"));
+   assert(e.host && !strcmp(e.host, "h"));
+   assert(url::is_url("bm:priv"));
+
+   lftp_bookmarks.Remove("self");
+   lftp_bookmarks.Remove("priv");
+   ResMgr::Set("bmk:auto-sync", 0, static_cast<const char *>(0));
+   ConnectionSlot::Cleanup();
+   SMTask::CollectGarbage();
+}
+
 static void test_check_host_and_default_protocol()
 {
    using namespace lftp_api;
@@ -1002,6 +1046,7 @@ int main(int argc, char **argv) {
    test_cache_forget_site();
    test_cache_is_directory_does_not_pool_clones();
    test_redirect_restriction_is_inherited();
+   test_server_text_does_not_expand_local_aliases();
    test_core_structured_helpers();   // ends with FileAccess::ClassCleanup()
    test_check_host_and_default_protocol();
    test_control_characters_in_setting_writes();

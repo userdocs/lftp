@@ -648,14 +648,8 @@ bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
 
    xstring loc(fi->GetRedirect());
 
-   // ParsedURL expands bm: and slot: through the local bookmarks and slots (and
-   // a bookmark naming itself recurses without end), so a restricted session
-   // never hands it such text.
-   if(session->RedirectsRestricted()
-   && (!strncasecmp(loc,"bm:",3) || !strncasecmp(loc,"slot:",5)))
-      return false;
-
-   ParsedURL u(loc,true);
+   // loc is server text: bm: and slot: name nothing local.
+   ParsedURL u(loc,true,true,false);
 
    // A restricted session follows an absolute URL only when it names the
    // session's own protocol, host and port, and then only as a path on that
