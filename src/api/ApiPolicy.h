@@ -49,6 +49,9 @@ public:
    ApiStatus AddAllowedLocalDir(const char *dir_path);
    ApiStatus ClearAllowedLocalDirs();
    const char *FirstAllowedLocalDir() const;
+   // The shortest (outermost) allowed directory that contains the canonical
+   // path, or 0. Owned by the policy. Looks at the text only.
+   const char *ContainingRoot(const char *canonical_path) const;
    ApiStatus ClearAllowedProtocols();
    ApiStatus AddAllowedProtocol(const char *proto);
    ApiStatus CheckProtocol(const char *proto) const;

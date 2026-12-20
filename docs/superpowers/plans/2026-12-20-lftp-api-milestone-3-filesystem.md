@@ -307,7 +307,7 @@ Four leaks exist today:
     ApiStatus fs_errno_status(int err, const char *what, const char *field);
     ```
 
-- [ ] **Step 1: Register `api-fs-local`, change the gate totals, and write the failing tests**
+- [x] **Step 1: Register `api-fs-local`, change the gate totals, and write the failing tests**
 
   - `test_operand_rules()`:
     - `fs_check_operand` refuses `""`, 4097 bytes, `"bm:x"`, `"file:/etc"`, `"ftp://h/x"`; with `local == false` also `"a\nb"`, `"a\rb"`, `"a\x7f"`; with `local == true` it accepts `"a\nb"`. `"100%0A"` and `"a:b"` are accepted.
@@ -315,16 +315,16 @@ Four leaks exist today:
     - `fs_check_mutation_target` with cwd `/home/alice/pub` and home `/home/alice` refuses `""`, `"/"`, `"//"`, `"."`, `"./"`, `"~"`, `"~/"`, `"~bob"`, `".."`, `"a/../b"`, `"/home/alice/pub"`, `"/home/alice"`, `"/home"`, `"~/pub"`; it accepts `"a"`, `"./a"`, `"~/other"`, `"/home/alice/pub/x"`, `"/home/alicex"`.
   - `test_confined_dir_walk()`: in a sandbox root with `a/b`, an `outside` directory beside the root, and `link -> a` inside: `Open(root/a/b)` works. Replace `a` with a symlink to `outside`: `Open(root/a/b)` gives `POLICY_DENIED`. Replace it with a symlink to another directory *inside* the root: also `POLICY_DENIED`. A missing component gives `NOT_FOUND`, a path outside every root `POLICY_DENIED`. With nested roots `root` and `root/a/b`, swapping `a` for a symlink to a directory that also has a `b` still gives `POLICY_DENIED` for `root/a/b`. The number of open descriptors is the same before and after.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing headers.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing headers.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
   - Intermediate components open with `O_PATH` if defined, else `O_RDONLY`, always with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`. `ELOOP`, and `ENOTDIR` where `fstatat(AT_SYMLINK_NOFOLLOW)` shows a symlink, map to `POLICY_DENIED`.
   - Other mappings in `fs_errno_status`: `ENOENT` → `NOT_FOUND`; `EACCES`, `EPERM`, `EROFS` → `POLICY_DENIED`; `EEXIST`, `ENOTEMPTY`, `EBUSY` → `CONFLICT`; `ENOTDIR`, `EISDIR`, `EINVAL`, `ENAMETOOLONG` → `INVALID_ARGUMENT`; the rest → `INTERNAL`. `sys_errno` is always set.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 13/5, 13/4, 7/5, 13/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 13/5, 13/4, 7/5, 13/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add filesystem path rules and confined directory access`
+- [x] **Step 5: Commit** — `feat(api): add filesystem path rules and confined directory access`
 
 ---
 

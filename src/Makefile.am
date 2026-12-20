@@ -24,7 +24,7 @@ if WITH_API
   lib_LTLIBRARIES += liblftp-api.la
   pkginclude_HEADERS = $(top_srcdir)/include/lftp/api.h
   liblftp_api_la_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
-  liblftp_api_la_SOURCES = api/ApiStatus.h api/ApiStatus.cc api/ApiPolicy.h api/ApiPolicy.cc api/SettingsService.h api/SettingsService.cc api/BookmarkAliasCacheService.h api/BookmarkAliasCacheService.cc api/ApiText.h api/ApiText.cc api/SessionSlotService.h api/SessionSlotService.cc api/ApiContext.h api/ApiContext.cc
+  liblftp_api_la_SOURCES = api/ApiStatus.h api/ApiStatus.cc api/ApiPolicy.h api/ApiPolicy.cc api/SettingsService.h api/SettingsService.cc api/BookmarkAliasCacheService.h api/BookmarkAliasCacheService.cc api/ApiText.h api/ApiText.cc api/FsPath.h api/FsPath.cc api/ConfinedDir.h api/ConfinedDir.cc api/SessionSlotService.h api/SessionSlotService.cc api/ApiContext.h api/ApiContext.cc
   liblftp_api_la_LIBADD = liblftp-jobs.la liblftp-tasks.la
 endif
 

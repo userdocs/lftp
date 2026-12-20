@@ -404,27 +404,47 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
    return ApiStatus::Ok();
 }
 
+static bool path_is_within(const char *canonical, size_t clen, const char *dir)
+{
+   if(!dir || !*dir)
+      return false;
+   if(strcmp(dir, "/") == 0)
+      return canonical[0] == '/';
+   size_t dlen = strlen(dir);
+   return strcmp(canonical, dir) == 0
+       || (clen > dlen && strncmp(canonical, dir, dlen) == 0 && canonical[dlen] == '/');
+}
+
 static bool is_canonical_path_allowed(const char *canonical, const StringSet &allowed_dirs)
 {
    if(!canonical || !*canonical)
       return false;
    size_t clen = strlen(canonical);
    for(int i = 0; i < allowed_dirs.Count(); i++) {
-      const char *dir = allowed_dirs[i];
-      if(!dir || !*dir)
-         continue;
-      if(strcmp(dir, "/") == 0) {
-         if(canonical[0] == '/')
-            return true;
-         continue;
-      }
-      size_t dlen = strlen(dir);
-      if(strcmp(canonical, dir) == 0
-      || (clen > dlen && strncmp(canonical, dir, dlen) == 0 && canonical[dlen] == '/')) {
+      if(path_is_within(canonical, clen, allowed_dirs[i]))
          return true;
-      }
    }
    return false;
+}
+
+const char *ApiPolicy::ContainingRoot(const char *canonical_path) const
+{
+   if(!canonical_path || !*canonical_path)
+      return 0;
+   size_t clen = strlen(canonical_path);
+   const char *best = 0;
+   size_t best_len = 0;
+   for(int i = 0; i < allowed_local_dirs.Count(); i++) {
+      const char *dir = allowed_local_dirs[i];
+      if(!path_is_within(canonical_path, clen, dir))
+         continue;
+      size_t dlen = strlen(dir);
+      if(!best || dlen < best_len) {
+         best = dir;
+         best_len = dlen;
+      }
+   }
+   return best;
 }
 
 static bool is_strict_ancestor_of_any(const char *canonical, const StringSet &allowed_dirs)
