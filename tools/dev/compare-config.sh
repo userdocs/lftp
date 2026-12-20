@@ -1,7 +1,10 @@
 #!/bin/bash
 # Compare the macros the Autotools config.h and the CMake config.h define.
 # Usage: compare-config.sh <autotools config.h> <cmake config.h>
-# Exit status 0 when the headers agree, 1 (with a diff) when they do not.
+# Exit status 0 when the headers agree, 1 (with a diff) when they do not, and
+# 2 when the scan itself is incomplete (a usage error, a missing gnulib file,
+# or fewer names or macros than the floors below). A scan failure is not a
+# difference between the headers.
 #
 # Both headers are expanded with `gcc -E -dM`. Only macros whose names occur
 # in src/ or in the gnulib files that CMake compiles are compared, so that
@@ -38,6 +41,16 @@ ignore='^(VERSION|bool|true|false|GNULIB_.*|_GL_.*)$'
 # file list is read from cmake/LftpGnulib.cmake, so it exists once.
 list=$(sed -n '/^set(lftp_gnulib_c_files/,/)/p' "$root/cmake/LftpGnulib.cmake" |
        sed '1s/^set(lftp_gnulib_c_files//; s/)//' | tr -s ' \n' ' ')
+# Floors. A renamed or reformatted lftp_gnulib_c_files, or a header that
+# expands to almost nothing, would otherwise shrink the scan and still pass
+# ("0 macros agree" from an empty list). The 17 names are the .c files of
+# that list (parse-datetime.y is the 18th file, added below); the 90 macros
+# per header leave room for the few that depend on the platform.
+names=($list)
+if [ "${#names[@]}" -lt 17 ]; then
+  echo "compare-config: found ${#names[@]} names in lftp_gnulib_c_files in $root/cmake/LftpGnulib.cmake; expected at least 17 (the .c files). The scan is incomplete." >&2
+  exit 2
+fi
 gnulib_files=()
 for f in $list; do
   gnulib_files+=("$gnulib/lib/$f.c")
@@ -67,6 +80,17 @@ expand() { # header output
 }
 expand "$1" "$work/autotools"
 expand "$2" "$work/cmake"
+
+n=$(wc -l < "$work/autotools")
+if [ "$n" -lt 90 ]; then
+  echo "compare-config: the Autotools header ($1) expands to only $n lftp macros; at least 90 are expected. The scan is incomplete." >&2
+  exit 2
+fi
+n=$(wc -l < "$work/cmake")
+if [ "$n" -lt 90 ]; then
+  echo "compare-config: the CMake header ($2) expands to only $n lftp macros; at least 90 are expected. The scan is incomplete." >&2
+  exit 2
+fi
 
 if diff -u --label autotools --label cmake "$work/autotools" "$work/cmake"; then
   echo "compare-config: $(wc -l < "$work/cmake") macros agree"
