@@ -2,8 +2,8 @@
 
 - **Active Branch:** `feat/native-api`
 - **Design Specification:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`
-- **Active Milestone:** Milestone 2b — CMake build alongside Autotools (in progress, 5/6 tasks; only Alpine is left)
-- **Active Plan:** `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`
+- **Active Milestone:** Milestone 3 — Structured filesystem and directory listings (planned, 0/12 tasks)
+- **Active Plan:** `docs/superpowers/plans/2026-12-20-lftp-api-milestone-3-filesystem.md`
 - **Execution Mode:** Subagent-driven (`superpowers:subagent-driven-development`)
 - **Build Image:** `lftp-api-builder:ubuntu-26.04` (`tools/dev/Dockerfile`)
 
@@ -13,11 +13,10 @@
 
 - **Priority (set by the user):** The API and the CMake build come first. Alpine (Milestone 2b, Task 6) stays open but must not delay Milestone 3. The fully static binary comes after both.
 - **Last Completed Task:** Milestone 2b, Task 5 — CMake presets, CI jobs without `bootstrap`, `tidy` gate on CMake's compile database (no `bear`), README (`6c7e2a83`, review clean, no fix round).
-- **Next Task Up:** Milestone 3 plan authoring (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations).
+- **Next Task Up:** Milestone 3, Task 1 — core safety fixes, shared text helpers and operation clones (sonnet / high, review opus / high). The plan was reviewed (opus / high) and its findings are fixed in it.
 - **Open, Not Blocking:** Milestone 2b, Task 6 (native Alpine builds) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
 - **Queued After the API and CMake Work:** Fully static musl binary (no dynamic dependencies), built on Alpine. Wanted by the user; no plan yet.
-- **Carry Forward (Milestone 3):** Define how long a borrowed `FileAccess` stays valid; re-validate `file:` paths on every operation (symlink swaps); `LsCache::IsDirectory` stores clones holding credentials in the global cache (a verified `cd` already reaches it, and they outlive the context); add an http mock, an sftp/fish open test and a foreign-entry `-user` test.
-- **Carry Forward (later):** Core `mirror --script` (`src/MirrorJob.cc:380`) and the `set` dump write newlines raw; check whether a server-supplied directory name can reach the script (before Milestone 5). `torrent:retracker` reaches `ParsedURL` unvalidated (before Milestone 6). Rule on saved passwords reaching a client-chosen proxy through Tier 1 proxy settings (before Milestone 7). `sftp:auto-confirm`/`fish:auto-confirm` should be Tier 2. Spec 5.1 `lftp_api_poll_fds()` is in no plan.
+- **Carry Forward (later):** Core `mirror --script` (`src/MirrorJob.cc:380`) and the `set` dump write newlines raw; check whether a server-supplied directory name can reach the script (before Milestone 5). `torrent:retracker` reaches `ParsedURL` unvalidated (before Milestone 6). Rule on saved passwords reaching a client-chosen proxy through Tier 1 proxy settings (before Milestone 7). `sftp:auto-confirm`/`fish:auto-confirm` should be Tier 2. Spec 5.1 `lftp_api_poll_fds()` is in no plan. Core FTP and FISH send newlines in names raw; the API will refuse them, the CLI and `mirror` do not (before Milestone 5). Core buffers one remote directory listing in memory without a limit (before Milestone 7).
 - **Carry Forward (Milestone 2b):** `cmake-gate.sh` overwrites `lib/config.h`, so run it only through `verify.sh`. Other review minors: CMake paths containing spaces or used as a subproject, two-part GnuTLS versions and an empty `.tarball-version`.
 - **Review Minors (Milestone 2b, Task 2):** `compare-sources.sh` does not check that each list is used by a target or that the API/non-API split matches. Live assertions were proven by hand; the gate checks only the flags. Object libraries get all TLS/zlib/expat/idn2 flags, and tests link whole archives, unlike Autotools. Static initialisation order follows archive order: only the `Timer` and `ResType` cases were checked.
 - **Review Minors (Milestone 2b, Task 3):** The gate sorts skip lists in the container locale. `compare-sources.sh` misses quoted or indirect list names (`list(APPEND ${L} ...)`) and `file(GLOB)`, misreads multi-line bracket comments, and treats any `*_SOURCES` name in a CMake file as a compared list. Target names mix `liblftp-pty` and `liblftp_tasks`.
@@ -45,7 +44,7 @@
 | **Milestone 1** | Cross-Agent Repo Tooling, GitHub Actions CI, `--with-api` Skeleton, `ApiPolicy`, `SettingsService` (`ResMgr`), System Diagnostics & C ABI | **Complete** (5/5 tasks) |
 | **Milestone 2** | Sessions, Slots, Connection Cache (`SessionSlotService`) & Bookmarks/Aliases/Cache (`BookmarkAliasCacheService`) | **Complete** (4/4 tasks) |
 | **Milestone 2b** | CMake build alongside Autotools: presets, `find_package(lftp)`, drift gates, native Alpine (musl) builds | In progress (5/6 tasks) |
-| **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | Planned |
+| **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | Plan ready (0/12 tasks) |
 | **Milestone 4** | Jobs, Typed `QueueAction` Engine (`QueueFeeder`), Scheduling & `ApiEventBus` | Planned |
 | **Milestone 5** | Transfers & Recursive Mirror Sync (`TransferSyncService`: `get`, `put`, `mget`, `mput`, `pget`, `MirrorJob`) | Planned |
 | **Milestone 6** | BitTorrent & DHT Parity (`TorrentService`) | Planned |
