@@ -555,7 +555,7 @@ Expected:
 - Clang ASan + UBSan (`detect_leaks=1`): `PASS: 7`, `FAIL: 0`, 0 leaks, 0 UB errors
 - `clang-tidy`: 0 warnings/errors across all `src/api/*.cc` and `tests/api-*.cc` files.
 
-- [ ] **Step 5: Update Task 4 checkboxes & `STATUS.md` (Milestone 2 complete), verify `LF` endings, and commit under `userdocs`**
+- [x] **Step 5: Update Task 4 checkboxes & `STATUS.md` (Milestone 2 complete), verify `LF` endings, and commit under `userdocs`**
 
 1. Mark Task 4 steps `- [x]` in this plan and update `docs/superpowers/STATUS.md` marking **Milestone 2 Complete (4/4 tasks)** and setting **Next Task Up** to `Milestone 3 Plan Authoring — Structured Filesystem & Directory Listings (FilesystemService: cls, find, du, glob, bounded cat, mutations)`.
 2. Verify `git status` is clean and `CRLF=0` across all modified/added files.
