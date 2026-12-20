@@ -36,6 +36,7 @@
 #include "api/ConfinedDir.h"
 #include "api/FilesystemService.h"
 #include "api/FsBackend.h"
+#include "api/FsOperation.h"
 #include "api/FsPath.h"
 #include "api/LocalFsBackend.h"
 #include "api/SessionSlotService.h"
@@ -1891,8 +1892,34 @@ static void test_list_operation()
       assert(st.code == LFTP_API_ERR_INTERNAL);
       assert(strstr(S(st.message), "remote sessions are not supported yet"));
       assert(f.sessions.CloseSession(ri.session_id, true).ok());
+
+      // The record that is returned may be the one the arguments come from.
+      ApiFsOperation again;
+      assert(f.fs.StartList(f.sid, list_params(0), &again).ok());
+      assert(wait_op(f.fs, S(again.op_id)).state == LFTP_API_FS_DONE);
+      assert(f.fs.StartList(again.session_id.get(), list_params(0), &again).ok());
+      assert(!strcmp(S(again.session_id), f.sid) && again.state == LFTP_API_FS_RUNNING);
+      assert(wait_op(f.fs, S(again.op_id)).state == LFTP_API_FS_DONE);
+
+      // The directory of the session itself: an empty path names it by ".".
+      done = run_list(f, list_params(0, true), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      e = fetch_entries(f, id)[0];
+      assert(!strcmp(S(e->name), "root") && e->operable && !strcmp(S(e->path), ".") && e->type == LFTP_API_FS_TYPE_DIRECTORY);
    }
    remove_all(base);
+}
+
+// A root of the policy has no parent: its entry is named "/" and is still an operand.
+static void test_list_itself_of_root()
+{
+   FsFixture f("/");
+   xstring id;
+   ApiFsOperation done = run_list(f, list_params("/", true), id);
+   assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   const ApiFsEntry *e = fetch_entries(f, id)[0];
+   assert(!strcmp(S(e->name), "/") && e->operable && !strcmp(S(e->path), "/"));
+   assert(e->type == LFTP_API_FS_TYPE_DIRECTORY && e->has_mode);
 }
 
 struct SeenEntry {
@@ -1984,7 +2011,12 @@ static void test_list_limits()
       assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
       assert(done.entry_count == 5 && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
       xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
-      assert(list.count() == 5 && !strcmp(S(list[0]->name), "f000") && !strcmp(S(list[4]->name), "f004"));
+      // The first entries the scan read, in name order: not necessarily f000..f004.
+      assert(list.count() == 5);
+      for(int i = 0; i < 5; i++) {
+         assert(S(list[i]->name)[0] == 'f');
+         assert(i == 0 || strcmp(S(list[i - 1]->name), S(list[i]->name)) < 0);
+      }
 
       // Exactly as many as there are: not truncated.
       lp.limits.max_entries = 20;
@@ -2170,26 +2202,35 @@ static void test_operation_timeout()
       assert(f.fs.CancelOperation(id).code == LFTP_API_ERR_CONFLICT);
       assert(f.fs.ReleaseOperation(id).ok());
 
-      // The results already received stay when the time runs out.
+      // The results already received stay when the time runs out. The time is
+      // synthetic: the operation is driven directly and asked at a chosen time,
+      // so the outcome does not depend on how fast the machine is.
       add_files(root, 600, "g");
-      lp.limits.timeout_ms = 400;
-      assert(f.fs.StartList(f.sid, lp, &op).ok());
-      id.set(S(op.op_id));
-      for(int i = 0; i < 1000; i++) {
-         fs_step(f.fs);
-         assert(f.fs.GetOperation(id, &op).ok());
-         if(op.entry_count > 0)
-            break;
+      lftp_api_fs_limits_t none;
+      memset(&none, 0, sizeof(none));
+      FsLimits lim;
+      assert(fs_resolve_limits(none, &lim).ok());
+      long long ctx = 0;
+      LocalFsBackend *be = new LocalFsBackend(f.policy, root);
+      xstring resolved;
+      assert(be->Resolve(".", true, &resolved).ok());
+      {
+         FsListOperation direct(be, "t1", "s1", lim, &ctx, 1LL << 30);
+         assert(direct.Begin("", resolved, false, false, false).ok());
+         long partial = 0;
+         for(int i = 0; i < 1000 && partial == 0; i++) {
+            direct.Tick();
+            partial = direct.Info().entry_count;
+         }
+         assert(direct.IsRunning() && partial > 0 && partial < 600);
+         assert(!direct.CheckTimeout(fs_monotonic_ms()));   // minutes remain
+         assert(direct.IsRunning());
+         assert(direct.CheckTimeout(fs_monotonic_ms() + lim.timeout_ms + 1000));
+         assert(direct.Info().state == LFTP_API_FS_FAILED && direct.Info().error_code == LFTP_API_ERR_TIMEOUT);
+         assert(direct.Info().entry_count == partial && direct.EntryCount() == partial);
+         assert(!direct.CheckTimeout(fs_monotonic_ms() + 2 * lim.timeout_ms));   // once only
       }
-      assert(op.state == LFTP_API_FS_RUNNING && op.entry_count > 0);
-      const long partial = op.entry_count;
-      delay.tv_sec = 0;
-      delay.tv_nsec = 450L * 1000 * 1000;
-      nanosleep(&delay, 0);
-      fs_step(f.fs);
-      assert(f.fs.GetOperation(id, &op).ok());
-      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
-      assert(op.entry_count == partial && fetch_entries(f, id).count() == partial);
+      assert(ctx == 0);
    }
    remove_all(base);
 }
@@ -2228,6 +2269,19 @@ static void test_session_events()
       f.fs.ReleaseSession(closed_sid, true);
       f.fs.ReleaseSession("s999", true);
       f.fs.ReleaseSession(0, true);
+
+      // The owner of a closed session releases it with cancel_running: what is
+      // still running is cancelled, the connection (if any) is dropped.
+      xstring s4;
+      f.OpenFileSession(root, s4);
+      assert(f.fs.StartList(s4, list_params(0), &op).ok());
+      xstring orphan;
+      orphan.set(S(op.op_id));
+      assert(f.sessions.CloseSession(s4, true).ok());
+      f.fs.ReleaseSession(s4, true);
+      assert(f.fs.GetOperation(orphan, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(orphan, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
 
       // ReleaseSession with cancel_running cancels what still runs, of that session only.
       xstring s2, s3;
@@ -2404,6 +2458,332 @@ static void test_list_unreadable_entries()
    }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded scans
+// ---------------------------------------------------------------------------
+
+// The backend stops reading once it holds more than the limit.
+static void test_local_scan_limit()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 600, "f");
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+
+   const int before = count_open_descriptors();
+   {
+      LocalFsBackend be(policy, root);
+      xstring resolved;
+      assert(be.Resolve(".", true, &resolved).ok());
+      ApiStatus err;
+      int polls = 0;
+      bool was_dir = false;
+
+      // Entries: max_entries + 1 are read, in the first poll and no more.
+      be.SetScanLimit(10, 0, 0);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY && polls == 1);
+      FileSet *set = be.TakeList(&was_dir);
+      assert(set && was_dir && set->count() == 11);
+      delete set;
+      assert(count_open_descriptors() == before);   // the directory is closed at once
+
+      // The limit applies to one StartList only.
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY && polls >= 3);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 600);
+      delete set;
+
+      // Exactly as many as the limit: everything, and nothing to stop for.
+      be.SetScanLimit(600, 0, 0);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 600);
+      delete set;
+
+      // Bytes: 100 plus twice "f000" and its terminator, 110 an entry; the 10th passes 1000.
+      be.SetScanLimit(0, 1000, 100);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY && polls == 1);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 10);
+      delete set;
+      assert(count_open_descriptors() == before);
+
+      // Both: the one reached first.
+      be.SetScanLimit(3, 1000, 100);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 4);
+      delete set;
+
+      // A limit does not touch a listing of one path.
+      be.SetScanLimit(1, 1, 1);
+      assert(be.StartList(resolved, true, false, 0).ok());
+      assert(run_poll(be, &err, &polls) == FS_READY);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == 1);
+      delete set;
+   }
+   assert(count_open_descriptors() == before);
+   remove_all(base);
+}
+
+// Steps until the operation leaves RUNNING.
+static int steps_to_finish(FsFixture &f, const char *op_id)
+{
+   int n = 0;
+   ApiFsOperation op;
+   for(;;) {
+      assert(f.fs.GetOperation(op_id, &op).ok());
+      if(op.state != LFTP_API_FS_RUNNING)
+         return n;
+      fs_step(f.fs);
+      n++;
+      assert(n < 10000);
+   }
+}
+
+// A limit stops the scan of a large directory; it does not read all of it first.
+static void test_list_scan_is_bounded()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 3000, "f");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      lftp_api_fs_list_params_t lp = list_params(0);
+      lp.limits.max_entries = 5;
+      assert(f.fs.StartList(f.sid, lp, &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      assert(steps_to_finish(f, id) <= 4);   // 3000 entries take 12 steps to read
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_DONE && op.entry_count == 5 && op.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      assert(list.count() == 5);
+      for(int i = 1; i < 5; i++)
+         assert(strcmp(S(list[i - 1]->name), S(list[i]->name)) < 0);
+
+      lp = list_params(0);
+      lp.limits.max_result_bytes = 3000;
+      assert(f.fs.StartList(f.sid, lp, &op).ok());
+      id.set(S(op.op_id));
+      assert(steps_to_finish(f, id) <= 4);
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_DONE && (op.truncated & LFTP_API_FS_TRUNC_MEMORY));
+      assert(op.entry_count > 0 && op.entry_count < 100);
+      assert(fetch_entries(f, id).count() == op.entry_count);
+   }
+   remove_all(base);
+}
+
+// A backend that answers from memory: a first list of the given names, then
+// one-entry lists for the entries that are looked into again.
+class FakeBackend : public FsBackend {
+public:
+   enum later_t { LATER_FAILS_TO_START, LATER_GIVES_ATTRIBUTES };
+   bool local;
+   later_t later;
+   xstring start_name;       // the first list holds this one entry (typed as a directory) when set
+   int starts;
+   FakeBackend(bool is_local, later_t l) : local(is_local), later(l), starts(0) {}
+   bool IsLocal() const { return local; }
+   ApiStatus Resolve(const char *, bool, xstring *) { return ApiStatus::Ok(); }
+   ApiStatus StartList(const char *, bool, bool, unsigned)
+   {
+      starts++;
+      if(starts > 1 && later == LATER_FAILS_TO_START)
+         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "denied", "path");
+      return ApiStatus::Ok();
+   }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   fs_poll_t Poll(ApiStatus *) { return FS_READY; }
+   FileSet *TakeList(bool *was_directory)
+   {
+      FileSet *set = new FileSet;
+      if(was_directory)
+         *was_directory = starts == 1;
+      if(starts > 1) {
+         FileInfo *fi = new FileInfo("a");
+         fi->SetType(FileInfo::NORMAL);
+         fi->SetSize(7);
+         fi->SetUser("someone-with-a-long-name");
+         set->Add(fi);
+      } else if(start_name.length() > 0) {
+         FileInfo *fi = new FileInfo(start_name);
+         fi->SetType(FileInfo::DIRECTORY);
+         set->Add(fi);
+      } else {
+         set->Add(new FileInfo("a"));   // neither type nor mode: looked into again
+      }
+      return set;
+   }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/");
+      if(home)
+         home->set("");
+   }
+};
+
+static FsLimits default_limits(long long max_result_bytes)
+{
+   lftp_api_fs_limits_t asked;
+   memset(&asked, 0, sizeof(asked));
+   asked.max_result_bytes = max_result_bytes;
+   FsLimits lim;
+   assert(fs_resolve_limits(asked, &lim).ok());
+   return lim;
+}
+
+static void tick_to_end(FsListOperation &op)
+{
+   for(int i = 0; i < 20 && op.IsRunning(); i++)
+      op.Tick();
+   assert(!op.IsRunning());
+}
+
+// The entry of `itself` is the start entry: it keeps any name, and it is an operand.
+static void test_start_entry_of_itself()
+{
+   static const char *const names[] = { ".", "..", "/", "a b", "x" };
+   static const char *const operands[] = { "", ".", "/", "dir/sub/", "dir" };
+   static const char *const paths[] = { ".", ".", "/", "dir/sub", "dir" };
+   for(int local = 0; local < 2; local++) {
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         FakeBackend *be = new FakeBackend(local != 0, FakeBackend::LATER_FAILS_TO_START);
+         be->start_name.set(names[i]);
+         long long ctx = 0;
+         FsListOperation op(be, "t1", "s1", default_limits(0), &ctx, 1LL << 30);
+         assert(op.Begin(operands[i], "/x", true, false, false).ok());
+         tick_to_end(op);
+         if(op.Info().state != LFTP_API_FS_DONE || op.EntryCount() != 1)
+            (void)fprintf(stderr, "itself '%s': state %d, %d entries\n", names[i], op.Info().state, op.EntryCount());
+         assert(op.Info().state == LFTP_API_FS_DONE && op.EntryCount() == 1);
+         if(op.EntryCount() < 1)
+            continue;
+         const ApiFsEntry *e = op.EntryAt(0);
+         assert(!strcmp(S(e->name), names[i]) && e->operable && !strcmp(S(e->path), paths[i]));
+      }
+   }
+   // Not by itself: the dot entries of a directory are still dropped.
+   FakeBackend *be = new FakeBackend(true, FakeBackend::LATER_FAILS_TO_START);
+   be->start_name.set(".");
+   long long ctx = 0;
+   FsListOperation op(be, "t2", "s1", default_limits(0), &ctx, 1LL << 30);
+   assert(op.Begin("", "/x", false, false, false).ok());
+   tick_to_end(op);
+   assert(op.Info().state == LFTP_API_FS_DONE && op.EntryCount() == 0);
+}
+
+// What an entry that is looked into again costs is charged like the rest.
+static void test_memory_limit_for_inspection()
+{
+   static const FakeBackend::later_t kinds[] = { FakeBackend::LATER_FAILS_TO_START, FakeBackend::LATER_GIVES_ATTRIBUTES };
+   for(size_t k = 0; k < 2; k++) {
+      // The smallest limit that holds the entry: whatever comes after does not fit.
+      long long limit = 0;
+      for(long long l = static_cast<long long>(sizeof(ApiFsEntry)); l < static_cast<long long>(sizeof(ApiFsEntry)) + 64; l++) {
+         long long ctx = 0;
+         FsListOperation op(new FakeBackend(true, kinds[k]), "t1", "s1", default_limits(l), &ctx, 1LL << 30);
+         assert(op.Begin("", "/x", false, false, false).ok());
+         tick_to_end(op);
+         if(op.EntryCount() == 1) {
+            limit = l;
+            break;
+         }
+      }
+      assert(limit > 0);
+      long long ctx = 0;
+      FsListOperation op(new FakeBackend(true, kinds[k]), "t1", "s1", default_limits(limit), &ctx, 1LL << 30);
+      assert(op.Begin("", "/x", false, false, false).ok());
+      tick_to_end(op);
+      assert(op.Info().state == LFTP_API_FS_DONE && op.EntryCount() == 1);
+      assert(op.Info().truncated & LFTP_API_FS_TRUNC_MEMORY);
+      if(kinds[k] == FakeBackend::LATER_FAILS_TO_START) {
+         // The error was counted but did not fit.
+         assert(op.Info().items_failed == 1 && op.ItemErrorCount() == 0);
+      } else {
+         // The new text did not fit: the entry stays as it was listed.
+         assert(op.EntryAt(0)->type == LFTP_API_FS_TYPE_UNKNOWN && !strcmp(S(op.EntryAt(0)->user), ""));
+         assert(op.Info().items_failed == 0);
+      }
+
+      // With room: the error is kept, the attributes are taken, nothing is truncated.
+      long long ctx2 = 0;
+      FsListOperation roomy(new FakeBackend(true, kinds[k]), "t3", "s1", default_limits(0), &ctx2, 1LL << 30);
+      assert(roomy.Begin("", "/x", false, false, false).ok());
+      tick_to_end(roomy);
+      assert(roomy.Info().state == LFTP_API_FS_DONE && roomy.Info().truncated == 0);
+      if(kinds[k] == FakeBackend::LATER_FAILS_TO_START) {
+         assert(roomy.ItemErrorCount() == 1);
+      } else {
+         assert(roomy.EntryAt(0)->type == LFTP_API_FS_TYPE_FILE && !strcmp(S(roomy.EntryAt(0)->user), "someone-with-a-long-name"));
+         assert(roomy.EntryAt(0)->has_size && roomy.EntryAt(0)->size == 7);
+      }
+   }
+}
+
+// A directory of 100 000 entries does not make a tick slow, whatever the order
+// in which the file system returns the names. Prints the longest tick.
+static void test_large_directory_ticks()
+{
+   const char *env = getenv("LFTP_API_TEST_BIG_DIR");
+   if(!env)
+      return;   // slow: LFTP_API_TEST_BIG_DIR=1 makes it run
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 100000, "f");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      lftp_api_fs_list_params_t lp = list_params(0);
+      lp.limits.max_entries = 1000000;
+      lp.limits.max_result_bytes = 64LL * 1024 * 1024;
+      assert(f.fs.StartList(f.sid, lp, &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      double longest = 0, total = 0;
+      int ticks = 0;
+      for(;;) {
+         assert(f.fs.GetOperation(id, &op).ok());
+         if(op.state != LFTP_API_FS_RUNNING)
+            break;
+         struct timespec t0;
+         clock_gettime(CLOCK_MONOTONIC, &t0);
+         fs_step(f.fs);
+         double d = seconds_since(t0);
+         total += d;
+         if(d > longest)
+            longest = d;
+         ticks++;
+      }
+      (void)fprintf(stderr, "100000 entries: %d ticks, longest %.1f ms, total %.2f s, %ld entries, state %d\n", ticks,
+                    longest * 1000, total, op.entry_count, op.state);
+      assert(op.state == LFTP_API_FS_DONE);
+      assert(longest < 0.5);
+   }
+   remove_all(base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -2422,6 +2802,7 @@ int main(int argc, char **argv)
    test_local_listing_is_batched();
    test_local_listing_swap();
    test_list_operation();
+   test_list_itself_of_root();
    test_listed_path_is_a_valid_operand();
    test_list_limits();
    test_context_result_memory();
@@ -2430,5 +2811,10 @@ int main(int argc, char **argv)
    test_session_events();
    test_list_walks_again_at_tick();
    test_list_unreadable_entries();
+   test_local_scan_limit();
+   test_list_scan_is_bounded();
+   test_start_entry_of_itself();
+   test_memory_limit_for_inspection();
+   test_large_directory_ticks();
    return 0;
 }

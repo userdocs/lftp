@@ -43,11 +43,19 @@ class LocalFsBackend : public FsBackend {
    DIR *dir;
    FileSet *set;
    ApiStatus last_error;
+   // Set by SetScanLimit() for the next StartList(), then in force for that scan.
+   long next_max_entries;
+   long long next_max_bytes, next_overhead;
+   long scan_max_entries;
+   long long scan_max_bytes, scan_overhead;
+   long scan_count;          // entries held
+   long long scan_bytes;     // what they add up to, as SetScanLimit() counts
 
    LocalFsBackend(const LocalFsBackend &);
    LocalFsBackend &operator=(const LocalFsBackend &);
 
    void Reset();
+   bool ScanFull() const;
    fs_poll_t Fail(const ApiStatus &st);
    fs_poll_t OpenList();
    fs_poll_t ReadEntries();
@@ -59,6 +67,7 @@ public:
    bool IsLocal() const { return true; }
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool only_itself, bool refresh, unsigned need);
+   void SetScanLimit(long max_entries, long long max_bytes, long long entry_overhead);
    ApiStatus StartRead(const char *resolved, long long offset);
    ApiStatus StartMutation(const FsMutation &m);
    fs_poll_t Poll(ApiStatus *err);

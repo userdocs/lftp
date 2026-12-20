@@ -53,6 +53,16 @@ public:
    virtual ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved) = 0;
    // need: FileInfo bits the caller cannot do without; the backend may ask the server for each missing one
    virtual ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need) = 0;
+   // Bounds what the next StartList of a directory reads (0: no limit); the next
+   // StartList takes the values and clears them. A backend that can stop early
+   // does so once it holds max_entries + 1 entries, or once the entries it holds
+   // add up to more than max_bytes, each counted as entry_overhead plus twice
+   // its name with the terminator (a lower bound of what the operation charges
+   // for it, so that the operation's own check still sets the truncation flag).
+   // A list stopped this way holds the first entries in directory order, sorted
+   // by name; the rest is never read. The overhead is passed as a number so that
+   // the backend needs no service types. Does nothing by default.
+   virtual void SetScanLimit(long /*max_entries*/, long long /*max_bytes*/, long long /*entry_overhead*/) {}
    virtual ApiStatus StartRead(const char *resolved, long long offset) = 0;
    virtual ApiStatus StartMutation(const FsMutation &m) = 0;
    virtual fs_poll_t Poll(ApiStatus *error) = 0;

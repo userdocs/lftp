@@ -127,6 +127,14 @@ bool FsOperation::Charge(long long bytes)
    return true;
 }
 
+long long FsOperation::BudgetLeft() const
+{
+   long long left = limits.max_result_bytes - result_bytes;
+   if(context_cap - *context_bytes < left)
+      left = context_cap - *context_bytes;
+   return left < 1 ? 1 : left;
+}
+
 bool FsOperation::AddEntry(ApiFsEntry *e)
 {
    if(entries.count() >= limits.max_entries) {
@@ -156,6 +164,7 @@ void FsOperation::AddItemError(const char *path, const ApiStatus &st)
    api_redact_error_text(st.message.get() ? st.message.get() : lftp_api_err_name(st.code), 0, e->message);
    if(!Charge(item_error_bytes(*e))) {
       delete e;   // counted above, not stored
+      rec.truncated |= LFTP_API_FS_TRUNC_MEMORY;
       return;
    }
    item_errors.append(e);
@@ -232,6 +241,8 @@ ApiStatus FsListOperation::Begin(const char *operand, const char *resolved_path,
    itself = itself_only;
    refresh = refresh_cache;
    unsigned need = exact ? (FileInfo::SIZE | FileInfo::DATE) : 0;
+   // A directory is read no further than this operation could keep.
+   Backend()->SetScanLimit(Limits().max_entries, BudgetLeft(), static_cast<long long>(sizeof(ApiFsEntry)));
    return Backend()->StartList(resolved_path, itself, refresh, need);
 }
 
@@ -351,11 +362,13 @@ void FsListOperation::Convert()
    bool full = false;
    for(int n = 0; n < entries_per_tick && next_info < total; n++) {
       FileInfo *fi = (*set)[next_info++];
-      if(!strcmp(fi->name, ".") || !strcmp(fi->name, ".."))
+      // The entry of `itself` is the start path: whatever it is called ("/" or
+      // "."), it is named by the operand as typed.
+      if(!itself && (!strcmp(fi->name, ".") || !strcmp(fi->name, "..")))
          continue;
       ApiFsEntry *e = new ApiFsEntry;
       FillEntry(e, fi);
-      e->operable = fs_name_is_operable(fi->name, Backend()->IsLocal());
+      e->operable = itself || fs_name_is_operable(fi->name, Backend()->IsLocal());
       xstring path;
       EntryPath(fi->name, e->operable, path);
       e->path.set(path.get());
@@ -411,6 +424,14 @@ void FsListOperation::Inspect()
       if(one.get() && one->count() == 1) {
          ApiFsEntry fresh;
          FillEntry(&fresh, (*one)[0]);
+         // The text may be longer than what was listed: it is charged first, and
+         // when it does not fit the entry stays as it was.
+         const long long grown = text_bytes(fresh.user) + text_bytes(fresh.group) + text_bytes(fresh.link_target)
+                               - text_bytes(e->user) - text_bytes(e->group) - text_bytes(e->link_target);
+         if(grown > 0 && !Charge(grown)) {
+            Record().truncated |= LFTP_API_FS_TRUNC_MEMORY;
+            continue;
+         }
          e->type = fresh.type;
          e->has_size = fresh.has_size;
          e->size = fresh.size;

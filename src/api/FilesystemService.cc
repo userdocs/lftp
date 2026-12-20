@@ -177,6 +177,10 @@ void FilesystemService::TickOperations()
 ApiStatus FilesystemService::StartList(const char *session_id, const lftp_api_fs_list_params_t &p,
                                        ApiFsOperation *out)
 {
+   // `out` may be the record that `session_id` belongs to: copy before clearing.
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
    if(out)
       *out = ApiFsOperation();
    if(!api_has(session_id))

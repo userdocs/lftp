@@ -124,6 +124,9 @@ public:
    // RUNNING: CONFLICT. Gives the result memory back.
    ApiStatus ReleaseOperation(const char *op_id);
    // Drops the idle worker; with cancel_running also cancels the session's operations.
+   // Closing a session or logging it in again does not reach the operations or the
+   // worker of this service: the owner of the session calls this afterwards, with
+   // cancel_running true when the operations must not go on.
    void ReleaseSession(const char *session_id, bool cancel_running);
 };
 

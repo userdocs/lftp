@@ -81,7 +81,11 @@ protected:
    void AddItemError(const char *path, const ApiStatus &st);
    // Ends the operation: DONE for an ok status, FAILED otherwise. The backend's
    // connection (if any) is kept for TakeWorker(); the backend is dropped.
+   // Call it only from Tick(): the service collects the connection after the tick.
    void Finish(const ApiStatus &st);
+   // What this operation may still take: the smaller of its own and the context's
+   // remaining result memory, at least 1.
+   long long BudgetLeft() const;
    // Cancel and timeout call this after the backend is gone: free what the
    // operation still holds for its remaining work (not the results).
    virtual void DropPendingWork() {}

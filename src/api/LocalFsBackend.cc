@@ -77,7 +77,9 @@ static FileInfo *make_info(const char *info_name, const struct stat &st, int dir
 }
 
 LocalFsBackend::LocalFsBackend(const ApiPolicy &pol, const char *session_cwd)
-   : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), set(0)
+   : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), set(0),
+     next_max_entries(0), next_max_bytes(0), next_overhead(0),
+     scan_max_entries(0), scan_max_bytes(0), scan_overhead(0), scan_count(0), scan_bytes(0)
 {
 }
 
@@ -97,7 +99,26 @@ void LocalFsBackend::Reset()
    list_itself = false;
    is_directory = false;
    last_error = ApiStatus::Ok();
+   scan_max_entries = 0;
+   scan_max_bytes = 0;
+   scan_overhead = 0;
+   scan_count = 0;
+   scan_bytes = 0;
    state = IDLE;
+}
+
+void LocalFsBackend::SetScanLimit(long max_entries, long long max_bytes, long long entry_overhead)
+{
+   next_max_entries = max_entries > 0 ? max_entries : 0;
+   next_max_bytes = max_bytes > 0 ? max_bytes : 0;
+   next_overhead = entry_overhead > 0 ? entry_overhead : 0;
+}
+
+// True once the entries held are more than the limits allow: the scan stops there.
+bool LocalFsBackend::ScanFull() const
+{
+   return (scan_max_entries > 0 && scan_count > scan_max_entries)
+       || (scan_max_bytes > 0 && scan_bytes > scan_max_bytes);
 }
 
 void LocalFsBackend::Abort()
@@ -178,6 +199,12 @@ ApiStatus LocalFsBackend::StartList(const char *resolved, bool only_itself, bool
    (void)refresh;   // local listings are never cached
    (void)need;      // every field is always filled
    Reset();
+   scan_max_entries = next_max_entries;
+   scan_max_bytes = next_max_bytes;
+   scan_overhead = next_overhead;
+   next_max_entries = 0;
+   next_max_bytes = 0;
+   next_overhead = 0;
    if(!resolved || resolved[0] != '/')
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is not absolute", "path");
    if(!policy.ContainingRoot(resolved))
@@ -340,9 +367,18 @@ fs_poll_t LocalFsBackend::ReadEntries()
          // Not inspectable: the name alone. One such entry must not discard the
          // rest; the reason comes from listing the entry itself.
          set->Add(new FileInfo(e->d_name));
-         continue;
+      } else {
+         set->Add(make_info(e->d_name, sb, dir_fd, e->d_name));
       }
-      set->Add(make_info(e->d_name, sb, dir_fd, e->d_name));
+      scan_count++;
+      scan_bytes += scan_overhead + 2 * (static_cast<long long>(strlen(e->d_name)) + 1);
+      if(ScanFull()) {
+         // More than the caller can keep: the rest of the directory is not read.
+         closedir(dir);
+         dir = 0;
+         state = READY;
+         return FS_READY;
+      }
    }
    return FS_PENDING;
 }

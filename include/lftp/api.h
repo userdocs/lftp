@@ -398,7 +398,8 @@ typedef enum lftp_api_fs_type {
 #define LFTP_API_FS_TRUNC_BYTES   8
 
 typedef struct lftp_api_fs_limits {   /* 0 in any field: the default */
-   long max_entries;
+   long max_entries;       /* a list that has more stops reading and keeps the first ones it read,
+                              in directory order, sorted by name: not the first by name of all */
    long depth_cap;
    long long max_result_bytes;
    long timeout_ms;
