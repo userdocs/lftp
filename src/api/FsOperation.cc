@@ -1,0 +1,435 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <config.h>
+#include <string.h>
+#include <time.h>
+#include "api/FsOperation.h"
+#include "api/ApiText.h"
+#include "api/FsPath.h"
+
+namespace lftp_api {
+
+// Largest limits a caller may ask for, and the defaults for 0 (design D5).
+static const long max_entries_default = 10000;
+static const long max_entries_max = 1000000;
+static const long depth_cap_default = 64;
+static const long depth_cap_max = 256;
+static const long long result_bytes_default = 16LL * 1024 * 1024;
+static const long long result_bytes_max = 64LL * 1024 * 1024;
+static const long timeout_ms_default = 300000;
+static const long timeout_ms_max = 86400000;
+// Stored item errors; the failures are counted beyond it.
+static const int max_item_errors = 1000;
+// Local directory entries converted or inspected in one tick.
+static const int entries_per_tick = 256;
+
+long long fs_monotonic_ms()
+{
+   struct timespec ts;
+   if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+      return 0;
+   return static_cast<long long>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+static ApiStatus bad_limit(const char *field)
+{
+   return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "limit is negative or above the maximum", field);
+}
+
+ApiStatus fs_resolve_limits(const lftp_api_fs_limits_t &asked, FsLimits *out)
+{
+   if(asked.max_entries < 0 || asked.max_entries > max_entries_max)
+      return bad_limit("limits.max_entries");
+   if(asked.depth_cap < 0 || asked.depth_cap > depth_cap_max)
+      return bad_limit("limits.depth_cap");
+   if(asked.max_result_bytes < 0 || asked.max_result_bytes > result_bytes_max)
+      return bad_limit("limits.max_result_bytes");
+   if(asked.timeout_ms < 0 || asked.timeout_ms > timeout_ms_max)
+      return bad_limit("limits.timeout_ms");
+   out->max_entries = asked.max_entries ? asked.max_entries : max_entries_default;
+   out->depth_cap = asked.depth_cap ? asked.depth_cap : depth_cap_default;
+   out->max_result_bytes = asked.max_result_bytes ? asked.max_result_bytes : result_bytes_default;
+   out->timeout_ms = asked.timeout_ms ? asked.timeout_ms : timeout_ms_default;
+   return ApiStatus::Ok();
+}
+
+static long long text_bytes(const xstring_c &s)
+{
+   return s.get() ? static_cast<long long>(strlen(s.get())) + 1 : 0;
+}
+
+static long long entry_bytes(const ApiFsEntry &e)
+{
+   return static_cast<long long>(sizeof(ApiFsEntry)) + text_bytes(e.name) + text_bytes(e.path)
+        + text_bytes(e.user) + text_bytes(e.group) + text_bytes(e.link_target);
+}
+
+static long long item_error_bytes(const ApiFsItemError &e)
+{
+   return static_cast<long long>(sizeof(ApiFsItemError)) + text_bytes(e.path) + text_bytes(e.message);
+}
+
+// ---------------------------------------------------------------------------
+// FsOperation
+// ---------------------------------------------------------------------------
+
+FsOperation::FsOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
+                         const FsLimits &lim, long long *ctx_bytes, long long ctx_cap)
+   : backend(be), limits(lim), result_bytes(0), context_bytes(ctx_bytes), context_cap(ctx_cap),
+     deadline_ms(fs_monotonic_ms() + lim.timeout_ms)
+{
+   rec.op_id.set(op_id);
+   rec.session_id.set(session_id);
+   rec.kind = kind;
+   rec.state = LFTP_API_FS_RUNNING;
+}
+
+FsOperation::~FsOperation()
+{
+   Close();
+   *context_bytes -= result_bytes;
+}
+
+// Aborts and frees the backend. Whatever it held is gone.
+void FsOperation::Close()
+{
+   if(backend.get()) {
+      backend->Abort();
+      backend.unset();
+   }
+}
+
+bool FsOperation::Charge(long long bytes)
+{
+   if(bytes < 0 || result_bytes + bytes > limits.max_result_bytes)
+      return false;
+   if(*context_bytes + bytes > context_cap)
+      return false;
+   result_bytes += bytes;
+   *context_bytes += bytes;
+   return true;
+}
+
+bool FsOperation::AddEntry(ApiFsEntry *e)
+{
+   if(entries.count() >= limits.max_entries) {
+      rec.truncated |= LFTP_API_FS_TRUNC_ENTRIES;
+      delete e;
+      return false;
+   }
+   if(!Charge(entry_bytes(*e))) {
+      rec.truncated |= LFTP_API_FS_TRUNC_MEMORY;
+      delete e;
+      return false;
+   }
+   entries.append(e);
+   rec.entry_count = entries.count();
+   return true;
+}
+
+void FsOperation::AddItemError(const char *path, const ApiStatus &st)
+{
+   rec.items_failed++;
+   if(item_errors.count() >= max_item_errors)
+      return;
+   ApiFsItemError *e = new ApiFsItemError;
+   e->path.set(api_nz(path));
+   e->code = st.code;
+   e->sys_errno = st.sys_errno;
+   api_redact_error_text(st.message.get() ? st.message.get() : lftp_api_err_name(st.code), 0, e->message);
+   if(!Charge(item_error_bytes(*e))) {
+      delete e;   // counted above, not stored
+      return;
+   }
+   item_errors.append(e);
+}
+
+void FsOperation::Finish(const ApiStatus &st)
+{
+   if(!IsRunning())
+      return;
+   FileAccess *fa = backend.get() ? backend->TakeAccess() : 0;
+   if(fa)
+      worker = fa;
+   backend.unset();
+   if(st.ok()) {
+      rec.state = LFTP_API_FS_DONE;
+      rec.error_code = LFTP_API_OK;
+      rec.error_message.set("");
+   } else {
+      rec.state = LFTP_API_FS_FAILED;
+      rec.error_code = st.code;
+      api_redact_error_text(st.message.get() ? st.message.get() : lftp_api_err_name(st.code), 0, rec.error_message);
+   }
+}
+
+void FsOperation::Cancel()
+{
+   if(!IsRunning())
+      return;
+   Close();
+   worker.unset();
+   DropPendingWork();
+   rec.state = LFTP_API_FS_CANCELLED;
+}
+
+bool FsOperation::CheckTimeout(long long now_ms)
+{
+   if(!IsRunning() || now_ms < deadline_ms)
+      return false;
+   Close();
+   worker.unset();
+   DropPendingWork();
+   rec.state = LFTP_API_FS_FAILED;
+   rec.error_code = LFTP_API_ERR_TIMEOUT;
+   rec.error_message.set("operation timed out");
+   return true;
+}
+
+FileAccess *FsOperation::TakeWorker()
+{
+   return worker.borrow();
+}
+
+// ---------------------------------------------------------------------------
+// FsListOperation
+// ---------------------------------------------------------------------------
+
+FsListOperation::FsListOperation(FsBackend *be, const char *op_id, const char *session_id, const FsLimits &lim,
+                                 long long *ctx_bytes, long long ctx_cap)
+   : FsOperation(be, LFTP_API_FS_LIST, op_id, session_id, lim, ctx_bytes, ctx_cap),
+     phase(LISTING), itself(false), refresh(false), entry_is_start(false), next_info(0), next_inspect(0),
+     inspect_started(false)
+{
+}
+
+ApiStatus FsListOperation::Begin(const char *operand, const char *resolved_path, bool itself_only,
+                                 bool refresh_cache, bool exact)
+{
+   xstring typed;
+   typed.set(api_nz(operand));
+   while(typed.length() > 1 && typed.last_char() == '/')
+      typed.truncate(typed.length() - 1);
+   base.set(typed.get());
+   resolved.set(resolved_path);
+   itself = itself_only;
+   refresh = refresh_cache;
+   unsigned need = exact ? (FileInfo::SIZE | FileInfo::DATE) : 0;
+   return Backend()->StartList(resolved_path, itself, refresh, need);
+}
+
+// The operand that names an entry. The directory's own entry (itself, or a file
+// given as the path) is named by the typed path.
+void FsListOperation::EntryPath(const char *name, bool operable, xstring &out) const
+{
+   if(!operable) {
+      out.set("");
+   } else if(entry_is_start) {
+      out.set(base.length() > 0 ? base.get() : ".");
+   } else {
+      fs_join(base, name, out);
+   }
+}
+
+void FsListOperation::FillEntry(ApiFsEntry *e, FileInfo *fi) const
+{
+   e->name.set(fi->name.get());
+   if(fi->Has(FileInfo::TYPE)) {
+      switch(fi->filetype) {
+      case FileInfo::NORMAL:
+         e->type = LFTP_API_FS_TYPE_FILE;
+         break;
+      case FileInfo::DIRECTORY:
+         e->type = LFTP_API_FS_TYPE_DIRECTORY;
+         break;
+      case FileInfo::SYMLINK:
+         e->type = LFTP_API_FS_TYPE_SYMLINK;
+         break;
+      case FileInfo::REDIRECT:
+         e->type = LFTP_API_FS_TYPE_REDIRECT;
+         break;
+      case FileInfo::UNKNOWN:
+      default:
+         e->type = LFTP_API_FS_TYPE_UNKNOWN;
+         break;
+      }
+   } else if(fi->Has(FileInfo::MODE) && Backend()->IsLocal()) {
+      // The local lister gives no type to a FIFO, a socket or a device.
+      e->type = LFTP_API_FS_TYPE_OTHER;
+   } else {
+      e->type = LFTP_API_FS_TYPE_UNKNOWN;
+   }
+   if(fi->Has(FileInfo::SIZE) && fi->size >= 0) {
+      e->has_size = true;
+      e->size = fi->size;
+   }
+   if(fi->Has(FileInfo::DATE) && fi->date.is_set()) {
+      e->has_mtime = true;
+      e->mtime = fi->date.ts;
+      e->mtime_precision = fi->date.ts_prec;
+   }
+   if(fi->Has(FileInfo::MODE)) {
+      e->has_mode = true;
+      e->mode = static_cast<unsigned>(fi->mode & 07777);
+   }
+   e->user.set(api_nz(fi->user));
+   e->group.set(api_nz(fi->group));
+   e->nlinks = fi->Has(FileInfo::NLINKS) ? fi->nlinks : 0;
+   if(e->type == LFTP_API_FS_TYPE_SYMLINK) {
+      e->link_target.set(api_nz(fi->symlink));
+   } else if(e->type == LFTP_API_FS_TYPE_REDIRECT) {
+      xstring red;
+      ApiPolicy::RedactEmbeddedUrls(api_nz(fi->symlink), red);
+      e->link_target.set(red.get() ? red.get() : "");
+   }
+}
+
+void FsListOperation::DropPendingWork()
+{
+   set.unset();
+   to_inspect.truncate();
+   phase = FINISHED;
+}
+
+void FsListOperation::Tick()
+{
+   switch(phase) {
+   case LISTING: {
+      ApiStatus err;
+      fs_poll_t r = Backend()->Poll(&err);
+      if(r == FS_PENDING)
+         return;
+      if(r == FS_FAILED) {
+         phase = FINISHED;
+         Finish(err);
+         return;
+      }
+      bool was_directory = false;
+      set = Backend()->TakeList(&was_directory);
+      if(!set.get()) {
+         phase = FINISHED;
+         Finish(ApiStatus::Error(LFTP_API_ERR_INTERNAL, "the listing has no result"));
+         return;
+      }
+      entry_is_start = itself || !was_directory;
+      set->Sort(FileSet::BYNAME);
+      phase = CONVERTING;
+      return;
+   }
+   case CONVERTING:
+      Convert();
+      return;
+   case INSPECTING:
+      Inspect();
+      return;
+   case FINISHED:
+   default:
+      return;
+   }
+}
+
+void FsListOperation::Convert()
+{
+   const int total = set->count();
+   bool full = false;
+   for(int n = 0; n < entries_per_tick && next_info < total; n++) {
+      FileInfo *fi = (*set)[next_info++];
+      if(!strcmp(fi->name, ".") || !strcmp(fi->name, ".."))
+         continue;
+      ApiFsEntry *e = new ApiFsEntry;
+      FillEntry(e, fi);
+      e->operable = fs_name_is_operable(fi->name, Backend()->IsLocal());
+      xstring path;
+      EntryPath(fi->name, e->operable, path);
+      e->path.set(path.get());
+      e->depth = 0;
+      // Neither type nor mode: the local lister could not inspect the entry.
+      const bool unknown = !entry_is_start && Backend()->IsLocal() && e->operable
+                        && !fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::MODE);
+      if(!AddEntry(e)) {
+         full = true;
+         break;
+      }
+      if(unknown)
+         to_inspect.append(EntryCount() - 1);
+   }
+   if(full || next_info >= total) {
+      set.unset();
+      phase = INSPECTING;
+      if(to_inspect.count() == 0)
+         Inspect();   // nothing to look into: the operation ends in this tick
+   }
+}
+
+// Why could the entry not be inspected? The same call that failed, on that one
+// path. Takes at most 256 entries per tick.
+void FsListOperation::Inspect()
+{
+   for(int n = 0; n < entries_per_tick && next_inspect < to_inspect.count(); n++) {
+      ApiFsEntry *e = MutableEntry(to_inspect[next_inspect]);
+      if(!inspect_started) {
+         xstring child;
+         fs_join(resolved, e->name, child);
+         ApiStatus st = Backend()->StartList(child, true, false, 0);
+         if(!st.ok()) {
+            AddItemError(e->path, st);
+            next_inspect++;
+            continue;
+         }
+         inspect_started = true;
+      }
+      ApiStatus err;
+      fs_poll_t r = Backend()->Poll(&err);
+      if(r == FS_PENDING)
+         return;
+      inspect_started = false;
+      next_inspect++;
+      if(r == FS_FAILED) {
+         AddItemError(e->path, err);
+         continue;
+      }
+      // It can be read now (it changed since the listing): use what it says.
+      bool was_directory = false;
+      Ref<FileSet> one(Backend()->TakeList(&was_directory));
+      if(one.get() && one->count() == 1) {
+         ApiFsEntry fresh;
+         FillEntry(&fresh, (*one)[0]);
+         e->type = fresh.type;
+         e->has_size = fresh.has_size;
+         e->size = fresh.size;
+         e->has_mtime = fresh.has_mtime;
+         e->mtime = fresh.mtime;
+         e->mtime_precision = fresh.mtime_precision;
+         e->has_mode = fresh.has_mode;
+         e->mode = fresh.mode;
+         e->user.set(api_nz(fresh.user.get()));
+         e->group.set(api_nz(fresh.group.get()));
+         e->nlinks = fresh.nlinks;
+         e->link_target.set(api_nz(fresh.link_target.get()));
+      }
+   }
+   if(next_inspect >= to_inspect.count()) {
+      phase = FINISHED;
+      Record().items_ok = EntryCount() - Record().items_failed;
+      Finish(ApiStatus::Ok());
+   }
+}
+
+} // namespace lftp_api

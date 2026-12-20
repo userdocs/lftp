@@ -374,6 +374,44 @@ lftp_api_err_t lftp_api_cache_flush(lftp_api_ctx_t *ctx);
 lftp_api_err_t lftp_api_cache_configure(
    lftp_api_ctx_t *ctx, const lftp_api_cache_config_t *config);
 
+/* Filesystem operations (types only so far; the C functions come with the
+   context wiring). Every call starts an operation that lftp_api_ctx_step()
+   advances and the caller polls. */
+typedef enum lftp_api_fs_op_kind {
+   LFTP_API_FS_LIST = 0, LFTP_API_FS_FIND = 1, LFTP_API_FS_DU = 2, LFTP_API_FS_GLOB = 3, LFTP_API_FS_CAT = 4,
+   LFTP_API_FS_MKDIR = 5, LFTP_API_FS_RM = 6, LFTP_API_FS_RMDIR = 7, LFTP_API_FS_MV = 8, LFTP_API_FS_MMV = 9,
+   LFTP_API_FS_LN = 10, LFTP_API_FS_CHMOD = 11
+} lftp_api_fs_op_kind_t;
+
+typedef enum lftp_api_fs_op_state {
+   LFTP_API_FS_RUNNING = 0, LFTP_API_FS_DONE = 1, LFTP_API_FS_FAILED = 2, LFTP_API_FS_CANCELLED = 3
+} lftp_api_fs_op_state_t;
+
+typedef enum lftp_api_fs_type {
+   LFTP_API_FS_TYPE_UNKNOWN = 0, LFTP_API_FS_TYPE_FILE = 1, LFTP_API_FS_TYPE_DIRECTORY = 2,
+   LFTP_API_FS_TYPE_SYMLINK = 3, LFTP_API_FS_TYPE_REDIRECT = 4, LFTP_API_FS_TYPE_OTHER = 5
+} lftp_api_fs_type_t;
+
+#define LFTP_API_FS_TRUNC_ENTRIES 1
+#define LFTP_API_FS_TRUNC_DEPTH   2
+#define LFTP_API_FS_TRUNC_MEMORY  4
+#define LFTP_API_FS_TRUNC_BYTES   8
+
+typedef struct lftp_api_fs_limits {   /* 0 in any field: the default */
+   long max_entries;
+   long depth_cap;
+   long long max_result_bytes;
+   long timeout_ms;
+} lftp_api_fs_limits_t;
+
+typedef struct lftp_api_fs_list_params {
+   const char *path;        /* NULL or "": the session's directory */
+   int itself;              /* describe the path itself, like "cls -d" */
+   int refresh;             /* ignore cached listings: "recls", "rels" */
+   int exact;               /* 1: also request missing sizes and exact times, one request per file */
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_list_params_t;
+
 #ifdef __cplusplus
 }
 #endif

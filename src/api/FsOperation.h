@@ -1,0 +1,151 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_FS_OPERATION_H
+#define API_FS_OPERATION_H
+
+#include "api/FilesystemService.h"
+#include "api/FsBackend.h"
+#include "FileSet.h"
+#include "Ref.h"
+#include "SMTask.h"
+
+namespace lftp_api {
+
+// The limits of one operation, after defaults have been filled in.
+struct FsLimits {
+   long max_entries;
+   long depth_cap;
+   long long max_result_bytes;
+   long timeout_ms;
+};
+
+// Limits of one call. 0 in a field of the caller's limits means the default;
+// a negative value or one above the maximum is INVALID_ARGUMENT.
+ApiStatus fs_resolve_limits(const lftp_api_fs_limits_t &asked, FsLimits *out);
+
+// CLOCK_MONOTONIC in milliseconds.
+long long fs_monotonic_ms();
+
+// One running operation of FilesystemService. A plain object in the service's
+// table, not an SMTask; the objects inside its backend are tasks and are
+// advanced by SMTask::Schedule(). Every Tick() does a bounded amount of work.
+class FsOperation {
+   FsOperation(const FsOperation &);
+   FsOperation &operator=(const FsOperation &);
+
+   Ref<FsBackend> backend;
+   ApiFsOperation rec;
+   SMTaskRef<FileAccess> worker;
+   RefArray<ApiFsEntry> entries;          // not xarray_p: its virtual dispose trips clang-analyzer in destructors
+   RefArray<ApiFsItemError> item_errors;
+   FsLimits limits;
+   long long result_bytes;         // charged to this operation
+   long long *context_bytes;       // charged to the context
+   long long context_cap;
+   long long deadline_ms;
+
+   void Close();
+
+protected:
+   // The part of an operation's results that the subclass fills in is reached
+   // through the helpers below; `backend` only through Backend().
+   FsBackend *Backend() const { return backend.get_non_const(); }
+   const FsLimits &Limits() const { return limits; }
+   ApiFsOperation &Record() { return rec; }
+   ApiFsEntry *MutableEntry(int i) const { return entries[i].get_non_const(); }
+
+   // Takes `bytes` from this operation's and the context's result memory.
+   // False, with nothing taken, when either limit would be exceeded.
+   bool Charge(long long bytes);
+   // Takes ownership of e. False (e is gone) when max_entries or the result
+   // memory is reached; the matching LFTP_API_FS_TRUNC_* bit is then set.
+   bool AddEntry(ApiFsEntry *e);
+   // Counts the failure; stores it while fewer than 1000 are stored and memory allows.
+   void AddItemError(const char *path, const ApiStatus &st);
+   // Ends the operation: DONE for an ok status, FAILED otherwise. The backend's
+   // connection (if any) is kept for TakeWorker(); the backend is dropped.
+   void Finish(const ApiStatus &st);
+   // Cancel and timeout call this after the backend is gone: free what the
+   // operation still holds for its remaining work (not the results).
+   virtual void DropPendingWork() {}
+
+public:
+   // Takes ownership of the backend. ctx_bytes is the context's counter of
+   // result memory, which must outlive this object.
+   FsOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
+               const FsLimits &lim, long long *ctx_bytes, long long ctx_cap);
+   virtual ~FsOperation();
+
+   // One bounded step. Only called while RUNNING.
+   virtual void Tick() = 0;
+
+   bool IsRunning() const { return rec.state == LFTP_API_FS_RUNNING; }
+   const ApiFsOperation &Info() const { return rec; }
+   const char *Id() const { return rec.op_id.get(); }
+   const char *SessionId() const { return rec.session_id.get(); }
+   int EntryCount() const { return entries.count(); }
+   const ApiFsEntry *EntryAt(int i) const { return entries[i].get(); }
+   int ItemErrorCount() const { return item_errors.count(); }
+   const ApiFsItemError *ItemErrorAt(int i) const { return item_errors[i].get(); }
+
+   // RUNNING to CANCELLED. The backend is aborted and dropped; results stay.
+   void Cancel();
+   // RUNNING to FAILED with TIMEOUT when the deadline has passed.
+   bool CheckTimeout(long long now_ms);
+   // The connection of a finished operation, for the service to keep as the
+   // session's idle worker; the caller owns it (reference count 0). 0 when none.
+   FileAccess *TakeWorker();
+};
+
+// `list` (cls, recls, ls, rels): one directory, or one path by itself.
+class FsListOperation : public FsOperation {
+   enum phase_t { LISTING, CONVERTING, INSPECTING, FINISHED };
+
+   phase_t phase;
+   xstring_c base;          // the typed operand without trailing slashes; "" for the session's directory
+   xstring_c resolved;      // resolved path of the listing
+   bool itself;
+   bool refresh;
+   bool entry_is_start;     // the entries describe the start path, not the contents of a directory
+   Ref<FileSet> set;
+   int next_info;           // next FileInfo of `set` to convert
+   xarray<int> to_inspect;  // entries without type and mode: why?
+   int next_inspect;
+   bool inspect_started;
+
+   void Convert();
+   void Inspect();
+   void DropPendingWork();
+   void FillEntry(ApiFsEntry *e, FileInfo *fi) const;
+   void EntryPath(const char *name, bool operable, xstring &out) const;
+
+public:
+   FsListOperation(FsBackend *be, const char *op_id, const char *session_id, const FsLimits &lim,
+                   long long *ctx_bytes, long long ctx_cap);
+   // `operand` as typed ("" for the session's directory), `resolved_path` from
+   // FsBackend::Resolve(). Starts the backend; on an error the operation must be dropped.
+   ApiStatus Begin(const char *operand, const char *resolved_path, bool itself_only, bool refresh_cache,
+                   bool exact);
+   void Tick();
+};
+
+} // namespace lftp_api
+
+#endif // API_FS_OPERATION_H

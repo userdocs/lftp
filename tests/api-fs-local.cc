@@ -32,11 +32,18 @@
 #include <unistd.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
+#include "api/BookmarkAliasCacheService.h"
 #include "api/ConfinedDir.h"
+#include "api/FilesystemService.h"
 #include "api/FsBackend.h"
 #include "api/FsPath.h"
 #include "api/LocalFsBackend.h"
+#include "api/SessionSlotService.h"
+#include "FileAccess.h"
 #include "FileSet.h"
+#include "ResMgr.h"
+#include "SMTask.h"
+#include "xarray.h"
 #include "xstring.h"
 
 char *program_name;
@@ -1634,10 +1641,776 @@ static void test_local_listing_swap()
    remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// FilesystemService: the operation engine and `list` on file: sessions
+// ---------------------------------------------------------------------------
+
+static const char *S(const xstring_c &s)
+{
+   return s.get() ? s.get() : "";
+}
+
+// A policy confined to `root`, a file: session in it, and the service.
+struct FsFixture {
+   ApiPolicy policy;
+   BookmarkAliasCacheService bm;
+   SessionSlotService sessions;
+   FilesystemService fs;
+   xstring sid;
+
+   explicit FsFixture(const char *root, long long context_cap = 0)
+      : bm(policy), sessions(policy, bm),
+        fs(policy, sessions, context_cap > 0 ? context_cap : FilesystemService::DefaultContextResultBytes())
+   {
+      assert(policy.ClearAllowedLocalDirs().ok());
+      assert(policy.AddAllowedLocalDir(root).ok());
+      policy.Seal();
+      OpenFileSession(root, sid);
+   }
+   void OpenFileSession(const char *root, xstring &id)
+   {
+      xstring url;
+      url.setf("file://%s", root);
+      ApiSessionOpenParams p;
+      p.url_or_host.set(url);
+      ApiSessionInfo info;
+      assert(sessions.OpenSession(p, &info).ok());
+      id.set(S(info.session_id));
+   }
+};
+
+static void fs_step(FilesystemService &fs)
+{
+   SMTask::Schedule();
+   fs.TickOperations();
+   SMTask::CollectGarbage();
+}
+
+// Steps until the operation leaves RUNNING (at most `limit` steps).
+static ApiFsOperation wait_op(FilesystemService &fs, const char *op_id, int limit = 10000)
+{
+   ApiFsOperation op;
+   for(int i = 0; i < limit; i++) {
+      assert(fs.GetOperation(op_id, &op).ok());
+      if(op.state != LFTP_API_FS_RUNNING)
+         break;
+      fs_step(fs);
+   }
+   assert(fs.GetOperation(op_id, &op).ok());
+   return op;
+}
+
+static lftp_api_fs_list_params_t list_params(const char *path, bool itself = false)
+{
+   lftp_api_fs_list_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   p.itself = itself ? 1 : 0;
+   return p;
+}
+
+// Starts a list, waits for the end, and returns the record. The id is copied to op_id.
+static ApiFsOperation run_list(FsFixture &f, const lftp_api_fs_list_params_t &p, xstring &op_id)
+{
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartList(f.sid, p, &started);
+   if(!st.ok())
+      (void)fprintf(stderr, "StartList failed: %s\n", S(st.message));
+   assert(st.ok());
+   assert(started.state == LFTP_API_FS_RUNNING);
+   assert(started.kind == LFTP_API_FS_LIST);
+   op_id.set(S(started.op_id));
+   return wait_op(f.fs, op_id);
+}
+
+// Function-local statics: clang-analyzer reports a false VirtualCall positive
+// when a populated local xarray_p is destroyed.
+static xarray_p<ApiFsEntry> &entry_scratch()
+{
+   static xarray_p<ApiFsEntry> list;
+   list.truncate();
+   return list;
+}
+
+static xarray_p<ApiFsItemError> &error_scratch()
+{
+   static xarray_p<ApiFsItemError> list;
+   list.truncate();
+   return list;
+}
+
+static xarray_p<ApiFsOperation> &operation_scratch()
+{
+   static xarray_p<ApiFsOperation> list;
+   list.truncate();
+   return list;
+}
+
+static xarray_p<ApiFsEntry> &fetch_entries(FsFixture &f, const char *op_id, long offset = 0, long max_count = 0)
+{
+   xarray_p<ApiFsEntry> &list = entry_scratch();
+   ApiStatus st = f.fs.GetEntries(op_id, offset, max_count, list);
+   assert(st.ok());
+   return list;
+}
+
+static const ApiFsEntry *find_entry(xarray_p<ApiFsEntry> &list, const char *name)
+{
+   for(int i = 0; i < list.count(); i++) {
+      if(!strcmp(S(list[i]->name), name))
+         return list[i];
+   }
+   return 0;
+}
+
+static int held_operations(FsFixture &f)
+{
+   xarray_p<ApiFsOperation> &ops = operation_scratch();
+   assert(f.fs.ListOperations(ops).ok());
+   return ops.count();
+}
+
+static void add_files(const xstring &dir, int count, const char *prefix)
+{
+   for(int i = 0; i < count; i++) {
+      xstring name, p;
+      name.setf("%s%03d", prefix, i);
+      join_path(p, dir, name);
+      make_file(p);
+   }
+}
+
+static void test_list_operation()
+{
+   xstring base, root, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "b");
+   write_text(p, "hello");
+   assert(chmod(p, 0640) == 0);
+   join_path(p, root, "a");
+   write_text(p, "");
+   join_path(p, root, "dir");
+   make_dir(p);
+   join_path(p, root, "dir/inner");
+   write_text(p, "xy");
+   join_path(p, root, "link");
+   make_link("dir", p);
+   join_path(p, root, "fifo");
+   assert(mkfifo(p, 0600) == 0);
+   xstring outside;
+   join_path(outside, base, "outside");
+   make_dir(outside);
+   join_path(q, outside, "sentinel");
+   make_file(q);
+   join_path(p, root, "out_link");
+   make_link(outside, p);
+
+   {
+      FsFixture f(root);
+      // The session's directory, sorted by name, paths joined to the (empty) operand.
+      xstring id;
+      ApiFsOperation done = run_list(f, list_params(0), id);
+      assert(!strcmp(S(done.op_id), "f1") && !strcmp(id, "f1"));
+      assert(!strcmp(S(done.session_id), f.sid));
+      assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+      assert(done.entry_count == 6 && done.truncated == 0 && done.items_failed == 0);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      assert(list.count() == 6);
+      static const char *const expected[] = { "a", "b", "dir", "fifo", "link", "out_link" };
+      for(int i = 0; i < 6; i++) {
+         assert(!strcmp(S(list[i]->name), expected[i]));
+         assert(!strcmp(S(list[i]->path), expected[i]));
+         assert(list[i]->operable && list[i]->depth == 0);
+      }
+      const ApiFsEntry *e = find_entry(list, "b");
+      assert(e->type == LFTP_API_FS_TYPE_FILE && e->has_size && e->size == 5);
+      assert(e->has_mtime && e->mtime > 1000000000 && e->has_mode && e->mode == 0640);
+      assert(S(e->user)[0] != 0 && S(e->group)[0] != 0 && e->nlinks == 1);
+      assert(find_entry(list, "dir")->type == LFTP_API_FS_TYPE_DIRECTORY);
+      assert(find_entry(list, "fifo")->type == LFTP_API_FS_TYPE_OTHER);
+      e = find_entry(list, "link");
+      assert(e->type == LFTP_API_FS_TYPE_SYMLINK && !strcmp(S(e->link_target), "dir"));
+      assert(find_entry(list, "a")->type == LFTP_API_FS_TYPE_FILE);
+
+      // A directory: paths are joined to the operand, with or without a slash.
+      done = run_list(f, list_params("dir"), id);
+      assert(!strcmp(S(done.op_id), "f2") && done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      xarray_p<ApiFsEntry> &sub = fetch_entries(f, id);
+      assert(!strcmp(S(sub[0]->name), "inner") && !strcmp(S(sub[0]->path), "dir/inner"));
+      done = run_list(f, list_params("dir//"), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      assert(!strcmp(S(fetch_entries(f, id)[0]->path), "dir/inner"));
+      // A symlink to a directory is followed; the entries are named below the operand.
+      done = run_list(f, list_params("link"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      assert(!strcmp(S(fetch_entries(f, id)[0]->path), "link/inner"));
+      // Itself: the link, not its target.
+      done = run_list(f, list_params("link", true), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      e = fetch_entries(f, id)[0];
+      assert(e->type == LFTP_API_FS_TYPE_SYMLINK && !strcmp(S(e->name), "link") && !strcmp(S(e->path), "link"));
+
+      // A file path returns one entry.
+      done = run_list(f, list_params("b"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      e = fetch_entries(f, id)[0];
+      assert(!strcmp(S(e->name), "b") && !strcmp(S(e->path), "b") && e->size == 5);
+
+      // A missing path fails.
+      done = run_list(f, list_params("nope"), id);
+      assert(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+      assert(S(done.error_message)[0] != 0 && done.entry_count == 0);
+
+      // A path outside the policy, a bad operand, a bad session: refused before
+      // anything starts, and no operation exists afterwards.
+      const int held = held_operations(f);
+      ApiFsOperation none;
+      assert(f.fs.StartList(f.sid, list_params("/etc"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(S(none.op_id)[0] == 0);
+      assert(f.fs.StartList(f.sid, list_params("out_link"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartList(f.sid, list_params("dir/../.."), &none).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartList(f.sid, list_params("ftp://host/x"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartList(f.sid, list_params("bm:name"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartList("s999", list_params(0), &none).code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.StartList(0, list_params(0), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(held_operations(f) == held);
+
+      // Ids are never reused, and a refused start does not use one.
+      assert(f.fs.ReleaseOperation("f1").ok());
+      done = run_list(f, list_params(0), id);
+      assert(!strcmp(S(done.op_id), "f8"));
+
+      // A remote session cannot be listed yet.
+      ApiSessionOpenParams rp;
+      rp.url_or_host.set("ftp://127.0.0.1:1/");
+      ApiSessionInfo ri;
+      assert(f.sessions.OpenSession(rp, &ri).ok());
+      ApiStatus st = f.fs.StartList(ri.session_id, list_params(0), &none);
+      assert(st.code == LFTP_API_ERR_INTERNAL);
+      assert(strstr(S(st.message), "remote sessions are not supported yet"));
+      assert(f.sessions.CloseSession(ri.session_id, true).ok());
+   }
+   remove_all(base);
+}
+
+struct SeenEntry {
+   xstring path, name;
+   lftp_api_fs_type_t type;
+   SeenEntry() : type(LFTP_API_FS_TYPE_UNKNOWN) {}
+};
+
+static void test_listed_path_is_a_valid_operand()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   static const char *const names[] = { "plain", "~tilde", "-dash", "a\nb", "sp ace", "%41", "~", "ftp:odd" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      join_path(p, root, names[i]);
+      write_text(p, "x");
+   }
+   join_path(p, root, "dir");
+   make_dir(p);
+   join_path(p, root, "dir/~in");
+   write_text(p, "x");
+   join_path(p, root, "dir/-in");
+   make_dir(p);
+   join_path(p, root, "link");
+   make_link("dir", p);
+   {
+      FsFixture f(root);
+      static const char *const where[] = { "", ".", "./", "dir", "dir/", "./dir" };
+      for(size_t w = 0; w < sizeof(where) / sizeof(where[0]); w++) {
+         xstring id;
+         ApiFsOperation done = run_list(f, list_params(where[w][0] ? where[w] : 0), id);
+         assert(done.state == LFTP_API_FS_DONE);
+         SeenEntry seen[32];
+         int n = 0;
+         {
+            xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+            assert(list.count() >= 2 && list.count() < 32);
+            for(; n < list.count(); n++) {
+               assert(list[n]->operable && S(list[n]->path)[0] != 0);
+               seen[n].path.set(S(list[n]->path));
+               seen[n].name.set(S(list[n]->name));
+               seen[n].type = list[n]->type;
+            }
+         }
+         assert(f.fs.ReleaseOperation(id).ok());
+         for(int i = 0; i < n; i++) {
+            // The path is a usable operand: listing it by itself gives the same entry.
+            xstring id2;
+            ApiFsOperation again = run_list(f, list_params(seen[i].path, true), id2);
+            if(again.state != LFTP_API_FS_DONE)
+               (void)fprintf(stderr, "itself of '%s' failed: %s\n", seen[i].path.get(), S(again.error_message));
+            assert(again.state == LFTP_API_FS_DONE && again.entry_count == 1);
+            xarray_p<ApiFsEntry> &one = fetch_entries(f, id2);
+            assert(!strcmp(S(one[0]->name), seen[i].name) && one[0]->type == seen[i].type);
+            assert(f.fs.ReleaseOperation(id2).ok());
+         }
+      }
+      // The awkward names, and the operand that keeps each of them from being read as something else.
+      xstring id;
+      ApiFsOperation done = run_list(f, list_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      assert(find_entry(list, "~tilde") && !strcmp(S(find_entry(list, "~tilde")->path), "./~tilde"));
+      assert(find_entry(list, "-dash") && !strcmp(S(find_entry(list, "-dash")->path), "-dash"));
+      assert(find_entry(list, "a\nb") && !strcmp(S(find_entry(list, "a\nb")->path), "a\nb"));
+      assert(find_entry(list, "~") && !strcmp(S(find_entry(list, "~")->path), "./~"));
+      done = run_list(f, list_params("dir"), id);
+      xarray_p<ApiFsEntry> &inner = fetch_entries(f, id);
+      assert(find_entry(inner, "~in") && !strcmp(S(find_entry(inner, "~in")->path), "dir/~in"));
+   }
+   remove_all(base);
+}
+
+static void test_list_limits()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 20, "f");
+   {
+      FsFixture f(root);
+      xstring id;
+      lftp_api_fs_list_params_t lp = list_params(0);
+      lp.limits.max_entries = 5;
+      ApiFsOperation done = run_list(f, lp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+      assert(done.entry_count == 5 && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      assert(list.count() == 5 && !strcmp(S(list[0]->name), "f000") && !strcmp(S(list[4]->name), "f004"));
+
+      // Exactly as many as there are: not truncated.
+      lp.limits.max_entries = 20;
+      done = run_list(f, lp, id);
+      assert(done.entry_count == 20 && done.truncated == 0);
+
+      // Result memory.
+      lp = list_params(0);
+      lp.limits.max_result_bytes = 200;
+      done = run_list(f, lp, id);
+      assert(done.state == LFTP_API_FS_DONE);
+      assert((done.truncated & LFTP_API_FS_TRUNC_MEMORY) && done.entry_count < 20);
+      assert(fetch_entries(f, id).count() == done.entry_count);
+      lp.limits.max_result_bytes = 1000000;
+      done = run_list(f, lp, id);
+      assert(done.entry_count == 20 && done.truncated == 0);
+
+      // The values themselves: nothing starts for a bad one.
+      ApiFsOperation none;
+      const int held = held_operations(f);
+      lp = list_params(0);
+      lp.limits.max_entries = -1;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp.limits.max_entries = 1000001;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp = list_params(0);
+      lp.limits.depth_cap = -1;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp.limits.depth_cap = 257;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp = list_params(0);
+      lp.limits.max_result_bytes = -1;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp.limits.max_result_bytes = 64LL * 1024 * 1024 + 1;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp = list_params(0);
+      lp.limits.timeout_ms = -1;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lp.limits.timeout_ms = 86400001;
+      assert(f.fs.StartList(f.sid, lp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(held_operations(f) == held);
+      // The maxima themselves are allowed.
+      lp = list_params(0);
+      lp.limits.max_entries = 1000000;
+      lp.limits.depth_cap = 256;
+      lp.limits.max_result_bytes = 64LL * 1024 * 1024;
+      lp.limits.timeout_ms = 86400000;
+      done = run_list(f, lp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 20);
+
+      // Paging through GetEntries.
+      assert(fetch_entries(f, id, 15, 10).count() == 5);
+      assert(!strcmp(S(fetch_entries(f, id, 15, 2)[0]->name), "f015"));
+      assert(fetch_entries(f, id, 20, 10).count() == 0);
+      assert(fetch_entries(f, id, 5000, 0).count() == 0);
+      assert(fetch_entries(f, id, 0, 0).count() == 20);
+      xarray_p<ApiFsEntry> &bad = entry_scratch();
+      assert(f.fs.GetEntries(id, -1, 0, bad).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.GetEntries(id, 0, -1, bad).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.GetEntries("f9999", 0, 0, bad).code == LFTP_API_ERR_NOT_FOUND);
+   }
+   remove_all(base);
+}
+
+// The memory of all the operations of one context is bounded too.
+static void test_context_result_memory()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 200, "f");
+   {
+      FsFixture f(root, 20000);
+      xstring id;
+      ApiFsOperation done = run_list(f, list_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      assert((done.truncated & LFTP_API_FS_TRUNC_MEMORY) && done.entry_count > 10 && done.entry_count < 200);
+      ApiFsOperation none;
+      assert(f.fs.StartList(f.sid, list_params(0), &none).code == LFTP_API_ERR_RATE_LIMITED);
+      // Releasing the result gives the memory back.
+      assert(f.fs.ReleaseOperation(id).ok());
+      done = run_list(f, list_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count > 10);
+   }
+   remove_all(base);
+}
+
+static void test_operation_lifecycle()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 4, "f");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      assert(op.state == LFTP_API_FS_RUNNING);
+      // Releasing a running operation is a conflict; so is cancelling twice.
+      assert(f.fs.ReleaseOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.CancelOperation(id).ok());
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      assert(f.fs.CancelOperation(id).code == LFTP_API_ERR_CONFLICT);
+      // A terminal state never changes.
+      fs_step(f.fs);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED && op.entry_count == 0);
+      assert(f.fs.ReleaseOperation(id).ok());
+      assert(f.fs.GetOperation(id, &op).code == LFTP_API_ERR_NOT_FOUND);
+      xarray_p<ApiFsEntry> &entries = entry_scratch();
+      assert(f.fs.GetEntries(id, 0, 0, entries).code == LFTP_API_ERR_NOT_FOUND);
+      xarray_p<ApiFsItemError> &errors = error_scratch();
+      assert(f.fs.GetItemErrors(id, errors).code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.CancelOperation(id).code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.ReleaseOperation(id).code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.GetOperation("", &op).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.GetOperation(id, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+      // At most 16 run at once; a cancelled one makes room.
+      xstring ids[16];
+      for(int i = 0; i < 16; i++) {
+         assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+         ids[i].set(S(op.op_id));
+      }
+      assert(f.fs.StartList(f.sid, list_params(0), &op).code == LFTP_API_ERR_RATE_LIMITED);
+      assert(f.fs.CancelOperation(ids[0]).ok());
+      assert(f.fs.ReleaseOperation(ids[0]).ok());
+      assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+      ids[0].set(S(op.op_id));
+      for(int i = 0; i < 16; i++)
+         assert(wait_op(f.fs, ids[i]).state == LFTP_API_FS_DONE);
+
+      // At most 64 are held, finished or not.
+      int held = 16;
+      while(held < 64) {
+         for(int i = 0; i < 16; i++) {
+            assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+            ids[i].set(S(op.op_id));
+            held++;
+         }
+         for(int i = 0; i < 16; i++)
+            assert(wait_op(f.fs, ids[i]).state == LFTP_API_FS_DONE);
+      }
+      assert(held == 64 && held_operations(f) == 64);
+      assert(f.fs.StartList(f.sid, list_params(0), &op).code == LFTP_API_ERR_RATE_LIMITED);
+      assert(f.fs.ReleaseOperation(ids[3]).ok());
+      assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+      xstring last;
+      last.set(S(op.op_id));
+      assert(wait_op(f.fs, last).state == LFTP_API_FS_DONE);
+   }
+   remove_all(base);
+}
+
+static void test_operation_timeout()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 10, "f");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      lftp_api_fs_list_params_t lp = list_params(0);
+      lp.limits.timeout_ms = 1;
+      assert(f.fs.StartList(f.sid, lp, &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      struct timespec delay = { 0, 5L * 1000 * 1000 };
+      nanosleep(&delay, 0);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+      assert(S(op.error_message)[0] != 0);
+      // Later steps do not change it.
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_FAILED);
+      assert(f.fs.CancelOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ReleaseOperation(id).ok());
+
+      // The results already received stay when the time runs out.
+      add_files(root, 600, "g");
+      lp.limits.timeout_ms = 400;
+      assert(f.fs.StartList(f.sid, lp, &op).ok());
+      id.set(S(op.op_id));
+      for(int i = 0; i < 1000; i++) {
+         fs_step(f.fs);
+         assert(f.fs.GetOperation(id, &op).ok());
+         if(op.entry_count > 0)
+            break;
+      }
+      assert(op.state == LFTP_API_FS_RUNNING && op.entry_count > 0);
+      const long partial = op.entry_count;
+      delay.tv_sec = 0;
+      delay.tv_nsec = 450L * 1000 * 1000;
+      nanosleep(&delay, 0);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+      assert(op.entry_count == partial && fetch_entries(f, id).count() == partial);
+   }
+   remove_all(base);
+}
+
+// What happens to a running list when its session or the service goes away.
+static void test_session_events()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "old");
+   make_dir(p);
+   join_path(p, root, "new");
+   make_dir(p);
+   add_files(root, 3, "x");
+   join_path(p, root, "old/in_old");
+   make_file(p);
+   join_path(p, root, "new/in_new");
+   make_file(p);
+   const int fds = count_open_descriptors();
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+
+      // Closing the session does not touch an operation: it owns what it needs.
+      assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      xstring closed_sid;
+      closed_sid.set(f.sid);
+      assert(f.sessions.CloseSession(closed_sid, true).ok());
+      op = wait_op(f.fs, id);
+      assert(op.state == LFTP_API_FS_DONE && op.entry_count == 5);
+      // ReleaseSession of an unknown or closed session is harmless.
+      f.fs.ReleaseSession(closed_sid, true);
+      f.fs.ReleaseSession("s999", true);
+      f.fs.ReleaseSession(0, true);
+
+      // ReleaseSession with cancel_running cancels what still runs, of that session only.
+      xstring s2, s3;
+      f.OpenFileSession(root, s2);
+      f.OpenFileSession(root, s3);
+      assert(f.fs.StartList(s2, list_params(0), &op).ok());
+      xstring running, running2, other;
+      running.set(S(op.op_id));
+      assert(f.fs.StartList(s2, list_params(0), &op).ok());
+      running2.set(S(op.op_id));
+      assert(f.fs.StartList(s3, list_params(0), &op).ok());
+      other.set(S(op.op_id));
+      f.fs.ReleaseSession(s2, false);   // without cancel_running: nothing changes
+      assert(f.fs.GetOperation(running, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      f.fs.ReleaseSession(s2, true);
+      assert(f.fs.GetOperation(running, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      assert(f.fs.GetOperation(running2, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      assert(f.fs.GetOperation(other, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      assert(wait_op(f.fs, other).state == LFTP_API_FS_DONE);
+      assert(f.fs.GetOperation(running, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+
+      // A change of the session's directory does not reach a running operation.
+      ApiSessionInfo info;
+      assert(f.sessions.ChangeRemoteDir(s3, "old", false, &info).ok());
+      assert(f.fs.StartList(s3, list_params(0), &op).ok());
+      xstring in_old, in_new;
+      in_old.set(S(op.op_id));
+      xstring new_dir;
+      join_path(new_dir, root, "new");
+      assert(f.sessions.ChangeRemoteDir(s3, new_dir, false, &info).ok());
+      assert(f.fs.StartList(s3, list_params(0), &op).ok());
+      in_new.set(S(op.op_id));
+      assert(f.sessions.ChangeRemoteDir(s3, root, false, &info).ok());
+      op = wait_op(f.fs, in_old);
+      assert(op.state == LFTP_API_FS_DONE && op.entry_count == 1);
+      assert(!strcmp(S(fetch_entries(f, in_old)[0]->name), "in_old"));
+      op = wait_op(f.fs, in_new);
+      assert(op.state == LFTP_API_FS_DONE && op.entry_count == 1);
+      assert(!strcmp(S(fetch_entries(f, in_new)[0]->name), "in_new"));
+   }
+   SMTask::CollectGarbage();
+   assert(count_open_descriptors() == fds);
+
+   // Destroying the service with operations that have not started, and with one
+   // in the middle of a large directory (an open descriptor), frees everything.
+   xstring big;
+   join_path(big, root, "big");
+   make_dir(big);
+   add_files(big, 600, "f");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      assert(f.fs.StartList(f.sid, list_params(0), &op).ok());
+      assert(f.fs.StartList(f.sid, list_params("big"), &op).ok());
+      assert(f.fs.StartList(f.sid, list_params("big"), &op).ok());
+      xstring mid;
+      mid.set(S(op.op_id));
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(mid, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      assert(count_open_descriptors() > fds);   // the listing holds its directory
+   }
+   SMTask::CollectGarbage();
+   assert(count_open_descriptors() == fds);
+   remove_all(base);
+}
+
+// A directory swapped for a symlink between start and the first tick is
+// refused: the walk starts again from the root and never follows the link.
+static void test_list_walks_again_at_tick()
+{
+   xstring base, root, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "sub");
+   make_dir(p);
+   join_path(q, p, "inside");
+   make_file(q);
+   join_path(p, base, "outside");
+   make_dir(p);
+   join_path(q, p, "sentinel");
+   make_file(q);
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      assert(f.fs.StartList(f.sid, list_params("sub"), &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      xstring sub, sub_moved, outside;
+      join_path(sub, root, "sub");
+      join_path(sub_moved, root, "sub.moved");
+      join_path(outside, base, "outside");
+      rename_to(sub, sub_moved);
+      make_link(outside, sub);
+      op = wait_op(f.fs, id);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED);
+      assert(op.entry_count == 0);
+      assert(fetch_entries(f, id).count() == 0);
+      assert(strstr(S(op.error_message), "sentinel") == 0);
+   }
+   remove_all(base);
+}
+
+// An entry whose attributes cannot be read stays in the result as UNKNOWN, with
+// one item error that says why. The operation still ends DONE.
+static void check_service_unreadable_entry(const char *root, int files)
+{
+   FsFixture f(root);
+   xstring id;
+   ApiFsOperation done = run_list(f, list_params("ro"), id);
+   assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   assert(done.entry_count == files && done.items_failed == files && done.items_ok == 0);
+   xarray_p<ApiFsEntry> &list = fetch_entries(f, id, 0, 10000);
+   assert(list.count() == files);
+   for(int i = 0; i < files; i++) {
+      assert(list[i]->type == LFTP_API_FS_TYPE_UNKNOWN && list[i]->operable);
+      assert(!list[i]->has_size && !list[i]->has_mtime && !list[i]->has_mode);
+   }
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   assert(f.fs.GetItemErrors(id, errors).ok());
+   // Only the first 1000 are kept; counting goes on.
+   const int kept = files < 1000 ? files : 1000;
+   assert(errors.count() == kept);
+   if(files == 2)
+      assert(!strcmp(S(errors[0]->path), "ro/a") && !strcmp(S(errors[1]->path), "ro/b"));
+   for(int i = 0; i < kept; i++) {
+      assert(errors[i]->code == LFTP_API_ERR_POLICY_DENIED && errors[i]->sys_errno == EACCES);
+      assert(S(errors[i]->message)[0] != 0);
+   }
+}
+
+// A directory that can be read but not searched. As root the check runs in a
+// child that has become nobody.
+static void test_list_unreadable_entries()
+{
+   static const int counts[] = { 2, 1100 };
+   for(size_t c = 0; c < sizeof(counts) / sizeof(counts[0]); c++) {
+      xstring base, root, ro, p;
+      make_base(base);
+      join_path(root, base, "root");
+      join_path(ro, root, "ro");
+      make_dir(root);
+      make_dir(ro);
+      if(counts[c] == 2) {
+         join_path(p, ro, "a");
+         make_file(p);
+         join_path(p, ro, "b");
+         make_file(p);
+      } else {
+         add_files(ro, counts[c], "u");
+      }
+      assert(chmod(base, 0755) == 0);
+      assert(chmod(root, 0755) == 0);
+      assert(chmod(ro, 0444) == 0);
+      if(getuid() == 0) {
+         pid_t pid = fork();
+         assert(pid >= 0);
+         if(pid == 0) {
+            if(setgid(65534) != 0 || setuid(65534) != 0) {
+               (void)fprintf(stderr, "unreadable entry: cannot become nobody, errno %d\n", errno);
+               _exit(1);
+            }
+            check_service_unreadable_entry(root, counts[c]);
+            _exit(0);
+         }
+         int status = 0;
+         assert(waitpid(pid, &status, 0) == pid);
+         assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+      } else {
+         check_service_unreadable_entry(root, counts[c]);
+      }
+      assert(chmod(ro, 0700) == 0);
+      remove_all(base);
+   }
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
    program_name = argc > 0 ? argv[0] : fallback_prog;
+   FileAccess::ClassInit();
+   // Never touch ~/.local/share/lftp/bookmarks from unit tests.
+   assert(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
    test_operand_rules();
    test_mutation_grid();
    test_errno_mapping();
@@ -1648,5 +2421,14 @@ int main(int argc, char **argv)
    test_local_listing_unreadable_entry();
    test_local_listing_is_batched();
    test_local_listing_swap();
+   test_list_operation();
+   test_listed_path_is_a_valid_operand();
+   test_list_limits();
+   test_context_result_memory();
+   test_operation_lifecycle();
+   test_operation_timeout();
+   test_session_events();
+   test_list_walks_again_at_tick();
+   test_list_unreadable_entries();
    return 0;
 }

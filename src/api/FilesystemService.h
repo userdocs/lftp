@@ -1,0 +1,132 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_FILESYSTEM_SERVICE_H
+#define API_FILESYSTEM_SERVICE_H
+
+#include "lftp/api.h"
+#include "api/ApiPolicy.h"
+#include "api/ApiStatus.h"
+#include "api/SessionSlotService.h"
+#include "FileAccess.h"
+#include "Ref.h"
+#include "SMTask.h"
+#include "xarray.h"
+#include "xstring.h"
+
+namespace lftp_api {
+
+struct ApiFsEntry {
+   xstring_c name;               // as received
+   xstring_c path;               // usable as an operand; "" when !operable
+   bool operable;
+   lftp_api_fs_type_t type;
+   int depth;                    // 0: the start path or a direct child of a listed directory
+   bool has_size;  long long size;
+   bool has_mtime; long long mtime; int mtime_precision;
+   bool has_mode;  unsigned mode;
+   xstring_c user, group;        // "" when unknown
+   int nlinks;                   // 0 when unknown
+   xstring_c link_target;        // redacted for REDIRECT
+   long long du_files;           // files counted below a du entry
+   ApiFsEntry();
+};
+
+struct ApiFsItemError {
+   xstring_c path;
+   lftp_api_err_t code;
+   xstring_c message;
+   int sys_errno;
+   ApiFsItemError();
+};
+
+struct ApiFsOperation {
+   xstring_c op_id, session_id;
+   lftp_api_fs_op_kind_t kind;
+   lftp_api_fs_op_state_t state;
+   lftp_api_err_t error_code;
+   xstring_c error_message;      // redacted
+   long entry_count;
+   long long byte_count;         // cat: bytes held; du: total size
+   long items_ok, items_failed;
+   int truncated;                // LFTP_API_FS_TRUNC_* bits
+   ApiFsOperation();
+   ApiFsOperation(const ApiFsOperation &other);
+   ApiFsOperation &operator=(const ApiFsOperation &other);
+};
+
+class FsOperation;
+
+// Filesystem operations. Every Start* call checks its arguments and returns an
+// operation at once; TickOperations() (called once per scheduler step, after
+// SMTask::Schedule()) advances the running ones a little, and the caller polls
+// GetOperation(). An operation owns everything it needs and never refers to the
+// session it was started from: closing the session or changing its directory
+// does not reach it. Nothing here blocks.
+//
+// The service never seals the policy. A caller that wants "starting an operation
+// seals" (the C functions do) seals before calling a Start* method.
+class FilesystemService {
+   struct Worker {
+      xstring_c session_id;
+      SMTaskRef<FileAccess> fa;
+   };
+
+   const ApiPolicy &policy;
+   SessionSlotService &sessions;
+   const long long context_cap;      // result memory of all operations together
+   long long context_bytes;          // charged by the operations in `ops`
+   unsigned long next_id;            // ids are never reused
+   RefArray<Worker> workers;         // at most one idle connection per session
+   RefArray<FsOperation> ops;        // declared last: destroyed (and aborted) first
+
+   FilesystemService(const FilesystemService &);
+   FilesystemService &operator=(const FilesystemService &);
+
+   FsOperation *FindOp(const char *op_id) const;
+   int RunningCount() const;
+   void StoreWorker(const char *session_id, FileAccess *fa);
+   void DropWorker(const char *session_id);
+
+public:
+   // Result memory of one context when nothing else is asked for.
+   static long long DefaultContextResultBytes() { return 128LL * 1024 * 1024; }
+
+   FilesystemService(const ApiPolicy &pol, SessionSlotService &sess,
+                     long long context_result_bytes = DefaultContextResultBytes());
+   ~FilesystemService();
+
+   void TickOperations();
+
+   ApiStatus StartList(const char *session_id, const lftp_api_fs_list_params_t &p, ApiFsOperation *out);
+   ApiStatus GetOperation(const char *op_id, ApiFsOperation *out) const;
+   ApiStatus ListOperations(xarray_p<ApiFsOperation> &out) const;
+   // max_count 0: up to 1000. At most 10 000 per call. An offset past the end gives an empty array.
+   ApiStatus GetEntries(const char *op_id, long offset, long max_count, xarray_p<ApiFsEntry> &out) const;
+   ApiStatus GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out) const;
+   ApiStatus CancelOperation(const char *op_id);
+   // RUNNING: CONFLICT. Gives the result memory back.
+   ApiStatus ReleaseOperation(const char *op_id);
+   // Drops the idle worker; with cancel_running also cancels the session's operations.
+   void ReleaseSession(const char *session_id, bool cancel_running);
+};
+
+} // namespace lftp_api
+
+#endif // API_FILESYSTEM_SERVICE_H

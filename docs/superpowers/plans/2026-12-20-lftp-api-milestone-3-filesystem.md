@@ -486,7 +486,7 @@ Four leaks exist today:
 - Produces, in `src/api/FsOperation.h`: `class FsOperation` with `virtual void Tick() = 0`, the owned `Ref<FsBackend>`, the results, and the protected helpers `bool Charge(long long bytes)`, `bool AddEntry(ApiFsEntry *e)` (takes ownership; false when a limit is reached), `void AddItemError(const char *path, const ApiStatus &st)`, `void Finish(const ApiStatus &st)`. `Finish` calls `backend->TakeAccess()`, keeps the result for `FileAccess *TakeWorker()` (the service calls it after the tick and then owns the object), and then drops the backend. Cancel and timeout call `Abort()` and drop everything, so they leave no worker.
 - **Ownership:** out structs and arrays are copies owned by the caller. Ids are `"f1"`, `"f2"`, … and never reused. `GetEntries` with `max_count` 0 returns up to 1000, at most 10 000; an offset past the end returns an empty array.
 
-- [ ] **Step 1: Write the failing tests in `tests/api-fs-local.cc`**
+- [x] **Step 1: Write the failing tests in `tests/api-fs-local.cc`**
 
   - `test_list_operation()`: start returns `RUNNING`; after stepping, `DONE`, entries sorted by name with `path` joined to the operand. A file path returns one entry. A missing path: `FAILED`, `NOT_FOUND`. `path = 0` lists the session cwd. `/etc`: `StartList` returns `POLICY_DENIED` and creates no operation.
   - `test_listed_path_is_a_valid_operand()`: for every `operable` entry, including `"~tilde"`, `"-dash"` and `"a\nb"`, a list with `itself = 1` on `entry.path` returns the same name and type.
@@ -494,13 +494,13 @@ Four leaks exist today:
   - `test_operation_lifecycle()`: release while running gives `CONFLICT`; cancel gives `CANCELLED`, and a second cancel `CONFLICT`; after release every getter gives `NOT_FOUND`. The 17th running and the 65th held operation give `RATE_LIMITED`. `timeout_ms = 1` with the steps delayed 5 ms gives `TIMEOUT`.
   - `test_session_events()` (Review Focus 5): for a running list, close its session and call `ReleaseSession(id, true)` (`CANCELLED`), change its cwd (result from the old directory), and destroy the service (nothing leaks under ASan).
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing `FilesystemService.h`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, missing `FilesystemService.h`.
 
-- [ ] **Step 3: Implement.** Order in `StartList`: limits, operand, `CloneForOperation`, backend, `Resolve`, operation limits, then create the operation. Until Task 4, a session that is not `file:` gets `LFTP_API_ERR_INTERNAL`, "remote sessions are not supported yet".
+- [x] **Step 3: Implement.** Order in `StartList`: limits, operand, `CloneForOperation`, backend, `Resolve`, operation limits, then create the operation. Until Task 4, a session that is not `file:` gets `LFTP_API_ERR_INTERNAL`, "remote sessions are not supported yet".
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 13/5, 13/4, 7/5, 13/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 13/5, 13/4, 7/5, 13/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add the filesystem operation engine and structured listings`
+- [x] **Step 5: Commit** — `feat(api): add the filesystem operation engine and structured listings`
 
 ---
 

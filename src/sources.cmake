@@ -51,6 +51,10 @@ set(liblftp_api_la_SOURCES
   api/FsBackend.h
   api/LocalFsBackend.h
   api/LocalFsBackend.cc
+  api/FsOperation.h
+  api/FsOperation.cc
+  api/FilesystemService.h
+  api/FilesystemService.cc
   api/SessionSlotService.h
   api/SessionSlotService.cc
   api/ApiContext.h
