@@ -49,17 +49,30 @@ ApiStatus fs_check_operand(const char *path, bool local, const char *field);
 // True when a component of the path is "..". Slashes only separate; NULL has none.
 bool fs_has_dotdot_component(const char *path);
 
-// Refuses what rm, rmdir, chmod and the source of mv must never act on
-// (INVALID_ARGUMENT): the root, the home directory and its parents whatever the
-// cwd, "~user", any ".." component, and the session's cwd or any ancestor of it.
-// `cwd` and `home` may be empty ("~" and "" in the cwd mean the home directory).
-// When the target cannot be compared with the cwd because they are counted from
-// different places the result is CONFLICT: the home directory is not known and
-// one of them is "~..." and the other absolute; the cwd is "~user"; or the cwd
-// or the home does not start with '/' (an FTP server may report "C:/Users/a")
-// and the target is "/..." or "~...". For such a cwd or home the target is also
-// compared with them as if they were absolute, and a match or an ancestor is
-// INVALID_ARGUMENT.
+// Refuses what rm, rmdir, chmod and the source of mv must never act on: the root,
+// the home directory and its parents whatever the cwd, "~user", any ".."
+// component, and the session's cwd or any ancestor of it. `cwd` and `home` may be
+// empty ("~" and "" in the cwd mean the home directory). The refusals (text only,
+// no file system) are INVALID_ARGUMENT; CONFLICT means the target cannot be
+// compared and is never accepted either.
+//
+// The paths are read in one of three modes, chosen once from the cwd, the home
+// and the target:
+//  - Windows, when any of the three has a drive ("X:", one ASCII letter) as its
+//    first component, with or without a leading '/'. All three are reduced to one
+//    form: '\' becomes '/', empty and "." components go, a leading '/' and the
+//    drive go, ASCII letters are lowered, and the ".." scan runs again. So
+//    "D:/Users/alice" is the home "C:/Users/alice" too. A relative target is
+//    joined to the cwd, "~" and "~/x" to the home.
+//  - Unix, when the cwd starts with '/', is "~"-based or empty, and the home
+//    starts with '/' or is empty. Case matters and '\' is an ordinary character.
+//  - Unknown, anything else (for example "DISK$USER:[ALICE]").
+// The target is refused when it is empty after reduction, or equals or is an
+// ancestor of the cwd or of the home. It gives CONFLICT when its base cannot be
+// compared: a "~" target while the home is not known (unless the cwd is "~"-based
+// too); an absolute target (leading '/' or a drive) while the cwd is "~"-based
+// with an unknown home, is "~user", or the mode is unknown; and a "~" target in
+// the unknown mode. An ordinary relative name stays accepted in every mode.
 ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field);
 
 } // namespace lftp_api

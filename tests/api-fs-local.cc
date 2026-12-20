@@ -53,6 +53,239 @@ static int count_open_descriptors()
    return n;
 }
 
+// An oracle for fs_check_mutation_target that shares no code with it: it
+// resolves the target to a list of components and a base, and a target that
+// was accepted must not be the cwd, the home directory or a parent of either.
+struct OraclePath {
+   char c[32][80];
+   int n;
+};
+
+static bool oracle_is_sep(char ch, bool win)
+{
+   return ch == '/' || (win && ch == '\\');
+}
+
+// Components of s; empty ones and "." are dropped, in Windows form the letters
+// are lowered and a drive is dropped.
+static void oracle_split(const char *s, bool win, bool drop_drive, OraclePath &out)
+{
+   out.n = 0;
+   char cur[80];
+   int len = 0;
+   for(const char *p = s;; p++) {
+      if(*p && !oracle_is_sep(*p, win)) {
+         assert(len < 79);
+         char ch = *p;
+         if(win && ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+         cur[len++] = ch;
+         continue;
+      }
+      cur[len] = 0;
+      if(len > 0 && strcmp(cur, ".") != 0) {
+         assert(out.n < 32);
+         (void)snprintf(out.c[out.n++], sizeof(out.c[0]), "%s", cur);
+      }
+      len = 0;
+      if(!*p)
+         break;
+   }
+   if(drop_drive && out.n > 0 && out.c[0][0] >= 'a' && out.c[0][0] <= 'z' && out.c[0][1] == ':' && !out.c[0][2]) {
+      for(int i = 1; i < out.n; i++)
+         (void)snprintf(out.c[i - 1], sizeof(out.c[0]), "%s", out.c[i]);
+      out.n--;
+   }
+}
+
+static bool oracle_has_drive(const char *s)
+{
+   OraclePath p;
+   oracle_split(s, true, false, p);
+   return p.n > 0 && ((p.c[0][0] >= 'a' && p.c[0][0] <= 'z') && p.c[0][1] == ':' && !p.c[0][2]);
+}
+
+static bool oracle_is_prefix(const OraclePath &a, const OraclePath &b)
+{
+   if(a.n > b.n)
+      return false;
+   for(int i = 0; i < a.n; i++) {
+      if(strcmp(a.c[i], b.c[i]) != 0)
+         return false;
+   }
+   return true;
+}
+
+static void oracle_append(OraclePath &to, const OraclePath &more)
+{
+   for(int i = 0; i < more.n; i++) {
+      assert(to.n < 32);
+      (void)snprintf(to.c[to.n++], sizeof(to.c[0]), "%s", more.c[i]);
+   }
+}
+
+// 'R' a known place, 'H' the home directory while it is not known, 'U' "~user",
+// 'O' a form that is not understood.
+struct OracleLoc {
+   char base;
+   OraclePath path;
+};
+
+enum oracle_kind { KIND_EMPTY, KIND_OWN_HOME, KIND_USER, KIND_ROOTED, KIND_RELATIVE };
+
+static oracle_kind oracle_kind_of(const char *s, bool win)
+{
+   if(!*s)
+      return KIND_EMPTY;
+   if(s[0] == '~')
+      return (!s[1] || oracle_is_sep(s[1], win)) ? KIND_OWN_HOME : KIND_USER;
+   if(oracle_is_sep(s[0], win))
+      return KIND_ROOTED;
+   if(win && oracle_has_drive(s))
+      return KIND_ROOTED;
+   return KIND_RELATIVE;
+}
+
+static bool oracle_has_dotdot(const char *s, bool win)
+{
+   OraclePath p;
+   oracle_split(s, win, false, p);
+   for(int i = 0; i < p.n; i++) {
+      if(!strcmp(p.c[i], ".."))
+         return true;
+   }
+   return false;
+}
+
+// Where "~" is: 'R' when the home is known, else 'H'.
+static void oracle_home_loc(const char *home, bool win, bool unix_like, OracleLoc &loc)
+{
+   if(!*home) {
+      loc.base = 'H';
+      loc.path.n = 0;
+      return;
+   }
+   loc.base = (win || unix_like) ? 'R' : 'O';
+   oracle_split(home, win, win, loc.path);
+}
+
+static void oracle_cwd_loc(const char *cwd, const char *home, bool win, bool unix_like, OracleLoc &loc)
+{
+   oracle_kind k = oracle_kind_of(cwd, win);
+   if(k == KIND_EMPTY || k == KIND_OWN_HOME) {
+      oracle_home_loc(home, win, unix_like, loc);
+      if(k == KIND_OWN_HOME) {
+         OraclePath rest;
+         oracle_split(cwd + 1, win, false, rest);
+         oracle_append(loc.path, rest);
+      }
+   } else if(k == KIND_USER) {
+      loc.base = 'U';
+      oracle_split(cwd, win, false, loc.path);
+   } else if(k == KIND_ROOTED) {
+      loc.base = 'R';
+      oracle_split(cwd, win, win, loc.path);
+   } else {
+      loc.base = win ? 'R' : 'O';
+      oracle_split(cwd, win, win, loc.path);
+   }
+}
+
+static bool oracle_starts_unix(const char *cwd, const char *home)
+{
+   bool cwd_ok = !*cwd || cwd[0] == '/' || cwd[0] == '~';
+   bool home_ok = !*home || home[0] == '/';
+   return cwd_ok && home_ok;
+}
+
+// Whether the target may be accepted at all, and if so, an explanation of
+// what is wrong when `accepted` is true but it must not have been.
+static const char *oracle_objection(const char *target, const char *cwd, const char *home)
+{
+   bool win = oracle_has_drive(target) || oracle_has_drive(cwd) || oracle_has_drive(home);
+   bool unix_like = !win && oracle_starts_unix(cwd, home);
+   if(!*target)
+      return "empty target";
+   if(oracle_has_dotdot(target, win))
+      return "'..' in the target";
+   oracle_kind tk = oracle_kind_of(target, win);
+   if(tk == KIND_USER)
+      return "a user's home directory";
+   OracleLoc here, home_loc;
+   oracle_cwd_loc(cwd, home, win, unix_like, here);
+   oracle_home_loc(home, win, unix_like, home_loc);
+
+   OracleLoc t;
+   if(tk == KIND_OWN_HOME) {
+      if(!win && !unix_like)
+         return "'~' where the form of the paths is not understood";
+      oracle_home_loc(home, win, unix_like, t);
+      OraclePath rest;
+      oracle_split(target + 1, win, false, rest);
+      oracle_append(t.path, rest);
+   } else if(tk == KIND_ROOTED) {
+      if(!win && !unix_like)
+         return "absolute path where the form of the paths is not understood";
+      t.base = 'R';
+      oracle_split(target, win, win, t.path);
+   } else {
+      t = here;
+      OraclePath rest;
+      oracle_split(target, win, false, rest);
+      oracle_append(t.path, rest);
+   }
+   if(t.path.n == 0)
+      return "the root or the home directory";
+   if(t.base != here.base)
+      return "cannot be compared with the cwd";
+   if(oracle_is_prefix(t.path, here.path))
+      return "the cwd or a parent of it";
+   if(home_loc.base != 'H' && t.base == home_loc.base && oracle_is_prefix(t.path, home_loc.path))
+      return "the home directory or a parent of it";
+   return 0;
+}
+
+static void test_mutation_grid()
+{
+   static const char *const targets[] = {
+      "", ".", "./", "..", "a/../b", "x", "./x", "a/b", "a//b/", "alice", "ALICE", "home", "pub", "PUB", "pub2", "users",
+      "Users", "srv", "~", "~/", "~/x", "~/pub", "~/PUB", "~/pub2", "~bob", "~bob/x", "./~", "./~x", "~\\x", "/", "//",
+      "/x", "/srv", "/srv/", "//srv//x", "/home", "/home/alice", "/home/Alice", "/home/alice/pub", "/home/alice/pub/x",
+      "/Users", "/Users/alice", "/C:/Users", "/C:/Users/alice", "/c:/users/alice", "C:", "C:/", "C:/x", "C:/Users",
+      "C:/Users/alice", "C:\\Users\\alice", "c:\\users", "D:/Users/alice", "d:/x", "C:/Users/alice/pub/",
+      "C:/Users//alice/./pub", "\\", "\\Users\\alice", ".\\", "x\\..", "a\\b", "./C:/Users", "c:/users/alice/pub",
+      "DISK$USER:[ALICE]", "[ALICE]x"
+   };
+   static const char *const cwds[] = {
+      "", "~", "~/pub", "~bob", "~bob/sub", "/", "/srv", "/srv//", "/home", "/home/alice", "/home/alice/pub", "/Users",
+      "C:/Users", "C:/Users/alice/pub", "c:/users/alice/pub", "/C:/Users/alice/pub", "C:\\Users\\alice", "DISK$USER:[ALICE]",
+      "rel/dir"
+   };
+   static const char *const homes[] = {
+      "", "/", "/home/alice", "C:/Users/alice", "/C:/Users/alice", "c:/users/alice/", "DISK$USER:[ALICE]", "/srv"
+   };
+   int combinations = 0, accepted = 0;
+   for(size_t t = 0; t < sizeof(targets) / sizeof(targets[0]); t++) {
+      for(size_t c = 0; c < sizeof(cwds) / sizeof(cwds[0]); c++) {
+         for(size_t h = 0; h < sizeof(homes) / sizeof(homes[0]); h++) {
+            ApiStatus st = fs_check_mutation_target(targets[t], cwds[c], homes[h], "path");
+            combinations++;
+            if(!st.ok()) {
+               assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT || st.code == LFTP_API_ERR_CONFLICT);
+               continue;
+            }
+            accepted++;
+            const char *why = oracle_objection(targets[t], cwds[c], homes[h]);
+            if(why)
+               (void)fprintf(stderr, "target '%s' cwd '%s' home '%s' was accepted: %s\n", targets[t], cwds[c], homes[h], why);
+            assert(!why);
+         }
+      }
+   }
+   (void)fprintf(stderr, "mutation grid: %d combinations, %d accepted\n", combinations, accepted);
+   assert(accepted > 200);
+}
+
 static void test_operand_rules()
 {
    // fs_check_operand
@@ -165,7 +398,8 @@ static void test_operand_rules()
    }
    assert(fs_check_mutation_target("x", dos_cwd, dos_home, "path").ok());
    assert(fs_check_mutation_target("~/pub/x", dos_cwd, dos_home, "path").ok());
-   assert(fs_check_mutation_target("/x", dos_cwd, dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+   // Windows-style paths are compared without the drive: "/x" is "C:/x".
+   assert(fs_check_mutation_target("/x", dos_cwd, dos_home, "path").ok());
    assert(fs_check_mutation_target("~/x", dos_cwd, "", "path").code == LFTP_API_ERR_CONFLICT);
    assert(fs_check_mutation_target("/C:/Users/alice/pub", dos_cwd, dos_home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
    // The home alone is not absolute: a new session sits in it.
@@ -173,11 +407,47 @@ static void test_operand_rules()
    assert(fs_check_mutation_target("~", "", dos_home, "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(fs_check_mutation_target("x", "", dos_home, "path").ok());
    assert(fs_check_mutation_target("~/x", "~", dos_home, "path").ok());
-   assert(fs_check_mutation_target("/x", "~", dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("/x", "~", dos_home, "path").ok());
    // "~bob" is somewhere else, not the home.
    assert(fs_check_mutation_target("~/bob", "~bob", "", "path").code == LFTP_API_ERR_CONFLICT);
    assert(fs_check_mutation_target("~/bob", "~bob", home, "path").code == LFTP_API_ERR_CONFLICT);
    assert(fs_check_mutation_target("~/bob", "~bob", dos_home, "path").code == LFTP_API_ERR_CONFLICT);
+
+   // Windows-style paths: the drive, the case and the direction of the slash do
+   // not tell two places apart. Each row is cwd, home, then targets that must be
+   // refused (INVALID_ARGUMENT or CONFLICT) and targets that must be accepted.
+   static const struct {
+      const char *cwd;
+      const char *home;
+      const char *refused[8];
+      const char *accepted[4];
+   } win_rows[] = {
+      { "C:/Users", "C:/Users/alice", { "alice", "./alice", "ALICE", 0 }, { "x", 0 } },
+      { "/srv", "C:/Users/alice", { "/Users/alice", "/C:/Users/alice", "C:/Users/alice", "c:\\users", 0 }, { "x", 0 } },
+      { "/Users", "C:/Users/alice", { "alice", 0 }, { "x", 0 } },
+      { "C:/Users/alice/pub", "C:/Users/alice",
+        { "c:/users/alice", "C:\\Users\\alice", "x\\..", "~/PUB", "D:/Users/alice", 0 }, { "x", "pub2", "~/pub2", 0 } },
+      { "c:/users/alice/pub", "C:/Users/alice", { "~/pub", 0 }, { "x", 0 } },
+      { "/C:/Users/alice/pub", "/C:/Users/alice", { "/c:/users/alice", "/C:/Users", "~/pub", ".\\", 0 }, { "x", 0 } },
+      { "~", "", { "/x", "C:/x", 0 }, { "x", 0 } },
+      { "~bob", "/home/alice", { "~/bob", "/home/bob", 0 }, { "x", "home", 0 } },
+      { "/srv", "/home/alice", { 0 }, { "/home/Alice", "a\\b", "x", 0 } },
+   };
+   for(size_t r = 0; r < sizeof(win_rows) / sizeof(win_rows[0]); r++) {
+      for(int i = 0; win_rows[r].refused[i]; i++) {
+         ApiStatus st = fs_check_mutation_target(win_rows[r].refused[i], win_rows[r].cwd, win_rows[r].home, "path");
+         if(st.ok())
+            (void)fprintf(stderr, "cwd '%s' home '%s': target '%s' was accepted\n", win_rows[r].cwd, win_rows[r].home, win_rows[r].refused[i]);
+         assert(!st.ok());
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT || st.code == LFTP_API_ERR_CONFLICT);
+      }
+      for(int i = 0; win_rows[r].accepted[i]; i++) {
+         ApiStatus st = fs_check_mutation_target(win_rows[r].accepted[i], win_rows[r].cwd, win_rows[r].home, "path");
+         if(!st.ok())
+            (void)fprintf(stderr, "cwd '%s' home '%s': target '%s' was refused\n", win_rows[r].cwd, win_rows[r].home, win_rows[r].accepted[i]);
+         assert(st.ok());
+      }
+   }
 
    // fs_has_dotdot_component
    assert(!fs_has_dotdot_component(0));
@@ -1064,19 +1334,20 @@ static void test_local_listing_unreadable_entry()
       pid_t pid = fork();
       assert(pid >= 0);
       if(pid == 0) {
-         if(setgid(65534) != 0 || setuid(65534) != 0)
-            _exit(77);
+         if(setgid(65534) != 0) {
+            (void)fprintf(stderr, "unreadable entry: setgid failed, errno %d\n", errno);
+            _exit(1);
+         }
+         if(setuid(65534) != 0) {
+            (void)fprintf(stderr, "unreadable entry: setuid failed, errno %d\n", errno);
+            _exit(1);
+         }
          check_unreadable_entry(policy, root, "ro");
          _exit(0);
       }
       int status = 0;
       assert(waitpid(pid, &status, 0) == pid);
-      assert(WIFEXITED(status));
-      if(WEXITSTATUS(status) == 77) {
-         (void)fprintf(stderr, "unreadable entry: cannot drop root privileges, not run\n");
-      } else {
-         assert(WEXITSTATUS(status) == 0);
-      }
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
    } else {
       check_unreadable_entry(policy, root, "ro");
    }
@@ -1348,6 +1619,7 @@ int main(int argc, char **argv)
    static char fallback_prog[] = "api-fs-local";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    test_operand_rules();
+   test_mutation_grid();
    test_errno_mapping();
    test_confined_dir_walk();
    test_open_dir_step();

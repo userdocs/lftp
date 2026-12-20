@@ -116,12 +116,18 @@ bool fs_has_dotdot_component(const char *path)
 
 namespace {
 
-// What a location is counted from. ROOT is the file system root (the home
-// directory too, when it is known and absolute). TILDE is the home directory
-// while it is not known. USER is "~user", PLAIN a base that does not start with
-// '/' or '~' (an FTP server may report "C:/Users/alice"). Locations of
+// How the paths of this call are written. UNIX: the cwd starts with '/', is
+// "~"-based or empty, and the home starts with '/' or is empty; '\' is an
+// ordinary character and case matters. WINDOWS: the cwd, the home or the target
+// has a drive ("X:") as its first component; all three are reduced to one form
+// first. UNKNOWN: anything else (for example "DISK$USER:[ALICE]").
+enum path_mode { MODE_UNIX, MODE_WINDOWS, MODE_UNKNOWN };
+
+// What a location is counted from. ROOT is a known place (the home directory
+// too, when it is known). HOME is the home directory while it is not known.
+// USER is "~user". OTHER is a form that is not understood. Locations of
 // different bases cannot be compared.
-enum base_t { BASE_ROOT, BASE_TILDE, BASE_USER, BASE_PLAIN };
+enum base_t { BASE_ROOT, BASE_HOME, BASE_USER, BASE_OTHER };
 
 struct Location {
    base_t base;
@@ -129,89 +135,136 @@ struct Location {
    Location() : base(BASE_ROOT) {}
 };
 
-void split_into(const char *p, StringSet &out)
+enum kind_t { KIND_EMPTY, KIND_OWN_HOME, KIND_USER, KIND_ROOTED, KIND_RELATIVE };
+
+bool is_sep(char c, path_mode m)
+{
+   return c == '/' || (m == MODE_WINDOWS && c == '\\');
+}
+
+bool is_drive(const char *p, size_t len)
+{
+   return len == 2 && p[1] == ':' && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z'));
+}
+
+// True when the first component, not counting empty ones and ".", is a drive.
+// '/' and '\' both separate here: this decides the mode.
+bool starts_with_drive(const char *p)
 {
    while(*p) {
-      while(*p == '/')
+      while(*p == '/' || *p == '\\')
          p++;
       if(!*p)
          break;
-      const char *end = strchr(p, '/');
-      size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+      const char *end = p;
+      while(*end && *end != '/' && *end != '\\')
+         end++;
+      size_t len = static_cast<size_t>(end - p);
+      if(!(len == 1 && p[0] == '.'))
+         return is_drive(p, len);
+      p = end;
+   }
+   return false;
+}
+
+// Appends the components of p. Empty ones and "." are dropped. In windows form
+// '\' separates too, the letters are lowered and a drive in front is dropped.
+void split_into(const char *p, path_mode m, StringSet &out)
+{
+   bool first = true;
+   while(*p) {
+      while(is_sep(*p, m))
+         p++;
+      if(!*p)
+         break;
+      const char *end = p;
+      while(*end && !is_sep(*end, m))
+         end++;
+      size_t len = static_cast<size_t>(end - p);
       if(!(len == 1 && p[0] == '.')) {
-         xstring c;
-         c.nset(p, static_cast<int>(len));
-         out.Append(c.get());
+         if(!(first && m == MODE_WINDOWS && is_drive(p, len))) {
+            xstring c;
+            for(size_t i = 0; i < len; i++) {
+               char ch = p[i];
+               if(m == MODE_WINDOWS && ch >= 'A' && ch <= 'Z')
+                  ch = static_cast<char>(ch - 'A' + 'a');
+               c.append(ch);
+            }
+            out.Append(c.get());
+         }
+         first = false;
       }
-      p += len;
+      p = end;
    }
 }
 
-// "~user" or "~user/...": a home directory that is never known.
-bool is_user_home(const char *p)
+path_mode choose_mode(const char *path, const char *cwd, const char *home)
 {
-   return p[0] == '~' && p[1] && p[1] != '/';
+   if(starts_with_drive(path) || starts_with_drive(cwd) || starts_with_drive(home))
+      return MODE_WINDOWS;
+   bool cwd_ok = !*cwd || cwd[0] == '/' || cwd[0] == '~';
+   bool home_ok = !*home || home[0] == '/';
+   return (cwd_ok && home_ok) ? MODE_UNIX : MODE_UNKNOWN;
 }
 
-// "~" or "~/...".
-bool is_own_home(const char *p)
+kind_t kind_of(const char *p, path_mode m)
 {
-   return p[0] == '~' && (!p[1] || p[1] == '/');
+   if(!*p)
+      return KIND_EMPTY;
+   if(p[0] == '~')
+      return (!p[1] || is_sep(p[1], m)) ? KIND_OWN_HOME : KIND_USER;
+   if(is_sep(p[0], m))
+      return KIND_ROOTED;
+   if(m == MODE_WINDOWS && starts_with_drive(p))
+      return KIND_ROOTED;
+   return KIND_RELATIVE;
 }
 
-void start_at_home(const char *home, Location &loc)
+bool has_dotdot(const char *p, path_mode m)
 {
-   if(!home || !*home) {
-      loc.base = BASE_TILDE;
-   } else {
-      loc.base = home[0] == '/' ? BASE_ROOT : BASE_PLAIN;
-      split_into(home, loc.comps);
+   StringSet comps;
+   split_into(p, m, comps);
+   for(int i = 0; i < comps.Count(); i++) {
+      if(!strcmp(comps[i], ".."))
+         return true;
    }
+   return false;
+}
+
+void home_location(const char *home, path_mode m, Location &loc)
+{
+   if(!*home) {
+      loc.base = BASE_HOME;
+      return;
+   }
+   loc.base = m == MODE_UNKNOWN ? BASE_OTHER : BASE_ROOT;
+   split_into(home, m, loc.comps);
 }
 
 // Where the session is: a new session (empty cwd) and "~..." are in the home
-// directory; any other cwd that is not absolute is a base of its own.
-void locate_cwd(const char *cwd, const char *home, Location &loc)
+// directory; any other cwd that is not rooted is a form of its own.
+void cwd_location(const char *cwd, const char *home, path_mode m, Location &loc)
 {
-   if(!cwd || !*cwd) {
-      start_at_home(home, loc);
-   } else if(cwd[0] == '/') {
+   switch(kind_of(cwd, m)) {
+   case KIND_EMPTY:
+      home_location(home, m, loc);
+      break;
+   case KIND_OWN_HOME:
+      home_location(home, m, loc);
+      split_into(cwd + 1, m, loc.comps);
+      break;
+   case KIND_USER:
+      loc.base = BASE_USER;
+      split_into(cwd, m, loc.comps);
+      break;
+   case KIND_ROOTED:
       loc.base = BASE_ROOT;
-      split_into(cwd, loc.comps);
-   } else if(is_own_home(cwd)) {
-      start_at_home(home, loc);
-      split_into(cwd + 1, loc.comps);
-   } else {
-      loc.base = is_user_home(cwd) ? BASE_USER : BASE_PLAIN;
-      split_into(cwd, loc.comps);
-   }
-}
-
-void locate(const char *path, const char *cwd, const char *home, Location &loc)
-{
-   if(path[0] == '/') {
-      loc.base = BASE_ROOT;
-      split_into(path, loc.comps);
-   } else if(path[0] == '~') {
-      start_at_home(home, loc);
-      split_into(path + 1, loc.comps);
-   } else {
-      locate_cwd(cwd, home, loc);
-      split_into(path, loc.comps);
-   }
-}
-
-// The components of a path as typed, read as if its base were the root: "~" is
-// the home directory when that is known, even if it does not start with '/'.
-void as_if_absolute(const char *path, const char *home, StringSet &out)
-{
-   if(!path || !*path || is_own_home(path)) {
-      if(home && *home)
-         split_into(home, out);
-      if(path && *path)
-         split_into(path + 1, out);
-   } else {
-      split_into(path, out);
+      split_into(cwd, m, loc.comps);
+      break;
+   case KIND_RELATIVE:
+      loc.base = m == MODE_UNKNOWN ? BASE_OTHER : BASE_ROOT;
+      split_into(cwd, m, loc.comps);
+      break;
    }
 }
 
@@ -234,53 +287,57 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
       return api_bad_arg("path is empty", field);
    if(fs_has_dotdot_component(path))
       return api_bad_arg("'..' is not allowed in a path that is changed", field);
-   if(is_user_home(path))
+   cwd = api_nz(cwd);
+   home = api_nz(home);
+
+   path_mode mode = choose_mode(path, cwd, home);
+   if(mode == MODE_WINDOWS && has_dotdot(path, mode))
+      return api_bad_arg("'..' is not allowed in a path that is changed", field);
+
+   kind_t kind = kind_of(path, mode);
+   if(kind == KIND_USER)
       return api_bad_arg("a user's home directory cannot be the target", field);
 
-   if(path[0] == '~') {
+   Location target;
+   if(kind == KIND_OWN_HOME) {
       StringSet below_home;   // "~" and "~/" name the home directory itself
-      split_into(path + 1, below_home);
+      split_into(path + 1, mode, below_home);
       if(below_home.Count() == 0)
          return api_bad_arg("the home directory cannot be the target", field);
+      if(mode == MODE_UNKNOWN) {
+         return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+            "cannot tell where '~' is: use an absolute path", field);
+      }
+      home_location(home, mode, target);
+      split_into(path + 1, mode, target.comps);
+   } else if(kind == KIND_ROOTED) {
+      target.base = BASE_ROOT;
+      split_into(path, mode, target.comps);
+   } else {
+      cwd_location(cwd, home, mode, target);
+      split_into(path, mode, target.comps);
    }
-
-   Location target;
-   locate(path, cwd, home, target);
    if(target.comps.Count() == 0)
       return api_bad_arg("the root or home directory cannot be the target", field);
 
    // The home directory and its parents, whichever way they are spelled. A home
    // of "/" has no components and adds nothing to the rule for the root.
-   if(target.base == BASE_ROOT && home && home[0] == '/') {
-      Location home_loc;
-      home_loc.base = BASE_ROOT;
-      split_into(home, home_loc.comps);
-      if(is_prefix_of(target.comps, home_loc.comps))
-         return api_bad_arg("the home directory and its parents cannot be the target", field);
-   }
+   Location home_loc;
+   home_location(home, mode, home_loc);
+   if(home_loc.base != BASE_HOME && home_loc.base == target.base && is_prefix_of(target.comps, home_loc.comps))
+      return api_bad_arg("the home directory and its parents cannot be the target", field);
 
    Location here;
-   locate_cwd(cwd, home, here);
+   cwd_location(cwd, home, mode, here);
+   if(here.base == target.base && is_prefix_of(target.comps, here.comps))
+      return api_bad_arg("the current directory and its parents cannot be the target", field);
 
-   // Where the target or the cwd cannot be placed in the file system, the
-   // comparison below is blind. Read both as if they were absolute and refuse a
-   // target that is the cwd, the home directory or one of their parents.
-   if(target.base == BASE_USER || target.base == BASE_PLAIN || here.base == BASE_USER || here.base == BASE_PLAIN) {
-      StringSet typed, session, home_comps;
-      as_if_absolute(path, home, typed);
-      as_if_absolute(cwd, home, session);
-      if(home && *home)
-         split_into(home, home_comps);
-      if(is_prefix_of(typed, session) || (home_comps.Count() > 0 && is_prefix_of(typed, home_comps)))
-         return api_bad_arg("the current directory, the home directory and their parents cannot be the target", field);
-   }
-
-   if(target.base != here.base) {
+   // Where the target is counted from another place than the cwd, or where an
+   // absolute path cannot be placed at all, it may still be the cwd.
+   if(target.base != here.base || (mode == MODE_UNKNOWN && kind == KIND_ROOTED)) {
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
          "cannot tell where this is: change to an absolute directory first", field);
    }
-   if(is_prefix_of(target.comps, here.comps))
-      return api_bad_arg("the current directory and its parents cannot be the target", field);
    return ApiStatus::Ok();
 }
 
