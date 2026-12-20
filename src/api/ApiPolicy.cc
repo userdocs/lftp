@@ -314,9 +314,20 @@ bool ApiPolicy::IsUrlCredentialSetting(const char *canonical_name)
        || strcmp(canonical_name, "hftp:proxy") == 0;
 }
 
+static bool has_control_char(const char *s)
+{
+   if(!s)
+      return false;
+   for(; *s; s++) {
+      unsigned char c = static_cast<unsigned char>(*s);
+      if(c < 0x20 || c == 0x7f)
+         return true;
+   }
+   return false;
+}
+
 ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const
 {
-   (void)closure;
    if(!canonical_name || !*canonical_name)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "setting name is empty", "name");
 
@@ -339,6 +350,17 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
       return ApiStatus::Error(
          LFTP_API_ERR_POLICY_DENIED,
          "setting blocked by policy (Tier 2 TLS/log trust mutation disabled)",
+         canonical_name);
+   }
+
+   // lftp ends a command at a newline even inside quotes, and the "set" dump and
+   // "mirror --script" write values and closures unquoted. A control character in
+   // either would turn a stored setting into a second command when that file is
+   // sourced, so it is refused for every tier and never echoed back.
+   if(has_control_char(closure) || has_control_char(new_value)) {
+      return ApiStatus::Error(
+         LFTP_API_ERR_INVALID_ARGUMENT,
+         "setting value or closure contains a control character",
          canonical_name);
    }
 

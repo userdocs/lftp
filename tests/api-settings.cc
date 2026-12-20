@@ -31,6 +31,9 @@
 
 char *program_name;
 
+// defined in FileSetOutput.cc; referencing it links that object so "cmd:time-style" is registered
+extern ResDecl res_time_style;
+
 static const lftp_api::ApiSettingSchema *find_schema(
    const xarray_p<lftp_api::ApiSettingSchema> &schema, const char *name)
 {
@@ -458,6 +461,90 @@ static void test_destination_directory_requires_absolute_path()
    free(canon);
 }
 
+static void test_control_characters_are_refused()
+{
+   using namespace lftp_api;
+   char tmpl[] = "/tmp/lftp-api-cc-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   assert(dir != 0);
+   char *canon = realpath(dir, 0);
+   assert(canon != 0);
+
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(canon).ok());
+   policy.Seal();
+   SettingsService svc(policy);
+
+   xstring dd;
+   dd.setf("%s/x\n!id #", canon);
+   ApiSettingEntry e;
+
+   // Set: newline in a path setting, in a free-text setting, and in a closure
+   ApiStatus st = svc.Set("xfer:destination-directory", 0, dd);
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strstr(st.message.get(), "!id") == 0);
+   assert(svc.Set("ftp:anon-user", 0, "a\nb").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.Set("ftp:anon-user", "host.example\n!id", "ok").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.Unset("ftp:anon-user", "host.example\n!id").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.Get("xfer:destination-directory", 0, &e).ok());
+   assert(!e.is_overridden);
+   assert(svc.Get("ftp:anon-user", 0, &e).ok());
+   assert(!e.is_overridden);
+
+   // ApplyBatch stays atomic: nothing is applied when a later item has a control character
+   ApiSettingMutation batch[3];
+   batch[0].name.set("net:max-retries");
+   batch[0].value.set("9");
+   batch[1].name.set("ftp:anon-user");
+   batch[1].value.set("fine");
+   batch[2].name.set("ftp:anon-user");
+   batch[2].value.set("bad\r!id");
+   assert(svc.ApplyBatch(batch, 3).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.Get("net:max-retries", 0, &e).ok());
+   assert(!e.is_overridden && strcmp(e.effective_value, "9") != 0);
+   assert(svc.Get("ftp:anon-user", 0, &e).ok());
+   assert(!e.is_overridden);
+
+   // a closure with a newline in a batch is refused too
+   ApiSettingMutation cl_item;
+   cl_item.name.set("net:max-retries");
+   cl_item.closure.set("host\n!id");
+   cl_item.value.set("3");
+   assert(svc.ApplyBatch(&cl_item, 1).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(svc.Get("net:max-retries", 0, &e).ok());
+   assert(!e.is_overridden);
+
+   // every default value is free of control characters, so a write-back is accepted
+   assert(ResType::types_by_name != 0);
+   int checked = 0;
+   for(const ResType *t = ResType::types_by_name->each_begin(); t; t = ResType::types_by_name->each_next()) {
+      for(const char *p = t->defvalue; p && *p; p++) {
+         unsigned char c = static_cast<unsigned char>(*p);
+         if(c < 0x20 || c == 0x7f) {
+            (void)fprintf(stderr, "default of %s holds control byte 0x%02x\n", t->name, c);
+            abort();
+         }
+      }
+      checked++;
+   }
+   assert(checked > 100);
+
+   // the default cmd:time-style value (it contains "|", not a control character) can be written back
+   ResDecl *volatile time_style_decl = &res_time_style;
+   assert(time_style_decl != 0);
+   assert(svc.Get("cmd:time-style", 0, &e).ok());
+   xstring def_style(e.effective_value.get());
+   assert(svc.Set("cmd:time-style", 0, def_style).ok());
+   assert(svc.Unset("cmd:time-style", 0).ok());
+   // UTF-8 values are accepted
+   assert(svc.Set("ftp:anon-user", 0, "caf\xc3\xa9> ").ok());
+   assert(svc.Unset("ftp:anon-user", 0).ok());
+
+   assert(rmdir(canon) == 0);
+   free(canon);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-settings";
@@ -468,5 +555,6 @@ int main(int argc, char **argv)
    test_unlocked_tier2_policy();
    test_proxy_settings_refuse_bookmark_and_slot_references();
    test_destination_directory_requires_absolute_path();
+   test_control_characters_are_refused();
    return 0;
 }

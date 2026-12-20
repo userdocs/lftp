@@ -806,7 +806,7 @@ static void test_check_host_and_default_protocol()
 
    // proxy settings never carry bookmark or slot references (stored credentials, unbounded expansion)
    static const char *const proxy_names[] = {"ftp:proxy", "http:proxy", "https:proxy", "hftp:proxy"};
-   static const char *const refs[] = {"bm:x", "BM:x", "Bm://x", "slot:x", "SLOT://x/y", "\t slot:x"};
+   static const char *const refs[] = {"bm:x", "BM:x", "Bm://x", "slot:x", "SLOT://x/y", "  slot:x"};
    for(size_t n = 0; n < sizeof(proxy_names) / sizeof(proxy_names[0]); n++) {
       for(size_t v = 0; v < sizeof(refs) / sizeof(refs[0]); v++) {
          ApiStatus st = policy.CheckSettingWrite(proxy_names[n], 0, refs[v]);
@@ -818,6 +818,73 @@ static void test_check_host_and_default_protocol()
       assert(policy.CheckSettingWrite(proxy_names[n], 0, 0).ok());
    }
    assert(policy.CheckSettingWrite("net:no-proxy", 0, "bm:x").ok());
+}
+
+static void test_control_characters_in_setting_writes() {
+   using namespace lftp_api;
+   char tmpl[] = "/tmp/lftp-api-cc-XXXXXX";
+   char *dir = mkdtemp(tmpl);
+   assert(dir != 0);
+   char *canon = realpath(dir, 0);
+   assert(canon != 0);
+
+   // Newline, CR, TAB, other C0 bytes and DEL in a value or a closure would split or reshape
+   // a line when the "set" dump or "mirror --script" output is sourced; refuse without echoing.
+   static const char *const bad_suffix[] = {"\n!id #", "\r!id", "\t", "\x01", "\x1f", "\x7f"};
+   ApiPolicy locked;
+   assert(locked.ClearAllowedLocalDirs().ok());
+   assert(locked.AddAllowedLocalDir(canon).ok());
+   locked.Seal();
+   ApiPolicy unlocked;
+   assert(unlocked.ClearAllowedLocalDirs().ok());
+   assert(unlocked.AddAllowedLocalDir(canon).ok());
+   assert(unlocked.SetAllowTlsTrustMutation(true).ok());
+   assert(unlocked.SetAllowHostExec(true).ok());
+   unlocked.Seal();
+
+   const ApiPolicy *const policies[] = {&locked, &unlocked};
+   for(size_t pi = 0; pi < 2; pi++) {
+      const ApiPolicy &p = *policies[pi];
+      for(size_t i = 0; i < sizeof(bad_suffix) / sizeof(bad_suffix[0]); i++) {
+         xstring dd;
+         dd.setf("%s/sub%s", canon, bad_suffix[i]);
+         ApiStatus st = p.CheckSettingWrite("xfer:destination-directory", 0, dd);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(strstr(st.message, "!id") == 0 && strstr(st.message, canon) == 0);
+
+         xstring text;
+         text.setf("a%sb", bad_suffix[i]);
+         st = p.CheckSettingWrite("ftp:anon-user", 0, text);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(strstr(st.message, "!id") == 0);
+         st = p.CheckSettingWrite("net:max-retries", 0, text);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+         xstring closure;
+         closure.setf("host%s", bad_suffix[i]);
+         st = p.CheckSettingWrite("net:max-retries", closure, "5");
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(strstr(st.message, "!id") == 0);
+         // a closure with a control character is refused even when the write is an unset
+         st = p.CheckSettingWrite("net:max-retries", closure, 0);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+   }
+   // NULL (unset), empty, ordinary values and UTF-8 bytes (>= 0x80, negative as signed char) work
+   for(size_t pi = 0; pi < 2; pi++) {
+      const ApiPolicy &p = *policies[pi];
+      assert(p.CheckSettingWrite("ftp:anon-user", 0, 0).ok());
+      assert(p.CheckSettingWrite("ftp:anon-user", 0, "").ok());
+      assert(p.CheckSettingWrite("ftp:anon-user", "host.example", "lftp> ").ok());
+      assert(p.CheckSettingWrite("ftp:anon-user", 0, "caf\xc3\xa9 \xe2\x82\xac").ok());
+      xstring dd;
+      dd.setf("%s/caf\xc3\xa9", canon);
+      assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).ok());
+      assert(p.CheckSettingWrite("cmd:time-style", 0, "%b %e  %Y|%b %e %H:%M").ok());
+   }
+
+   assert(rmdir(canon) == 0);
+   free(canon);
 }
 
 int main(int argc, char **argv) {
@@ -833,5 +900,6 @@ int main(int argc, char **argv) {
    test_redact_embedded_urls();
    test_core_structured_helpers();
    test_check_host_and_default_protocol();
+   test_control_characters_in_setting_writes();
    return 0;
 }
