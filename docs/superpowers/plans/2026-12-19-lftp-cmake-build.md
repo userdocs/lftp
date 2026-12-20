@@ -240,22 +240,22 @@ Restore the real `lib/config.h` (Task 1 replaced it with `#error`) by saving it 
 - Consumes: all options and targets above.
 - Produces: configure, build and test presets named `static`, `modules`, `noapi`, `asan`; configure and build preset `tidy`.
 
-- [ ] **Step 1: Write the presets.** Ninja, `binaryDir` `${sourceDir}/build/${presetName}`. `asan` uses clang, `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer`, build type `None`, and the `ASAN_OPTIONS` and `UBSAN_OPTIONS` values from `verify.sh`. `tidy` uses clang and `CMAKE_EXPORT_COMPILE_COMMANDS`. Test presets show output on failure.
+- [x] **Step 1: Write the presets.** Ninja, `binaryDir` `${sourceDir}/build/${presetName}`. `asan` uses clang, `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer`, build type `None`, and the `ASAN_OPTIONS` and `UBSAN_OPTIONS` values from `verify.sh`. `tidy` uses clang and `CMAKE_EXPORT_COMPILE_COMMANDS`. Test presets show output on failure.
 
-- [ ] **Step 2: Use them in the gates.** Switch the `static`, `modules` and `noapi` builds in `cmake-gate.sh` to presets and add `asan`. Change the `tidy` gate to `cmake --preset tidy`, `cmake --build --preset tidy` and `clang-tidy -p build/tidy` with the same checks. Remove `bear` from the Dockerfile and CI, and rebuild the image.
+- [x] **Step 2: Use them in the gates.** Switch the `static`, `modules` and `noapi` builds in `cmake-gate.sh` to presets and add `asan`. Change the `tidy` gate to `cmake --preset tidy`, `cmake --build --preset tidy` and `clang-tidy -p build/tidy` with the same checks. Remove `bear` from the Dockerfile and CI, and rebuild the image.
 
-- [ ] **Step 3: Prove that `tidy` still catches problems.** Temporarily add `char b[2]; strcpy(b, "too long");` to a function in `src/api/ApiStatus.cc`. `bash tools/dev/verify.sh tidy` must report `FAIL tidy`. Remove it.
+- [x] **Step 3: Prove that `tidy` still catches problems.** Temporarily add `char b[2]; strcpy(b, "too long");` to a function in `src/api/ApiStatus.cc`. `bash tools/dev/verify.sh tidy` must report `FAIL tidy`. Remove it.
 
-- [ ] **Step 4: Update CI.** Add a `cmake` job for gcc and clang that does **not** run `bootstrap`: configure, build and test the `static` and `modules` presets, plus `asan` once with clang. Change the clang-tidy job as in Step 2. Keep the pinned action versions already in the file.
+- [x] **Step 4: Update CI.** Add a `cmake` job for gcc and clang that does **not** run `bootstrap`: configure, build and test the `static` and `modules` presets, plus `asan` once with clang. Change the clang-tidy job as in Step 2. Keep the pinned action versions already in the file.
 
-- [ ] **Step 5: Update the documentation.** `README.md`: the three preset commands, the options from the spec, a `find_package(lftp)` example, and that Autotools remains the reference build. `AGENTS.md` section 3 and the workflow skill: the `cmake` gate, and that a new source file must be added to both `Makefile.am` and `sources.cmake`.
+- [x] **Step 5: Update the documentation.** `README.md`: the three preset commands, the options from the spec, a `find_package(lftp)` example, and that Autotools remains the reference build. `AGENTS.md` section 3 and the workflow skill: the `cmake` gate, and that a new source file must be added to both `Makefile.am` and `sources.cmake`.
 
-- [ ] **Step 6: Run every gate.**
+- [x] **Step 6: Run every gate.**
 
 Run: `bash tools/dev/verify.sh`
 Expected: `PASS` for `c99 static modules noapi asan tidy cmake`.
 
-- [ ] **Step 7: Commit:** `build(cmake): add presets, CI and documentation`
+- [x] **Step 7: Commit:** `build(cmake): add presets, CI and documentation`
 
 ---
 
