@@ -1454,6 +1454,23 @@ static void test_loopback_mock_ftp_live_verification()
       }
    }
 
+   // a raw password with URL metacharacters, echoed by the server: no fragment may survive
+   {
+      static const char *const odd[] = { "p@q/r", "p@q r", "a/b@c:d e" };
+      static const char *const frag[] = { "q/r", "q r", "b@c" };
+      for(size_t k = 0; k < sizeof(odd) / sizeof(odd[0]); k++) {
+         static const char *const users[] = { "dave", "erin" };   // dave: raw echo, erin: echoed inside a URL
+         for(size_t u = 0; u < 2; u++) {
+            assert(login_user(svc, s2, users[u], odd[k], true, 0).ok());
+            wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
+            assert(strstr(S(info.last_error), "***") != 0);
+            assert(!strstr(S(info.last_error), frag[k]));
+            assert(!strstr(S(info.last_error), odd[k]));
+            assert(!info_contains(info, frag[k]));
+         }
+      }
+   }
+
    // a literal "%0a" password reaches the server unchanged
    assert(login_user(svc, s2, "carol", "p%0aw", true, &info).ok());
    wait_state(srv, svc, s2, LFTP_API_SESSION_READY, &info);
@@ -1807,12 +1824,14 @@ static void test_slots_and_scache_lifecycle()
    // a slot removed or rewritten behind the service's back: no crash, no resurrection
    assert(svc.AssignSlotFromSession("shared", s2, 0).ok());
    ConnectionSlot::Remove("shared");
+   SessionPool::CloseAllNonBlocking();   // the CLI's Remove() pooled the slot's old object, as it is meant to
    assert(svc.GetSession(s2, &clone).ok());
    CHECK_EQ(S(clone.slot_name), "");   // reported as unbound at once
    assert(svc.ChangeRemoteDir(s2, "y", false, 0).ok());
    assert(svc.GetSlot("shared", 0).code == LFTP_API_ERR_NOT_FOUND);
    assert(svc.AssignSlotFromSession("shared", s2, 0).ok());
    cli_set_slot("shared", cli_access("ftp", "other.example.com", "carol", "cpw"));
+   SessionPool::CloseAllNonBlocking();   // likewise for the CLI's Set() over an existing slot
    assert(svc.ChangeRemoteDir(s2, "z", false, 0).ok());
    assert(svc.GetSlot("shared", &slot).ok());
    CHECK_EQ(S(slot.host), "other.example.com");
@@ -1834,7 +1853,6 @@ static void test_slots_and_scache_lifecycle()
    // the connection cache (scache)
    assert(svc.CloseSession(s3, true).ok());
    assert(svc.CloseSession(s1, true).ok());
-   SessionPool::CloseAllNonBlocking();
    assert(cached_count(svc) == 0);
    ApiSessionInfo a;
    assert(open_url(svc, "ftp://alice:topsecret@127.0.0.1:2121/pub", &a).ok());
@@ -2221,6 +2239,209 @@ static void test_slot_binding_follows_live_verification()
    ConnectionSlot::Cleanup();
 }
 
+// ---------------------------------------------------------------------------
+// Review round 1 regressions
+// ---------------------------------------------------------------------------
+
+static int pool_occupied()
+{
+   int n = 0;
+   for(int i = 0; i < SessionPool::PoolCapacity(); i++) {
+      if(SessionPool::PeekSession(i))
+         n++;
+   }
+   return n;
+}
+
+static void test_cd_refuses_url_forms_without_expanding_them()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   lftp_bookmarks.Add("loop", "bm:loop");   // a bookmark that names itself: ParsedURL recurses without end
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/pub", &info).ok());
+   xstring ftp_id(info.session_id.get());
+   xstring file_url("file://");
+   file_url.append(sb.root.get());
+   assert(open_url(svc, file_url, &info).ok());
+   xstring file_id(info.session_id.get());
+
+   static const char *const refused[] = {
+      "bm:loop", "bm:loop/x", "BM:loop", "Bm:loop", "slot:x", "SLOT:x", "slot://x", "file:/etc", "FILE:///etc",
+      "ftp://h/x", "HTTP://h/x"
+   };
+   for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+      ApiStatus a = svc.ChangeRemoteDir(ftp_id, refused[i], false, 0);
+      assert(a.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      ApiStatus b = svc.ChangeRemoteDir(file_id, refused[i], false, 0);
+      assert(b.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      ApiStatus c = svc.ChangeRemoteDir(ftp_id, refused[i], true, 0);
+      assert(c.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   // an ordinary relative directory that merely contains a colon still works
+   assert(svc.ChangeRemoteDir(ftp_id, "a:b", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/pub/a:b");
+   assert(svc.ChangeRemoteDir(ftp_id, "x/bm:loop", false, &info).ok());
+   lftp_bookmarks.Remove("loop");
+}
+
+static void test_remote_cwd_redaction_and_plain_paths()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/", &info).ok());
+   xstring id(info.session_id.get());
+   static const char *const plain[] = { "~", "~/pub", "/a b/c:d", "/x@y", "/plain" };
+   for(size_t i = 0; i < sizeof(plain) / sizeof(plain[0]); i++) {
+      assert(svc.ChangeRemoteDir(id, plain[i], false, &info).ok());
+      CHECK_EQ(S(info.remote_cwd), plain[i]);
+   }
+   assert(svc.ChangeRemoteDir(id, "~/pub", false, &info).ok());
+   assert(svc.ChangeRemoteDir(id, ".", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "~/pub");
+
+   // a nested URL whose password contains a space is masked like connect_url masks it
+   // (a server's PWD reply or a borrower sets the cwd without the "//" collapsing that cd does)
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(id, &fa).ok());
+   fa->SetCwd(FileAccess::Path("/a/next=ftp://u:p w@h/x"));
+   assert(svc.GetSession(id, &info).ok());
+   assert(!strstr(S(info.remote_cwd), "p w"));
+   assert(!strstr(S(info.remote_cwd), "w@h"));
+   assert(strstr(S(info.remote_cwd), "***") != 0);
+   assert(!info_contains(info, "p w"));
+}
+
+static void test_borrow_refuses_an_object_left_open()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/", &info).ok());
+   xstring id(info.session_id.get());
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(id, &fa).ok());
+   fa->Open("/x", FileAccess::CHANGE_DIR);
+   assert(fa->IsOpen());
+   FileAccess *again = 0;
+   assert(svc.BorrowSessionFileAccess(id, &again).code == LFTP_API_ERR_CONFLICT);
+   assert(again == 0);
+   fa->Close();
+   assert(svc.BorrowSessionFileAccess(id, &again).ok() && again == fa);
+}
+
+static void test_http_cwd_url_after_login()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "http://alice:one@127.0.0.1:8080/app/", &info).ok());
+   xstring id(info.session_id.get());
+   assert(login_user(svc, id, "bob", "two", false, &info).ok());
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(id, &fa).ok());
+   assert(fa->GetCwd().url != 0);
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/");
+   assert(!strstr(fa->GetCwd().url, "bob") && !strstr(fa->GetCwd().url, "two"));
+   assert(svc.AnonymousLoginSession(id, false, &info).ok());
+   assert(fa->GetCwd().url != 0);
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/");
+   assert(svc.ChangeRemoteDir(id, "sub", false, &info).ok());
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/sub/");
+   CHECK_EQ(S(info.remote_cwd), "/sub");
+}
+
+static void test_slot_changes_never_feed_the_connection_cache()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+   int base = pool_occupied();
+   assert(base == 0);
+
+   ApiSessionInfo info;
+   assert(open_slot(svc, "ftp://alice:firstsecret@127.0.0.1:2121/pub", "prod", &info).ok());
+   xstring s1(info.session_id.get());
+   CHECK_EQ(S(info.slot_name), "prod");
+
+   // a bound cd moves the slot's directory without making a clone
+   for(int i = 0; i < 6; i++) {
+      assert(svc.ChangeRemoteDir(s1, i % 2 ? "up" : "down", false, 0).ok());
+      assert(pool_occupied() == base);
+   }
+   ApiSlotEntry slot;
+   assert(svc.GetSlot("prod", &slot).ok());
+   assert(svc.GetSession(s1, &info).ok());
+   CHECK_EQ(S(slot.remote_cwd), S(info.remote_cwd));
+
+   // a bound login change replaces the slot's login
+   assert(login_user(svc, s1, "bob", "secondsecret", false, &info).ok());
+   assert(pool_occupied() == base);
+   assert(svc.GetSlot("prod", &slot).ok());
+   CHECK_EQ(S(slot.user), "bob");
+   assert(!strcmp(ConnectionSlot::FindSession("prod")->GetPassword(), "secondsecret"));
+
+   // SetSlotUrl over an existing slot
+   assert(svc.SetSlotUrl("prod", "ftp://carol:thirdsecret@127.0.0.1:2121/x", &slot).ok());
+   assert(pool_occupied() == base);
+   CHECK_EQ(S(slot.user), "carol");
+   assert(svc.SetSlotUrl("prod", "ftp://carol:thirdsecret@127.0.0.1:2121/y", &slot).ok());   // same login
+   assert(pool_occupied() == base);
+
+   // re-assigning the slot from another session
+   ApiSessionInfo other;
+   assert(open_url(svc, "ftp://dave:fourthsecret@127.0.0.1:2121/", &other).ok());
+   xstring s2(other.session_id.get());
+   assert(svc.AssignSlotFromSession("prod", s2, &slot).ok());
+   assert(pool_occupied() == base);
+   CHECK_EQ(S(slot.user), "dave");
+
+   // deleting
+   assert(svc.DeleteSlot("prod").ok());
+   assert(pool_occupied() == base);
+   assert(cached_count(svc) == 0);
+
+   // nothing that was replaced or deleted can be adopted
+   assert(svc.AssignSlotFromSession("again", s2, 0).ok());
+   assert(svc.DeleteSlot("again").ok());
+   assert(pool_occupied() == base);
+   assert(svc.CloseSession(s2, true).ok());
+   assert(svc.CloseSession(s1, true).ok());
+   ConnectionSlot::Cleanup();
+   assert(pool_occupied() == base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2238,6 +2459,11 @@ int main(int argc, char **argv)
    test_foreign_slots_and_cache_entries_are_rechecked();
    test_slot_propagation_per_protocol();
    test_slot_binding_follows_live_verification();
+   test_cd_refuses_url_forms_without_expanding_them();
+   test_remote_cwd_redaction_and_plain_paths();
+   test_borrow_refuses_an_object_left_open();
+   test_http_cwd_url_after_login();
+   test_slot_changes_never_feed_the_connection_cache();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 

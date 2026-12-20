@@ -33,6 +33,16 @@ ConnectionSlot::SlotValue::SlotValue(const char *n,const char *v)
 {
    session=FileAccess::New(v);
 }
+void ConnectionSlot::SlotValue::Discard()
+{
+   // borrow(): the FileAccessRef would hand the object to SessionPool::Reuse()
+   FileAccess *old=session.borrow();
+   if(!old)
+      return;
+   old->Close();
+   old->Disconnect();
+   SMTask::Delete(old);
+}
 ConnectionSlot::SlotValue *ConnectionSlot::Find(const char *n)
 {
    KeyValueDB::Pair **slot=lftp_slots.LookupPair(n);
@@ -57,6 +67,34 @@ void ConnectionSlot::Set(const char *n,const FileAccess *fa)
       s->SetValue(url);
       s->session=fa->Clone();
    }
+}
+void ConnectionSlot::Replace(const char *n,const FileAccess *fa)
+{
+   xstring url;
+   url.set(fa->GetConnectURL());   // a copy: Discard() may reuse the temporary buffer
+   if(url.length()==0)
+   {
+      Delete(n);
+      return;
+   }
+   ConnectionSlot::SlotValue *s=Find(n);
+   if(!s)
+   {
+      lftp_slots.AddPair(new SlotValue(n,fa));
+      return;
+   }
+   s->Discard();
+   s->SetValue(url.get());
+   s->session=fa->Clone();
+}
+void ConnectionSlot::Delete(const char *n)
+{
+   if(!n)
+      return;
+   ConnectionSlot::SlotValue *s=Find(n);
+   if(s)
+      s->Discard();
+   lftp_slots.KeyValueDB::Remove(n);
 }
 void ConnectionSlot::SetCwd(const char *n,const FileAccess::Path &cwd)
 {

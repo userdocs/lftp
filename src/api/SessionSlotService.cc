@@ -188,6 +188,48 @@ ApiStatus classify_text(const char *text, SchemeProbe &sp, bool &is_file_form, b
    return ApiStatus::Ok();
 }
 
+// A cd target is a directory name. Text that names a URL (scheme://, or the
+// file:, bm: and slot: forms) is refused by looking at it: url::is_url() builds a
+// ParsedURL, which expands bookmarks and slots (a bookmark that names itself
+// recurses without end). "a:b" is an ordinary relative directory.
+bool looks_like_url(const char *text)
+{
+   SchemeProbe sp = probe_scheme(text);
+   if(!sp.colon)
+      return false;
+   if(sp.slashes)
+      return true;
+   xstring name;
+   lower_into(text, sp.len, name);
+   return is_pseudo_scheme(name.get()) || !strcmp(name.get(), "file");
+}
+
+// Login() resets the cwd to "~" and drops Path::url. Protocols that keep the
+// directory as a URL (http, https) then misbehave: Http appends '/' to the empty
+// url on a verified cd and ends up with the url "/". Rebuild it the way
+// BuildAccess does, without userinfo.
+void ensure_cwd_url(const FileAccess *fa, FileAccess::Path &cwd)
+{
+   if(!strcmp(fa->GetProto(), "file") || !url::dir_needs_trailing_slash(fa->GetProto()) || has(cwd.url.get()))
+      return;
+   xstring path;
+   const char *p = has(cwd.path.get()) ? cwd.path.get() : "~";
+   if(p[0] != '/')
+      path.append('/');
+   path.append(p);
+   if(!cwd.is_file && path.last_char() != '/')
+      path.append('/');
+   ParsedURL ru;   // assembled from the object's own fields, nothing is parsed
+   ru.proto.set(fa->GetVisualProto());
+   ru.host.set(fa->GetHostName());
+   if(has(fa->GetPort()))
+      ru.port.set(fa->GetPort());
+   ru.path.set(path.get());
+   xstring rebuilt;
+   ru.CombineTo(rebuilt);
+   cwd.SetURL(rebuilt.get());
+}
+
 // Fills the fields shared by sessions, slots and the connection cache, so that
 // redaction cannot diverge between them.
 void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstring_c &port, xstring_c &user,
@@ -206,31 +248,53 @@ void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstr
    ApiPolicy::RedactUrl(raw.get(), red);
    connect_url.set(red.get());
 
+   // The cwd is masked the way connect_url is: in its encoded form, where a space
+   // inside a nested URL's password no longer ends the URL early. The encoding
+   // is lossless, so ordinary paths come out unchanged.
+   xstring cwd_enc;
+   cwd_enc.set(url::encode(nz(fa->GetCwd().path.get()), URL_PATH_UNSAFE).get());
    xstring cwd_red;
-   ApiPolicy::RedactEmbeddedUrls(nz(fa->GetCwd().path.get()), cwd_red);
-   remote_cwd.set(cwd_red.get());
+   ApiPolicy::RedactUrl(cwd_enc.get(), cwd_red);
+   remote_cwd.set(url::decode(nz(cwd_red.get())));
 
    is_connected = fa->IsConnected() != 0;
 }
 
-// Server and library messages may echo the password, either inside a URL or as
-// plain text: mask both before anything is stored or returned.
-void redact_error_text(const char *raw, const char *password, xstring_c &out)
+// Replaces every occurrence of secret in text, appending the result to out.
+void mask_secret(const char *text, const char *secret, xstring &out)
 {
-   xstring red;
-   ApiPolicy::RedactEmbeddedUrls(nz(raw), red);
-   xstring masked;
-   const char *s = nz(red.get());
-   size_t secret_len = has(password) ? strlen(password) : 0;
+   size_t secret_len = has(secret) ? strlen(secret) : 0;
+   const char *s = nz(text);
    while(*s) {
-      if(secret_len > 0 && !strncmp(s, password, secret_len)) {
-         masked.append("***");
+      if(secret_len > 0 && !strncmp(s, secret, secret_len)) {
+         out.append("***");
          s += secret_len;
       } else {
-         masked.append(*s++);
+         out.append(*s++);
       }
    }
-   out.set(masked.length() > 0 ? masked.get() : "");
+}
+
+// Server and library messages may echo the password, either inside a URL or as
+// plain text. The raw password (and its URL-encoded form) goes first, on the
+// original text: a password such as "p@q/r" would otherwise confuse the URL
+// scanner and leave a fragment behind. Only then are embedded URLs masked.
+void redact_error_text(const char *raw, const char *password, xstring_c &out)
+{
+   xstring step1;
+   mask_secret(raw, password, step1);
+   if(has(password)) {
+      xstring encoded;
+      encoded.set(url::encode(password, URL_PASS_UNSAFE));
+      if(encoded.length() > 0 && strcmp(encoded.get(), password) != 0) {
+         xstring step1b;
+         mask_secret(step1.get(), encoded.get(), step1b);
+         step1.set(step1b.get() ? step1b.get() : "");
+      }
+   }
+   xstring red;
+   ApiPolicy::RedactEmbeddedUrls(nz(step1.get()), red);
+   out.set(red.length() > 0 ? red.get() : "");
 }
 
 lftp_api_err_t map_access_error(int res)
@@ -280,14 +344,19 @@ void slot_snapshot_of(const FileAccess *fa, xstring_c &out)
 }
 
 // Puts the location of fa into slot "name" (a clone: the slot never shares the object).
+// Nothing goes to SessionPool: a replaced or dropped slot object carries a
+// password, and the pool hands objects out again (and evicts live ones when full).
 ApiStatus store_slot(const char *name, const FileAccess *fa, xstring_c *snapshot_out)
 {
-   // A slot the CLI created from an unusable URL has no session; ConnectionSlot::Set()
-   // would dereference it.
-   if(!ConnectionSlot::FindSession(name) && slot_exists(name))
-      ConnectionSlot::Remove(name);
-   ConnectionSlot::Set(name, fa);
    const FileAccess *stored = ConnectionSlot::FindSession(name);
+   // A slot the CLI created from an unusable URL has no session.
+   if(!stored && slot_exists(name))
+      ConnectionSlot::Delete(name);
+   if(stored && stored->SameSiteAs(fa))
+      ConnectionSlot::SetCwd(name, fa->GetCwd());   // same login: only the directory moved, no clone
+   else
+      ConnectionSlot::Replace(name, fa);
+   stored = ConnectionSlot::FindSession(name);
    if(!stored)
       return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "slot could not be stored", "slot_name");
    if(snapshot_out)
@@ -857,6 +926,11 @@ ApiStatus SessionSlotService::StartLogin(SessionEntry *e, const char *user, cons
    fa->Close();
    fa->Disconnect();
    fa->Login(user, pass);   // pass is NULL only for the anonymous login
+   {
+      FileAccess::Path home(fa->GetCwd());
+      ensure_cwd_url(fa, home);
+      fa->SetCwd(home);
+   }
    if(!verify) {
       FinishChange(e);
       return ApiStatus::Ok();
@@ -928,7 +1002,7 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
       return bad_arg("remote path is empty", "remote_path");
    if(!text_is_safe(remote_path, true))
       return unsafe_text("remote_path");
-   if(url::is_url(remote_path))
+   if(looks_like_url(remote_path))
       return bad_arg("remote path must be a directory name, not a URL", "remote_path");
 
    FileAccess *fa = e->fa.get_non_const();
@@ -955,6 +1029,7 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
    if(url::dir_needs_trailing_slash(fa->GetProto()) && dir.last_char() != '/')
       dir.append('/');
    FileAccess::Path wanted(fa->GetCwd());
+   ensure_cwd_url(fa, wanted);
    wanted.Change(dir.get(), false);
 
    if(!verify) {
@@ -1022,8 +1097,9 @@ ApiStatus SessionSlotService::BorrowSessionFileAccess(const char *session_id, Fi
       return err;
    if(!out_fa)
       return bad_arg("output pointer is null", "out_fa");
-   if(e->state == LFTP_API_SESSION_VERIFYING)
-      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "session is being verified", "session_id");
+   ApiStatus busy = CheckIdle(e);   // verifying, or an operation a previous borrower left open
+   if(!busy.ok())
+      return busy;
    *out_fa = e->fa.get_non_const();
    return ApiStatus::Ok();
 }
@@ -1299,7 +1375,7 @@ ApiStatus SessionSlotService::DeleteSlot(const char *slot_name)
       return st;
    if(!slot_exists(slot_name))
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "slot not found", "slot_name");
-   ConnectionSlot::Remove(slot_name);
+   ConnectionSlot::Delete(slot_name);
    UnbindHolders(slot_name, 0);   // otherwise the next cd would re-create it
    return ApiStatus::Ok();
 }

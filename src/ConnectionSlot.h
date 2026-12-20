@@ -34,6 +34,7 @@ class ConnectionSlot : public KeyValueDB
       FileAccessRef session;
       SlotValue(const char *n,const FileAccess *s);
       SlotValue(const char *n,const char *v);
+      void Discard();
    };
 
    Pair *NewPair(const char *n,const char *v)
@@ -47,6 +48,11 @@ public:
    static void Set(const char *n,const FileAccess *s);
    static void SetCwd(const char *n,const FileAccess::Path &cwd);
    static void Remove(const char *n);
+   // Like Set() and Remove(), but the session that is replaced or dropped is
+   // closed and deleted instead of being handed to SessionPool, where its
+   // credentials would stay adoptable. For callers other than the CLI.
+   static void Replace(const char *n,const FileAccess *s);
+   static void Delete(const char *n);
    static void ListNames(StringSet &out_names);
    static char *Format();
    char *FormatThis();
