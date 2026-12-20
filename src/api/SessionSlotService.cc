@@ -261,12 +261,43 @@ void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstr
 }
 
 // Replaces every occurrence of secret in text, appending the result to out.
-void mask_secret(const char *text, const char *secret, xstring &out)
+bool is_scheme_char(char c)
+{
+   return is_alpha_char(c) || is_digit_char(c) || c == '+' || c == '.' || c == '-';
+}
+
+// True when text[pos, pos+len) lies wholly inside the scheme token of a "scheme://".
+bool inside_scheme_token(const char *text, size_t pos, size_t len)
+{
+   for(size_t i = 0; i < len; i++) {
+      if(!is_scheme_char(text[pos + i]))
+         return false;
+   }
+   size_t end = pos + len;
+   while(is_scheme_char(text[end]))
+      end++;
+   return !strncmp(text + end, "://", 3);
+}
+
+bool has_url_delimiter(const char *s)
+{
+   return strpbrk(s, ":/@") != 0;
+}
+
+// Replaces every occurrence of secret in text (appending to out), except a match
+// that is only part of a URL scheme. Sets *delimiter_hit when a secret that
+// contains URL delimiters occurs at all: such a match may have hidden a URL.
+void mask_secret(const char *text, const char *secret, xstring &out, bool *delimiter_hit)
 {
    size_t secret_len = has(secret) ? strlen(secret) : 0;
-   const char *s = nz(text);
+   bool delim = secret_len > 0 && has_url_delimiter(secret);
+   const char *base = nz(text);
+   const char *s = base;
    while(*s) {
-      if(secret_len > 0 && !strncmp(s, secret, secret_len)) {
+      if(secret_len > 0 && !strncmp(s, secret, secret_len)
+      && !inside_scheme_token(base, s - base, secret_len)) {
+         if(delim && delimiter_hit)
+            *delimiter_hit = true;
          out.append("***");
          s += secret_len;
       } else {
@@ -276,21 +307,30 @@ void mask_secret(const char *text, const char *secret, xstring &out)
 }
 
 // Server and library messages may echo the password, either inside a URL or as
-// plain text. The raw password (and its URL-encoded form) goes first, on the
-// original text: a password such as "p@q/r" would otherwise confuse the URL
-// scanner and leave a fragment behind. Only then are embedded URLs masked.
+// plain text. The password (encoded form first, then literal) goes first, on the
+// original text, so that no fragment survives the URL scan. A password that
+// contains URL delimiters can swallow the delimiters of a URL in the text and
+// hide it from the scan: then the whole text is dropped (fail closed).
 void redact_error_text(const char *raw, const char *password, xstring_c &out)
 {
    xstring step1;
-   mask_secret(raw, password, step1);
+   step1.set(nz(raw));
+   bool delimiter_hit = false;
    if(has(password)) {
       xstring encoded;
       encoded.set(url::encode(password, URL_PASS_UNSAFE));
       if(encoded.length() > 0 && strcmp(encoded.get(), password) != 0) {
-         xstring step1b;
-         mask_secret(step1.get(), encoded.get(), step1b);
-         step1.set(step1b.get() ? step1b.get() : "");
+         xstring tmp;
+         mask_secret(step1.get(), encoded.get(), tmp, &delimiter_hit);
+         step1.set(tmp.get() ? tmp.get() : "");
       }
+      xstring tmp;
+      mask_secret(step1.get(), password, tmp, &delimiter_hit);
+      step1.set(tmp.get() ? tmp.get() : "");
+   }
+   if(delimiter_hit) {
+      out.set("***");
+      return;
    }
    xstring red;
    ApiPolicy::RedactEmbeddedUrls(nz(step1.get()), red);
@@ -352,7 +392,7 @@ ApiStatus store_slot(const char *name, const FileAccess *fa, xstring_c *snapshot
    // A slot the CLI created from an unusable URL has no session.
    if(!stored && slot_exists(name))
       ConnectionSlot::Delete(name);
-   if(stored && stored->SameSiteAs(fa))
+   if(stored && stored->SameSiteAs(fa) && !strcmp(nz(stored->GetVisualProto()), nz(fa->GetVisualProto())))
       ConnectionSlot::SetCwd(name, fa->GetCwd());   // same login: only the directory moved, no clone
    else
       ConnectionSlot::Replace(name, fa);
@@ -1031,6 +1071,7 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
    FileAccess::Path wanted(fa->GetCwd());
    ensure_cwd_url(fa, wanted);
    wanted.Change(dir.get(), false);
+   ensure_cwd_url(fa, wanted);   // Change() drops the URL for "/~user"
 
    if(!verify) {
       fa->SetCwd(wanted);

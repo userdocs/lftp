@@ -37,6 +37,7 @@
 #include "FileAccess.h"
 #include "ResMgr.h"
 #include "SMTask.h"
+#include "url.h"
 #include "bookmark.h"
 
 char *program_name;
@@ -806,6 +807,10 @@ static void test_literal_credentials_and_login_arguments()
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
    assert(!fa->GetCwd().is_file);
    assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/app/dir/sub/"));
+   // "/~user" makes Path::Change drop the URL form; the cwd must stay a URL
+   assert(svc.ChangeRemoteDir(hid, "/~user", false, &info).ok());
+   assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
+   assert(fa->GetCwd().url && !strncmp(fa->GetCwd().url, "http://127.0.0.1:8080/", 22));
 
    // DisconnectIdleSession on idle sessions that have nothing to disconnect
    assert(svc.DisconnectIdleSession(cid, false).ok());
@@ -1040,6 +1045,14 @@ class MockFtpServer {
          if(!strcmp(user, "dave")) {
             xstring msg;
             msg.setf("530 Login incorrect: %s is not valid for dave", arg);
+            Reply(c, msg);
+         } else if(!strcmp(user, "frank") || !strcmp(user, "gina")) {
+            // frank echoes the password raw, gina percent-encoded, both next to a
+            // URL that carries somebody else's password
+            xstring pw;
+            pw.set(!strcmp(user, "gina") ? url::encode(arg, URL_PASS_UNSAFE).get() : arg);
+            xstring msg;
+            msg.setf("530 Login incorrect: [%s] see ftp://bob:hunter2@h/x and http://zed:hunter3@h2/", pw.get());
             Reply(c, msg);
          } else if(mock_credentials_ok(user, arg)) {
             c.logged_in = true;
@@ -1457,7 +1470,7 @@ static void test_loopback_mock_ftp_live_verification()
    // a raw password with URL metacharacters, echoed by the server: no fragment may survive
    {
       static const char *const odd[] = { "p@q/r", "p@q r", "a/b@c:d e" };
-      static const char *const frag[] = { "q/r", "q r", "b@c" };
+      static const char *const frag[] = { "q/r", "q r", "c:d e" };
       for(size_t k = 0; k < sizeof(odd) / sizeof(odd[0]); k++) {
          static const char *const users[] = { "dave", "erin" };   // dave: raw echo, erin: echoed inside a URL
          for(size_t u = 0; u < 2; u++) {
@@ -1467,6 +1480,22 @@ static void test_loopback_mock_ftp_live_verification()
             assert(!strstr(S(info.last_error), frag[k]));
             assert(!strstr(S(info.last_error), odd[k]));
             assert(!info_contains(info, frag[k]));
+         }
+      }
+   }
+
+   // a password that is also URL structure must not hide or expose another URL's password
+   {
+      static const char *const pws[] = { "ftp", "http", "@", "/", ":", "//", "x://y", "a b%c", "a:b@c/d e", "ftp:" };
+      static const char *const users[] = { "frank", "gina" };   // frank: raw echo, gina: percent-encoded echo
+      for(size_t k = 0; k < sizeof(pws) / sizeof(pws[0]); k++) {
+         for(size_t u = 0; u < 2; u++) {
+            assert(login_user(svc, s2, users[u], pws[k], true, 0).ok());
+            wait_state(srv, svc, s2, LFTP_API_SESSION_ERROR, &info);
+            assert(!info_contains(info, "hunter2"));
+            assert(!info_contains(info, "hunter3"));
+            assert(!strstr(S(info.last_error), "c:d e") && !strstr(S(info.last_error), "a%20b%25c"));
+            assert(strstr(S(info.last_error), "***") != 0);
          }
       }
    }
@@ -1710,6 +1739,11 @@ static void test_slots_and_scache_lifecycle()
    assert(svc.GetSlot("stage", &slot).ok());
    assert(!slot_contains(slot, "pw"));
    assert(slot_count(svc) == 2);
+   // same site by SameSiteAs, different visual protocol: the slot must follow
+   assert(svc.SetSlotUrl("stage", "https://u:pw@127.0.0.1:8080/app/", &slot).ok());
+   CHECK_EQ(S(slot.proto), "https");
+   assert(svc.GetSlot("stage", &slot).ok());
+   CHECK_EQ(S(slot.proto), "https");
    assert(svc.SetSlotUrl("bad1", "gopher://127.0.0.1/", 0).code == LFTP_API_ERR_POLICY_DENIED);
    assert(svc.SetSlotUrl("bad2", "file:///etc", 0).code == LFTP_API_ERR_POLICY_DENIED);
    assert(svc.SetSlotUrl("bad3", "slot:prod", 0).code == LFTP_API_ERR_POLICY_DENIED);
