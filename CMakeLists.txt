@@ -61,4 +61,12 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 include(LftpGnulib)
 include(LftpConfig)
 
-# Subdirectories are added by later tasks.
+if(LFTP_BUILD_TESTS)
+  enable_testing()
+endif()
+
+add_subdirectory(src)
+if(LFTP_BUILD_TESTS)
+  add_subdirectory(tests)
+endif()
+# Later tasks add the install rules, translations and package files.

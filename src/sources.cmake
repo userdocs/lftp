@@ -1,0 +1,273 @@
+# Source lists, copied from src/Makefile.am under the same variable names.
+# tools/dev/compare-sources.sh fails when the two files disagree.
+# Headers are listed too (CMake ignores them); the lists stay identical.
+
+set(cmd_mirror_la_SOURCES
+  MirrorJob.cc
+  MirrorJob.h
+)
+
+set(cmd_sleep_la_SOURCES
+  SleepJob.cc
+  SleepJob.h
+)
+
+set(cmd_torrent_la_SOURCES
+  Torrent.cc
+  Torrent.h
+  TorrentTracker.cc
+  TorrentTracker.h
+  DHT.cc
+  DHT.h
+  Bencode.cc
+  Bencode.h
+)
+
+set(lftp_SOURCES
+  lftp.cc
+  complete.h
+  complete.cc
+  lftp_rl.c
+  lftp_rl.h
+  attach.cc
+  attach.h
+)
+
+set(liblftp_api_la_SOURCES
+  api/ApiStatus.h
+  api/ApiStatus.cc
+  api/ApiPolicy.h
+  api/ApiPolicy.cc
+  api/SettingsService.h
+  api/SettingsService.cc
+  api/BookmarkAliasCacheService.h
+  api/BookmarkAliasCacheService.cc
+  api/SessionSlotService.h
+  api/SessionSlotService.cc
+  api/ApiContext.h
+  api/ApiContext.cc
+)
+
+set(liblftp_jobs_la_SOURCES
+  Job.cc
+  Job.h
+  CmdExec.cc
+  CmdExec.h
+  commands.cc
+  mgetJob.h
+  mgetJob.cc
+  SysCmdJob.cc
+  SysCmdJob.h
+  rmJob.cc
+  rmJob.h
+  parsecmd.cc
+  mvJob.cc
+  mvJob.h
+  mmvJob.cc
+  mmvJob.h
+  alias.cc
+  alias.h
+  CatJob.cc
+  CatJob.h
+  EditJob.cc
+  EditJob.h
+  GetJob.cc
+  GetJob.h
+  ColumnOutput.h
+  ColumnOutput.cc
+  FileSetOutput.h
+  FileSetOutput.cc
+  mkdirJob.cc
+  mkdirJob.h
+  pgetJob.cc
+  pgetJob.h
+  FileFeeder.cc
+  FileFeeder.h
+  QueueFeeder.cc
+  QueueFeeder.h
+  History.cc
+  History.h
+  FindJob.cc
+  FindJob.h
+  FindJobDu.cc
+  FindJobDu.h
+  ChmodJob.cc
+  ChmodJob.h
+  TreatFileJob.cc
+  TreatFileJob.h
+  CopyJob.cc
+  CopyJob.h
+  echoJob.cc
+  echoJob.h
+  OutputJob.cc
+  OutputJob.h
+  FileCopyOutputJob.cc
+  FileCopyOutputJob.h
+  buffer_std.cc
+  buffer_std.h
+)
+
+set(liblftp_network_la_SOURCES
+  NetAccess.cc
+  NetAccess.h
+  Resolver.cc
+  Resolver.h
+  lftp_ssl.cc
+  lftp_ssl.h
+  buffer_ssl.cc
+  buffer_ssl.h
+  RateLimit.cc
+  RateLimit.h
+  network.cc
+  network.h
+  buffer_zlib.cc
+  buffer_zlib.h
+)
+
+set(liblftp_pty_la_SOURCES
+  PtyShell.cc
+  PtyShell.h
+  lftp_pty.c
+  lftp_pty.h
+  SSH_Access.cc
+  SSH_Access.h
+)
+
+set(liblftp_tasks_la_SOURCES
+  PollVec.cc
+  PollVec.h
+  SMTask.cc
+  SMTask.h
+  ProcWait.cc
+  ProcWait.h
+  GetPass.cc
+  GetPass.h
+  ConnectionSlot.cc
+  ConnectionSlot.h
+  CharReader.cc
+  CharReader.h
+  Cache.cc
+  Cache.h
+  LsCache.cc
+  LsCache.h
+  FileAccess.h
+  FileAccess.cc
+  ResMgr.h
+  ResMgr.cc
+  Ref.h
+  ProtoLog.cc
+  ProtoLog.h
+  Filter.cc
+  Filter.h
+  SignalHook.cc
+  SignalHook.h
+  FileCopy.cc
+  FileCopy.h
+  xmalloc.cc
+  xmalloc.h
+  xstring.cc
+  xstring.h
+  FileSet.cc
+  FileSet.h
+  log.h
+  log.cc
+  StringSet.cc
+  StringSet.h
+  xarray.cc
+  xarray.h
+  xmap.cc
+  xmap.h
+  buffer.cc
+  buffer.h
+  url.cc
+  url.h
+  StatusLine.cc
+  StatusLine.h
+  plural.c
+  plural.h
+  misc.h
+  misc.cc
+  fg.cc
+  fg.h
+  module.cc
+  module.h
+  modconfig.h
+  resource.cc
+  DummyProto.cc
+  DummyProto.h
+  Error.cc
+  Error.h
+  ArgV.cc
+  ArgV.h
+  ascii_ctype.h
+  keyvalue.cc
+  keyvalue.h
+  bookmark.cc
+  bookmark.h
+  Speedometer.cc
+  FileGlob.cc
+  FileGlob.h
+  xlist.h
+  xheap.h
+  Speedometer.h
+  netrc.cc
+  netrc.h
+  lftp_tinfo.cc
+  lftp_tinfo.h
+  TimeDate.cc
+  TimeDate.h
+  Timer.cc
+  Timer.h
+  GetFileInfo.cc
+  GetFileInfo.h
+  StringPool.cc
+  StringPool.h
+  DirColors.cc
+  DirColors.h
+  IdNameCache.cc
+  IdNameCache.h
+  PatternSet.cc
+  PatternSet.h
+  LocalDir.cc
+  LocalDir.h
+)
+
+set(proto_file_la_SOURCES
+  LocalAccess.cc
+  LocalAccess.h
+)
+
+set(proto_fish_la_SOURCES
+  Fish.cc
+  Fish.h
+)
+
+set(proto_ftp_la_SOURCES
+  ftpclass.cc
+  ftpclass.h
+  FtpListInfo.cc
+  FtpListInfo.h
+  FtpDirList.cc
+  FtpDirList.h
+  ftp-opie.c
+  netkey.c
+  FileCopyFtp.cc
+  FileCopyFtp.h
+)
+
+set(proto_http_la_SOURCES
+  Http.cc
+  Http.h
+  HttpHeader.cc
+  HttpHeader.h
+  HttpAuth.cc
+  HttpAuth.h
+  HttpDir.cc
+  HttpDir.h
+  HttpDirXML.cc
+)
+
+set(proto_sftp_la_SOURCES
+  SFtp.cc
+  SFtp.h
+)
