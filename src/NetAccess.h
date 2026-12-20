@@ -170,7 +170,9 @@ class GenericParseListInfo : public ListInfo
    bool redir_resolution;
    int redir_count;
    int max_redir;
-   FileAccessRef redir_session;
+   // Not a FileAccessRef: a clone holding the session's password must not be
+   // parked in the connection pool when this object ends.
+   SMTaskRef<FileAccess> redir_session;
    Ref<FileSet> redir_fs;
    bool ResolveRedirect(const FileInfo *fi);
 

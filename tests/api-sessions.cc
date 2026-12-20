@@ -35,6 +35,7 @@
 #include "api/SessionSlotService.h"
 #include "ConnectionSlot.h"
 #include "FileAccess.h"
+#include "LsCache.h"
 #include "ResMgr.h"
 #include "SMTask.h"
 #include "url.h"
@@ -1528,11 +1529,13 @@ static void test_loopback_mock_ftp_live_verification()
    CHECK_EQ(S(info.remote_cwd), "/srv/ftp");
    assert(srv.Saw("USER anonymous"));
 
-   // unverified login: no traffic, cwd reset to the (already known) home directory, ready at once
+   // unverified login: no traffic, cwd reset to "~", ready at once. The home directory bob had
+   // earlier is not known any more: it was only remembered by objects (cached listings) that held
+   // bob's password after his session had gone on to another login, and those are gone.
    int accepted_before = srv.accepted;
    assert(login_user(svc, s2, "bob", "bobpass", false, &info).ok());
    assert(info.state == LFTP_API_SESSION_READY);
-   CHECK_EQ(S(info.remote_cwd), "/home/bob");
+   CHECK_EQ(S(info.remote_cwd), "~");
    pump_n(srv, svc, 50);
    assert(srv.accepted == accepted_before);
 
@@ -2634,6 +2637,272 @@ static void test_ctx_destroy_drains_garbage_of_a_connected_session()
    SessionPool::CloseAllNonBlocking();
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 3, Task 1: operation clones and credentials in the global caches
+// ---------------------------------------------------------------------------
+
+static int cache_entries()
+{
+   int n = -1;
+   FileAccess::cache->GetStats(0, &n, 0, 0);
+   return n;
+}
+
+// What an operation does: the cache keeps a copy of the login its clone used.
+static void cache_through_clone(SessionSlotService &svc, const char *id)
+{
+   FileAccess *raw = 0;
+   assert(svc.CloneForOperation(id, &raw).ok());
+   SMTaskRef<FileAccess> clone(raw);
+   int before = cache_entries();
+   FileAccess::cache->SetDirectory(clone, "x", true);
+   assert(cache_entries() == before + 1);
+}
+
+static void test_clone_for_operation()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/", &info).ok());
+   xstring id(info.session_id.get());
+   assert(svc.ChangeRemoteDir(id, "sub", false, 0).ok());
+
+   FileAccess *borrowed = 0;
+   assert(svc.BorrowSessionFileAccess(id, &borrowed).ok());
+   FileAccess *raw = 0;
+   assert(svc.CloneForOperation(id, &raw).ok());
+   assert(raw != 0 && raw != borrowed);
+   SMTaskRef<FileAccess> clone(raw);   // the caller owns it, reference count 0 before this
+   CHECK_EQ(clone->GetUser(), "alice");
+   CHECK_EQ(clone->GetPassword(), "pw");
+   CHECK_EQ(clone->GetHostName(), "127.0.0.1");
+   CHECK_EQ(clone->GetCwd().path.get(), borrowed->GetCwd().path.get());
+   assert(strstr(clone->GetCwd().path.get(), "sub") != 0);
+   assert(clone->RedirectsRestricted());
+   assert(!borrowed->RedirectsRestricted());   // only the clone is restricted
+
+   // the clone is independent: a cd on the session does not move it
+   assert(svc.ChangeRemoteDir(id, "sub2", false, 0).ok());
+   assert(strstr(clone->GetCwd().path.get(), "sub2") == 0);
+
+   // and survives the session
+   assert(svc.CloseSession(id, true).ok());
+   CHECK_EQ(clone->GetUser(), "alice");
+   assert(svc.CloneForOperation(id, &raw).code == LFTP_API_ERR_NOT_FOUND);
+   assert(raw == 0);
+
+   // unknown id, no id, no output pointer
+   assert(svc.CloneForOperation("s999", &raw).code == LFTP_API_ERR_NOT_FOUND);
+   assert(svc.CloneForOperation("", &raw).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(raw == 0);
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/", &info).ok());
+   assert(svc.CloneForOperation(info.session_id.get(), 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // a session that is verifying gives CONFLICT and nothing is cloned
+   ApiSessionInfo ver;
+   open_verified(svc, "ftp://alice:pw@127.0.0.1:2121/", &ver);
+   assert(ver.state == LFTP_API_SESSION_VERIFYING);
+   raw = clone.get_non_const();   // must be reset to NULL by the failing call
+   assert(svc.CloneForOperation(ver.session_id.get(), &raw).code == LFTP_API_ERR_CONFLICT);
+   assert(raw == 0);
+   assert(svc.CloseSession(ver.session_id.get(), true).ok());
+
+   // an SFTP server chooses the directory it reports: a control character is refused
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(info.session_id.get(), &fa).ok());
+   fa->SetCwd(FileAccess::Path("/a\nb"));
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(raw == 0);
+   fa->SetCwd(FileAccess::Path("/a b"));
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).ok());
+   SMTaskRef<FileAccess> second(raw);
+   assert(svc.CloseSession(info.session_id.get(), true).ok());
+
+   // a file: session is cloned too, with its confined directory
+   xstring file_url;
+   file_url.setf("file://%s", sb.sub("dir_a"));
+   assert(open_url(svc, file_url, &info).ok());
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).ok());
+   SMTaskRef<FileAccess> local(raw);
+   CHECK_EQ(local->GetProto(), "file");
+   CHECK_EQ(local->GetCwd().path.get(), sb.sub("dir_a"));
+   assert(local->RedirectsRestricted());
+}
+
+// Protocol policy applies to the class that runs: a session the policy would
+// refuse cannot be cloned.
+static void test_clone_for_operation_protocol_policy()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   assert(policy.ClearAllowedProtocols().ok());
+   assert(policy.AddAllowedProtocol("ftp").ok());
+   assert(policy.AddAllowedProtocol("file").ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://alice:pw@127.0.0.1:2121/", &info).ok());
+   FileAccess *raw = 0;
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).ok());
+   SMTaskRef<FileAccess> ok_clone(raw);
+
+   FileAccess *fa = 0;
+   assert(svc.BorrowSessionFileAccess(info.session_id.get(), &fa).ok());
+   fa->SetVisualProto("http");   // a protocol the allowlist does not name: ftp is allowed, http is not
+   raw = ok_clone.get_non_const();   // must be reset to NULL by the failing call
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(raw == 0);
+   fa->SetVisualProto("ftp");
+   assert(svc.CloneForOperation(info.session_id.get(), &raw).ok());
+   SMTaskRef<FileAccess> again(raw);
+}
+
+// Cached listings (and HTTP challenges) hold a copy of the login. They end with the
+// session that made them, however it ends.
+static void test_cache_credentials_end_with_the_session()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   FileAccess::cache->Flush();
+   SessionPool::CloseAllNonBlocking();
+   assert(cache_entries() == 0);
+
+   static const char *const url = "ftp://alice:pw@127.0.0.1:2121/";
+   ApiSessionInfo info;
+   {
+      SessionSlotService svc(policy, bm);
+      assert(open_url(svc, url, &info).ok());
+      cache_through_clone(svc, info.session_id.get());
+      assert(svc.CloseSession(info.session_id.get(), true).ok());
+      assert(cache_entries() == 0);
+
+      assert(open_url(svc, url, &info).ok());
+      cache_through_clone(svc, info.session_id.get());
+      assert(svc.CloseSession(info.session_id.get(), false).ok());   // pooled on purpose
+      assert(cache_entries() == 0);
+      SessionPool::CloseAllNonBlocking();
+
+      // a new login
+      assert(open_url(svc, url, &info).ok());
+      cache_through_clone(svc, info.session_id.get());
+      assert(svc.LoginSession(info.session_id.get(), "alice", "other", false, 0).ok());
+      assert(cache_entries() == 0);
+      cache_through_clone(svc, info.session_id.get());   // the new login caches again, under its own password
+      assert(svc.AnonymousLoginSession(info.session_id.get(), false, 0).ok());
+      assert(cache_entries() == 0);
+
+      // the service ends with a session still open
+      assert(open_url(svc, url, &info).ok());
+      cache_through_clone(svc, info.session_id.get());
+      // the service goes out of scope with the session open
+   }
+   assert(cache_entries() == 0);
+
+   // a session on another site keeps its entries when a different one is closed
+   {
+      SessionSlotService svc(policy, bm);
+      ApiSessionInfo a;
+      ApiSessionInfo b;
+      assert(open_url(svc, url, &a).ok());
+      assert(open_url(svc, "ftp://alice:pw@127.0.0.2:2121/", &b).ok());
+      cache_through_clone(svc, a.session_id.get());
+      FileAccess *raw = 0;
+      assert(svc.CloneForOperation(b.session_id.get(), &raw).ok());
+      SMTaskRef<FileAccess> clone_b(raw);
+      FileAccess::cache->SetDirectory(clone_b, "x", true);
+      assert(cache_entries() == 2);
+      assert(svc.CloseSession(a.session_id.get(), true).ok());
+      assert(cache_entries() == 1);
+      assert(svc.CloseSession(b.session_id.get(), true).ok());
+      assert(cache_entries() == 0);
+   }
+   SessionPool::CloseAllNonBlocking();
+   SMTask::CollectGarbage();
+}
+
+// Carried forward from Milestone 2: an option-like user name must not reach
+// ssh through a slot or a pool entry the CLI made.
+static void test_foreign_entries_with_option_like_user()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   assert(policy.ClearAllowedProtocols().ok());
+   assert(policy.AddAllowedProtocol("sftp").ok());
+   assert(policy.AddAllowedProtocol("fish").ok());
+   assert(policy.AddAllowedProtocol("ftp").ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+
+   static const char *const schemes[] = {"sftp", "fish"};
+   for(size_t k = 0; k < sizeof(schemes) / sizeof(schemes[0]); k++) {
+      const char *scheme = schemes[k];
+      FileAccess *probe = FileAccess::New(scheme, "127.0.0.1", 0);
+      if(!probe)
+         continue;   // this build has no such protocol
+      SMTask::Delete(probe);
+
+      xstring slot;
+      slot.setf("cli-%s-dash", scheme);
+      cli_set_slot(slot, cli_access(scheme, "127.0.0.1", "-oProxyCommand=evil", "pw"));
+      FileAccess *pooled = cli_access(scheme, "127.0.0.1", "-oProxyCommand=evil", "poolpw");
+      int idx = cli_pool(pooled);
+      assert(idx >= 0);
+      int slots_before = slot_count(svc);
+
+      ApiStatus st = svc.OpenSessionFromSlot(slot, 0);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(status_contains(st, "user"));
+      st = svc.AdoptCachedSession(idx, 0);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(status_contains(st, "user"));
+
+      // slot and pool entry are untouched, and no session was made
+      assert(session_count(svc) == 0);
+      assert(slot_count(svc) == slots_before);
+      const FileAccess *stored = ConnectionSlot::FindSession(slot);
+      assert(stored != 0);
+      CHECK_EQ(stored->GetUser(), "-oProxyCommand=evil");
+      assert(SessionPool::PeekSession(idx) == pooled);
+      SessionPool::CloseAllNonBlocking();
+   }
+
+   // ftp runs no command, so the same user name is only a name there
+   cli_set_slot("cli-ftp-dash", cli_access("ftp", "127.0.0.1", "-oProxyCommand=evil", "pw"));
+   ApiSessionInfo info;
+   assert(svc.OpenSessionFromSlot("cli-ftp-dash", &info).ok());
+   CHECK_EQ(S(info.user), "-oProxyCommand=evil");
+   FileAccess *pooled_ftp = cli_access("ftp", "127.0.0.1", "-oProxyCommand=evil", "poolpw");
+   int idx = cli_pool(pooled_ftp);
+   assert(idx >= 0);
+   assert(svc.AdoptCachedSession(idx, &info).ok());
+   assert(session_count(svc) == 2);
+
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2658,6 +2927,10 @@ int main(int argc, char **argv)
    test_http_cwd_url_after_login();
    test_slot_changes_never_feed_the_connection_cache();
    test_ctx_destroy_drains_garbage_of_a_connected_session();
+   test_clone_for_operation();
+   test_clone_for_operation_protocol_policy();
+   test_cache_credentials_end_with_the_session();
+   test_foreign_entries_with_option_like_user();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 

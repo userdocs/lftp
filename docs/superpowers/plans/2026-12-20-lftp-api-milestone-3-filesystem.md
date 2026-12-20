@@ -237,38 +237,38 @@ Four leaks exist today:
     `api_join_local` is the part of `ConfineLocalDir` before `ValidateLocalPath`: `~` and `~/` through `$HOME`, absolute as is, relative joined to `base_dir`. The `text_is_safe(path, true)` check stays in `ConfineLocalDir`, because D7 accepts such local names.
   - `ApiStatus SessionSlotService::CloneForOperation(const char *session_id, FileAccess **out_fa);` — **the caller owns `*out_fa`** (reference count 0; put it in an `SMTaskRef<FileAccess>` at once, never in a `FileAccessRef`). `NOT_FOUND` for an unknown id, `CONFLICT` while verifying, `POLICY_DENIED` if `CheckProtocol` refuses `GetVisualProto()` or `GetProto()`, `INVALID_ARGUMENT` if a remote cwd holds a control character (an SFTP server chooses it). The clone has `RestrictRedirects()` set.
 
-- [ ] **Step 1: Write the failing core tests in `tests/api-policy.cc`**
+- [x] **Step 1: Write the failing core tests in `tests/api-policy.cc`**
 
   - `test_cache_forget_site()`: with objects for `ftp://alice:pw@h1`, `ftp://bob:pw@h1` and `ftp://alice:pw@h2` (`FileAccess::New` plus `Login`, held in `SMTaskRef`), call `SetDirectory(fa, "x", true)` on each: `GetStats` reports 3 entries. After `ForgetSite(alice@h1)` it reports 2, and `IsDirectory(fa, "x")` is -1 for that object and 1 for the other two.
   - `test_cache_is_directory_does_not_pool_clones()`: count occupied `SessionPool` entries with `PeekSession`, call `FileAccess::cache->IsDirectory(fa, "x")` 100 times, drain `SMTask::CollectGarbage()`; the count is unchanged.
   - `test_redirect_restriction_is_inherited()`: default false; after `RestrictRedirects()` it is true on the object and on its `Clone()`.
 
-- [ ] **Step 2: Write the failing session tests in `tests/api-sessions.cc`**
+- [x] **Step 2: Write the failing session tests in `tests/api-sessions.cc`**
 
   - `test_clone_for_operation()`: the clone is a different object with the same user and cwd; it survives `CloseSession`; a verifying session gives `CONFLICT`; an unknown id gives `NOT_FOUND`; `RedirectsRestricted()` is true.
   - `test_cache_credentials_end_with_the_session()`: open a session, `FileAccess::cache->SetDirectory(clone, "x", true)`. After each of these, `GetStats` reports 0 entries: `CloseSession(id, true)`, `CloseSession(id, false)`, `LoginSession` with another password, destruction of the service.
   - `test_foreign_entries_with_option_like_user()` (carried forward): allow `sftp`, `fish`, `ftp`. A slot and a pool entry made by `cli_access("sftp", "127.0.0.1", "-oProxyCommand=evil", "pw")`, and the same for `fish`: `OpenSessionFromSlot` and `AdoptCachedSession` return `INVALID_ARGUMENT`, the slot and pool entry are untouched, no session exists. The same user on `ftp` is accepted, because `ftp` runs no command.
 
-- [ ] **Step 3: Run `bash tools/dev/verify.sh static`**
+- [x] **Step 3: Run `bash tools/dev/verify.sh static`**
 
   Expected: FAIL, unknown members `ForgetSite`, `RestrictRedirects` and `CloneForOperation`. Then comment those tests out once to see `test_cache_is_directory_does_not_pool_clones` fail on its count. `test_foreign_entries_with_option_like_user` covers Milestone 2 code that had no test, so it should pass already: prove it works by removing the check at `src/api/SessionSlotService.cc:1268` once.
 
-- [ ] **Step 4: Implement the core changes**
+- [x] **Step 4: Implement the core changes**
 
   - `ForgetSite`: iterate as `LsCache::Changed` does, with `IterateDelete()` when `f->SameSiteAs(c->loc)`.
   - `ResolveRedirect`: when `u.proto` is set and `session->RedirectsRestricted()`, take the relative branch (a clone of the session) with the URL's path as `loc` if the URL has the session's protocol, host and port; otherwise return false before `redir_session` is assigned. `redir_session` becomes `SMTaskRef<FileAccess>`.
   - `Http::ForgetCredentials`: `HttpAuth::ForgetSite(GetFileURL("/", NO_USER), user)`. `HttpAuth` is in the `proto-http` module, so its behaviour is tested through the HTTP mock in Task 4.
   - `GetFileInfo`: set the code wherever `saved_error_text` or `SetError` takes text from the session (`res` at lines 258 and 422, `session->GetErrorCode()` at 337 and in the `!showdir && was_directory` branch), before any `Close()`.
 
-- [ ] **Step 5: Move the helpers to `ApiText` and implement the session changes**
+- [x] **Step 5: Move the helpers to `ApiText` and implement the session changes**
 
   Call `FileAccess::cache->ForgetSite(fa)` and `fa->ForgetCredentials()` in `CloseSession`, `StartLogin` (before `Login`), `FailVerification` (before the old credentials come back) and `~SessionSlotService`.
 
-- [ ] **Step 6: Run `bash tools/dev/verify.sh`**
+- [x] **Step 6: Run `bash tools/dev/verify.sh`**
 
   Expected: all seven gates PASS; test totals unchanged (12/5, 12/4, 7/5, 12/5).
 
-- [ ] **Step 7: Commit** — `fix(core): drop cached credentials with their session and restrict listing redirects`
+- [x] **Step 7: Commit** — `fix(core): drop cached credentials with their session and restrict listing redirects`
 
 ---
 

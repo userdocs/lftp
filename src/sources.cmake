@@ -42,6 +42,8 @@ set(liblftp_api_la_SOURCES
   api/SettingsService.cc
   api/BookmarkAliasCacheService.h
   api/BookmarkAliasCacheService.cc
+  api/ApiText.h
+  api/ApiText.cc
   api/SessionSlotService.h
   api/SessionSlotService.cc
   api/ApiContext.h

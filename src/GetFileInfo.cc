@@ -92,6 +92,8 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    from_cache=0;
    was_directory=false;
    prepend_path=true;
+   saved_error_code=FA::OK;
+   error_code=FA::OK;
 
    const char *bn=basename_ptr(dir);
    if((bn[0]=='.' && (bn[1]==0 || bn[1]=='/' ||
@@ -173,6 +175,7 @@ int GetFileInfo::Do()
 	 /* We tried everything; no luck.  Fail. */
 	 if(saved_error_text)
 	 {
+	    error_code=saved_error_code;
 	    SetError(saved_error_text);
 	    state=DONE;
 	    return MOVED;
@@ -255,7 +258,10 @@ int GetFileInfo::Do()
 	  * Only save the first error, so error texts contain the full
 	  * path. */
 	 if(!saved_error_text)
+	 {
 	    saved_error_text.set(session->StrError(res));
+	    saved_error_code=res;
+	 }
 	 session->Close();
          if(!verify_fn)
             MakeVerifyFileName();
@@ -269,6 +275,7 @@ int GetFileInfo::Do()
 	    state=CHANGE_DIR;
 	    return MOVED;
 	 }
+	 error_code=saved_error_code;
 	 SetError(saved_error_text);
 	 state=DONE;
 	 return MOVED;
@@ -329,12 +336,16 @@ int GetFileInfo::Do()
 	  * a path (as a directory), fail: */
 	 if(!showdir && was_directory)
 	 {
+	    error_code=session->GetErrorCode();
 	    SetError(li->ErrorText());
 	    return MOVED;
 	 }
 
 	 if(!saved_error_text)
+	 {
 	    saved_error_text.set(li->ErrorText());
+	    saved_error_code=session->GetErrorCode();
+	 }
 
 	 /* Otherwise, go on to try the next mode. */
 	 state=CHANGE_DIR;
@@ -374,6 +385,7 @@ int GetFileInfo::Do()
 	    result=0;
 	    if(saved_error_text)
 	    {
+	       error_code=saved_error_code;
 	       SetError(saved_error_text);
 	       goto done;
 	    }
@@ -419,7 +431,10 @@ int GetFileInfo::Do()
       if(res < 0)
       {
 	 if(!saved_error_text)
+	 {
 	    saved_error_text.set(session->StrError(res));
+	    saved_error_code=res;
+	 }
 	 state=CHANGE_DIR;
 	 return MOVED;
       }

@@ -25,7 +25,9 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include "api/SessionSlotService.h"
+#include "api/ApiText.h"
 #include "ConnectionSlot.h"
+#include "LsCache.h"
 #include "StringSet.h"
 #include "misc.h"
 #include "url.h"
@@ -34,122 +36,12 @@ namespace lftp_api {
 
 namespace {
 
-bool is_ctl(char c)
-{
-   unsigned char uc = static_cast<unsigned char>(c);
-   return uc < 0x20 || uc == 0x7f;
-}
-
-bool is_alpha_char(char c)
-{
-   return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
-
-bool is_digit_char(char c)
-{
-   return c >= '0' && c <= '9';
-}
-
-bool is_scheme_body(char c)
-{
-   return is_alpha_char(c) || is_digit_char(c) || c == '+' || c == '-' || c == '.';
-}
-
-bool is_hex_digit(char c)
-{
-   return is_digit_char(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
-}
-
-int hex_value(char c)
-{
-   if(is_digit_char(c))
-      return c - '0';
-   if(c >= 'a' && c <= 'f')
-      return c - 'a' + 10;
-   return c - 'A' + 10;
-}
-
-// Non-NULL, non-empty.
-bool has(const char *s)
-{
-   return s && *s;
-}
-
-const char *nz(const char *s)
-{
-   return s ? s : "";
-}
-
-// No control characters; with check_percent also no percent-encoded ones
-// (%00, %0d%0a, ...): CR/LF would inject FTP/HTTP commands.
-bool text_is_safe(const char *s, bool check_percent)
-{
-   if(!s)
-      return true;
-   for(const char *p = s; *p; p++) {
-      if(is_ctl(*p))
-         return false;
-      if(check_percent && p[0] == '%' && is_hex_digit(p[1]) && is_hex_digit(p[2])) {
-         int v = hex_value(p[1]) * 16 + hex_value(p[2]);
-         if(v < 0x20 || v == 0x7f)
-            return false;
-      }
-   }
-   return true;
-}
-
-ApiStatus bad_arg(const char *msg, const char *field)
-{
-   return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, msg, field);
-}
-
-ApiStatus unsafe_text(const char *field)
-{
-   return bad_arg("text contains control characters", field);
-}
-
-struct SchemeProbe {
-   size_t len;      // length of the leading "scheme" characters, 0 if none
-   bool colon;      // followed by ':'
-   bool slashes;    // followed by "://"
-   char after_colon;// character after the ':' (0 when there is no colon)
-};
-
-SchemeProbe probe_scheme(const char *text)
-{
-   SchemeProbe r = { 0, false, false, 0 };
-   if(!is_alpha_char(text[0]))
-      return r;
-   size_t n = 1;
-   while(is_scheme_body(text[n]))
-      n++;
-   r.len = n;
-   r.colon = text[n] == ':';
-   r.after_colon = r.colon ? text[n + 1] : '\0';
-   r.slashes = r.colon && text[n + 1] == '/' && text[n + 2] == '/';
-   return r;
-}
-
-void lower_into(const char *s, size_t n, xstring &out)
-{
-   out.set("");
-   for(size_t i = 0; i < n; i++) {
-      char c = s[i];
-      out.append((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
-   }
-}
-
-bool is_pseudo_scheme(const char *lower_scheme)
-{
-   return !strcmp(lower_scheme, "bm") || !strcmp(lower_scheme, "slot");
-}
-
 bool all_digits(const char *s)
 {
    if(!*s)
       return false;
    for(; *s; s++) {
-      if(!is_digit_char(*s))
+      if(!api_is_digit_char(*s))
          return false;
    }
    return true;
@@ -160,10 +52,10 @@ ApiStatus normalize_port(const char *port, xstring_c &out)
 {
    size_t len = strlen(port);
    if(len == 0 || len > 5 || !all_digits(port))
-      return bad_arg("port must be a number from 1 to 65535", "port");
+      return api_bad_arg("port must be a number from 1 to 65535", "port");
    long v = strtol(port, 0, 10);
    if(v < 1 || v > 65535)
-      return bad_arg("port must be a number from 1 to 65535", "port");
+      return api_bad_arg("port must be a number from 1 to 65535", "port");
    xstring tmp;
    tmp.setf("%ld", v);
    out.set(tmp.get());
@@ -172,36 +64,20 @@ ApiStatus normalize_port(const char *port, xstring_c &out)
 
 // bm:/slot: are expanded by ParsedURL, so they are refused before any parse.
 // A scheme-less host that merely starts with "bm:<digits>" is a host:port.
-ApiStatus classify_text(const char *text, SchemeProbe &sp, bool &is_file_form, bool &explicit_url)
+ApiStatus classify_text(const char *text, ApiSchemeProbe &sp, bool &is_file_form, bool &explicit_url)
 {
-   sp = probe_scheme(text);
+   sp = api_probe_scheme(text);
    if(sp.colon) {
       xstring name;
-      lower_into(text, sp.len, name);
-      if(is_pseudo_scheme(name.get()) && (sp.slashes || !is_digit_char(sp.after_colon)))
+      api_lower_into(text, sp.len, name);
+      if(api_is_pseudo_scheme(name.get()) && (sp.slashes || !api_is_digit_char(sp.after_colon)))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "protocol is not allowed by policy", "proto");
    }
    if(strstr(text, "://") && !sp.slashes)
-      return bad_arg("url must start with a scheme", "url_or_host");
+      return api_bad_arg("url must start with a scheme", "url_or_host");
    is_file_form = sp.colon && !sp.slashes && sp.len == 4 && !strncasecmp(text, "file", 4);
    explicit_url = sp.slashes || is_file_form;
    return ApiStatus::Ok();
-}
-
-// A cd target is a directory name. Text that names a URL (scheme://, or the
-// file:, bm: and slot: forms) is refused by looking at it: url::is_url() builds a
-// ParsedURL, which expands bookmarks and slots (a bookmark that names itself
-// recurses without end). "a:b" is an ordinary relative directory.
-bool looks_like_url(const char *text)
-{
-   SchemeProbe sp = probe_scheme(text);
-   if(!sp.colon)
-      return false;
-   if(sp.slashes)
-      return true;
-   xstring name;
-   lower_into(text, sp.len, name);
-   return is_pseudo_scheme(name.get()) || !strcmp(name.get(), "file");
 }
 
 // Login() resets the cwd to "~" and drops Path::url. Protocols that keep the
@@ -210,10 +86,10 @@ bool looks_like_url(const char *text)
 // BuildAccess does, without userinfo.
 void ensure_cwd_url(const FileAccess *fa, FileAccess::Path &cwd)
 {
-   if(!strcmp(fa->GetProto(), "file") || !url::dir_needs_trailing_slash(fa->GetProto()) || has(cwd.url.get()))
+   if(!strcmp(fa->GetProto(), "file") || !url::dir_needs_trailing_slash(fa->GetProto()) || api_has(cwd.url.get()))
       return;
    xstring path;
-   const char *p = has(cwd.path.get()) ? cwd.path.get() : "~";
+   const char *p = api_has(cwd.path.get()) ? cwd.path.get() : "~";
    if(p[0] != '/')
       path.append('/');
    path.append(p);
@@ -222,7 +98,7 @@ void ensure_cwd_url(const FileAccess *fa, FileAccess::Path &cwd)
    ParsedURL ru;   // assembled from the object's own fields, nothing is parsed
    ru.proto.set(fa->GetVisualProto());
    ru.host.set(fa->GetHostName());
-   if(has(fa->GetPort()))
+   if(api_has(fa->GetPort()))
       ru.port.set(fa->GetPort());
    ru.path.set(path.get());
    xstring rebuilt;
@@ -235,10 +111,10 @@ void ensure_cwd_url(const FileAccess *fa, FileAccess::Path &cwd)
 void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstring_c &port, xstring_c &user,
                    bool &has_password, xstring_c &connect_url, xstring_c &remote_cwd, bool &is_connected)
 {
-   proto.set(nz(fa->GetVisualProto()));
-   host.set(nz(fa->GetHostName()));
-   port.set(nz(fa->GetPort()));
-   user.set(nz(fa->GetUser()));
+   proto.set(api_nz(fa->GetVisualProto()));
+   host.set(api_nz(fa->GetHostName()));
+   port.set(api_nz(fa->GetPort()));
+   user.set(api_nz(fa->GetUser()));
    const char *pw = fa->GetPassword();
    has_password = pw && *pw;
 
@@ -252,94 +128,12 @@ void fill_endpoint(const FileAccess *fa, xstring_c &proto, xstring_c &host, xstr
    // inside a nested URL's password no longer ends the URL early. The encoding
    // is lossless, so ordinary paths come out unchanged.
    xstring cwd_enc;
-   cwd_enc.set(url::encode(nz(fa->GetCwd().path.get()), URL_PATH_UNSAFE).get());
+   cwd_enc.set(url::encode(api_nz(fa->GetCwd().path.get()), URL_PATH_UNSAFE).get());
    xstring cwd_red;
    ApiPolicy::RedactUrl(cwd_enc.get(), cwd_red);
-   remote_cwd.set(url::decode(nz(cwd_red.get())));
+   remote_cwd.set(url::decode(api_nz(cwd_red.get())));
 
    is_connected = fa->IsConnected() != 0;
-}
-
-// True when "://" follows text[end], possibly after more scheme characters.
-bool scheme_delimiter_follows(const char *text, size_t end)
-{
-   while(is_scheme_body(text[end]))
-      end++;
-   return !strncmp(text + end, "://", 3);
-}
-
-// True when text[pos, pos+len) lies wholly inside the scheme token of a "scheme://".
-bool inside_scheme_token(const char *text, size_t pos, size_t len)
-{
-   for(size_t i = 0; i < len; i++) {
-      if(!is_scheme_body(text[pos + i]))
-         return false;
-   }
-   return scheme_delimiter_follows(text, pos + len);
-}
-
-bool has_url_delimiter(const char *s)
-{
-   return strpbrk(s, ":/@") != 0;
-}
-
-// Replaces every occurrence of secret in text (appending to out), except a match
-// that is only part of a URL scheme. Sets *delimiter_hit when a secret that
-// contains URL delimiters occurs at all, or any match is directly followed by
-// "://": such a match may have hidden a URL.
-void mask_secret(const char *text, const char *secret, xstring &out, bool *delimiter_hit)
-{
-   size_t secret_len = has(secret) ? strlen(secret) : 0;
-   bool delim = secret_len > 0 && has_url_delimiter(secret);
-   const char *base = nz(text);
-   const char *s = base;
-   while(*s) {
-      if(secret_len > 0 && !strncmp(s, secret, secret_len)
-      && !inside_scheme_token(base, s - base, secret_len)) {
-         if(delimiter_hit && (delim || scheme_delimiter_follows(base, s - base + secret_len)))
-            *delimiter_hit = true;
-         out.append("***");
-         s += secret_len;
-      } else {
-         out.append(*s++);
-      }
-   }
-}
-
-// Server and library messages may echo the password, either inside a URL or as
-// plain text. The password (encoded form first, then literal) goes first, on the
-// original text, so that no fragment survives the URL scan. A password that
-// contains URL delimiters can swallow the delimiters of a URL in the text and
-// hide it from the scan: then the whole text is dropped (fail closed).
-void redact_error_text(const char *raw, const char *password, xstring_c &out)
-{
-   xstring step1;
-   step1.set(nz(raw));
-   bool delimiter_hit = false;
-   if(has(password)) {
-      xstring encoded;
-      encoded.set(url::encode(password, URL_PASS_UNSAFE));
-      if(encoded.length() > 0 && strcmp(encoded.get(), password) != 0) {
-         xstring tmp;
-         mask_secret(step1.get(), encoded.get(), tmp, &delimiter_hit);
-         step1.set(tmp.get() ? tmp.get() : "");
-      }
-      xstring tmp;
-      mask_secret(step1.get(), password, tmp, &delimiter_hit);
-      step1.set(tmp.get() ? tmp.get() : "");
-   }
-   if(delimiter_hit) {
-      out.set("***");
-      return;
-   }
-   xstring red;
-   ApiPolicy::RedactEmbeddedUrls(nz(step1.get()), red);
-   out.set(red.length() > 0 ? red.get() : "");
-}
-
-lftp_api_err_t map_access_error(int res)
-{
-   return res == FileAccess::NO_FILE ? LFTP_API_ERR_NOT_FOUND : LFTP_API_ERR_REMOTE_PROTOCOL;
 }
 
 bool is_local_access(const FileAccess *fa)
@@ -347,18 +141,29 @@ bool is_local_access(const FileAccess *fa)
    return !strcmp(fa->GetProto(), "file");
 }
 
+// Cached listings and HTTP challenges hold a copy of the session's login. They
+// must not outlive the session that made them (see the credential rules in the
+// Milestone 3 design, D4): drop them when the session ends or its login changes.
+void forget_cached_credentials(FileAccess *fa)
+{
+   if(is_local_access(fa))
+      return;
+   FileAccess::cache->ForgetSite(fa);
+   fa->ForgetCredentials();
+}
+
 // Slot names are framed by whitespace in KeyValueDB: [A-Za-z0-9._-]{1,64}.
 ApiStatus check_slot_name(const char *name)
 {
    if(!name || !*name)
-      return bad_arg("slot name is required", "slot_name");
+      return api_bad_arg("slot name is required", "slot_name");
    size_t len = strlen(name);
    if(len > 64)
-      return bad_arg("slot name is longer than 64 characters", "slot_name");
+      return api_bad_arg("slot name is longer than 64 characters", "slot_name");
    for(size_t i = 0; i < len; i++) {
       char c = name[i];
-      if(!(is_alpha_char(c) || is_digit_char(c) || c == '.' || c == '_' || c == '-'))
-         return bad_arg("slot name may only contain letters, digits, '.', '_' and '-'", "slot_name");
+      if(!(api_is_alpha_char(c) || api_is_digit_char(c) || c == '.' || c == '_' || c == '-'))
+         return api_bad_arg("slot name may only contain letters, digits, '.', '_' and '-'", "slot_name");
    }
    return ApiStatus::Ok();
 }
@@ -392,7 +197,7 @@ ApiStatus store_slot(const char *name, const FileAccess *fa, xstring_c *snapshot
    // A slot the CLI created from an unusable URL has no session.
    if(!stored && slot_exists(name))
       ConnectionSlot::Delete(name);
-   if(stored && stored->SameSiteAs(fa) && !strcmp(nz(stored->GetVisualProto()), nz(fa->GetVisualProto())))
+   if(stored && stored->SameSiteAs(fa) && !strcmp(api_nz(stored->GetVisualProto()), api_nz(fa->GetVisualProto())))
       ConnectionSlot::SetCwd(name, fa->GetCwd());   // same login: only the directory moved, no clone
    else
       ConnectionSlot::Replace(name, fa);
@@ -469,6 +274,7 @@ SessionSlotService::~SessionSlotService()
    for(int i = 0; i < sessions.count(); i++) {
       FileAccess *fa = sessions[i]->fa.get_non_const();
       if(fa) {
+         forget_cached_credentials(fa);
          fa->Close();
          fa->Disconnect();
       }
@@ -479,7 +285,7 @@ SessionSlotService::SessionEntry *SessionSlotService::FindEntry(const char *sess
                                                                 ApiStatus *error_out) const
 {
    if(!session_id || !*session_id) {
-      *error_out = bad_arg("session id is required", "session_id");
+      *error_out = api_bad_arg("session id is required", "session_id");
       return 0;
    }
    for(int i = 0; i < sessions.count(); i++) {
@@ -500,11 +306,11 @@ void SessionSlotService::FillInfo(const SessionEntry *e, ApiSessionInfo *out) co
    out->session_id.set(e->id.get());
    fill_endpoint(e->fa.get(), out->proto, out->host, out->port, out->user, out->has_password,
                  out->connect_url, out->remote_cwd, out->is_connected);
-   out->local_cwd.set(nz(e->local_cwd.get()));
+   out->local_cwd.set(api_nz(e->local_cwd.get()));
    out->slot_name.set(IsBindingIntact(e) ? e->slot_name.get() : "");
    out->state = e->state;
    out->last_error_code = e->last_error_code;
-   out->last_error.set(nz(e->last_error.get()));
+   out->last_error.set(api_nz(e->last_error.get()));
 }
 
 // Initial local_cwd: the process cwd only when policy allows it, otherwise the
@@ -518,34 +324,21 @@ void SessionSlotService::InitialLocalCwd(xstring_c &out) const
       out.set(canon.get());
       return;
    }
-   out.set(nz(policy.FirstAllowedLocalDir()));
+   out.set(api_nz(policy.FirstAllowedLocalDir()));
 }
 
 ApiStatus SessionSlotService::ConfineLocalDir(const char *path, const char *base_dir,
                                               xstring_c *canonical_out) const
 {
    if(!path || !*path)
-      return bad_arg("local path is empty", "local_path");
-   if(!text_is_safe(path, true))
-      return unsafe_text("local_path");
+      return api_bad_arg("local path is empty", "local_path");
+   if(!api_text_is_safe(path, true))
+      return api_unsafe_text("local_path");
 
    xstring candidate;
-   if(path[0] == '~' && (path[1] == 0 || path[1] == '/')) {
-      const char *home = getenv("HOME");
-      if(!home || home[0] != '/')
-         return bad_arg("HOME is not usable for ~ expansion", "local_path");
-      candidate.set(home);
-      candidate.append(path + 1);
-   } else if(path[0] == '/') {
-      candidate.set(path);
-   } else {
-      if(!base_dir || !*base_dir)
-         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no confined local directory is available", "local_path");
-      candidate.set(base_dir);
-      if(!candidate.ends_with("/"))
-         candidate.append('/');
-      candidate.append(path);
-   }
+   ApiStatus joined = api_join_local(base_dir, path, "local_path", candidate);
+   if(!joined.ok())
+      return joined;
 
    xstring_c canonical;
    ApiStatus st = policy.ValidateLocalPath(candidate.get(), &canonical);
@@ -574,39 +367,39 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
                                             OpenTarget &t) const
 {
    // 1. control characters, raw and percent-encoded, in every text input
-   if(!text_is_safe(p.url_or_host.get(), true))
-      return unsafe_text("url_or_host");
-   if(!text_is_safe(p.proto.get(), true))
-      return unsafe_text("proto");
-   if(!text_is_safe(p.port.get(), true))
-      return unsafe_text("port");
+   if(!api_text_is_safe(p.url_or_host.get(), true))
+      return api_unsafe_text("url_or_host");
+   if(!api_text_is_safe(p.proto.get(), true))
+      return api_unsafe_text("proto");
+   if(!api_text_is_safe(p.port.get(), true))
+      return api_unsafe_text("port");
    // user, password and slot name are literal text and never URL-decoded, so only raw
    // control characters matter: "%0a" inside a password must reach the server unchanged.
    // Parts decoded from a URL are re-checked after parsing.
-   if(!text_is_safe(p.user.get(), false))
-      return unsafe_text("user");
-   if(!text_is_safe(p.password.get(), false))
-      return unsafe_text("password");
-   if(!text_is_safe(p.slot_name.get(), false))
-      return unsafe_text("slot_name");
+   if(!api_text_is_safe(p.user.get(), false))
+      return api_unsafe_text("user");
+   if(!api_text_is_safe(p.password.get(), false))
+      return api_unsafe_text("password");
+   if(!api_text_is_safe(p.slot_name.get(), false))
+      return api_unsafe_text("slot_name");
 
    ApiStatus st;
-   if(has(p.slot_name)) {
+   if(api_has(p.slot_name)) {
       st = check_slot_name(p.slot_name.get());
       if(!st.ok())
          return st;
    }
    xstring param_proto;
-   if(has(p.proto)) {
+   if(api_has(p.proto)) {
       st = policy.CheckProtocol(p.proto.get());
       if(!st.ok())
          return st;
-      lower_into(p.proto.get(), strlen(p.proto.get()), param_proto);
+      api_lower_into(p.proto.get(), strlen(p.proto.get()), param_proto);
    }
 
    // 2. bookmark lookup for scheme-less text that is a legal bookmark name
-   const char *text = nz(p.url_or_host.get());
-   SchemeProbe sp;
+   const char *text = api_nz(p.url_or_host.get());
+   ApiSchemeProbe sp;
    bool is_file_form = false;
    bool explicit_url = false;
    st = classify_text(text, sp, is_file_form, explicit_url);
@@ -614,19 +407,19 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       return st;
 
    xstring_c bookmark_url;
-   if(!explicit_url && !p.no_bookmark && !has(p.proto) && *text) {
+   if(!explicit_url && !p.no_bookmark && !api_has(p.proto) && *text) {
       st = bookmarks.LookupValidatedBookmarkRawUrl(text, &bookmark_url);
       if(st.ok()) {
-         text = nz(bookmark_url.get());
-         if(!text_is_safe(text, true))
-            return unsafe_text("url_or_host");
+         text = api_nz(bookmark_url.get());
+         if(!api_text_is_safe(text, true))
+            return api_unsafe_text("url_or_host");
          st = classify_text(text, sp, is_file_form, explicit_url);
          if(!st.ok())
             return st;
          if(!explicit_url)
-            return bad_arg("stored bookmark is not a usable url", "url_or_host");
+            return api_bad_arg("stored bookmark is not a usable url", "url_or_host");
       } else if(st.code == LFTP_API_ERR_NOT_FOUND
-             || (st.code == LFTP_API_ERR_INVALID_ARGUMENT && !strcmp(nz(st.field.get()), "name"))) {
+             || (st.code == LFTP_API_ERR_INVALID_ARGUMENT && !strcmp(api_nz(st.field.get()), "name"))) {
          // not a bookmark: the text is a host name
       } else {
          return st;   // a stored but rejected bookmark is never dialled as a host
@@ -638,14 +431,14 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
    xstring norm;
    if(explicit_url) {
       size_t slen = is_file_form ? 4 : sp.len;
-      lower_into(text, slen, scheme);
+      api_lower_into(text, slen, scheme);
       st = policy.CheckProtocol(scheme.get());
       if(!st.ok())
          return st;
-      if(is_pseudo_scheme(scheme.get()))
+      if(api_is_pseudo_scheme(scheme.get()))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "protocol is not allowed by policy", "proto");
       if(param_proto.length() > 0 && strcmp(param_proto.get(), scheme.get()) != 0)
-         return bad_arg("proto does not match the url scheme", "proto");
+         return api_bad_arg("proto does not match the url scheme", "proto");
       norm.set(scheme.get());
       norm.append(text + slen);
    } else {
@@ -653,10 +446,10 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       st = policy.CheckProtocol(scheme.get());
       if(!st.ok())
          return st;
-      if(is_pseudo_scheme(scheme.get()))
+      if(api_is_pseudo_scheme(scheme.get()))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "protocol is not allowed by policy", "proto");
       if(!*text && strcmp(scheme.get(), "file") != 0)
-         return bad_arg("host is required", "url_or_host");
+         return api_bad_arg("host is required", "url_or_host");
       norm.set(scheme.get());
       norm.append("://");
       norm.append(text);
@@ -666,22 +459,22 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
    ParsedURL u;
    u.parse(norm.get(), true);
    if(!u.proto || strcmp(u.proto.get(), scheme.get()) != 0)
-      return bad_arg("url is not understood", "url_or_host");
-   if(!text_is_safe(u.user.get(), false) || !text_is_safe(u.pass.get(), false)
-   || !text_is_safe(u.host.get(), false) || !text_is_safe(u.path.get(), false)
-   || u.path.length() != strlen(nz(u.path.get())))
-      return unsafe_text("url_or_host");
+      return api_bad_arg("url is not understood", "url_or_host");
+   if(!api_text_is_safe(u.user.get(), false) || !api_text_is_safe(u.pass.get(), false)
+   || !api_text_is_safe(u.host.get(), false) || !api_text_is_safe(u.path.get(), false)
+   || u.path.length() != strlen(api_nz(u.path.get())))
+      return api_unsafe_text("url_or_host");
 
    t.scheme.set(scheme.get());
 
    if(!strcmp(scheme.get(), "file")) {
       t.is_file = true;
-      if(has(p.user) || p.has_password || has(p.port) || p.anonymous
-      || has(u.user) || u.pass.get() || has(u.port))
-         return bad_arg("file sessions take no user, password or port", "url_or_host");
+      if(api_has(p.user) || p.has_password || api_has(p.port) || p.anonymous
+      || api_has(u.user) || u.pass.get() || api_has(u.port))
+         return api_bad_arg("file sessions take no user, password or port", "url_or_host");
       const char *h = u.host.get();
       if(h && *h && strcasecmp(h, "localhost") != 0)
-         return bad_arg("file sessions cannot name a remote host", "url_or_host");
+         return api_bad_arg("file sessions cannot name a remote host", "url_or_host");
       const char *path = u.path.get();
       if(!path || !*path) {
          if(!initial_local_cwd || !*initial_local_cwd)
@@ -690,7 +483,7 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       }
       if(path[0] == '/' || (path[0] == '~' && (path[1] == 0 || path[1] == '/')))
          return ConfineLocalDir(path, 0, &t.local_dir);
-      return bad_arg("file path must be absolute or start with ~", "url_or_host");
+      return api_bad_arg("file path must be absolute or start with ~", "url_or_host");
    }
 
    // remote protocols: host, port, credentials
@@ -699,37 +492,37 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       return st;
    t.host.set(u.host.get());
 
-   const char *port_text = has(p.port) ? p.port.get() : (has(u.port) ? u.port.get() : 0);
+   const char *port_text = api_has(p.port) ? p.port.get() : (api_has(u.port) ? u.port.get() : 0);
    if(port_text) {
       st = normalize_port(port_text, t.port);
       if(!st.ok())
          return st;
    }
 
-   const char *url_user = has(u.user) ? u.user.get() : 0;
-   const char *user = has(p.user) ? p.user.get() : url_user;
+   const char *url_user = api_has(u.user) ? u.user.get() : 0;
+   const char *user = api_has(p.user) ? p.user.get() : url_user;
    bool has_pass = false;
    const char *pass = 0;
    if(p.has_password) {
       has_pass = true;
-      pass = nz(p.password.get());
-   } else if(u.pass.get() && (!has(p.user) || (url_user && !strcmp(p.user.get(), url_user)))) {
+      pass = api_nz(p.password.get());
+   } else if(u.pass.get() && (!api_has(p.user) || (url_user && !strcmp(p.user.get(), url_user)))) {
       has_pass = true;
       pass = u.pass.get();
    }
 
    if(p.anonymous) {
       if(user || has_pass)
-         return bad_arg("anonymous login cannot carry a user or password", "anonymous");
+         return api_bad_arg("anonymous login cannot carry a user or password", "anonymous");
       t.anonymous = true;
    } else {
       if(user && !has_pass)
-         return bad_arg("a user name requires a password; pass an empty password for a blank one", "password");
+         return api_bad_arg("a user name requires a password; pass an empty password for a blank one", "password");
       if(!user && has_pass)
-         return bad_arg("a password requires a user name", "user");
+         return api_bad_arg("a password requires a user name", "user");
    }
    if(user && user[0] == '-' && (!strcmp(scheme.get(), "sftp") || !strcmp(scheme.get(), "fish")))
-      return bad_arg("user name must not start with '-'", "user");
+      return api_bad_arg("user name must not start with '-'", "user");
 
    if(user)
       t.user.set(user);
@@ -737,7 +530,7 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       t.pass.set(pass);
       t.has_pass = true;
    }
-   if(has(u.path))
+   if(api_has(u.path))
       t.path.set(u.path.get());
    return ApiStatus::Ok();
 }
@@ -748,13 +541,13 @@ ApiStatus SessionSlotService::BuildAccess(const OpenTarget &t, FileAccess **out_
    if(t.is_file)
       fa = FileAccess::New(t.scheme.get(), 0, 0);
    else
-      fa = FileAccess::New(t.scheme.get(), t.host.get(), has(t.port) ? t.port.get() : 0);
+      fa = FileAccess::New(t.scheme.get(), t.host.get(), api_has(t.port) ? t.port.get() : 0);
    if(!fa)
-      return bad_arg("protocol is not supported", "proto");
+      return api_bad_arg("protocol is not supported", "proto");
 
    // FileAccess::New may substitute another protocol (ftp -> hftp behind an http
    // proxy); the allowlist covers the class that will really run.
-   ApiStatus pst = policy.CheckProtocol(nz(fa->GetProto()));
+   ApiStatus pst = policy.CheckProtocol(api_nz(fa->GetProto()));
    if(!pst.ok()) {
       SMTaskRef<FileAccess> unused;
       unused = fa;
@@ -766,9 +559,9 @@ ApiStatus SessionSlotService::BuildAccess(const OpenTarget &t, FileAccess **out_
       fa->SetCwd(FileAccess::Path(t.local_dir.get()));
    } else {
       // explicit Login with a non-NULL password: no ~/.netrc, no other session's password
-      if(has(t.user))
+      if(api_has(t.user))
          fa->Login(t.user.get(), t.has_pass ? t.pass.get() : "");
-      if(has(t.path)) {
+      if(api_has(t.path)) {
          bool is_file = false;
          xstring rebuilt;
          if(url::dir_needs_trailing_slash(t.scheme.get()) || url::dir_needs_trailing_slash(fa->GetProto())) {
@@ -776,7 +569,7 @@ ApiStatus SessionSlotService::BuildAccess(const OpenTarget &t, FileAccess **out_
             ParsedURL ru;
             ru.proto.set(t.scheme.get());
             ru.host.set(t.host.get());
-            if(has(t.port))
+            if(api_has(t.port))
                ru.port.set(t.port.get());
             ru.path.set(t.path.get());
             ru.CombineTo(rebuilt);   // without userinfo
@@ -810,9 +603,9 @@ ApiStatus SessionSlotService::OpenSession(const ApiSessionOpenParams &params, Ap
    id.setf("s%lu", ++next_id);
    e->id.set(id.get());
    e->fa = fa;
-   e->local_cwd.set(nz(initial.get()));
+   e->local_cwd.set(api_nz(initial.get()));
    sessions.append(e);
-   if(has(params.slot_name)) {
+   if(api_has(params.slot_name)) {
       if(params.verify && !target.is_file) {
          e->pending_slot.set(params.slot_name.get());   // bound after the server agreed
       } else {
@@ -889,7 +682,7 @@ void SessionSlotService::FinishChange(SessionEntry *e)
    e->verifying_login = false;
    e->prev_user.set(0);   // do not keep a second copy of the old password around
    e->prev_pass.set(0);
-   if(has(e->pending_slot)) {
+   if(api_has(e->pending_slot)) {
       xstring_c name;
       name.set(e->pending_slot.get());
       e->pending_slot.set(0);
@@ -917,14 +710,16 @@ void SessionSlotService::FailVerification(SessionEntry *e, int res)
    FileAccess *fa = e->fa.get_non_const();
    // the message must be read before Close(), which clears it; it can echo the password
    xstring_c text;
-   redact_error_text(fa->StrError(res), fa->GetPassword(), text);
-   lftp_api_err_t code = map_access_error(res);
+   api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
+   lftp_api_err_t code = api_map_access_error(res);
 
    fa->Close();
    if(e->verifying_login) {
-      // back to the credentials that worked, and the directory the session was in
+      // back to the credentials that worked, and the directory the session was in;
+      // nothing fetched with the refused ones stays behind
+      forget_cached_credentials(fa);
       fa->Disconnect();
-      fa->Login(e->prev_user.get(), e->prev_user.get() ? nz(e->prev_pass.get()) : 0);
+      fa->Login(e->prev_user.get(), e->prev_user.get() ? api_nz(e->prev_pass.get()) : 0);
       fa->SetCwd(e->prev_cwd);
       fa->DontSleep();
    } else if(e->verifying_cd) {
@@ -971,7 +766,9 @@ ApiStatus SessionSlotService::StartLogin(SessionEntry *e, const char *user, cons
    e->prev_pass.set(fa->GetPassword());
    e->prev_cwd = fa->GetCwd();
 
-   // Login() keeps a live connection that belongs to the old credentials
+   // Login() keeps a live connection that belongs to the old credentials, and the
+   // caches keep what was fetched with them
+   forget_cached_credentials(fa);
    fa->Close();
    fa->Disconnect();
    fa->Login(user, pass);   // pass is NULL only for the anonymous login
@@ -995,21 +792,21 @@ ApiStatus SessionSlotService::LoginSession(const char *session_id, const char *u
    SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
-   if(!has(user))
-      return bad_arg("user name is required; use the anonymous login for none", "user");
+   if(!api_has(user))
+      return api_bad_arg("user name is required; use the anonymous login for none", "user");
    if(!password)
-      return bad_arg("a user name requires a password; pass an empty password for a blank one", "password");
-   if(!text_is_safe(user, false))
-      return unsafe_text("user");
-   if(!text_is_safe(password, false))
-      return unsafe_text("password");
+      return api_bad_arg("a user name requires a password; pass an empty password for a blank one", "password");
+   if(!api_text_is_safe(user, false))
+      return api_unsafe_text("user");
+   if(!api_text_is_safe(password, false))
+      return api_unsafe_text("password");
 
    FileAccess *fa = e->fa.get_non_const();
    // Login() and Connect() reset the cwd to "~", which would leave the confined directory
    if(is_local_access(fa))
-      return bad_arg("file sessions have no login", "session_id");
+      return api_bad_arg("file sessions have no login", "session_id");
    if(user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
-      return bad_arg("user name must not start with '-'", "user");
+      return api_bad_arg("user name must not start with '-'", "user");
    ApiStatus busy = CheckIdle(e);
    if(!busy.ok())
       return busy;
@@ -1028,7 +825,7 @@ ApiStatus SessionSlotService::AnonymousLoginSession(const char *session_id, bool
    if(!e)
       return err;
    if(is_local_access(e->fa.get()))
-      return bad_arg("file sessions have no login", "session_id");
+      return api_bad_arg("file sessions have no login", "session_id");
    ApiStatus busy = CheckIdle(e);
    if(!busy.ok())
       return busy;
@@ -1047,12 +844,12 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
    SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
-   if(!has(remote_path))
-      return bad_arg("remote path is empty", "remote_path");
-   if(!text_is_safe(remote_path, true))
-      return unsafe_text("remote_path");
-   if(looks_like_url(remote_path))
-      return bad_arg("remote path must be a directory name, not a URL", "remote_path");
+   if(!api_has(remote_path))
+      return api_bad_arg("remote path is empty", "remote_path");
+   if(!api_text_is_safe(remote_path, true))
+      return api_unsafe_text("remote_path");
+   if(api_looks_like_url(remote_path))
+      return api_bad_arg("remote path must be a directory name, not a URL", "remote_path");
 
    FileAccess *fa = e->fa.get_non_const();
    ApiStatus busy = CheckIdle(e);
@@ -1124,6 +921,9 @@ ApiStatus SessionSlotService::CloseSession(const char *session_id, bool disconne
 
    FileAccess *fa = e->fa.get_non_const();
    fa->Close();   // aborts any operation still running on the object
+   // A session pooled on purpose keeps its password in the pool (Milestone 2), but
+   // no listing or challenge fetched with it stays in the global caches.
+   forget_cached_credentials(fa);
    // only a session in a settled state is worth keeping: an unfinished or failed
    // verification may have left the object half connected or with unproven credentials
    bool pool_it = !disconnect && e->state == LFTP_API_SESSION_READY
@@ -1146,11 +946,45 @@ ApiStatus SessionSlotService::BorrowSessionFileAccess(const char *session_id, Fi
    if(!e)
       return err;
    if(!out_fa)
-      return bad_arg("output pointer is null", "out_fa");
+      return api_bad_arg("output pointer is null", "out_fa");
    ApiStatus busy = CheckIdle(e);   // verifying, or an operation a previous borrower left open
    if(!busy.ok())
       return busy;
    *out_fa = e->fa.get_non_const();
+   return ApiStatus::Ok();
+}
+
+ApiStatus SessionSlotService::CloneForOperation(const char *session_id, FileAccess **out_fa)
+{
+   if(out_fa)
+      *out_fa = 0;
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   if(!out_fa)
+      return api_bad_arg("output pointer is null", "out_fa");
+   if(e->state == LFTP_API_SESSION_VERIFYING)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "session is being verified", "session_id");
+
+   const FileAccess *fa = e->fa.get();
+   ApiStatus st = policy.CheckProtocol(api_nz(fa->GetVisualProto()));
+   if(!st.ok())
+      return st;
+   st = policy.CheckProtocol(api_nz(fa->GetProto()));   // the class that really runs
+   if(!st.ok())
+      return st;
+   // An SFTP server chooses the directory it reports; a control character in it would
+   // reach the remote protocol in every path built from it.
+   if(!is_local_access(fa)
+   && (!api_text_is_safe(fa->GetCwd().path.get(), false) || !api_text_is_safe(fa->GetCwd().url.get(), false)))
+      return api_bad_arg("remote working directory contains control characters", "remote_cwd");
+
+   FileAccess *copy = fa->Clone();
+   if(!copy)
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session cannot be cloned", "session_id");
+   copy->RestrictRedirects();
+   *out_fa = copy;
    return ApiStatus::Ok();
 }
 
@@ -1161,8 +995,8 @@ ApiStatus SessionSlotService::GetSessionLocalCwd(const char *session_id, xstring
    if(!e)
       return err;
    if(!out_local_cwd)
-      return bad_arg("output pointer is null", "out_local_cwd");
-   out_local_cwd->set(nz(e->local_cwd.get()));
+      return api_bad_arg("output pointer is null", "out_local_cwd");
+   out_local_cwd->set(api_nz(e->local_cwd.get()));
    return ApiStatus::Ok();
 }
 
@@ -1175,7 +1009,7 @@ ApiStatus SessionSlotService::GetSessionLocalCwd(const char *session_id, xstring
 // is no longer ours: it is neither updated nor re-created.
 bool SessionSlotService::IsBindingIntact(const SessionEntry *e) const
 {
-   if(!has(e->slot_name) || !has(e->slot_snapshot))
+   if(!api_has(e->slot_name) || !api_has(e->slot_snapshot))
       return false;
    const FileAccess *stored = ConnectionSlot::FindSession(e->slot_name.get());
    if(!stored)
@@ -1191,12 +1025,12 @@ void SessionSlotService::UnbindHolders(const char *slot_name, const SessionEntry
       SessionEntry *o = sessions[i].get_non_const();
       if(o == except)
          continue;
-      if(has(o->slot_name) && !strcmp(o->slot_name.get(), slot_name)) {
+      if(api_has(o->slot_name) && !strcmp(o->slot_name.get(), slot_name)) {
          o->slot_name.set(0);
          o->slot_snapshot.set(0);
       }
       // an explicit slot operation is newer than a binding still waiting for its verification
-      if(has(o->pending_slot) && !strcmp(o->pending_slot.get(), slot_name))
+      if(api_has(o->pending_slot) && !strcmp(o->pending_slot.get(), slot_name))
          o->pending_slot.set(0);
    }
 }
@@ -1221,7 +1055,7 @@ ApiStatus SessionSlotService::BindAndWrite(SessionEntry *e, const char *slot_nam
 
 void SessionSlotService::PushToSlot(SessionEntry *e)
 {
-   if(!has(e->slot_name))
+   if(!api_has(e->slot_name))
       return;
    if(!IsBindingIntact(e)) {
       e->slot_name.set(0);
@@ -1240,50 +1074,50 @@ void SessionSlotService::PushToSlot(SessionEntry *e)
 
 ApiStatus SessionSlotService::CheckForeignAccess(const FileAccess *fa, xstring_c *file_dir) const
 {
-   ApiStatus st = policy.CheckProtocol(nz(fa->GetVisualProto()));
+   ApiStatus st = policy.CheckProtocol(api_nz(fa->GetVisualProto()));
    if(!st.ok())
       return st;
-   st = policy.CheckProtocol(nz(fa->GetProto()));   // the class that really runs, after any substitution
+   st = policy.CheckProtocol(api_nz(fa->GetProto()));   // the class that really runs, after any substitution
    if(!st.ok())
       return st;
 
    if(is_local_access(fa)) {
       const char *cwd = fa->GetCwd().path.get();
-      if(!has(cwd))
+      if(!api_has(cwd))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no confined local directory is available", "remote_cwd");
       return ConfineLocalDir(cwd, 0, file_dir);   // absolute or "~" only, inside the allowed roots
    }
 
    const char *host = fa->GetHostName();
-   if(!has(host))
+   if(!api_has(host))
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no host", "host");
-   if(!text_is_safe(host, false))
-      return unsafe_text("host");
+   if(!api_text_is_safe(host, false))
+      return api_unsafe_text("host");
    st = ApiPolicy::CheckHost(host);
    if(!st.ok())
       return st;
    const char *user = fa->GetUser();
-   if(!text_is_safe(user, false))
-      return unsafe_text("user");
-   if(has(user) && user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
-      return bad_arg("user name must not start with '-'", "user");
-   if(!text_is_safe(fa->GetPassword(), false))
-      return unsafe_text("password");
-   if(has(fa->GetPort())) {
+   if(!api_text_is_safe(user, false))
+      return api_unsafe_text("user");
+   if(api_has(user) && user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
+      return api_bad_arg("user name must not start with '-'", "user");
+   if(!api_text_is_safe(fa->GetPassword(), false))
+      return api_unsafe_text("password");
+   if(api_has(fa->GetPort())) {
       xstring_c port;
       st = normalize_port(fa->GetPort(), port);
       if(!st.ok())
          return st;
    }
-   if(!text_is_safe(fa->GetCwd().path.get(), false) || !text_is_safe(fa->GetCwd().url.get(), false))
-      return unsafe_text("remote_cwd");
+   if(!api_text_is_safe(fa->GetCwd().path.get(), false) || !api_text_is_safe(fa->GetCwd().url.get(), false))
+      return api_unsafe_text("remote_cwd");
    return ApiStatus::Ok();
 }
 
 ApiStatus SessionSlotService::AdoptAccess(FileAccess *fa, const char *file_dir, ApiSessionInfo *out)
 {
    fa->Close();
-   if(has(file_dir))
+   if(api_has(file_dir))
       fa->SetCwd(FileAccess::Path(file_dir));   // the validated, canonical directory
    xstring_c initial;
    InitialLocalCwd(initial);
@@ -1293,7 +1127,7 @@ ApiStatus SessionSlotService::AdoptAccess(FileAccess *fa, const char *file_dir, 
    id.setf("s%lu", ++next_id);
    e->id.set(id.get());
    e->fa = fa;
-   e->local_cwd.set(nz(initial.get()));
+   e->local_cwd.set(api_nz(initial.get()));
    sessions.append(e);
    FillInfo(e, out);
    return ApiStatus::Ok();
@@ -1379,7 +1213,7 @@ ApiStatus SessionSlotService::SetSlotUrl(const char *slot_name, const char *url,
    if(!st.ok())
       return st;
    ApiSessionOpenParams params;
-   params.url_or_host.set(nz(url));
+   params.url_or_host.set(api_nz(url));
    OpenTarget target;
    st = ResolveTarget(params, 0, target);   // the same checks as OpenSession, before FileAccess::New
    if(!st.ok())
@@ -1408,7 +1242,7 @@ ApiStatus SessionSlotService::OpenSessionFromSlot(const char *slot_name, ApiSess
    const FileAccess *stored = ConnectionSlot::FindSession(slot_name);
    if(!stored) {
       if(slot_exists(slot_name))
-         return bad_arg("slot has no usable location", "slot_name");
+         return api_bad_arg("slot has no usable location", "slot_name");
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "slot not found", "slot_name");
    }
    xstring_c dir;
@@ -1456,7 +1290,7 @@ ApiStatus SessionSlotService::ListCachedSessions(xarray_p<ApiCachedSessionEntry>
 ApiStatus SessionSlotService::AdoptCachedSession(int pool_index, ApiSessionInfo *out)
 {
    if(pool_index < 0 || pool_index >= SessionPool::PoolCapacity())
-      return bad_arg("pool index is out of range", "pool_index");
+      return api_bad_arg("pool index is out of range", "pool_index");
    const FileAccess *pooled = SessionPool::PeekSession(pool_index);
    if(!pooled)
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");
@@ -1473,7 +1307,7 @@ ApiStatus SessionSlotService::AdoptCachedSession(int pool_index, ApiSessionInfo 
 ApiStatus SessionSlotService::CloseCachedSession(int pool_index)
 {
    if(pool_index < 0 || pool_index >= SessionPool::PoolCapacity())
-      return bad_arg("pool index is out of range", "pool_index");
+      return api_bad_arg("pool index is out of range", "pool_index");
    if(!SessionPool::CloseSession(pool_index))
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");
    return ApiStatus::Ok();

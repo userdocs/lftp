@@ -160,6 +160,7 @@ protected:
    bool ascii;
    bool norest_manual;
    bool fragile;
+   bool restrict_redirects;
 
    int	priority;   // higher priority can take over other session.
    int	last_priority;
@@ -201,6 +202,14 @@ public:
    bool SameProtoAs(const FileAccess *fa) const { return !strcmp(GetProto(),fa->GetProto()); }
    virtual FileAccess *Clone() const = 0;
    virtual const char *ProtocolSubstitution(const char *host) { return 0; }
+
+   // When set, a redirect found in a directory listing is followed only if
+   // its URL has this object's own protocol, host and port. Copied by Clone().
+   void RestrictRedirects(bool y=true) { restrict_redirects=y; }
+   bool RedirectsRestricted() const { return restrict_redirects; }
+   // Drop credentials this object's site has left in process-wide caches
+   // other than LsCache (see HttpAuth). Empty unless a protocol keeps any.
+   virtual void ForgetCredentials() {}
 
    const char *GetVisualProto() const { return vproto?vproto.get():GetProto(); }
    void SetVisualProto(const char *p) { vproto.set(p); }

@@ -230,6 +230,7 @@ public:
 
    bool SameSiteAs(const FileAccess *fa) const;
    bool SameLocationAs(const FileAccess *fa) const;
+   void ForgetCredentials();
 
    DirList *MakeDirList(ArgV *a);
    Glob *MakeGlob(const char *pattern);

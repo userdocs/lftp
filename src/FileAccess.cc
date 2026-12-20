@@ -70,6 +70,7 @@ void FileAccess::Init()
    ascii=false;
    norest_manual=false;
    fragile=false;
+   restrict_redirects=false;
 
    entity_size=NO_SIZE;
    entity_date=NO_DATE;
@@ -96,6 +97,7 @@ FileAccess::FileAccess(const FileAccess *fa)
    hostname.set(fa->hostname);
    portname.set(fa->portname);
    vproto.set(fa->vproto);
+   restrict_redirects=fa->restrict_redirects;
 }
 
 FileAccess::~FileAccess()

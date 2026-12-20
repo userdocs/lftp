@@ -2419,6 +2419,20 @@ bool Http::SameSiteAs(const FileAccess *fa) const
    && !xstrcmp(user,o->user) && !xstrcmp(pass,o->pass));
 }
 
+// NewAuth() stores GetFileURL(file,NO_USER) with the session's user (or the
+// user of http:authorization when the session has none) and Get() looks it
+// up the same way, so the site URL below is a prefix of every entry this
+// object caused and is built the same way. Entries of another user on the
+// same site are left alone.
+void Http::ForgetCredentials()
+{
+   xstring site;
+   site.set(GetConnectURL(NO_PATH|NO_USER));
+   site.append('/');
+   HttpAuth::ForgetSite(site,user);
+   HttpAuth::ForgetSite(site,auth_user);
+}
+
 bool Http::SameLocationAs(const FileAccess *fa) const
 {
    if(!SameSiteAs(fa))

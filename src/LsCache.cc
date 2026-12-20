@@ -238,6 +238,18 @@ void LsCache::Changed(change_mode m,const FileAccess *f,const char *dir)
    }
 }
 
+void LsCache::ForgetSite(const FileAccess *f)
+{
+   LsCacheEntry *c=IterateFirst();
+   while(c)
+   {
+      if(f->SameSiteAs(c->loc))
+	 c=IterateDelete();
+      else
+	 c=IterateNext();
+   }
+}
+
 /* Mark a path as a directory or file. (We have other ways of knowing this;
  * this is the most explicit and least expensive.) */
 void LsCache::SetDirectory(const FileAccess *p_loc, const char *path, bool dir)
@@ -262,7 +274,9 @@ int LsCache::IsDirectory(const FileAccess *p_loc,const char *dir_c)
 {
    FileAccess::Path new_cwd(p_loc->GetCwd());
    new_cwd.Change(dir_c);
-   FileAccessRef new_p_loc(p_loc->Clone());
+   // Not a FileAccessRef: its destructor would park this clone, with the
+   // password, in the connection pool.
+   SMTaskRef<FileAccess> new_p_loc(p_loc->Clone());
    new_p_loc->SetCwd(new_cwd);
 
    int ret = -1;

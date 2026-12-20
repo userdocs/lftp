@@ -626,15 +626,34 @@ bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
    if(fi->filetype!=fi->REDIRECT || redir_count>=max_redir)
       return false;
 
+   xstring loc(fi->GetRedirect());
+   ParsedURL u(loc,true);
+
+   // A restricted session follows an absolute URL only when it names the
+   // session's own protocol, host and port, and then only as a path on that
+   // session. Anything else (file:, another host or protocol) stays a REDIRECT
+   // entry and is never opened.
+   bool own_site=false;
+   if(u.proto && session->RedirectsRestricted()) {
+      const char *sh=session->GetHostName();
+      const char *sp=session->GetPort();
+      own_site=u.host && sh && *sh
+	 && !strcasecmp(u.proto,session->GetVisualProto())
+	 && !strcasecmp(u.host,sh)
+	 && !strcmp(u.port?u.port.get():"",sp?sp:"");
+      if(!own_site)
+	 return false;
+      const char *p=url::path_ptr(u.orig_url);
+      loc.set(p && *p=='/'?p:"/");
+   }
+
    redir_count++;
    Log::global->Format(9,"ListInfo: resolving redirection %s -> %s\n",fi->name.get(),fi->GetRedirect());
 
    Ref<FileInfo> redir_fi(new FileInfo());
    redir_fi->Need(fi->need);
 
-   xstring loc(fi->GetRedirect());
-   ParsedURL u(loc,true);
-   if(!u.proto) {
+   if(!u.proto || own_site) {
       // relative URI
       redir_session=session->Clone();
       if(loc[0]=='/' || fi->uri) {

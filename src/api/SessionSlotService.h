@@ -185,8 +185,18 @@ public:
    // disconnect=false pools a READY, connectable session in SessionPool (never a file: one, and
    // never one that is verifying or failed). Closing aborts a verification still in flight.
    ApiStatus CloseSession(const char *session_id, bool disconnect);
-   // Raw access for in-process services; the session keeps ownership.
+   // Raw access for in-process tests; the session keeps ownership. The pointer is valid
+   // only until the next call on this service or the next step. FilesystemService must
+   // use CloneForOperation() instead.
    ApiStatus BorrowSessionFileAccess(const char *session_id, FileAccess **out_fa);
+   // A private copy of the session's FileAccess for one operation: same site, login
+   // and working directory, and RestrictRedirects() set. The caller owns *out_fa (reference
+   // count 0): put it in an SMTaskRef<FileAccess> at once, never in a FileAccessRef, whose
+   // destructor would park it, password included, in SessionPool.
+   // NOT_FOUND for an unknown id, CONFLICT while the session verifies, POLICY_DENIED when
+   // the protocol is not allowed, INVALID_ARGUMENT when a remote working directory holds a
+   // control character.
+   ApiStatus CloneForOperation(const char *session_id, FileAccess **out_fa);
    ApiStatus GetSessionLocalCwd(const char *session_id, xstring_c *out_local_cwd) const;
 
    // Named slots. A name is [A-Za-z0-9._-]{1,64}. A session is bound to at most one slot and

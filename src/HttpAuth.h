@@ -81,6 +81,10 @@ public:
       Challenge *p_chal,const char *p_user,const char *p_pass);
    static HttpAuth *Get(target_t t,const char *p_uri,const char *p_user);
    static void CleanCache(target_t t,const char *p_uri,const char *p_user);
+   // Remove the cached WWW credentials of one user on one site. site_url is
+   // "proto://host[:port]/" as GetFileURL() builds it without the user; every
+   // cached URI below it is dropped.
+   static void ForgetSite(const char *site_url,const char *p_user);
 };
 
 class HttpAuthBasic : public HttpAuth

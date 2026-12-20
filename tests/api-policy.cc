@@ -772,6 +772,107 @@ static void test_core_structured_helpers() {
    FileAccess::ClassCleanup();
 }
 
+static int pool_occupied_count() {
+   int n = 0;
+   for(int i = 0; i < SessionPool::PoolCapacity(); i++) {
+      if(SessionPool::PeekSession(i))
+         n++;
+   }
+   return n;
+}
+
+static int cache_entry_count() {
+   int entries = -1;
+   FileAccess::cache->GetStats(0, &entries, 0, 0);
+   return entries;
+}
+
+static FileAccess *make_login(const char *proto, const char *host, const char *user) {
+   FileAccess *fa = FileAccess::New(proto, host);
+   assert(fa != 0);
+   fa->Login(user, "pw");
+   return fa;
+}
+
+// A listing cached for one login is dropped for exactly that login and site.
+static void test_cache_forget_site() {
+   FileAccess::ClassInit();
+   FileAccess::cache->Flush();
+   assert(cache_entry_count() == 0);
+
+   SMTaskRef<FileAccess> alice_h1(make_login("ftp", "h1", "alice"));
+   SMTaskRef<FileAccess> bob_h1(make_login("ftp", "h1", "bob"));
+   SMTaskRef<FileAccess> alice_h2(make_login("ftp", "h2", "alice"));
+   FileAccess::cache->SetDirectory(alice_h1, "x", true);
+   FileAccess::cache->SetDirectory(bob_h1, "x", true);
+   FileAccess::cache->SetDirectory(alice_h2, "x", true);
+   assert(cache_entry_count() == 3);
+   assert(FileAccess::cache->IsDirectory(alice_h1, "x") == 1);
+
+   FileAccess::cache->ForgetSite(alice_h1);
+   assert(cache_entry_count() == 2);
+   assert(FileAccess::cache->IsDirectory(alice_h1, "x") == -1);
+   assert(FileAccess::cache->IsDirectory(bob_h1, "x") == 1);
+   assert(FileAccess::cache->IsDirectory(alice_h2, "x") == 1);
+
+   // another password is another site: nothing of it is forgotten
+   SMTaskRef<FileAccess> other_pw(FileAccess::New("ftp", "h2"));
+   other_pw->Login("alice", "different");
+   FileAccess::cache->ForgetSite(other_pw);
+   assert(cache_entry_count() == 2);
+
+   FileAccess::cache->ForgetSite(bob_h1);
+   FileAccess::cache->ForgetSite(alice_h2);
+   assert(cache_entry_count() == 0);
+
+   FileAccess::cache->Flush();
+   SessionPool::CloseAllNonBlocking();
+   SMTask::CollectGarbage();
+}
+
+// IsDirectory clones the session to look at the cache. The clone holds the
+// password and must never end up parked in the 64-entry connection pool.
+static void test_cache_is_directory_does_not_pool_clones() {
+   FileAccess::ClassInit();
+   FileAccess::cache->Flush();
+   SessionPool::CloseAllNonBlocking();
+   SMTask::CollectGarbage();
+
+   SMTaskRef<FileAccess> fa(make_login("ftp", "h1", "alice"));
+   FileAccess::cache->SetDirectory(fa, "x", true);
+   int before = pool_occupied_count();
+   assert(before == 0);
+   for(int i = 0; i < 100; i++) {
+      assert(FileAccess::cache->IsDirectory(fa, "x") == 1);
+      assert(FileAccess::cache->IsDirectory(fa, "y") == -1);
+   }
+   SMTask::CollectGarbage();
+   assert(pool_occupied_count() == before);
+
+   FileAccess::cache->Flush();
+   SMTask::CollectGarbage();
+}
+
+static void test_redirect_restriction_is_inherited() {
+   FileAccess::ClassInit();
+   SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "h1"));
+   assert(!fa->RedirectsRestricted());
+   SMTaskRef<FileAccess> plain_clone(fa->Clone());
+   assert(!plain_clone->RedirectsRestricted());
+
+   fa->RestrictRedirects();
+   assert(fa->RedirectsRestricted());
+   SMTaskRef<FileAccess> clone(fa->Clone());
+   assert(clone->RedirectsRestricted());
+   SMTaskRef<FileAccess> second(clone->Clone());
+   assert(second->RedirectsRestricted());
+
+   fa->RestrictRedirects(false);
+   assert(!fa->RedirectsRestricted());
+   assert(clone->RedirectsRestricted());   // a clone is independent
+   SMTask::CollectGarbage();
+}
+
 static void test_check_host_and_default_protocol()
 {
    using namespace lftp_api;
@@ -898,7 +999,10 @@ int main(int argc, char **argv) {
    test_redaction_schemeless_and_slash();
    test_protocol_allowlist_and_dlopen_traversal_guard();
    test_redact_embedded_urls();
-   test_core_structured_helpers();
+   test_cache_forget_site();
+   test_cache_is_directory_does_not_pool_clones();
+   test_redirect_restriction_is_inherited();
+   test_core_structured_helpers();   // ends with FileAccess::ClassCleanup()
    test_check_host_and_default_protocol();
    test_control_characters_in_setting_writes();
    return 0;

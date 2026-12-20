@@ -93,6 +93,10 @@ public:
 	 Changed(TREE_CHANGED,f,dir);
       }
 
+   // Delete every entry whose location is on the same site (protocol, host,
+   // port, user and password) as f. Used to drop credentials with a session.
+   void ForgetSite(const FileAccess *f);
+
    void List();
    void GetStats(long *out_bytes_used,int *out_entry_count,long *out_max_bytes,bool *out_enabled);
 };

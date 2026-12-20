@@ -91,6 +91,27 @@ void HttpAuth::CleanCache(target_t t,const char *p_uri,const char *p_user)
    }
 }
 
+void HttpAuth::ForgetSite(const char *site_url,const char *p_user)
+{
+   if(!site_url || !p_user)
+      return;
+   // The cached URI is the URL of the requested file, which may or may not
+   // carry a path (a "~" path is left out), so compare without the final '/'.
+   size_t len=strlen(site_url);
+   if(len>0 && site_url[len-1]=='/')
+      len--;
+   if(len==0)
+      return;
+   for(int i=cache.length()-1; i>=0; i--) {
+      const HttpAuth *a=cache[i];
+      if(a->target!=WWW || strcmp(a->user,p_user))
+	 continue;
+      const char *u=a->uri;
+      if(!strncasecmp(u,site_url,len) && (u[len]=='/' || u[len]==0))
+	 cache.remove(i);
+   }
+}
+
 HttpAuth *HttpAuth::Get(target_t t,const char *p_uri,const char *p_user)
 {
    for(int i=cache.length()-1; i>=0; i--) {
