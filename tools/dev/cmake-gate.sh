@@ -254,6 +254,27 @@ check_ndebug build/ndebug-modules src/CMakeFiles/lftp.dir/lftp.cc.o \
   src/CMakeFiles/lftp_network.dir/NetAccess.cc.o src/CMakeFiles/liblftp_api.dir/api/ApiPolicy.cc.o \
   tests/CMakeFiles/module1.dir/module1.cc.o tests/CMakeFiles/api-c-abi.dir/api-c-abi.cc.o
 
+# lftp.conf under a prefix that GNUInstallDirs treats specially: lftp reads the
+# SYSCONFDIR it was compiled with, so with prefix /usr the file belongs in /etc.
+# Configure only; the install goes to a scratch DESTDIR, never the real /etc.
+cmake -S . -B build/usr-prefix -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DLFTP_BUILD_TESTS=OFF \
+  > usr-prefix-configure.log 2>&1 \
+  || { tail -30 usr-prefix-configure.log; die "configure with -DCMAKE_INSTALL_PREFIX=/usr failed"; }
+sysconf=$(sed -n 's/^#define SYSCONFDIR "\(.*\)"$/\1/p' build/usr-prefix/configmake.h)
+[ -n "$sysconf" ] || die "no SYSCONFDIR in build/usr-prefix/configmake.h"
+usr_inst="$PWD/usr-prefix-inst"
+rm -rf "$usr_inst"
+mkdir -p "$usr_inst"
+DESTDIR="$usr_inst" cmake --install build/usr-prefix --component config > usr-prefix-install.log 2>&1 \
+  || { cat usr-prefix-install.log; die "cmake --install --component config failed for prefix /usr"; }
+installed=$(find "$usr_inst" ! -type d)
+[ "$installed" = "$usr_inst$sysconf/lftp.conf" ] \
+  || die "prefix /usr installed '$installed', expected only $usr_inst$sysconf/lftp.conf (SYSCONFDIR is $sysconf)"
+echo '# mine' > "$usr_inst$sysconf/lftp.conf"
+DESTDIR="$usr_inst" cmake --install build/usr-prefix --component config > usr-prefix-install.log 2>&1 \
+  || { cat usr-prefix-install.log; die "a second install for prefix /usr failed"; }
+grep -qx '# mine' "$usr_inst$sysconf/lftp.conf" || die "a reinstall for prefix /usr overwrote the edited $usr_inst$sysconf/lftp.conf"
+
 # ---- Installation ----------------------------------------------------------
 # The installed files of the static build must equal what Autotools installs
 # (paths and modes; .la files and CMake package files left out).
@@ -326,8 +347,18 @@ cmake --build build/modules -j "$jobs" > /dev/null
 cmake --install build/modules > /dev/null
 check_rpaths pfx-mod
 mv build/modules build/modules.moved
+# Each module is loaded alone first. CMD(module) prints its error but leaves the
+# exit status to the next command, so a later command could hide a failure:
+# a failure is an exit status other than 0, or any output.
+for m in proto-ftp proto-http proto-file proto-fish proto-sftp cmd-mirror cmd-sleep cmd-torrent; do
+  env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c "module $m; exit" \
+    > installed-lftp.txt 2>&1 \
+    || { cat installed-lftp.txt; die "the installed modular lftp failed to load module $m"; }
+  if [ -s installed-lftp.txt ]; then
+    cat installed-lftp.txt
+    die "the installed modular lftp printed output when loading module $m"
+  fi
+done
 env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c 'module proto-http; open file:///; ls' \
   > installed-lftp.txt 2>&1 || { cat installed-lftp.txt; die "the installed modular lftp failed to load proto-http"; }
-env -u LFTP_MODULE_PATH -u LD_LIBRARY_PATH pfx-mod/bin/lftp -c 'module cmd-mirror; module proto-sftp; exit' \
-  > installed-lftp.txt 2>&1 || { cat installed-lftp.txt; die "the installed modular lftp failed to load cmd-mirror and proto-sftp"; }
 mv build/modules.moved build/modules

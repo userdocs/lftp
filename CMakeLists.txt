@@ -75,10 +75,14 @@ add_subdirectory(po)
 # lftp.conf is a user's file: install it only when it is absent, so a reinstall
 # never overwrites an edited one. The check runs at install time, on the
 # DESTDIR the user gives (and not at all relative to the build tree).
-if(IS_ABSOLUTE "${CMAKE_INSTALL_SYSCONFDIR}")
-  set(lftp_conf_dir "${CMAKE_INSTALL_SYSCONFDIR}")
-else()
+# lftp reads the SYSCONFDIR it was compiled with (CMAKE_INSTALL_FULL_SYSCONFDIR).
+# GNUInstallDirs puts that outside the prefix for some prefixes (/usr gives
+# /etc), so the file goes there. Otherwise it is <prefix>/<sysconfdir>, written
+# as a run-time form so that `cmake --install --prefix` still relocates it.
+if("${CMAKE_INSTALL_FULL_SYSCONFDIR}" STREQUAL "${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SYSCONFDIR}")
   set(lftp_conf_dir "\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_SYSCONFDIR}")
+else()
+  set(lftp_conf_dir "${CMAKE_INSTALL_FULL_SYSCONFDIR}")
 endif()
 install(CODE "
   set(lftp_conf_dir \"${lftp_conf_dir}\")
@@ -90,7 +94,7 @@ install(CODE "
          DESTINATION \"\${lftp_conf_dir}\"
          PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
   endif()
-")
+" COMPONENT config)
 install(FILES doc/lftp.1 doc/lftpget.1 DESTINATION "${CMAKE_INSTALL_MANDIR}/man1")
 install(FILES doc/lftp.conf.5 DESTINATION "${CMAKE_INSTALL_MANDIR}/man5")
 install(FILES contrib/lftp.desktop DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
