@@ -32,6 +32,7 @@ static const int entries_per_poll = 256;
 static void copy_node(FsScanNode &dst, const FsScanNode &src)
 {
    dst.path.set(api_nz(src.path.get()));
+   dst.resolved.set(api_nz(src.resolved.get()));
    dst.type = src.type;
    dst.operable = src.operable;
    dst.has_mode = src.has_mode;
@@ -55,12 +56,14 @@ static bool has_wildcard(const char *comp)
    return false;
 }
 
-// The quoting of a component without wildcards: as Glob::UnquoteWildcards.
+// The quoting of a component without wildcards. A backslash makes the next
+// character literal, whatever it is, exactly as fnmatch() reads it and as
+// has_wildcard() skips it; a backslash at the end of the component is itself.
 static void unquote_wildcards(const char *comp, xstring &out)
 {
    out.set("");
    for(const char *p = comp; *p; p++) {
-      if(*p == '\\' && (p[1] == '*' || p[1] == '[' || p[1] == ']' || p[1] == '?' || p[1] == '\\'))
+      if(*p == '\\' && p[1])
          p++;
       out.append(*p);
    }
@@ -112,6 +115,7 @@ FsTreeScan::FsTreeScan(FsBackend &be, FsScanSink &snk, long max_depth_value, boo
    : backend(be), sink(snk), max_depth(max_depth_value), depth_cap(64), max_entries(10000),
      entry_overhead(0), need(0), refresh(refresh_cache), pattern_mode(false), phase(IDLE), scanned(0),
      cut(false), stopped(false), entries_cut(false), memory_cut(false), depth_cut(false),
+     failed_seen(false), entry_problem(false), depth_limited(false), ready(false), aborted(false),
      start_started(false), glob_type(LFTP_API_FS_GLOB_ANY), inspecting(false)
 {
 }
@@ -123,11 +127,31 @@ void FsTreeScan::SetLimits(long depth_cap_value, long max_entries_value, long lo
    entry_overhead = entry_overhead_value;
 }
 
-void FsTreeScan::Abandon()
+// Gives back the memory of every held listing, and drops the levels.
+void FsTreeScan::ReleaseFrames()
 {
+   for(int i = 0; i < stack.count(); i++) {
+      Frame *f = stack[i].get_non_const();
+      if(f->held > 0)
+         sink.Unhold(f->held);
+      f->held = 0;
+   }
    stack.truncate();
    inspecting = false;
+}
+
+void FsTreeScan::Abandon()
+{
+   if(!ready)
+      aborted = true;
+   ReleaseFrames();
    phase = FINISHED;
+}
+
+void FsTreeScan::ReportFailed(const FsScanNode &node, const ApiStatus &st)
+{
+   failed_seen = true;
+   sink.Failed(node, st);
 }
 
 ApiStatus FsTreeScan::StartTree(const char *resolved, const char *typed)
@@ -183,6 +207,7 @@ void FsTreeScan::PushFrame(const char *resolved, const char *typed, int depth, i
       copy_node(f->node, *node);
    } else {
       f->node.path.set(f->typed.get()[0] ? f->typed.get() : ".");
+      f->node.resolved.set(f->resolved.get());
       f->node.type = LFTP_API_FS_TYPE_DIRECTORY;
       f->node.depth = depth;
    }
@@ -191,11 +216,26 @@ void FsTreeScan::PushFrame(const char *resolved, const char *typed, int depth, i
 
 void FsTreeScan::PopFrame()
 {
+   Frame *f = stack.last().get_non_const();
    FsScanNode dir;
-   copy_node(dir, stack.last()->node);
+   copy_node(dir, f->node);
+   const bool whole = f->whole;
+   if(f->held > 0)
+      sink.Unhold(f->held);
+   f->held = 0;
    stack.chop();
-   if(!pattern_mode)
-      sink.Leave(dir);
+   if(pattern_mode)
+      return;
+   if(!whole && stack.count() > 0)
+      stack.last().get_non_const()->whole = false;
+   sink.Leave(dir, whole);
+}
+
+// A directory that was visited and not entered is not whole, and neither is its parent.
+void FsTreeScan::LeaveNotEntered(Frame &parent, const FsScanNode &dir)
+{
+   parent.whole = false;
+   sink.Leave(dir, false);
 }
 
 // A directory is entered unless a limit forbids it. The cap is a cut; an explicit
@@ -204,8 +244,10 @@ bool FsTreeScan::ShouldEnter(const FsScanNode &dir)
 {
    if(dir.type != LFTP_API_FS_TYPE_DIRECTORY || !dir.operable || cut)
       return false;
-   if(max_depth >= 0 && dir.depth >= max_depth)
+   if(max_depth >= 0 && dir.depth >= max_depth) {
+      depth_limited = true;
       return false;
+   }
    if(dir.depth >= depth_cap) {
       depth_cut = true;
       return false;
@@ -214,6 +256,14 @@ bool FsTreeScan::ShouldEnter(const FsScanNode &dir)
 }
 
 fs_poll_t FsTreeScan::Poll(ApiStatus *error)
+{
+   const fs_poll_t r = PollInner(error);
+   if(r == FS_READY)
+      ready = true;
+   return r;
+}
+
+fs_poll_t FsTreeScan::PollInner(ApiStatus *error)
 {
    if(error)
       *error = ApiStatus::Ok();
@@ -274,6 +324,7 @@ fs_poll_t FsTreeScan::PollStart(ApiStatus *error)
    node.type = fs_entry_type(*fi, Local());
    if(node.type == LFTP_API_FS_TYPE_UNKNOWN && was_directory)
       node.type = LFTP_API_FS_TYPE_DIRECTORY;
+   node.resolved.set(start_resolved.get());
    node.operable = true;
    node.has_mode = fi->Has(FileInfo::MODE);
    node.mode = node.has_mode ? static_cast<unsigned>(fi->mode & 07777) : 0;
@@ -285,6 +336,8 @@ fs_poll_t FsTreeScan::PollStart(ApiStatus *error)
          return FS_READY;
       if(!sink.Visit(*fi, node))
          stopped = true;
+      else if(node.type == LFTP_API_FS_TYPE_UNKNOWN)
+         entry_problem = true;
       return FS_READY;
    }
    if(!sink.Visit(*fi, node)) {
@@ -292,13 +345,15 @@ fs_poll_t FsTreeScan::PollStart(ApiStatus *error)
       phase = FINISHED;
       return FS_READY;
    }
+   if(node.type == LFTP_API_FS_TYPE_UNKNOWN)
+      entry_problem = true;
    if(node.type == LFTP_API_FS_TYPE_DIRECTORY) {
       if(ShouldEnter(node)) {
          PushFrame(start_resolved, start_typed, 0, 0, true, &node);
          phase = WALK;
          return FS_READY;
       }
-      sink.Leave(node);
+      sink.Leave(node, false);
    }
    phase = FINISHED;
    return FS_READY;
@@ -330,6 +385,11 @@ bool FsTreeScan::BeginListing(Frame &f, ApiStatus *st)
 // Takes the finished listing into the frame; applies the entry and memory limits.
 bool FsTreeScan::TakeListing(Frame &f, ApiStatus *st)
 {
+   // Ask the backend whether it stopped early now, not by comparing with a limit
+   // read later: the memory that this operation may use can have grown since the
+   // scan began, and the stop would look like a complete listing.
+   bool backend_cut_bytes = false;
+   const bool backend_cut = backend.ScanWasCut(&backend_cut_bytes);
    bool was_directory = false;
    Ref<FileSet> set(backend.TakeList(&was_directory));
    if(!set.get()) {
@@ -351,6 +411,13 @@ bool FsTreeScan::TakeListing(Frame &f, ApiStatus *st)
       entries_cut = true;
       cut = true;
    }
+   if(backend_cut) {
+      if(backend_cut_bytes)
+         memory_cut = true;
+      else
+         entries_cut = true;
+      cut = true;
+   }
    const long long budget = sink.BudgetBytes();
    long long bytes = 0;
    for(int i = 0; i < limit; i++) {
@@ -362,6 +429,22 @@ bool FsTreeScan::TakeListing(Frame &f, ApiStatus *st)
          break;
       }
    }
+   // The whole set stays in memory until the frame is popped.
+   long long held = 0;
+   for(int i = 0; i < set->count(); i++)
+      held += static_cast<long long>(sizeof(FileInfo)) + static_cast<long long>(strlen((*set)[i]->name)) + 1;
+   if(!sink.Hold(held)) {
+      memory_cut = true;
+      cut = true;
+      f.limit = 0;
+      f.next = 0;
+      f.listed = true;
+      f.whole = false;
+      return true;
+   }
+   f.held = held;
+   if(limit < set->count() || backend_cut)
+      f.whole = false;
    scanned += limit;
    f.limit = limit;
    f.next = 0;
@@ -378,7 +461,9 @@ fs_poll_t FsTreeScan::PollInspect()
    if(r == FS_PENDING)
       return FS_PENDING;
    if(r == FS_FAILED) {
-      sink.Failed(inspect_node, err);
+      ReportFailed(inspect_node, err);
+      if(stack.count() > 0)
+         stack.last().get_non_const()->whole = false;
    } else {
       // It can be read now (it changed since the listing): the entry stays as reported.
       bool was_directory = false;
@@ -394,8 +479,12 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
 {
    *pushed = false;
    const char *name = fi->name;
-   if(!name || sink.Excluded(*fi))
+   if(!name)
       return true;
+   if(sink.Excluded(*fi)) {
+      f.whole = false;   // not visited
+      return true;
+   }
    xstring comp;
    bool last = true;
    if(pattern_mode) {
@@ -415,12 +504,27 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
    if(node.operable) {
       ChildPaths(f, name, child_resolved, child_typed);
       node.path.set(child_typed.get());
+      node.resolved.set(child_resolved.get());
    } else {
       node.path.set("");
    }
+   // Neither type nor mode: a local entry that could not be inspected. Why?
+   const bool uninspectable = Local() && node.operable && !fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::MODE);
    if(pattern_mode && !last) {
       // Only a directory leads on; a link never does.
       node.depth = f.depth + 1;
+      if(node.type == LFTP_API_FS_TYPE_UNKNOWN || (node.type == LFTP_API_FS_TYPE_DIRECTORY && !node.operable))
+         entry_problem = true;   // it might lead on, and the walk cannot follow it
+      if(uninspectable) {
+         ApiStatus st = backend.StartList(child_resolved, true, false, 0);
+         if(!st.ok()) {
+            ReportFailed(node, st);
+         } else {
+            inspecting = true;
+            copy_node(inspect_node, node);
+         }
+         return true;
+      }
       if(ShouldEnter(node)) {
          PushFrame(child_resolved, child_typed, node.depth, f.comp_pos + static_cast<int>(comp.length()) + 1, false,
                    &node);
@@ -437,11 +541,15 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
    }
    if(!sink.Visit(*fi, node))
       return false;
-   // Neither type nor mode: a local entry that could not be inspected. Why?
-   if(Local() && node.operable && !fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::MODE)) {
+   if(!node.operable || node.type == LFTP_API_FS_TYPE_UNKNOWN) {
+      entry_problem = true;
+      f.whole = false;
+   }
+   if(uninspectable) {
       ApiStatus st = backend.StartList(child_resolved, true, false, 0);
       if(!st.ok()) {
-         sink.Failed(node, st);
+         ReportFailed(node, st);
+         f.whole = false;
       } else {
          inspecting = true;
          copy_node(inspect_node, node);
@@ -453,7 +561,7 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
          PushFrame(child_resolved, child_typed, node.depth, 0, false, &node);
          *pushed = true;
       } else {
-         sink.Leave(node);
+         LeaveNotEntered(f, node);
       }
    }
    return true;
@@ -464,7 +572,8 @@ fs_poll_t FsTreeScan::PollWalk(ApiStatus *error)
    int budget = entries_per_poll;
    for(;;) {
       if(stopped) {
-         Abandon();
+         ReleaseFrames();
+         phase = FINISHED;
          return FS_READY;
       }
       if(inspecting) {
@@ -498,11 +607,16 @@ fs_poll_t FsTreeScan::PollWalk(ApiStatus *error)
          }
          if(!ok) {
             if(f->is_start) {
+               ReleaseFrames();
+               phase = FINISHED;
+               // A base that is not there matches nothing; any other failure is the operation's.
+               if(pattern_mode && st.code == LFTP_API_ERR_NOT_FOUND)
+                  return FS_READY;
                *error = st;
-               Abandon();
                return FS_FAILED;
             }
-            sink.Failed(f->node, st);
+            ReportFailed(f->node, st);
+            f->whole = false;
             PopFrame();
          }
          continue;
@@ -543,6 +657,12 @@ FsWalkOperation::FsWalkOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, cons
      du_max_depth(-1), du_total(0), block_size(0), all_files(false), separate_dirs(false), halted(false)
 {
    scan.SetLimits(lim.depth_cap, lim.max_entries, static_cast<long long>(sizeof(ApiFsEntry)));
+}
+
+FsWalkOperation::~FsWalkOperation()
+{
+   // The scan gives back what it holds through this object, which is still whole here.
+   scan.Abandon();
 }
 
 static void strip_slashes(const char *operand, xstring &typed)
@@ -684,7 +804,7 @@ void FsWalkOperation::LeaveDu()
    }
 }
 
-void FsWalkOperation::Leave(const FsScanNode & /*dir*/)
+void FsWalkOperation::Leave(const FsScanNode & /*dir*/, bool /*whole*/)
 {
    if(Info().kind == LFTP_API_FS_DU && du_stack.count() > 0)
       LeaveDu();

@@ -1106,6 +1106,11 @@ class Server {
          tree.AddFile("/home/test/bm:x", "bm");
          tree.AddFile("/home/test/slot:y", "slot");
          tree.AddFile("/home/test/file:z", "file");
+         // a directory whose name survives the parser and is no operand, with children
+         MockNode *bad = tree.AddRaw("/home/test", "x\nDELE y");
+         bad->kind = MockNode::DIR_NODE;
+         bad->mode = 0755;
+         tree.AddFile("/home/test/x\nDELE y/inside", "z");
       }
       if(!strcmp(mode, "denied")) {
          tree.AddDir("/home/test/locked");
@@ -1321,7 +1326,8 @@ public:
 } // namespace mock_sftp
 
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
-// closes the connection. `mode` is "plain", "hostile", "denied" (a directory
+// closes the connection. `mode` is "plain", "hostile" (names that are data, among them
+// a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
 // `locked` that refuses everything) or "stall" (OPENDIR is never answered),
 // optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control

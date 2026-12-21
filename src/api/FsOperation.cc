@@ -92,7 +92,7 @@ static long long item_error_bytes(const ApiFsItemError &e)
 
 FsOperation::FsOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
                          const FsLimits &lim, long long *ctx_bytes, long long ctx_cap)
-   : backend(be), limits(lim), result_bytes(0), context_bytes(ctx_bytes), context_cap(ctx_cap),
+   : backend(be), limits(lim), result_bytes(0), held_bytes(0), context_bytes(ctx_bytes), context_cap(ctx_cap),
      deadline_ms(fs_monotonic_ms() + lim.timeout_ms)
 {
    rec.op_id.set(op_id);
@@ -104,7 +104,7 @@ FsOperation::FsOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *
 FsOperation::~FsOperation()
 {
    Close();
-   *context_bytes -= result_bytes;
+   *context_bytes -= result_bytes + held_bytes;
 }
 
 // Aborts and frees the backend. Whatever it held is gone.
@@ -125,6 +125,23 @@ bool FsOperation::Charge(long long bytes)
    result_bytes += bytes;
    *context_bytes += bytes;
    return true;
+}
+
+bool FsOperation::HoldBytes(long long bytes)
+{
+   if(bytes < 0 || *context_bytes + bytes > context_cap)
+      return false;
+   held_bytes += bytes;
+   *context_bytes += bytes;
+   return true;
+}
+
+void FsOperation::ReleaseHeld(long long bytes)
+{
+   if(bytes > held_bytes)
+      bytes = held_bytes;
+   held_bytes -= bytes;
+   *context_bytes -= bytes;
 }
 
 long long FsOperation::BudgetLeft() const
@@ -341,6 +358,11 @@ void FsListOperation::Tick()
          return;
       }
       bool was_directory = false;
+      // Asked now, not compared with a limit later: what the operation may keep can
+      // have grown since the scan began (another operation released its results).
+      bool cut_by_bytes = false;
+      if(Backend()->ScanWasCut(&cut_by_bytes))
+         Record().truncated |= cut_by_bytes ? LFTP_API_FS_TRUNC_MEMORY : LFTP_API_FS_TRUNC_ENTRIES;
       set = Backend()->TakeList(&was_directory);
       if(!set.get()) {
          phase = FINISHED;

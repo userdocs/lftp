@@ -63,6 +63,7 @@ class FsOperation {
    RefArray<ApiFsItemError> item_errors;
    FsLimits limits;
    long long result_bytes;         // charged to this operation
+   long long held_bytes;           // memory of the work in progress, charged to the context only
    long long *context_bytes;       // charged to the context
    long long context_cap;
    long long deadline_ms;
@@ -89,6 +90,12 @@ protected:
    // connection (if any) is kept for TakeWorker(); the backend is dropped.
    // Call it only from Tick(): the service collects the connection after the tick.
    void Finish(const ApiStatus &st);
+   // Takes `bytes` from the context's result memory for work in progress (a
+   // directory listing that a walk holds). False, with nothing taken, when the
+   // context's limit would be exceeded. Give it back with ReleaseHeld(); the
+   // destructor returns what is still held.
+   bool HoldBytes(long long bytes);
+   void ReleaseHeld(long long bytes);
    // What this operation may still take: the smaller of its own and the context's
    // remaining result memory, at least 1.
    long long BudgetLeft() const;
@@ -111,6 +118,8 @@ public:
    const char *Id() const { return rec.op_id.get(); }
    const char *SessionId() const { return rec.session_id.get(); }
    int EntryCount() const { return entries.count(); }
+   // Memory held for work in progress (not results): 0 when the operation has ended.
+   long long HeldBytes() const { return held_bytes; }
    const ApiFsEntry *EntryAt(int i) const { return entries[i].get(); }
    int ItemErrorCount() const { return item_errors.count(); }
    const ApiFsItemError *ItemErrorAt(int i) const { return item_errors[i].get(); }

@@ -1543,12 +1543,15 @@ static ApiFsOperation wait_started(RemoteFixture &f, const ApiStatus &st, const 
    return wait_op(f, op_id);
 }
 
-static ApiFsOperation run_find(RemoteFixture &f, const char *sid, const char *path, xstring &op_id, long depth_cap = 0)
+static ApiFsOperation run_find(RemoteFixture &f, const char *sid, const char *path, xstring &op_id, long depth_cap = 0,
+                               bool refresh = false, long max_entries = 0)
 {
    lftp_api_fs_find_params_t p;
    memset(&p, 0, sizeof(p));
    p.path = path;
+   p.refresh = refresh ? 1 : 0;
    p.limits.depth_cap = depth_cap;
+   p.limits.max_entries = max_entries;
    ApiFsOperation started;
    ApiStatus st = f.fs.StartFind(sid, p, &started);
    return wait_started(f, st, started, LFTP_API_FS_FIND, op_id);
@@ -1586,8 +1589,9 @@ static void test_ftp_find_du_glob()
    MockFtpServer srv;
    ftp_tree(srv);
    srv.tree.AddFile("/home/alice/dir/other.txt", "abc");
-   // no empty directory: core's FTP parser calls memchr(NULL, ..., 0) on its listing
-   srv.tree.AddFile("/home/alice/pub/releases/r1", "z");
+   // empty directories: the FTP parser gets a listing of no bytes
+   srv.tree.AddDir("/home/alice/empty");
+   srv.tree.AddDir("/home/alice/pub/releases");
    RemoteFixture f;
    f.servers.ftp = &srv;
    xstring url, sid, id, paths;
@@ -1599,7 +1603,7 @@ static void test_ftp_find_du_glob()
    CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.truncated == 0);
    xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
    paths_of(list, paths);
-   CHECK_EQ(paths, ". a.txt b.txt dir dir/inner dir/other.txt link pub pub/releases pub/releases/r1");
+   CHECK_EQ(paths, ". a.txt b.txt dir dir/inner dir/other.txt empty link pub pub/releases");
    CHECK(list[0]->type == LFTP_API_FS_TYPE_DIRECTORY && list[0]->depth == 0);
    CHECK(find_entry(list, "inner")->depth == 2 && find_entry(list, "inner")->size == 2);
    CHECK(find_entry(list, "link")->type == LFTP_API_FS_TYPE_SYMLINK);
@@ -1686,6 +1690,175 @@ static void test_hostile_tree()
    CHECK(!srv.Saw(".."));
 }
 
+
+// A directory whose name survives the parser and is no operand ("x\nDELE y" over SFTP) is
+// reported as data, never opened, and nothing below it is listed: the walk refuses it by
+// itself, not because the parser dropped it.
+static void test_hostile_directory_is_not_opened()
+{
+   Dirs d;
+   set_sftp_program("hostile", d.sub("sftp.log"));
+   {
+      RemoteFixture f;
+      xstring sid, id, paths;
+      open_mock_verified(f, "sftp", sid);
+      for(int kind = 0; kind < 3; kind++) {
+         ApiFsOperation done;
+         if(kind == 0)
+            done = run_find(f, sid, "", id);
+         else if(kind == 1)
+            done = run_du(f, sid, "", id);
+         else
+            done = run_glob(f, sid, "*/*", id);
+         CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+         xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+         CHECK(find_entry(list, "inside") == 0);
+         CHECK(!any_entry_contains(list, "DELE y/"));
+         if(kind == 0) {
+            const ApiFsEntry *e = find_entry(list, "x\nDELE y");
+            CHECK(e != 0 && e->type == LFTP_API_FS_TYPE_DIRECTORY && !e->operable && !strcmp(S(e->path), ""));
+            CHECK(find_entry(list, "inner.txt") != 0 && find_entry(list, "~root") != 0);
+         } else if(kind == 1) {
+            const ApiFsEntry *e = find_entry(list, "x\nDELE y");
+            CHECK(e != 0 && !e->operable && !strcmp(S(e->path), "") && e->du_files == 0);
+         } else {
+            paths_of(list, paths);
+            CHECK_EQ(paths, "sub/inner.txt");   // the directory matched "*" and was not entered
+         }
+      }
+      pump_n(f, 20);
+   }
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(strstr(text.get(), "OPENDIR") != 0);
+   CHECK(!strstr(text.get(), "DELE") && !strstr(text.get(), "inside"));
+}
+
+// A base that is not there matches nothing on every kind of server, with and without a wildcard
+// after it; any other failure at the start stays a failure.
+static void glob_matches_nothing(RemoteFixture &f, const char *sid)
+{
+   static const char *const patterns[] = { "nope", "nope/*", "nope/*/x*", "nope*/x" };
+   for(size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+      xstring id;
+      ApiFsOperation done = run_glob(f, sid, patterns[i], id);
+      if(done.state != LFTP_API_FS_DONE || done.entry_count != 0)
+         (void)fprintf(stderr, "glob '%s': state %d error %d entries %ld\n", patterns[i], static_cast<int>(done.state),
+                       static_cast<int>(done.error_code), done.entry_count);
+      CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.entry_count == 0);
+   }
+}
+
+static void test_glob_missing_base_everywhere()
+{
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      glob_matches_nothing(f, sid);
+   }
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/a.txt", "hello");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      glob_matches_nothing(f, sid);
+   }
+   {
+      Dirs d;
+      set_sftp_program("plain", d.sub("sftp.log"));
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      glob_matches_nothing(f, sid);
+   }
+   {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      write_file(d.sub("fish-root/a.txt"), "hello");
+      xstring script;
+      make_fish_script(d, d.sub("fish-root"), script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      glob_matches_nothing(f, sid);
+   }
+   // another failure at the start is the operation's
+   {
+      Dirs d;
+      set_sftp_program("denied", d.sub("sftp.log"));
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "sftp", sid);
+      ApiFsOperation done = run_glob(f, sid, "locked/*", id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   }
+}
+
+// An entry cut and a subdirectory that cannot be read, on a remote tree (SFTP, permission denied).
+static void test_remote_walk_limits()
+{
+   Dirs d;
+   set_sftp_program("denied", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid, id, paths;
+   open_mock_verified(f, "sftp", sid);
+
+   // locked refuses its listing: reported as an item error, the rest of the tree is walked
+   ApiFsOperation done = run_find(f, sid, "", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.truncated == 0);
+   CHECK(done.items_failed == 1);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, ". a.txt link locked sub sub/inner.txt");
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   CHECK(f.fs.GetItemErrors(id, errors).ok());
+   CHECK(errors.count() == 1 && !strcmp(S(errors[0]->path), "locked"));
+   CHECK(errors[0]->code == LFTP_API_ERR_REMOTE_PROTOCOL && strstr(S(errors[0]->message), "ermission") != 0);
+
+   // the entry limit counts the start and every entry a listing returns
+   done = run_find(f, sid, "", id, 0, false, 3);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_ENTRIES && done.entry_count == 3);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, ". a.txt link");
+   done = run_find(f, sid, "", id, 0, false, 6);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == 0 && done.entry_count == 6);
+   // the cut is in a subdirectory: what was read before it is kept
+   done = run_find(f, sid, "", id, 0, false, 5);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_ENTRIES && done.entry_count == 5);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, ". a.txt link locked sub");
+}
+
+// refresh sends the listings again; without it a second walk comes from the cache.
+static void test_remote_walk_refresh()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   ApiFsOperation done = run_find(f, sid, "dir", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 2);
+   const int first = srv.Count("LIST");
+   CHECK(first >= 1);
+   done = run_find(f, sid, "dir", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 2);
+   CHECK(srv.Count("LIST") == first);
+   done = run_find(f, sid, "dir", id, 0, true);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 2);
+   CHECK(srv.Count("LIST") == 2 * first);
+}
+
 // `api-fs-remote NAME` runs only the test NAME (for work on one test)
 static const char *g_only = 0;
 #define RUN(t) \
@@ -1736,5 +1909,9 @@ int main(int argc, char **argv)
    RUN(test_fish_lifecycle);
    RUN(test_ftp_find_du_glob);
    RUN(test_hostile_tree);
+   RUN(test_hostile_directory_is_not_opened);
+   RUN(test_glob_missing_base_everywhere);
+   RUN(test_remote_walk_limits);
+   RUN(test_remote_walk_refresh);
    return 0;
 }

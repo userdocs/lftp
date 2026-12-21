@@ -431,6 +431,9 @@ typedef struct lftp_api_fs_du_params {
    const char *const *exclude_globs;   /* matched against the name */
    size_t exclude_count;
    int refresh;
+   /* When the walk is cut (a truncated flag is set) or has item errors, the totals are
+      lower bounds: what was not read is not counted. A cut listing holds the first
+      entries in directory order. */
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_du_params_t;
 

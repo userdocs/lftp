@@ -63,6 +63,18 @@ public:
    // by name; the rest is never read. The overhead is passed as a number so that
    // the backend needs no service types. Does nothing by default.
    virtual void SetScanLimit(long /*max_entries*/, long long /*max_bytes*/, long long /*entry_overhead*/) {}
+   // After FS_READY of a list: true when that listing stopped at its scan limit,
+   // so that entries of the directory were not read. *by_bytes tells which limit
+   // it was (the byte limit; else the entry limit). A directory that holds exactly
+   // the entry limit is not cut. The caller must not trust its own comparison with
+   // a limit it reads later: the room left may have changed since the scan began.
+   // False by default (a backend that never stops early).
+   virtual bool ScanWasCut(bool *by_bytes) const
+   {
+      if(by_bytes)
+         *by_bytes = false;
+      return false;
+   }
    virtual ApiStatus StartRead(const char *resolved, long long offset) = 0;
    virtual ApiStatus StartMutation(const FsMutation &m) = 0;
    virtual fs_poll_t Poll(ApiStatus *error) = 0;

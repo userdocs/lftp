@@ -85,7 +85,8 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 
    for(;;)
    {
-      const char *nl=(char*)memchr(buf,'\n',len);
+      // memchr(NULL, c, 0) is undefined: an empty listing has no buffer
+      const char *nl=len>0?(const char*)memchr(buf,'\n',len):0;
       if(!nl)
 	 break;
       line.nset(buf,nl-buf);
@@ -176,7 +177,7 @@ FileSet *FtpListInfo::ParseShortList(const char *buf,int len)
       }
 #endif
 
-      const char *nl=(const char*)memchr(buf,'\n',len);
+      const char *nl=len>0?(const char*)memchr(buf,'\n',len):0;
       if(!nl)
 	 break;
       line_len=nl-buf;

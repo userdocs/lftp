@@ -79,7 +79,8 @@ static FileInfo *make_info(const char *info_name, const struct stat &st, int dir
 LocalFsBackend::LocalFsBackend(const ApiPolicy &pol, const char *session_cwd)
    : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), set(0),
      next_max_entries(0), next_max_bytes(0), next_overhead(0),
-     scan_max_entries(0), scan_max_bytes(0), scan_overhead(0), scan_count(0), scan_bytes(0)
+     scan_max_entries(0), scan_max_bytes(0), scan_overhead(0), scan_count(0), scan_bytes(0),
+     scan_cut(false), scan_cut_bytes(false)
 {
 }
 
@@ -104,6 +105,8 @@ void LocalFsBackend::Reset()
    scan_overhead = 0;
    scan_count = 0;
    scan_bytes = 0;
+   scan_cut = false;
+   scan_cut_bytes = false;
    state = IDLE;
 }
 
@@ -119,6 +122,13 @@ bool LocalFsBackend::ScanFull() const
 {
    return (scan_max_entries > 0 && scan_count > scan_max_entries)
        || (scan_max_bytes > 0 && scan_bytes > scan_max_bytes);
+}
+
+bool LocalFsBackend::ScanWasCut(bool *by_bytes) const
+{
+   if(by_bytes)
+      *by_bytes = scan_cut && scan_cut_bytes;
+   return scan_cut;
 }
 
 void LocalFsBackend::Abort()
@@ -374,6 +384,8 @@ fs_poll_t LocalFsBackend::ReadEntries()
       scan_bytes += scan_overhead + 2 * (static_cast<long long>(strlen(e->d_name)) + 1);
       if(ScanFull()) {
          // More than the caller can keep: the rest of the directory is not read.
+         scan_cut = true;
+         scan_cut_bytes = !(scan_max_entries > 0 && scan_count > scan_max_entries);
          closedir(dir);
          dir = 0;
          state = READY;

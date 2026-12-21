@@ -22,6 +22,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -38,6 +39,7 @@
 #include "api/FsBackend.h"
 #include "api/FsOperation.h"
 #include "api/FsPath.h"
+#include "api/FsTree.h"
 #include "api/LocalFsBackend.h"
 #include "api/SessionSlotService.h"
 #include "FileAccess.h"
@@ -3482,6 +3484,705 @@ static void test_walk_cancel_and_teardown()
    remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// What a walk says it saw: WasCut(), Complete() and Leave(whole)
+// ---------------------------------------------------------------------------
+
+struct ScriptEntry {
+   xstring name;
+   int type;   // a FileInfo type, or -1 for none
+   ScriptEntry() : type(-1) {}
+};
+
+struct ScriptDir {
+   xstring path;
+   RefArray<ScriptEntry> entries;
+   bool list_fails, itself_fails;
+   ApiStatus status;
+   ScriptDir() : list_fails(false), itself_fails(false) {}
+};
+
+// A backend that serves listings from a table; a path that is not in it is NOT_FOUND.
+class ScriptBackend : public FsBackend {
+   RefArray<ScriptDir> dirs;
+   const ScriptDir *current;
+   bool want_itself;
+   bool local;
+
+   ScriptDir *Find(const char *path) const
+   {
+      for(int i = 0; i < dirs.count(); i++) {
+         if(!strcmp(dirs[i]->path, path))
+            return dirs[i].get_non_const();
+      }
+      return 0;
+   }
+
+public:
+   xstring started;   // "path\n" for a listing, "@path\n" for one path by itself
+   explicit ScriptBackend(bool is_local = false) : current(0), want_itself(false), local(is_local) {}
+   ScriptDir *Dir(const char *path)
+   {
+      ScriptDir *d = Find(path);
+      if(!d) {
+         d = new ScriptDir;
+         d->path.set(path);
+         dirs.append(d);
+      }
+      return d;
+   }
+   void Add(const char *dir, const char *name, int type)
+   {
+      ScriptEntry *e = new ScriptEntry;
+      e->name.set(name);
+      e->type = type;
+      Dir(dir)->entries.append(e);
+      if(type == FileInfo::DIRECTORY) {
+         xstring child;
+         child.setf("%s/%s", strcmp(dir, "/") ? dir : "", name);
+         Dir(child);
+      }
+   }
+   void Fail(const char *dir, lftp_api_err_t code)
+   {
+      ScriptDir *d = Dir(dir);
+      d->list_fails = true;
+      d->status = ApiStatus::Error(code, "scripted failure", "path");
+   }
+   void FailItself(const char *path, lftp_api_err_t code)
+   {
+      ScriptDir *d = Dir(path);
+      d->itself_fails = true;
+      d->status = ApiStatus::Error(code, "scripted failure", "path");
+   }
+   bool IsLocal() const { return local; }
+   ApiStatus Resolve(const char *operand, bool, xstring *resolved)
+   {
+      resolved->set(operand);
+      return ApiStatus::Ok();
+   }
+   ApiStatus StartList(const char *path, bool itself, bool, unsigned)
+   {
+      started.appendf("%s%s\n", itself ? "@" : "", path);
+      current = Find(path);
+      want_itself = itself;
+      return ApiStatus::Ok();
+   }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   fs_poll_t Poll(ApiStatus *err)
+   {
+      if(!current) {
+         *err = ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such path", "path");
+         return FS_FAILED;
+      }
+      if(want_itself ? current->itself_fails : current->list_fails) {
+         *err = current->status;
+         return FS_FAILED;
+      }
+      return FS_READY;
+   }
+   FileSet *TakeList(bool *was_directory)
+   {
+      FileSet *set = new FileSet;
+      if(was_directory)
+         *was_directory = true;
+      if(want_itself) {
+         const char *slash = strrchr(current->path, '/');
+         FileInfo *fi = new FileInfo(slash && slash[1] ? slash + 1 : current->path.get());
+         fi->SetType(FileInfo::DIRECTORY);
+         set->Add(fi);
+         return set;
+      }
+      for(int i = 0; i < current->entries.count(); i++) {
+         const ScriptEntry *e = current->entries[i];
+         FileInfo *fi = new FileInfo(e->name);
+         if(e->type >= 0)
+            fi->SetType(static_cast<FileInfo::type>(e->type));
+         set->Add(fi);
+      }
+      return set;
+   }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/");
+      if(home)
+         home->set("");
+   }
+};
+
+// Writes down what a walk reports.
+class RecordingSink : public FsScanSink {
+public:
+   xstring events;          // one line per event, starting with a newline
+   xstring stop_at;         // the typed path at which Visit() says stop
+   long long budget;
+   long long held, peak_held, hold_cap;
+   int failures;
+   RecordingSink() : budget(1LL << 40), held(0), peak_held(0), hold_cap(1LL << 40), failures(0) { events.set("\n"); }
+   bool Visit(const FileInfo &, const FsScanNode &node)
+   {
+      events.appendf("V %s%s\n", S(node.path), node.operable ? "" : " !operable");
+      if(node.operable)
+         assert(node.resolved.get() && node.resolved.get()[0]);
+      else
+         assert(!node.resolved.get() || !node.resolved.get()[0]);
+      return !(stop_at.length() > 0 && !strcmp(stop_at, S(node.path)));
+   }
+   void Leave(const FsScanNode &dir, bool whole)
+   {
+      events.appendf("L %s %d %s\n", S(dir.path), whole ? 1 : 0, S(dir.resolved));
+   }
+   void Failed(const FsScanNode &node, const ApiStatus &)
+   {
+      failures++;
+      events.appendf("F %s\n", S(node.path));
+   }
+   long long BudgetBytes() { return budget; }
+   bool Hold(long long bytes)
+   {
+      if(held + bytes > hold_cap)
+         return false;
+      held += bytes;
+      if(held > peak_held)
+         peak_held = held;
+      return true;
+   }
+   void Unhold(long long bytes)
+   {
+      held -= bytes;
+      assert(held >= 0);
+   }
+   // 1 or 0 as Leave() said it, -1 when the directory was not left
+   int Whole(const char *path) const
+   {
+      xstring key;
+      key.setf("\nL %s 1 ", path);
+      if(strstr(events, key))
+         return 1;
+      key.setf("\nL %s 0 ", path);
+      return strstr(events, key) ? 0 : -1;
+   }
+   bool Saw(const char *line) const
+   {
+      xstring key;
+      key.setf("\n%s\n", line);
+      return strstr(events, key) != 0;
+   }
+};
+
+struct ScanOutcome {
+   fs_poll_t result;
+   bool complete, cut, entries, memory, depth;
+};
+
+static ScanOutcome run_scan(FsBackend &be, RecordingSink &sink, long max_depth = -1, long depth_cap = 64,
+                            long max_entries = 100000, long long overhead = 0)
+{
+   FsTreeScan scan(be, sink, max_depth, false);
+   scan.SetLimits(depth_cap, max_entries, overhead);
+   assert(scan.StartTree("/t", "t").ok());
+   ScanOutcome out;
+   ApiStatus err;
+   out.result = FS_PENDING;
+   for(int i = 0; i < 10000 && out.result == FS_PENDING; i++)
+      out.result = scan.Poll(&err);
+   out.complete = scan.Complete();
+   out.cut = scan.WasCut();
+   out.entries = scan.EntriesCut();
+   out.memory = scan.MemoryCut();
+   out.depth = scan.DepthWasCut();
+   assert(sink.held == 0);   // what the walk held is back, however it ended
+   return out;
+}
+
+// /t/{a/f1, m, z/g}: a is read before m, z after it; the caller fills m.
+static void scripted_tree(ScriptBackend &be)
+{
+   be.Add("/t", "a", FileInfo::DIRECTORY);
+   be.Add("/t", "m", FileInfo::DIRECTORY);
+   be.Add("/t", "z", FileInfo::DIRECTORY);
+   be.Add("/t/a", "f1", FileInfo::NORMAL);
+   be.Add("/t/z", "g", FileInfo::NORMAL);
+}
+
+static void test_scan_states_what_it_saw()
+{
+   // A plain tree, with an empty directory and a link: everything is whole.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "x1", FileInfo::NORMAL);
+      be.Add("/t/m", "n", FileInfo::DIRECTORY);
+      be.Add("/t/m", "ln", FileInfo::SYMLINK);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && o.complete && !o.cut && !o.entries && !o.memory && !o.depth);
+      assert(sink.failures == 0);
+      assert(sink.Whole("t/a") == 1 && sink.Whole("t/m") == 1 && sink.Whole("t/m/n") == 1);
+      assert(sink.Whole("t/z") == 1 && sink.Whole("t") == 1);
+      assert(sink.peak_held > 0);
+      // the node carries the path as the walk resolved it
+      assert(sink.Saw("L t/a 1 /t/a") && sink.Saw("L t 1 /t") && sink.Saw("L t/m/n 1 /t/m/n"));
+   }
+   // An entry cut: the directory read before is whole, the cut one and what follows are not.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "x1", FileInfo::NORMAL);
+      be.Add("/t/m", "x2", FileInfo::NORMAL);
+      be.Add("/t/m", "x3", FileInfo::NORMAL);
+      RecordingSink sink;
+      // the start, t's three entries and a's one make 5; m may show 2 of its 3
+      ScanOutcome o = run_scan(be, sink, -1, 64, 7);
+      assert(o.result == FS_READY && !o.complete && o.cut && o.entries && !o.memory && !o.depth);
+      assert(sink.Whole("t/a") == 1);
+      assert(sink.Whole("t/m") == 0 && sink.Whole("t/z") == 0 && sink.Whole("t") == 0);
+      assert(sink.Saw("V t/m/x2") && !sink.Saw("V t/m/x3"));
+      // exactly as many entries as the limit: not a cut
+      RecordingSink sink2;
+      ScriptBackend be2;
+      scripted_tree(be2);
+      be2.Add("/t/m", "x1", FileInfo::NORMAL);
+      be2.Add("/t/m", "x2", FileInfo::NORMAL);
+      be2.Add("/t/m", "x3", FileInfo::NORMAL);
+      o = run_scan(be2, sink2, -1, 64, 9);
+      assert(o.result == FS_READY && o.complete && !o.cut);
+      assert(sink2.Whole("t") == 1);
+   }
+   // A memory cut.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "x1", FileInfo::NORMAL);
+      be.Add("/t/m", "x2", FileInfo::NORMAL);
+      be.Add("/t/m", "x3", FileInfo::NORMAL);
+      RecordingSink sink;
+      sink.budget = 12;   // an entry weighs twice its name and the terminator: 4 for "a", 6 for "x1"
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && o.cut && o.memory && !o.entries && !o.depth);
+      assert(sink.Whole("t/a") == 1);
+      assert(sink.Whole("t/m") == 0 && sink.Whole("t/z") == 0 && sink.Whole("t") == 0);
+   }
+   // The memory that a held listing takes counts against the context, and an
+   // unaffordable listing is a memory cut.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "x1", FileInfo::NORMAL);
+      RecordingSink sink;
+      sink.hold_cap = 1;   // not even the first listing
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && o.cut && o.memory);
+      assert(sink.Whole("t") == 0 && !sink.Saw("V t/a"));
+   }
+   // The depth cap: a cut. The directory beyond it is not whole; the sibling after it still is read.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "n", FileInfo::DIRECTORY);
+      be.Add("/t/m/n", "y", FileInfo::NORMAL);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink, -1, 2);
+      assert(o.result == FS_READY && !o.complete && o.cut && o.depth && !o.entries && !o.memory);
+      assert(sink.Whole("t/a") == 1 && sink.Whole("t/m/n") == 0 && sink.Whole("t/m") == 0);
+      assert(sink.Whole("t/z") == 1 && sink.Whole("t") == 0);
+   }
+   // max_depth is no cut, and the walk is not complete.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "n", FileInfo::DIRECTORY);
+      be.Add("/t/m/n", "y", FileInfo::NORMAL);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink, 2);
+      assert(o.result == FS_READY && !o.complete && !o.cut && !o.depth);
+      assert(sink.Whole("t/a") == 1 && sink.Whole("t/m/n") == 0 && sink.Whole("t/m") == 0);
+      assert(sink.Whole("t/z") == 1 && sink.Whole("t") == 0);
+   }
+   // A subdirectory that cannot be read: reported, not a cut.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "n", FileInfo::DIRECTORY);
+      be.Fail("/t/m/n", LFTP_API_ERR_POLICY_DENIED);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && !o.cut);
+      assert(sink.failures == 1 && sink.Saw("F t/m/n"));
+      assert(sink.Whole("t/m/n") == 0 && sink.Whole("t/m") == 0 && sink.Whole("t") == 0);
+      assert(sink.Whole("t/a") == 1 && sink.Whole("t/z") == 1);
+   }
+   // A name that is data: visited, never operable, not a cut.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "p\nq", FileInfo::NORMAL);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && !o.cut);
+      assert(sink.Saw("V  !operable"));
+      assert(sink.Whole("t/m") == 0 && sink.Whole("t") == 0 && sink.Whole("t/a") == 1 && sink.Whole("t/z") == 1);
+   }
+   // An entry of unknown type, on a remote and on a local backend (inspected, and it can or cannot be read).
+   for(int kind = 0; kind < 3; kind++) {
+      ScriptBackend be(kind > 0);
+      scripted_tree(be);
+      be.Add("/t/m", "u", -1);
+      if(kind == 1)
+         be.FailItself("/t/m/u", LFTP_API_ERR_POLICY_DENIED);
+      if(kind == 2)
+         be.Dir("/t/m/u");
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && !o.cut);
+      assert(sink.failures == (kind == 1 ? 1 : 0));
+      assert(sink.Whole("t/m") == 0 && sink.Whole("t") == 0 && sink.Whole("t/a") == 1 && sink.Whole("t/z") == 1);
+   }
+   // The sink stops the walk: a cut, no Leave() after it.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Add("/t/m", "x1", FileInfo::NORMAL);
+      RecordingSink sink;
+      sink.stop_at.set("t/m");
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_READY && !o.complete && o.cut && !o.entries && !o.memory && !o.depth);
+      assert(sink.Whole("t/a") == 1 && sink.Whole("t/m") == -1 && sink.Whole("t") == -1);
+   }
+   // The listing of the start path fails: FAILED, never complete.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Fail("/t", LFTP_API_ERR_POLICY_DENIED);
+      RecordingSink sink;
+      ScanOutcome o = run_scan(be, sink);
+      assert(o.result == FS_FAILED && !o.complete);
+   }
+   // A walk that is abandoned is not complete, also when Poll() is called afterwards.
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      RecordingSink sink;
+      FsTreeScan scan(be, sink, -1, false);
+      assert(scan.StartTree("/t", "t").ok());
+      assert(!scan.Complete());
+      scan.Abandon();
+      ApiStatus err;
+      assert(scan.Poll(&err) == FS_READY && !scan.Complete());
+   }
+}
+
+// glob: a base that is not there matches nothing; other errors at the start stay errors;
+// an entry that cannot be inspected in a component that leads on is reported.
+static void test_pattern_walk_starts_and_inspects()
+{
+   static const char *const patterns[] = { "", "*", "*/x*" };
+   for(size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+      ScriptBackend be;
+      RecordingSink sink;
+      FsTreeScan scan(be, sink, -1, false);
+      assert(scan.StartPattern("/nope", "nope", patterns[i], LFTP_API_FS_GLOB_ANY).ok());
+      ApiStatus err;
+      fs_poll_t r = FS_PENDING;
+      for(int k = 0; k < 100 && r == FS_PENDING; k++)
+         r = scan.Poll(&err);
+      assert(r == FS_READY && err.ok() && scan.Complete() && sink.Saw("V nope") == false);
+   }
+   {
+      ScriptBackend be;
+      scripted_tree(be);
+      be.Fail("/t", LFTP_API_ERR_POLICY_DENIED);
+      RecordingSink sink;
+      FsTreeScan scan(be, sink, -1, false);
+      assert(scan.StartPattern("/t", "t", "*", LFTP_API_FS_GLOB_ANY).ok());
+      ApiStatus err;
+      fs_poll_t r = FS_PENDING;
+      for(int k = 0; k < 100 && r == FS_PENDING; k++)
+         r = scan.Poll(&err);
+      assert(r == FS_FAILED && err.code == LFTP_API_ERR_POLICY_DENIED && !scan.Complete());
+   }
+   // "*/x*": the entry "m" has neither type nor mode and cannot be inspected
+   for(int kind = 0; kind < 3; kind++) {
+      ScriptBackend be(kind < 2);
+      be.Add("/t", "a", FileInfo::DIRECTORY);
+      be.Add("/t/a", "x1", FileInfo::NORMAL);
+      be.Add("/t", "m", -1);
+      if(kind == 0)
+         be.FailItself("/t/m", LFTP_API_ERR_POLICY_DENIED);
+      if(kind == 1)
+         be.Dir("/t/m");
+      RecordingSink sink;
+      FsTreeScan scan(be, sink, -1, false);
+      assert(scan.StartPattern("/t", "t", "*/x*", LFTP_API_FS_GLOB_ANY).ok());
+      ApiStatus err;
+      fs_poll_t r = FS_PENDING;
+      for(int k = 0; k < 100 && r == FS_PENDING; k++)
+         r = scan.Poll(&err);
+      assert(r == FS_READY && sink.Saw("V t/a/x1"));
+      assert(sink.failures == (kind == 0 ? 1 : 0));
+      assert(!scan.Complete());   // "m" may have led on
+   }
+}
+
+static void test_glob_quoting()
+{
+   xstring base, rest;
+   bool dirs = false;
+   // a backslash makes the next character literal, whatever it is
+   fs_glob_split("d\\a/x*", base, rest, &dirs);
+   assert(!strcmp(base, "da") && !strcmp(rest, "x*"));
+   fs_glob_split("a\\*b/c\\\\d", base, rest, &dirs);
+   assert(!strcmp(base, "a*b/c\\d") && !strcmp(rest, ""));
+   fs_glob_split("\\a*", base, rest, &dirs);
+   assert(!strcmp(base, "") && !strcmp(rest, "\\a*"));
+   fs_glob_split("ab\\", base, rest, &dirs);   // nothing follows it: itself
+   assert(!strcmp(base, "ab\\") && !strcmp(rest, ""));
+   // and the same text matches the same names
+   assert(fnmatch("\\a*", "abc", FNM_PERIOD) == 0 && fnmatch("\\a*", "\\abc", FNM_PERIOD) != 0);
+
+   xstring tree, root, p;
+   make_base(tree);
+   join_path(root, tree, "root");
+   make_dir(root);
+   join_path(p, root, "a");
+   make_file(p);
+   join_path(p, root, "abc");
+   make_file(p);
+   join_path(p, root, "x*y");
+   make_file(p);
+   {
+      FsFixture f(root);
+      xstring id, paths;
+      ApiFsOperation done = run_glob(f, glob_params("\\a"), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      path_list(fetch_entries(f, id), paths);
+      assert(!strcmp(paths, "a"));
+      done = run_glob(f, glob_params("\\a*"), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      path_list(fetch_entries(f, id), paths);
+      assert(!strcmp(paths, "a abc"));
+      done = run_glob(f, glob_params("x\\*y"), id);
+      assert(done.state == LFTP_API_FS_DONE);
+      path_list(fetch_entries(f, id), paths);
+      assert(!strcmp(paths, "x*y"));
+   }
+   remove_all(tree);
+}
+
+// A missing base of a glob matches nothing, with and without a wildcard after it.
+static void test_glob_missing_base()
+{
+   xstring tree, root;
+   make_base(tree);
+   make_scan_tree(tree, root);
+   {
+      FsFixture f(root);
+      static const char *const patterns[] = { "nope", "nope/*", "nope/*/x", "r/nope/*", "r/nope", "nope*/x" };
+      for(size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+         xstring id;
+         ApiFsOperation done = run_glob(f, glob_params(patterns[i]), id);
+         if(done.state != LFTP_API_FS_DONE || done.entry_count != 0)
+            (void)fprintf(stderr, "glob '%s': state %d error %d entries %ld\n", patterns[i],
+                          static_cast<int>(done.state), static_cast<int>(done.error_code), done.entry_count);
+         assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.entry_count == 0);
+      }
+   }
+   remove_all(tree);
+}
+
+// The listing of a directory is cut by the backend at a limit it was given; when the
+// operation's room has grown since (another operation released its results), the cut
+// is still reported.
+static void test_cut_is_reported_when_room_grows()
+{
+   xstring base, root, d;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(d, root, "d");
+   make_dir(d);
+   add_files(d, 600, "f");
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+   xstring resolved;
+   {
+      LocalFsBackend probe(policy, root);
+      assert(probe.Resolve("d", true, &resolved).ok());
+   }
+   const long long weight = static_cast<long long>(sizeof(ApiFsEntry)) + 2 * (static_cast<long long>(strlen("f000")) + 1);
+   const long long cap = 1LL << 30;
+   for(int kind = 0; kind < 2; kind++) {
+      // another operation holds nearly the whole context: room for 300 entries, so that the
+      // scan of 600 is still going on after the first tick (256 entries are read in one)
+      const long long other = cap - 300 * weight;
+      long long ctx = other;
+      FsLimits lim = default_limits(0);
+      FsOperation *op = 0;
+      if(kind == 0) {
+         FsListOperation *l = new FsListOperation(new LocalFsBackend(policy, root), "t1", "s1", lim, &ctx, cap);
+         assert(l->Begin("d", resolved, false, false, false).ok());
+         op = l;
+      } else {
+         FsWalkOperation *w = new FsWalkOperation(new LocalFsBackend(policy, root), LFTP_API_FS_FIND, "t1", "s1", lim,
+                                                  &ctx, cap, -1, false);
+         assert(w->BeginFind("d", resolved).ok());
+         op = w;
+      }
+      op->Tick();
+      assert(op->IsRunning());
+      ctx -= other;   // it released its results: the room is large now
+      for(int i = 0; i < 100 && op->IsRunning(); i++)
+         op->Tick();
+      assert(op->Info().state == LFTP_API_FS_DONE);
+      assert(op->Info().truncated & LFTP_API_FS_TRUNC_MEMORY);
+      assert(op->Info().entry_count > 250 && op->Info().entry_count < 600);
+      delete op;
+      assert(ctx == 0);
+   }
+   // a directory that holds exactly the entry limit is not cut (the walk counts the start too)
+   for(int kind = 0; kind < 2; kind++) {
+      long long ctx = 0;
+      FsLimits lim = default_limits(0);
+      lim.max_entries = kind == 0 ? 600 : 601;
+      FsOperation *op = 0;
+      if(kind == 0) {
+         FsListOperation *l = new FsListOperation(new LocalFsBackend(policy, root), "t2", "s1", lim, &ctx, cap);
+         assert(l->Begin("d", resolved, false, false, false).ok());
+         op = l;
+      } else {
+         FsWalkOperation *w = new FsWalkOperation(new LocalFsBackend(policy, root), LFTP_API_FS_FIND, "t2", "s1", lim,
+                                                  &ctx, cap, -1, false);
+         assert(w->BeginFind("d", resolved).ok());
+         op = w;
+      }
+      for(int i = 0; i < 100 && op->IsRunning(); i++)
+         op->Tick();
+      assert(op->Info().state == LFTP_API_FS_DONE && op->Info().truncated == 0 && op->Info().entry_count == lim.max_entries);
+      delete op;
+   }
+   remove_all(base);
+}
+
+// The listing that a walk holds is charged to the context while it is held, and given back
+// when the frame is popped, on cancel and on timeout, and when the operation is dropped.
+static void test_walk_holds_and_releases_memory()
+{
+   const long long cap = 1LL << 30;
+   const long long before = 5000;
+   for(int how = 0; how < 4; how++) {
+      ScriptBackend *be = new ScriptBackend;
+      be->Add("/t", "big", FileInfo::DIRECTORY);
+      for(int i = 0; i < 600; i++) {
+         xstring name;
+         name.setf("f%03d", i);
+         be->Add("/t/big", name, FileInfo::NORMAL);
+      }
+      long long ctx = before;
+      FsLimits lim = default_limits(0);
+      FsWalkOperation *op = new FsWalkOperation(be, LFTP_API_FS_DU, "t1", "s1", lim, &ctx, cap, -1, false);
+      assert(op->BeginDu("t", "/t", -1, false, false, 0, 0, 0).ok());
+      // 600 entries take three ticks to go through: after one, two listings are held
+      op->Tick();
+      assert(op->IsRunning() && op->HeldBytes() > 0 && ctx == before + op->HeldBytes());
+      if(how == 0) {
+         for(int i = 0; i < 100 && op->IsRunning(); i++)
+            op->Tick();
+         assert(op->Info().state == LFTP_API_FS_DONE && op->HeldBytes() == 0);
+      } else if(how == 1) {
+         op->Cancel();
+         assert(op->Info().state == LFTP_API_FS_CANCELLED);
+      } else if(how == 2) {
+         assert(op->CheckTimeout(fs_monotonic_ms() + lim.timeout_ms + 1000));
+         assert(op->Info().state == LFTP_API_FS_FAILED && op->Info().error_code == LFTP_API_ERR_TIMEOUT);
+      }
+      if(how == 3) {
+         delete op;   // dropped while it holds listings
+         assert(ctx == before);
+         continue;
+      }
+      assert(op->HeldBytes() == 0);
+      // du reports the directories when they are complete: results so far are what is charged
+      assert(ctx >= before);
+      delete op;
+      assert(ctx == before);
+   }
+   // a context that cannot hold the listing: a memory cut, nothing left held
+   {
+      ScriptBackend *be = new ScriptBackend;
+      be->Add("/t", "big", FileInfo::DIRECTORY);
+      for(int i = 0; i < 600; i++) {
+         xstring name;
+         name.setf("f%03d", i);
+         be->Add("/t/big", name, FileInfo::NORMAL);
+      }
+      long long ctx = 0;
+      FsLimits lim = default_limits(0);
+      FsWalkOperation *op = new FsWalkOperation(be, LFTP_API_FS_FIND, "t1", "s1", lim, &ctx, 3000, -1, false);
+      assert(op->BeginFind("t", "/t").ok());
+      for(int i = 0; i < 100 && op->IsRunning(); i++)
+         op->Tick();
+      assert(op->Info().state == LFTP_API_FS_DONE && (op->Info().truncated & LFTP_API_FS_TRUNC_MEMORY));
+      assert(op->HeldBytes() == 0);
+      delete op;
+      assert(ctx == 0);
+   }
+}
+
+// A walk that runs out of time keeps what it has reported, says so, and holds nothing.
+static void test_walk_timeout()
+{
+   xstring base, root;
+   make_base(base);
+   make_scan_tree(base, root);
+   xstring big;
+   join_path(big, root, "r/a");
+   add_files(big, 600, "g");
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      lftp_api_fs_find_params_t fp = find_params("r");
+      fp.limits.timeout_ms = 1;
+      assert(f.fs.StartFind(f.sid, fp, &op).ok());
+      xstring id(S(op.op_id));
+      struct timespec delay = { 0, 5L * 1000 * 1000 };
+      nanosleep(&delay, 0);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+      assert(f.fs.CancelOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ReleaseOperation(id).ok());
+      // in the middle of a walk (synthetic time), the results so far stay
+      long long ctx = 0;
+      FsLimits lim = default_limits(0);
+      FsWalkOperation *w = new FsWalkOperation(new LocalFsBackend(f.policy, root), LFTP_API_FS_FIND, "t1", "s1", lim, &ctx,
+                                               1LL << 30, -1, false);
+      xstring resolved;
+      {
+         LocalFsBackend probe(f.policy, root);
+         assert(probe.Resolve("r", true, &resolved).ok());
+      }
+      assert(w->BeginFind("r", resolved).ok());
+      long partial = 0;
+      for(int i = 0; i < 1000 && partial < 10; i++) {
+         w->Tick();
+         partial = w->Info().entry_count;
+      }
+      assert(w->IsRunning() && partial >= 10);
+      assert(w->CheckTimeout(fs_monotonic_ms() + lim.timeout_ms + 1000));
+      assert(w->Info().state == LFTP_API_FS_FAILED && w->Info().error_code == LFTP_API_ERR_TIMEOUT);
+      assert(w->Info().entry_count == partial && w->EntryCount() == partial && w->HeldBytes() == 0);
+      delete w;
+      assert(ctx == 0);
+   }
+   remove_all(base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -3524,5 +4225,12 @@ int main(int argc, char **argv)
    test_glob();
    test_walk_memory_limit();
    test_walk_cancel_and_teardown();
+   test_scan_states_what_it_saw();
+   test_pattern_walk_starts_and_inspects();
+   test_glob_quoting();
+   test_glob_missing_base();
+   test_cut_is_reported_when_room_grows();
+   test_walk_holds_and_releases_memory();
+   test_walk_timeout();
    return 0;
 }

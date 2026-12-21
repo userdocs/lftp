@@ -34,6 +34,9 @@ namespace lftp_api {
 // One entry met by a walk.
 struct FsScanNode {
    xstring_c path;          // the operand that names it; "" when !operable
+   xstring_c resolved;      // the same for the backend, as the walk resolved it: use this one,
+                            // not a new Resolve() of `path`, which could follow a link swapped in
+                            // since; "" when !operable
    lftp_api_fs_type_t type;
    bool operable;           // false: a name that must never be sent to a server (it is data)
    bool has_mode;
@@ -50,11 +53,25 @@ public:
    virtual bool Visit(const FileInfo &fi, const FsScanNode &node) = 0;
    // After the last child of a directory that Visit() was called for (at once
    // when it is not entered). Not called for a pattern walk, nor after a stop.
-   virtual void Leave(const FsScanNode &dir) = 0;
+   //
+   // `whole` is true only when ALL of this holds: the directory was entered; its
+   // listing was complete and not cut; every child was visited (none excluded or
+   // dropped by a cut); every child is operable, of a known type and without a
+   // Failed() call; and `whole` was true for every child directory. A problem
+   // anywhere below makes it false for every directory up to the start, and for
+   // no sibling: a directory read completely before the problem keeps true.
+   // Nothing but `whole` says that everything below a directory was seen.
+   virtual void Leave(const FsScanNode &dir, bool whole) = 0;
    // A directory, or an entry that could not be inspected, could not be read.
    virtual void Failed(const FsScanNode &node, const ApiStatus &st) = 0;
    // The result memory still free, for the next listing (at least 1).
    virtual long long BudgetBytes() = 0;
+   // The walk keeps a directory listing in memory until it has gone through it.
+   // Hold() takes `bytes` for it from the context's memory; false when that does
+   // not fit (the listing is then dropped and the walk is cut for memory).
+   // Unhold() gives the same number back.
+   virtual bool Hold(long long /*bytes*/) { return true; }
+   virtual void Unhold(long long /*bytes*/) {}
    // True for an entry that is skipped altogether: not reported, not entered.
    virtual bool Excluded(const FileInfo & /*fi*/) { return false; }
 };
@@ -63,6 +80,20 @@ public:
 // delete): one directory is listed at a time, one FileSet is kept per level, a
 // symlink is never entered, and a name that is not operable is reported and never
 // opened. Every Poll() does a bounded amount of work.
+//
+// What a caller may rely on, and what it may not:
+// - WasCut(): the walk was stopped short by a limit (entries, memory, depth cap)
+//   or by the sink. What it reported is then a prefix, not the whole tree. An
+//   entry that failed or is not operable is NOT a cut: the walk goes on past it.
+// - Complete(): true only when the walk ended (Poll() returned FS_READY) and it
+//   saw everything: no cut, no Failed() call, no visited entry that is not
+//   operable or of unknown type, no directory left unentered because of
+//   max_depth (and none because of the cap or a cut, which WasCut() covers).
+//   A caller that acts on what the walk reports (a recursive delete) must act on
+//   a directory only when Complete(), or when Leave() said `whole` for it, and
+//   may treat nothing else as "all of it".
+// - Complete() is meant for a finished walk: while the walk runs, and after
+//   Abandon() before the end, it is false.
 //
 // Limits: every entry that a listing returns counts (reported or not) towards
 // max_entries, and the start path counts too. When a listing holds more than
@@ -83,8 +114,12 @@ class FsTreeScan {
       bool listed;
       bool listing_started;
       bool is_start;
+      bool whole;             // see FsScanSink::Leave()
+      long long held;         // charged to the sink for `set`
       FsScanNode node;        // the directory (tree walks), for Leave()
-      Frame() : depth(0), comp_pos(0), next(0), limit(0), listed(false), listing_started(false), is_start(false) {}
+      Frame()
+         : depth(0), comp_pos(0), next(0), limit(0), listed(false), listing_started(false), is_start(false),
+           whole(true), held(0) {}
    };
    enum phase_t { IDLE, START_ITSELF, WALK, FINISHED };
 
@@ -102,6 +137,11 @@ class FsTreeScan {
    bool cut;                 // no more directories are read; the held entries are still processed
    bool stopped;
    bool entries_cut, memory_cut, depth_cut;
+   bool failed_seen;         // Failed() was called
+   bool entry_problem;       // a visited entry was not operable or of unknown type
+   bool depth_limited;       // a directory was not entered because of max_depth
+   bool ready;               // Poll() returned FS_READY
+   bool aborted;             // Abandon() before the end
    RefArray<Frame> stack;
    // start of a walk
    xstring_c start_resolved, start_typed;
@@ -127,6 +167,10 @@ class FsTreeScan {
    bool TakeListing(Frame &f, ApiStatus *st);
    bool ProcessEntry(Frame &f, FileInfo *fi, bool *pushed);
    void PopFrame();
+   void ReleaseFrames();
+   void LeaveNotEntered(Frame &parent, const FsScanNode &dir);
+   void ReportFailed(const FsScanNode &node, const ApiStatus &st);
+   fs_poll_t PollInner(ApiStatus *error);
    bool ShouldEnter(const FsScanNode &dir);
    bool TypeAllowed(const FileInfo &fi) const;
 
@@ -152,9 +196,17 @@ public:
    bool DepthWasCut() const { return depth_cut; }
    bool EntriesCut() const { return entries_cut; }
    bool MemoryCut() const { return memory_cut; }
+   // An entry, memory or depth cut, or a stop by the sink (see above).
+   bool WasCut() const { return entries_cut || memory_cut || depth_cut || stopped; }
+   // The walk ended and saw everything (see above).
+   bool Complete() const
+   {
+      return ready && !aborted && !WasCut() && !failed_seen && !entry_problem && !depth_limited;
+   }
    // Entries scanned so far.
    long Scanned() const { return scanned; }
-   // Drops what the walk holds (the listings of its levels); it cannot go on.
+   // Drops what the walk holds (the listings of its levels, and their memory); it
+   // cannot go on. Complete() stays false unless the walk had ended.
    void Abandon();
 };
 
@@ -188,14 +240,17 @@ class FsWalkOperation : public FsOperation, private FsScanSink {
    void LeaveDu();
    // FsScanSink
    bool Visit(const FileInfo &fi, const FsScanNode &node);
-   void Leave(const FsScanNode &dir);
+   void Leave(const FsScanNode &dir, bool whole);
    void Failed(const FsScanNode &node, const ApiStatus &st);
    long long BudgetBytes() { return BudgetLeft(); }
+   bool Hold(long long bytes) { return HoldBytes(bytes); }
+   void Unhold(long long bytes) { ReleaseHeld(bytes); }
    bool Excluded(const FileInfo &fi);
 
 public:
    FsWalkOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
                    const FsLimits &lim, long long *ctx_bytes, long long ctx_cap, long walk_max_depth, bool refresh_cache);
+   ~FsWalkOperation();
    // find: `operand` as typed ("" for the session's directory), `resolved` from Resolve().
    ApiStatus BeginFind(const char *operand, const char *resolved);
    // du; exclude_globs are copied.

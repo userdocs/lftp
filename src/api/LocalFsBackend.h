@@ -50,6 +50,8 @@ class LocalFsBackend : public FsBackend {
    long long scan_max_bytes, scan_overhead;
    long scan_count;          // entries held
    long long scan_bytes;     // what they add up to, as SetScanLimit() counts
+   bool scan_cut;            // the last listing stopped at its limit
+   bool scan_cut_bytes;      // ... at the byte limit
 
    LocalFsBackend(const LocalFsBackend &);
    LocalFsBackend &operator=(const LocalFsBackend &);
@@ -68,6 +70,7 @@ public:
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool only_itself, bool refresh, unsigned need);
    void SetScanLimit(long max_entries, long long max_bytes, long long entry_overhead);
+   bool ScanWasCut(bool *by_bytes) const;
    ApiStatus StartRead(const char *resolved, long long offset);
    ApiStatus StartMutation(const FsMutation &m);
    fs_poll_t Poll(ApiStatus *err);
