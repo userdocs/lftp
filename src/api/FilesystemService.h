@@ -109,8 +109,13 @@ class FilesystemService {
    // must also find free of control characters.
    ApiStatus PrepareBackend(const char *session_id, const char *operand, bool follow_leaf, const char *remote_text,
                             const char *field, Ref<FsBackend> &backend, xstring *resolved);
+   // Clones the session and makes the backend of its kind, without resolving any operand.
+   ApiStatus MakeBackend(const char *session_id, const char *remote_text, const char *field, Ref<FsBackend> &backend);
    ApiStatus CheckRoom() const;
    void NextId(xstring &id) const;
+   // mkdir, rm, rmdir and chmod: the operands, the checks that need no connection, one item each.
+   ApiStatus StartPathsOp(lftp_api_fs_op_kind_t kind, const char *session_id, const char *const *paths, size_t count,
+                          const lftp_api_fs_limits_t &limits, bool parents, const char *mode_text, ApiFsOperation *out);
 
 public:
    // Result memory of one context when nothing else is asked for.
@@ -139,6 +144,26 @@ public:
    // `max_bytes` of them (0: all), also while the operation is RUNNING. The data
    // may contain NUL: use out->length(). A FAILED operation holds none, except after a timeout. Any other
    // kind of operation: INVALID_ARGUMENT.
+   // Changes. Each acts on the named entries themselves, never on what a symbolic
+   // link points to. The operands are all checked before anything is started or
+   // sent. A target that is the cwd, the home or an ancestor of either, the root,
+   // "~user", a ".." path, an allowed directory or an ancestor of one is refused
+   // (INVALID_ARGUMENT) for rm, rmdir, chmod and the source of mv. On a remote
+   // session whose home is not known yet, the operation itself lists the first
+   // target (which connects) and repeats the check for every target before it
+   // changes anything. Item results are in GetItemErrors(); until recursion and
+   // patterns come (Task 8), those flags give INTERNAL.
+   ApiStatus StartMkdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out);
+   // HTTP: REMOTE_PROTOCOL (a DELETE of a directory takes its tree).
+   ApiStatus StartRmdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out);
+   ApiStatus StartRm(const char *session_id, const lftp_api_fs_rm_params_t &p, ApiFsOperation *out);
+   // An existing target is CONFLICT; with overwrite a file (and nothing else) is replaced.
+   ApiStatus StartMv(const char *session_id, const lftp_api_fs_mv_params_t &p, ApiFsOperation *out);
+   // HTTP: REMOTE_PROTOCOL. A symbolic link's target is text; on a local session it
+   // must be relative without ".." or an absolute path the policy accepts.
+   ApiStatus StartLn(const char *session_id, const lftp_api_fs_ln_params_t &p, ApiFsOperation *out);
+   // HTTP: REMOTE_PROTOCOL. A local chmod never adds the setuid or setgid bit (POLICY_DENIED).
+   ApiStatus StartChmod(const char *session_id, const lftp_api_fs_chmod_params_t &p, ApiFsOperation *out);
    ApiStatus ReadOperationData(const char *op_id, long long offset, long long max_bytes, xstring *out) const;
    ApiStatus GetOperation(const char *op_id, ApiFsOperation *out) const;
    ApiStatus ListOperations(xarray_p<ApiFsOperation> &out) const;

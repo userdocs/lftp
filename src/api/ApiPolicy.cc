@@ -143,6 +143,16 @@ const char *ApiPolicy::FirstAllowedLocalDir() const
    return allowed_local_dirs.Count() > 0 ? allowed_local_dirs[0] : 0;
 }
 
+int ApiPolicy::AllowedLocalDirCount() const
+{
+   return allowed_local_dirs.Count();
+}
+
+const char *ApiPolicy::AllowedLocalDirAt(int index) const
+{
+   return index >= 0 && index < allowed_local_dirs.Count() ? allowed_local_dirs[index] : 0;
+}
+
 ApiStatus ApiPolicy::ClearAllowedProtocols()
 {
    if(sealed)

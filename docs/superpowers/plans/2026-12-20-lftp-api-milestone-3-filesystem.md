@@ -728,7 +728,7 @@ Four leaks exist today:
   - `StartMkdir` and `StartRmdir` (`lftp_api_fs_paths_params_t`), `StartRm`, `StartMv`, `StartLn`, `StartChmod` on `FilesystemService`, each `ApiStatus (const char *session_id, const <params> &p, ApiFsOperation *out)`. Until Task 8, `patterns` and `recursive` give `LFTP_API_ERR_INTERNAL`.
   - `class FsMutateOperation : public FsOperation` with `void Append(const FsMutation &m)`; runs its list in order under the rules of D6. A tick takes a finished result before it checks the timeout, so `items_ok` never misses a confirmed change.
 
-- [ ] **Step 1: Write the failing local tests**
+- [x] **Step 1: Write the failing local tests**
 
   - `test_mutation_basics()`: each operation and its effect on disk. `mkdir` on an existing directory gives `CONFLICT`, with `parents` it is `DONE`. `rm` on a directory and `rmdir` on a file give `INVALID_ARGUMENT`; `rmdir` on a non-empty directory `CONFLICT`. `rm` on a symlink removes the link and keeps its target. `rm` of a file literally named `*` with `patterns = 0` removes only that file.
   - `test_refused_targets()`: every refused value from D6 for `rm`, `rmdir`, `chmod` and the source of `mv`: the `Start*` call itself fails, no operation exists, the tree is unchanged. Every allowed root is refused by its absolute path too, also a nested one.
@@ -736,7 +736,7 @@ Four leaks exist today:
   - `test_chmod_modes()`: `"644"`, `"u+x"`, `"go-rwx"`; `"zzz"` gives `INVALID_ARGUMENT`; `"4755"` and `"u+s"` give `POLICY_DENIED`; `chmod` on a symlink does not change its target.
   - `test_partial_failure()`: `rm` of `{"ok1", "missing", "ok2"}`: `FAILED`, `NOT_FOUND`, `items_ok == 2`, `items_failed == 1`, one item error with path `missing` and `sys_errno == ENOENT`.
 
-- [ ] **Step 2: Write the failing remote tests**
+- [x] **Step 2: Write the failing remote tests**
 
   - FTP, SFTP and FISH: each operation changes the mock tree or the sandbox, except a hard link on SFTP version 3, which fails with `REMOTE_PROTOCOL` (`src/SFtp.cc:646`). `mkdir` with `parents` creates `a/b/c` on all four protocols. HTTP: `mkdir`, `rm`, `mv`; `ln`, `chmod` and `rmdir` fail with `REMOTE_PROTOCOL`, "Operation not supported" (`Http::ModeSupported`, `src/Http.cc:507`).
   - `test_no_command_injection()` (Review Focus 2): for every operand of every operation, `"x\nDELE victim"` and `"x\r\nDELE victim"` on FTP and `"x\ntouch pwned"` on FISH give `INVALID_ARGUMENT`; the mock log and the sandbox are unchanged. Names such as `"; touch pwned"`, `"$(touch pwned)"` and `"-rf"` on FISH act only on the file with that name.
@@ -747,9 +747,9 @@ Four leaks exist today:
   - `test_remote_mv_existing_target()`: `CONFLICT`, and no `RNFR` is sent.
   - `test_ftp_ln_with_spaces()`: an operand with a space gives `INVALID_ARGUMENT` on FTP.
 
-- [ ] **Step 3: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartMkdir`.
+- [x] **Step 3: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartMkdir`.
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
 
   - Local: `mkdirat` (0777, so the umask decides), `unlinkat`, `renameat`, `linkat` with flags 0, `symlinkat`. `rm` and `rmdir` check the type with `fstatat(AT_SYMLINK_NOFOLLOW)` first. `chmod`: `fchmodat(AT_SYMLINK_NOFOLLOW)`; on `ENOTSUP`, `EOPNOTSUPP` or `EINVAL`, `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` and `fchmod`; a symlink gives `INVALID_ARGUMENT`.
   - Remote: `rm`, `rmdir` and `chmod` use `SetCwd(origin)`, `Chdir(parent, false)`, then `Open(leaf, mode)` or `Chmod(leaf, mode)`, as `FinderJob` does, with `leaf` written `./~x` when it starts with `~`. FISH and HTTP ignore the `parents` flag of `Mkdir`, so there the operation lists each component with `itself = true` and creates the missing ones one by one. `mkdir` uses `Mkdir(path, parents)`, `mv` and `ln` use `Open2(from, to, mode)`, all with the cwd at `origin`. Operands of `mv`, `mmv`, `ln` and `mkdir` that start with `~/` are refused with `INVALID_ARGUMENT`, because not every protocol expands them there. Read `StrError` before `Close()`.
@@ -762,9 +762,9 @@ Four leaks exist today:
   - FISH deletes with `rm -f` (`src/Fish.cc:493`), which succeeds for a missing file, so there `rm` lists the item first to report `NOT_FOUND`.
   - Modes: `mode_compile` and `mode_adjust` with umask 022, as `ChmodJob::GetMode`. A relative mode needs the old mode from a listing; if the server does not report it, the item fails.
 
-- [ ] **Step 5: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 5: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 6: Commit** — `feat(api): add mkdir, rm, rmdir, mv, ln and chmod operations`
+- [x] **Step 6: Commit** — `feat(api): add mkdir, rm, rmdir, mv, ln and chmod operations`
 
 ---
 

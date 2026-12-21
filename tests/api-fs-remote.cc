@@ -2375,6 +2375,921 @@ static void test_sftp_dirlist_session_closed()
 }
 
 // `api-fs-remote NAME` runs only the test NAME (for work on one test)
+// ---------------------------------------------------------------------------
+// mkdir, rm, rmdir, mv, ln and chmod
+// ---------------------------------------------------------------------------
+
+// One call: the Start result, and when it started, the finished record.
+struct MutCall {
+   ApiStatus st;
+   ApiFsOperation op;
+   bool ran;
+   MutCall() : ran(false) {}
+   lftp_api_err_t code() const { return ran ? op.error_code : st.code; }
+   bool done() const { return ran && op.state == LFTP_API_FS_DONE && op.items_failed == 0; }
+   bool failed_with(lftp_api_err_t c) const { return code() == c && (!ran || op.state == LFTP_API_FS_FAILED); }
+};
+
+static void finish_call(RemoteFixture &f, MutCall &c, const ApiFsOperation &started, lftp_api_fs_op_kind_t kind)
+{
+   c.ran = c.st.ok();
+   if(!c.ran)
+      return;
+   CHECK(started.state == LFTP_API_FS_RUNNING && started.kind == kind);
+   xstring id(S(started.op_id));
+   c.op = wait_op(f, id);
+   assert(f.fs.ReleaseOperation(id).ok());
+}
+
+static lftp_api_fs_paths_params_t paths_params(const char *const *paths, size_t n, bool parents = false)
+{
+   lftp_api_fs_paths_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = n;
+   p.parents = parents ? 1 : 0;
+   return p;
+}
+
+static MutCall m_mkdir(RemoteFixture &f, const char *sid, const char *path, bool parents = false)
+{
+   MutCall c;
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   c.st = f.fs.StartMkdir(sid, paths_params(paths, 1, parents), &started);
+   finish_call(f, c, started, LFTP_API_FS_MKDIR);
+   return c;
+}
+
+static MutCall m_rm(RemoteFixture &f, const char *sid, const char *path)
+{
+   MutCall c;
+   const char *paths[1] = { path };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   ApiFsOperation started;
+   c.st = f.fs.StartRm(sid, p, &started);
+   finish_call(f, c, started, LFTP_API_FS_RM);
+   return c;
+}
+
+static MutCall m_rmdir(RemoteFixture &f, const char *sid, const char *path)
+{
+   MutCall c;
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   c.st = f.fs.StartRmdir(sid, paths_params(paths, 1), &started);
+   finish_call(f, c, started, LFTP_API_FS_RMDIR);
+   return c;
+}
+
+static MutCall m_chmod(RemoteFixture &f, const char *sid, const char *path, const char *mode)
+{
+   MutCall c;
+   const char *paths[1] = { path };
+   lftp_api_fs_chmod_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   p.mode = mode;
+   ApiFsOperation started;
+   c.st = f.fs.StartChmod(sid, p, &started);
+   finish_call(f, c, started, LFTP_API_FS_CHMOD);
+   return c;
+}
+
+static MutCall m_mv(RemoteFixture &f, const char *sid, const char *from, const char *to, bool overwrite = false)
+{
+   MutCall c;
+   lftp_api_fs_mv_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.from = from;
+   p.to = to;
+   p.overwrite = overwrite ? 1 : 0;
+   ApiFsOperation started;
+   c.st = f.fs.StartMv(sid, p, &started);
+   finish_call(f, c, started, LFTP_API_FS_MV);
+   return c;
+}
+
+static MutCall m_ln(RemoteFixture &f, const char *sid, const char *target, const char *link_path, bool symbolic)
+{
+   MutCall c;
+   lftp_api_fs_ln_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.target = target;
+   p.link_path = link_path;
+   p.symbolic = symbolic ? 1 : 0;
+   ApiFsOperation started;
+   c.st = f.fs.StartLn(sid, p, &started);
+   finish_call(f, c, started, LFTP_API_FS_LN);
+   return c;
+}
+
+static void show_call(const char *what, const MutCall &c)
+{
+   (void)fprintf(stderr, "%s: ran %d, Start %d \"%s\", state %d, code %d \"%s\", ok %ld failed %ld\n", what,
+                 c.ran ? 1 : 0, static_cast<int>(c.st.code), S(c.st.message), static_cast<int>(c.op.state),
+                 static_cast<int>(c.op.error_code), S(c.op.error_message), c.op.items_ok, c.op.items_failed);
+}
+
+#define CHECK_CALL(what, call, cond) \
+   do { \
+      const MutCall &call_ = (call); \
+      if(!(cond)) \
+         show_call(what, call_); \
+      CHECK(cond); \
+   } while(0)
+
+// True when the FTP server was asked to change anything.
+static bool ftp_changed(const MockFtpServer &srv)
+{
+   return ftp_command(srv, "DELE") || ftp_command(srv, "RMD") || ftp_command(srv, "MKD") || ftp_command(srv, "RNFR")
+          || ftp_command(srv, "RNTO") || ftp_command(srv, "SITE");
+}
+
+static bool exists_in(const MockFtpServer &srv, const char *path)
+{
+   return srv.tree.Has(path);
+}
+
+static bool has_entry(RemoteFixture &f, const char *sid, const char *dir, const char *name)
+{
+   xstring id;
+   ApiFsOperation done = run_list(f, sid, list_params(dir, false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   return find_entry(fetch_entries(f, id), name) != 0;
+}
+
+static void test_ftp_mutations()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddFile("/home/alice/c.txt", "c", 0644);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+
+   // mkdir, with and without parents
+   MutCall c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("mkdir", c, c.done());
+   CHECK(srv.tree.IsDir("/home/alice/newdir") && srv.Saw("MKD newdir"));
+   c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("mkdir twice", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   c = m_mkdir(f, sid, "newdir", true);
+   CHECK_CALL("mkdir -p existing", c, c.done());
+   c = m_mkdir(f, sid, "a.txt", true);
+   CHECK_CALL("mkdir -p over a file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   c = m_mkdir(f, sid, "p/q/r", true);
+   CHECK_CALL("mkdir -p", c, c.done());
+   CHECK(srv.tree.IsDir("/home/alice/p") && srv.tree.IsDir("/home/alice/p/q") && srv.tree.IsDir("/home/alice/p/q/r"));
+
+   // rm: a file and a link; a missing name
+   c = m_rm(f, sid, "b.txt");
+   CHECK_CALL("rm", c, c.done());
+   CHECK(!exists_in(srv, "/home/alice/b.txt") && ftp_command(srv, "DELE"));
+   c = m_rm(f, sid, "link");
+   CHECK_CALL("rm link", c, c.done());
+   CHECK(!exists_in(srv, "/home/alice/link") && exists_in(srv, "/home/alice/a.txt"));
+   c = m_rm(f, sid, "missing");
+   CHECK_CALL("rm missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   c = m_rm(f, sid, "dir");
+   CHECK_CALL("rm dir", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+   CHECK(srv.tree.IsDir("/home/alice/dir") && exists_in(srv, "/home/alice/dir/inner"));
+
+   // rmdir: an empty one goes, one with a file stays
+   c = m_rmdir(f, sid, "newdir");
+   CHECK_CALL("rmdir", c, c.done());
+   CHECK(!exists_in(srv, "/home/alice/newdir"));
+   c = m_rmdir(f, sid, "dir");
+   CHECK_CALL("rmdir non-empty", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+   CHECK(exists_in(srv, "/home/alice/dir/inner"));
+
+   // mv: a rename, into a directory by a trailing slash, with a space in the name
+   c = m_mv(f, sid, "a.txt", "a2.txt");
+   CHECK_CALL("mv", c, c.done());
+   CHECK(!exists_in(srv, "/home/alice/a.txt") && exists_in(srv, "/home/alice/a2.txt"));
+   CHECK(ftp_command(srv, "RNFR") && ftp_command(srv, "RNTO"));
+   c = m_mv(f, sid, "a2.txt", "dir/");
+   CHECK_CALL("mv into dir", c, c.done());
+   CHECK(exists_in(srv, "/home/alice/dir/a2.txt") && !exists_in(srv, "/home/alice/a2.txt"));
+   c = m_mv(f, sid, "c.txt", "with space.txt");
+   CHECK_CALL("mv with a space", c, c.done());
+   CHECK(exists_in(srv, "/home/alice/with space.txt"));
+   c = m_mv(f, sid, "missing", "elsewhere");
+   CHECK_CALL("mv missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+
+   // ln: symbolic and hard
+   c = m_ln(f, sid, "dir/inner", "sl", true);
+   CHECK_CALL("ln -s", c, c.done());
+   const MockNode *n = srv.tree.Find("/home/alice/sl");
+   CHECK(n && n->kind == MockNode::LINK_NODE && !strcmp(n->content.get(), "dir/inner"));
+   c = m_ln(f, sid, "dir/inner", "hl", false);
+   CHECK_CALL("ln", c, c.done());
+   n = srv.tree.Find("/home/alice/hl");
+   CHECK(n && n->kind == MockNode::FILE_NODE);
+   c = m_ln(f, sid, "dir/inner", "hl", false);
+   CHECK_CALL("ln onto an existing name", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+
+   // chmod: an absolute and a relative mode
+   srv.tree.AddFile("/home/alice/m.txt", "m", 0644);
+   c = m_chmod(f, sid, "m.txt", "600");
+   CHECK_CALL("chmod 600", c, c.done());
+   CHECK(srv.tree.Find("/home/alice/m.txt")->mode == 0600);
+   c = m_chmod(f, sid, "m.txt", "u+x");
+   CHECK_CALL("chmod u+x", c, c.done());
+   CHECK(srv.tree.Find("/home/alice/m.txt")->mode == 0700);
+   c = m_chmod(f, sid, "m.txt", "go+r");
+   CHECK_CALL("chmod go+r", c, c.done());
+   CHECK(srv.tree.Find("/home/alice/m.txt")->mode == 0744);
+   c = m_chmod(f, sid, "missing", "600");
+   CHECK_CALL("chmod missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   // a server's own rules apply to the special bits of its files: the mode is sent as asked
+   c = m_chmod(f, sid, "m.txt", "4755");
+   CHECK_CALL("chmod setuid", c, c.done());
+   CHECK(srv.tree.Find("/home/alice/m.txt")->mode == 04755);
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// Every operand of every call that could carry a command: a line break makes the
+// call fail at once, and no server sees it.
+static void test_ftp_no_command_injection()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddFile("/home/alice/victim", "keep");
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   static const char *const bad[] = { "x\nDELE victim", "x\r\nDELE victim", "x\rDELE victim", "dir/x\nDELE victim" };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      const char *b = bad[i];
+      CHECK(m_mkdir(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mkdir(f, sid, b, true).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_rm(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_rmdir(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_chmod(f, sid, b, "600").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mv(f, sid, b, "ok").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mv(f, sid, "a.txt", b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, b, "ok", true).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, "a.txt", b, true).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, b, "ok", false).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, "a.txt", b, false).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      // a chmod mode with a line break is no mode
+      CHECK(m_chmod(f, sid, "a.txt", b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   pump_n(f, 50);
+   CHECK(!srv.Saw("victim") && !ftp_changed(srv));
+   CHECK(exists_in(srv, "/home/alice/victim") && exists_in(srv, "/home/alice/a.txt"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// A name that begins with "~" is a name below its directory, never a home directory.
+static void test_tilde_leaf()
+{
+   {
+      MockFtpServer srv;
+      srv.tree.AddFile("/home/alice/dir/~bob", "bob in dir");
+      srv.tree.AddFile("/home/alice/~bob", "BOB AT THE TOP");
+      srv.tree.AddFile("/home/bob/keep", "x");
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_rm(f, sid, "dir/~bob");
+      CHECK_CALL("ftp rm dir/~bob", c, c.done());
+      CHECK(!exists_in(srv, "/home/alice/dir/~bob") && exists_in(srv, "/home/alice/~bob"));
+      CHECK(!srv.Saw("DELE ~bob") && !srv.Saw("DELE /~bob") && !srv.Saw("DELE dir/~bob"));
+      CHECK(srv.Saw("DELE ./~bob"));
+      c = m_rm(f, sid, "./~bob");
+      CHECK_CALL("ftp rm ./~bob", c, c.done());
+      CHECK(!exists_in(srv, "/home/alice/~bob") && exists_in(srv, "/home/bob/keep"));
+      // a bare "~bob" is a user's home, and so refused; as a new name it is not made
+      CHECK(m_rm(f, sid, "~bob").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mv(f, sid, "dir", "~bob").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(!srv.Saw("RNTO ~bob") && !srv.Saw("RNFR ~bob"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/dir/~bob", "bob in dir");
+      srv.tree.AddFile("/~bob", "DECOY: THE RESOURCE /~bob");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      MutCall c = m_rm(f, sid, "dir/~bob");
+      CHECK_CALL("http rm dir/~bob", c, c.done());
+      CHECK(!srv.tree.Has("/pub/dir/~bob") && srv.tree.Has("/~bob"));
+      CHECK(!srv.Saw("DELETE /~bob") && !srv.Saw("DELETE ~bob"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+// The home directory and what is above it cannot be removed, changed or moved, also
+// on a session that has not connected and does not know the home yet.
+static void test_home_is_protected()
+{
+   static const char *const targets[] = { "/home/alice", "/home", "/", "/home/alice/", "~" };
+   for(int op = 0; op < 4; op++) {
+      for(size_t t = 0; t < sizeof(targets) / sizeof(targets[0]); t++) {
+         MockFtpServer srv;
+         ftp_tree(srv);
+         RemoteFixture f;
+         f.servers.ftp = &srv;
+         xstring url, sid;
+         ftp_url(srv, "alice", "goodpass", url);
+         open_session(f, url, sid);
+         MutCall c = op == 0   ? m_rm(f, sid, targets[t])
+                     : op == 1 ? m_rmdir(f, sid, targets[t])
+                     : op == 2 ? m_chmod(f, sid, targets[t], "700")
+                               : m_mv(f, sid, targets[t], "elsewhere");
+         if(!c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT) || ftp_changed(srv))
+            (void)fprintf(stderr, "op %d target '%s'\n", op, targets[t]);
+         CHECK_CALL("home", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         CHECK(!ftp_changed(srv));
+         // a session that had not connected finds that out by connecting
+         if(t == 0 && op == 0)
+            CHECK(c.ran);
+         CHECK(exists_in(srv, "/home/alice/a.txt") && srv.tree.IsDir("/home/alice"));
+         assert(f.sessions.CloseSession(sid, true).ok());
+         f.fs.ReleaseSession(sid, true);
+      }
+   }
+   // an unconnected session still works for a name below the home, by an absolute path
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_rm(f, sid, "/home/alice/a.txt");
+      CHECK_CALL("rm below the home on a new session", c, c.ran && c.done());
+      CHECK(!exists_in(srv, "/home/alice/a.txt"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   // a server that does not tell the home: nothing is changed
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      srv.no_pwd = true;
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_rm(f, sid, "/home/alice/a.txt");
+      CHECK_CALL("rm without PWD", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      // a name below the working directory cannot be the home or above it
+      c = m_rm(f, sid, "a.txt");
+      CHECK_CALL("rm a relative name without PWD", c, c.done());
+      CHECK(!exists_in(srv, "/home/alice/a.txt"));
+      c = m_chmod(f, sid, "/home/alice", "700");
+      CHECK_CALL("chmod the home without PWD", c, c.code() == LFTP_API_ERR_CONFLICT || c.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(!ftp_command(srv, "RMD") && !ftp_command(srv, "SITE") && exists_in(srv, "/home/alice/b.txt"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+// On an FTP server a path is compared without regard to case: "/ALICE" can be the
+// home "/alice", and "[ALICE]" its form on a VMS server.
+static void test_ftp_home_aliases()
+{
+   static const char *const targets[] = { "/ALICE", "/Alice", "[ALICE]", "/alice.", "dua0:[alice]" };
+   for(size_t t = 0; t < sizeof(targets) / sizeof(targets[0]); t++) {
+      MockFtpServer srv;
+      srv.tree.AddDir("/alice");
+      srv.tree.AddFile("/alice/keep", "k");
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "olga", "olgapass", url);
+      open_session(f, url, sid);
+      for(int op = 0; op < 4; op++) {
+         MutCall c = op == 0   ? m_rm(f, sid, targets[t])
+                     : op == 1 ? m_rmdir(f, sid, targets[t])
+                     : op == 2 ? m_chmod(f, sid, targets[t], "700")
+                               : m_mv(f, sid, targets[t], "elsewhere");
+         CHECK_CALL(targets[t], c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      }
+      CHECK(!ftp_changed(srv) && exists_in(srv, "/alice/keep"));
+      // the home itself by its right name is refused for what it is
+      CHECK(m_rm(f, sid, "/alice").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(!ftp_changed(srv));
+      // a name below it is not an alias
+      MutCall c = m_rm(f, sid, "/alice/keep");
+      CHECK_CALL("below the home", c, c.done());
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+// "Target absent" is the answer of a listing that worked, and of a lookup of the
+// name itself: not a refusal, and not a listing that leaves a name out.
+static void test_mv_target_absent()
+{
+   // the parent cannot be listed: the item fails with that error, nothing is sent
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      srv.deny_dir_list = true;
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_mv(f, sid, "a.txt", "new.txt");
+      CHECK_CALL("mv with the parent refused", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+      CHECK(c.code() != LFTP_API_OK && c.code() != LFTP_API_ERR_CONFLICT);
+      CHECK(!ftp_command(srv, "RNFR") && !ftp_command(srv, "RNTO"));
+      c = m_ln(f, sid, "a.txt", "sl", true);
+      CHECK_CALL("ln with the parent refused", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+      CHECK(!ftp_command(srv, "SITE"));
+      CHECK(exists_in(srv, "/home/alice/a.txt") && !exists_in(srv, "/home/alice/new.txt"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   // the parent's listing leaves the target out, the lookup of the name finds it
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      srv.tree.AddFile("/home/alice/ghost", "g")->hidden = true;
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_mv(f, sid, "a.txt", "ghost");
+      CHECK_CALL("mv onto a hidden file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_ln(f, sid, "a.txt", "ghost", true);
+      CHECK_CALL("ln onto a hidden file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(!ftp_command(srv, "RNFR") && !ftp_command(srv, "RNTO") && !ftp_command(srv, "SITE"));
+      CHECK(exists_in(srv, "/home/alice/a.txt") && !strcmp(srv.tree.Find("/home/alice/ghost")->content.get(), "g"));
+      // and with a name that is not there the same call goes through
+      c = m_mv(f, sid, "a.txt", "fresh");
+      CHECK_CALL("mv to a fresh name", c, c.done());
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+static void test_remote_mv_existing_target()
+{
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_mv(f, sid, "a.txt", "b.txt");
+      CHECK_CALL("mv onto an existing file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mv(f, sid, "a.txt", "dir");
+      CHECK_CALL("mv onto an existing directory", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mv(f, sid, "a.txt", "dir", true);
+      CHECK_CALL("mv overwrite onto a directory", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(!srv.Saw("RNFR"));
+      CHECK(exists_in(srv, "/home/alice/a.txt") && exists_in(srv, "/home/alice/b.txt"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/a.txt", "a");
+      srv.tree.AddFile("/pub/b.txt", "b");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      MutCall c = m_mv(f, sid, "a.txt", "b.txt");
+      CHECK_CALL("http mv onto an existing file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(!srv.Saw("MOVE"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+static void test_ftp_ln_with_spaces()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   for(int sym = 0; sym < 2; sym++) {
+      MutCall c = m_ln(f, sid, "my target", "lnk", sym != 0);
+      CHECK_CALL("ln, a target with a space", c, c.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      c = m_ln(f, sid, "a.txt", "my link", sym != 0);
+      CHECK_CALL("ln, a link with a space", c, c.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   CHECK(!srv.Saw("SITE"));
+   // a name without a space still works
+   MutCall c = m_ln(f, sid, "a.txt", "lnk", true);
+   CHECK_CALL("ln", c, c.done());
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// ---------------------------------------------------------------------------
+// SFTP
+// ---------------------------------------------------------------------------
+
+static void test_sftp_mutations()
+{
+   Dirs d;
+   set_sftp_program("plain", d.sub("sftp.log"));
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      MutCall c = m_mkdir(f, sid, "newdir");
+      CHECK_CALL("sftp mkdir", c, c.done());
+      CHECK(has_entry(f, sid, 0, "newdir"));
+      c = m_mkdir(f, sid, "newdir");
+      CHECK_CALL("sftp mkdir twice", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mkdir(f, sid, "p/q/r", true);
+      CHECK_CALL("sftp mkdir -p", c, c.done());
+      CHECK(has_entry(f, sid, 0, "p") && has_entry(f, sid, "p", "q") && has_entry(f, sid, "p/q", "r"));
+      c = m_rm(f, sid, "a.txt");
+      CHECK_CALL("sftp rm", c, c.done());
+      CHECK(!has_entry(f, sid, 0, "a.txt"));
+      c = m_rm(f, sid, "missing");
+      CHECK_CALL("sftp rm missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+      c = m_rmdir(f, sid, "newdir");
+      CHECK_CALL("sftp rmdir", c, c.done());
+      CHECK(!has_entry(f, sid, 0, "newdir"));
+      c = m_rmdir(f, sid, "sub");
+      CHECK_CALL("sftp rmdir non-empty", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+      CHECK(has_entry(f, sid, "sub", "inner.txt"));
+      c = m_mv(f, sid, "sub/inner.txt", "moved.txt");
+      CHECK_CALL("sftp mv", c, c.done());
+      CHECK(has_entry(f, sid, 0, "moved.txt") && !has_entry(f, sid, "sub", "inner.txt"));
+      c = m_mv(f, sid, "moved.txt", "sub/");
+      CHECK_CALL("sftp mv into a directory", c, c.done());
+      CHECK(has_entry(f, sid, "sub", "moved.txt"));
+      c = m_ln(f, sid, "sub/moved.txt", "sl", true);
+      CHECK_CALL("sftp ln -s", c, c.done());
+      CHECK(has_entry(f, sid, 0, "sl"));
+      // version 3 has no hard link
+      c = m_ln(f, sid, "sub/moved.txt", "hl", false);
+      CHECK_CALL("sftp ln", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      CHECK(!has_entry(f, sid, 0, "hl"));
+      c = m_chmod(f, sid, "sub/moved.txt", "600");
+      CHECK_CALL("sftp chmod", c, c.done());
+      xstring lid;
+      ApiFsOperation done = run_list(f, sid, list_params("sub", false, true, true), lid);
+      CHECK(done.state == LFTP_API_FS_DONE);
+      const ApiFsEntry *e = find_entry(fetch_entries(f, lid), "moved.txt");
+      CHECK(e != 0 && e->has_mode && (e->mode & 0777) == 0600);
+      c = m_chmod(f, sid, "sub/moved.txt", "u+x");
+      CHECK_CALL("sftp chmod u+x", c, c.done());
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(strstr(text.get(), "MKDIR /home/test/newdir\n") && strstr(text.get(), "REMOVE /home/test/a.txt\n"));
+   CHECK(strstr(text.get(), "RMDIR /home/test/newdir\n") && strstr(text.get(), "SYMLINK "));
+   CHECK(strstr(text.get(), "SETSTAT /home/test/sub/moved.txt\n"));
+   CHECK(!strstr(text.get(), "UNSUPPORTED"));
+}
+
+// An overwrite on SFTP version 3 is an error: the server has no way to replace, and
+// lftp does not remove the target first (it would be gone if the rename then failed).
+static void test_sftp_overwrite()
+{
+   Dirs d;
+   set_sftp_program("plain", d.sub("sftp.log"));
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      MutCall c = m_mv(f, sid, "a.txt", "sub/inner.txt", true);
+      CHECK_CALL("sftp mv overwrite", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      CHECK(has_entry(f, sid, 0, "a.txt") && has_entry(f, sid, "sub", "inner.txt"));
+      c = m_mv(f, sid, "a.txt", "sub/inner.txt");
+      CHECK_CALL("sftp mv onto an existing file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(!strstr(text.get(), "REMOVE /home/test/sub/inner.txt"));
+}
+
+// ---------------------------------------------------------------------------
+// FISH
+// ---------------------------------------------------------------------------
+
+static bool file_exists(const char *path)
+{
+   struct stat st;
+   return lstat(path, &st) == 0;
+}
+
+static void test_fish_mutations()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.txt"), "a");
+   write_file(d.sub("fish-root/b.txt"), "b");
+   write_file(d.sub("fish-root/c.txt"), "c");
+   assert(mkdir(d.sub("fish-root/dir"), 0700) == 0);
+   write_file(d.sub("fish-root/dir/inner"), "i");
+   assert(chmod(d.sub("fish-root/b.txt"), 0644) == 0);
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   struct stat st;
+
+   MutCall c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("fish mkdir", c, c.done());
+   CHECK(stat(d.sub("fish-root/newdir"), &st) == 0 && S_ISDIR(st.st_mode));
+   c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("fish mkdir twice", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   c = m_mkdir(f, sid, "newdir", true);
+   CHECK_CALL("fish mkdir -p existing", c, c.done());
+   c = m_mkdir(f, sid, "p/q/r", true);
+   CHECK_CALL("fish mkdir -p", c, c.done());
+   CHECK(stat(d.sub("fish-root/p/q/r"), &st) == 0 && S_ISDIR(st.st_mode));
+   c = m_mkdir(f, sid, "a.txt", true);
+   CHECK_CALL("fish mkdir -p over a file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+
+   c = m_rm(f, sid, "a.txt");
+   CHECK_CALL("fish rm", c, c.done());
+   CHECK(!file_exists(d.sub("fish-root/a.txt")));
+   c = m_rm(f, sid, "missing");
+   CHECK_CALL("fish rm missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   c = m_rm(f, sid, "dir");
+   CHECK_CALL("fish rm dir", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   CHECK(file_exists(d.sub("fish-root/dir/inner")));
+
+   c = m_rmdir(f, sid, "newdir");
+   CHECK_CALL("fish rmdir", c, c.done());
+   CHECK(!file_exists(d.sub("fish-root/newdir")));
+   c = m_rmdir(f, sid, "dir");
+   CHECK_CALL("fish rmdir non-empty", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+   CHECK(file_exists(d.sub("fish-root/dir/inner")));
+
+   c = m_mv(f, sid, "b.txt", "b2.txt");
+   CHECK_CALL("fish mv", c, c.done());
+   CHECK(!file_exists(d.sub("fish-root/b.txt")) && file_exists(d.sub("fish-root/b2.txt")));
+   c = m_mv(f, sid, "b2.txt", "c.txt");
+   CHECK_CALL("fish mv onto an existing file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   CHECK(file_exists(d.sub("fish-root/b2.txt")));
+   c = m_mv(f, sid, "b2.txt", "dir/");
+   CHECK_CALL("fish mv into a directory", c, c.done());
+   CHECK(file_exists(d.sub("fish-root/dir/b2.txt")));
+   c = m_mv(f, sid, "c.txt", "c2.txt");
+   CHECK_CALL("fish mv again", c, c.done());
+
+   c = m_ln(f, sid, "dir/inner", "sl", true);
+   CHECK_CALL("fish ln -s", c, c.done());
+   char buf[64];
+   ssize_t n = readlink(d.sub("fish-root/sl"), buf, sizeof(buf) - 1);
+   CHECK(n == 9 && !strncmp(buf, "dir/inner", 9));
+   c = m_ln(f, sid, "dir/inner", "hl", false);
+   CHECK_CALL("fish ln", c, c.done());
+   CHECK(stat(d.sub("fish-root/hl"), &st) == 0 && st.st_nlink == 2);
+   c = m_ln(f, sid, "dir/inner", "hl", false);
+   CHECK_CALL("fish ln onto an existing name", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+
+   c = m_chmod(f, sid, "c2.txt", "600");
+   CHECK_CALL("fish chmod", c, c.done());
+   CHECK(stat(d.sub("fish-root/c2.txt"), &st) == 0 && (st.st_mode & 07777) == 0600);
+   c = m_chmod(f, sid, "c2.txt", "go+r");
+   CHECK_CALL("fish chmod go+r", c, c.done());
+   CHECK(stat(d.sub("fish-root/c2.txt"), &st) == 0 && (st.st_mode & 07777) == 0644);
+   c = m_chmod(f, sid, "missing", "600");
+   CHECK_CALL("fish chmod missing", c, c.ran && c.op.state == LFTP_API_FS_FAILED);
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// Names that are shell syntax act on the file with that name, and nothing else.
+static void test_fish_no_command_injection()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/victim"), "keep");
+   static const char *const names[] = { "; touch pwned", "$(touch pwned)", "-rf", "`touch pwned`", "a b", "'q'" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      xstring p;
+      p.setf("%s/fish-root/%s", d.root.get(), names[i]);
+      write_file(p, "x");
+   }
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   // line breaks are refused before anything is sent
+   static const char *const bad[] = { "x\ntouch pwned", "x\r\ntouch pwned", "x\rtouch pwned" };
+   for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+      const char *b = bad[i];
+      CHECK(m_mkdir(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_rm(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_rmdir(f, sid, b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_chmod(f, sid, b, "600").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mv(f, sid, b, "ok").code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_mv(f, sid, "victim", b).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, b, "ok", true).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, "victim", b, true).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(m_ln(f, sid, "victim", b, false).code() == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   pump_n(f, 50);
+   CHECK(!file_exists(d.sub("fish-root/pwned")) && file_exists(d.sub("fish-root/victim")));
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      xstring moved, linked;
+      moved.setf("moved%d", static_cast<int>(i));
+      linked.setf("link%d", static_cast<int>(i));
+      MutCall c = m_chmod(f, sid, names[i], "600");
+      CHECK_CALL(names[i], c, c.done());
+      c = m_ln(f, sid, names[i], linked, true);
+      CHECK_CALL(names[i], c, c.done());
+      c = m_mv(f, sid, names[i], moved);
+      CHECK_CALL(names[i], c, c.done());
+      xstring p;
+      p.setf("%s/fish-root/%s", d.root.get(), names[i]);
+      CHECK(!file_exists(p));
+      p.setf("%s/fish-root/%s", d.root.get(), moved.get());
+      CHECK(file_exists(p));
+      c = m_rm(f, sid, moved);
+      CHECK_CALL(names[i], c, c.done());
+      CHECK(!file_exists(p));
+      CHECK(!file_exists(d.sub("fish-root/pwned")));
+      CHECK(file_exists(d.sub("fish-root/victim")));
+   }
+   // the same names, deleted by their own name
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      xstring p;
+      p.setf("%s/fish-root/%s", d.root.get(), names[i]);
+      write_file(p, "x");
+      MutCall c = m_rm(f, sid, names[i]);
+      CHECK_CALL(names[i], c, c.done());
+      CHECK(!file_exists(p) && !file_exists(d.sub("fish-root/pwned")) && file_exists(d.sub("fish-root/victim")));
+   }
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
+
+static void test_http_mutations()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "hello");
+   srv.tree.AddFile("/pub/b.txt", "world");
+   srv.tree.AddDir("/pub/sub");
+   srv.tree.AddFile("/pub/sub/inner", "xy");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+
+   MutCall c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("http mkdir", c, c.done());
+   CHECK(srv.tree.IsDir("/pub/newdir") && srv.Saw("MKCOL /pub/newdir"));
+   c = m_mkdir(f, sid, "newdir");
+   CHECK_CALL("http mkdir twice", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   c = m_mkdir(f, sid, "newdir", true);
+   CHECK_CALL("http mkdir -p existing", c, c.done());
+   c = m_mkdir(f, sid, "x/y/z", true);
+   CHECK_CALL("http mkdir -p", c, c.done());
+   CHECK(srv.tree.IsDir("/pub/x") && srv.tree.IsDir("/pub/x/y") && srv.tree.IsDir("/pub/x/y/z"));
+   c = m_mkdir(f, sid, "a.txt", true);
+   CHECK_CALL("http mkdir -p over a file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+
+   c = m_rm(f, sid, "a.txt");
+   CHECK_CALL("http rm", c, c.done());
+   CHECK(!srv.tree.Has("/pub/a.txt") && srv.Saw("DELETE /pub/a.txt"));
+   c = m_rm(f, sid, "missing");
+   CHECK_CALL("http rm missing", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   c = m_rm(f, sid, "sub");
+   CHECK_CALL("http rm dir", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   CHECK(srv.tree.Has("/pub/sub/inner"));
+
+   c = m_mv(f, sid, "sub/inner", "moved");
+   CHECK_CALL("http mv", c, c.done());
+   CHECK(srv.tree.Has("/pub/moved") && !srv.tree.Has("/pub/sub/inner") && srv.Saw("MOVE /pub/sub/inner"));
+   c = m_mv(f, sid, "moved", "b.txt");
+   CHECK_CALL("http mv onto an existing file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+
+   // what HTTP has no verb for
+   c = m_ln(f, sid, "b.txt", "sl", true);
+   CHECK_CALL("http ln -s", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_ln(f, sid, "b.txt", "hl", false);
+   CHECK_CALL("http ln", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_chmod(f, sid, "b.txt", "600");
+   CHECK_CALL("http chmod", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_rmdir(f, sid, "newdir");
+   CHECK_CALL("http rmdir", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(srv.tree.IsDir("/pub/newdir") && !srv.tree.Has("/pub/sl") && !srv.tree.Has("/pub/hl"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// DELETE of a collection removes everything below it: rm takes only what is known to
+// be a plain file, and rmdir does not exist.
+static void test_http_delete_is_not_recursive()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "hello");
+   srv.tree.AddFile("/pub/full/f1", "1");
+   srv.tree.AddFile("/pub/full/f2", "2");
+   srv.tree.AddFile("/pub/idx/hidden1", "h");
+   srv.tree.Find("/pub/idx/hidden1")->hidden = true;
+   srv.tree.AddDir("/pub/empty");
+   srv.AddRedirect("/pub/lnk", 302, "/pub/a.txt");
+   srv.AddRedirect("/pub/lnk2", 301, "/pub/full/");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   static const char *const dirs[] = { "full", "idx", "empty", "full/", "idx/" };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      MutCall c = m_rmdir(f, sid, dirs[i]);
+      CHECK_CALL(dirs[i], c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      c = m_rm(f, sid, dirs[i]);
+      CHECK_CALL(dirs[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   }
+   MutCall c = m_rm(f, sid, "lnk");
+   CHECK_CALL("rm a link that redirects", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   c = m_rm(f, sid, "lnk2");
+   CHECK_CALL("rm a link that redirects to a directory", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   CHECK(!srv.Saw("DELETE"));
+   CHECK(srv.tree.Has("/pub/full/f1") && srv.tree.Has("/pub/full/f2") && srv.tree.Has("/pub/idx/hidden1")
+         && srv.tree.IsDir("/pub/empty") && srv.tree.Has("/pub/a.txt"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// A change the server has confirmed while no tick ran is counted when the tick that
+// follows also finds the time limit passed: the service settles the change first.
+static void test_change_counted_before_timeout()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   const char *paths[1] = { "b.txt" };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   p.limits.timeout_ms = 1000;
+   ApiFsOperation started;
+   CHECK(f.fs.StartRm(sid, p, &started).ok());
+   xstring id(S(started.op_id));
+   for(int i = 0; i < PUMP_LIMIT && !srv.Saw("DELE b.txt"); i++)
+      pump(f);
+   CHECK(srv.Saw("DELE b.txt"));
+   usleep(1300000);   // the reply waits in the socket, the time limit passes
+   f.servers.Step();
+   SMTask::Schedule();
+   f.fs.TickOperations();
+   ApiFsOperation op;
+   CHECK(f.fs.GetOperation(id, &op).ok());
+   if(op.state != LFTP_API_FS_FAILED || op.error_code != LFTP_API_ERR_TIMEOUT || op.items_ok != 1)
+      (void)fprintf(stderr, "state %d error %d ok %ld failed %ld\n", static_cast<int>(op.state),
+                    static_cast<int>(op.error_code), op.items_ok, op.items_failed);
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.items_ok == 1);
+   CHECK(!exists_in(srv, "/home/alice/b.txt"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -2438,5 +3353,20 @@ int main(int argc, char **argv)
    RUN(test_http_propfind_bad_body);
    RUN(test_http_propfind_error_branch);
    RUN(test_sftp_dirlist_session_closed);
+   RUN(test_ftp_mutations);
+   RUN(test_ftp_no_command_injection);
+   RUN(test_tilde_leaf);
+   RUN(test_home_is_protected);
+   RUN(test_ftp_home_aliases);
+   RUN(test_mv_target_absent);
+   RUN(test_remote_mv_existing_target);
+   RUN(test_ftp_ln_with_spaces);
+   RUN(test_sftp_mutations);
+   RUN(test_sftp_overwrite);
+   RUN(test_fish_mutations);
+   RUN(test_fish_no_command_injection);
+   RUN(test_http_mutations);
+   RUN(test_http_delete_is_not_recursive);
+   RUN(test_change_counted_before_timeout);
    return 0;
 }

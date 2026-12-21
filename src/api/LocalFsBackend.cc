@@ -111,6 +111,8 @@ void LocalFsBackend::Reset()
    scan_bytes = 0;
    scan_cut = false;
    scan_cut_bytes = false;
+   mut.path.unset();
+   mut.path2.unset();
    state = IDLE;
 }
 
@@ -250,9 +252,213 @@ ApiStatus LocalFsBackend::StartRead(const char *resolved, long long offset)
 
 ApiStatus LocalFsBackend::StartMutation(const FsMutation &m)
 {
-   (void)m;
    Reset();
-   return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "not implemented");
+   // The change is made on the first Poll(), by *at() calls below a directory that
+   // the walk from the root opened then: nothing is opened or looked at here.
+   mut.kind = m.kind;
+   mut.path.set(m.path);
+   mut.path2.set(m.path2);
+   mut.parents = m.parents;
+   mut.mode = m.mode;
+   const bool two = m.kind == FsMutation::RENAME || m.kind == FsMutation::HARD_LINK || m.kind == FsMutation::SYM_LINK;
+   if(!api_has(m.path) || (two && !api_has(m.path2)))
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path is empty", "path");
+   // A symbolic link's target is text; every other path is where something is changed.
+   if(m.kind != FsMutation::SYM_LINK && m.path[0] != '/')
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is not absolute", "path");
+   if(two && m.path2[0] != '/')
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is not absolute", "path");
+   state = MUTATE;
+   return ApiStatus::Ok();
+}
+
+// The directory that holds the last component of `abs_path`, opened from the
+// outermost allowed root without following a symlink. An allowed directory itself
+// is never changed (a mutation needs a parent inside the root), nor is a name
+// that no listing could return.
+ApiStatus LocalFsBackend::OpenParent(const char *abs_path, ConfinedDir &parent_dir, xstring &leaf) const
+{
+   const char *root = policy.ContainingRoot(abs_path);
+   if(!root)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
+   for(int i = 0; i < policy.AllowedLocalDirCount(); i++) {
+      if(!strcmp(policy.AllowedLocalDirAt(i), abs_path))
+         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "an allowed directory itself cannot be changed", "path");
+   }
+   xstring parent;
+   fs_split(abs_path, parent, leaf);
+   if(!fs_name_is_operable(leaf, true))
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path has no usable last component", "path");
+   return parent_dir.Open(policy, parent, false);
+}
+
+// mkdir -p: from the root down, one component at a time, never through a symlink.
+// A component that is there must be a directory.
+ApiStatus LocalFsBackend::MakeDirs(const char *abs_path) const
+{
+   const char *root = policy.ContainingRoot(abs_path);
+   if(!root)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
+   const char *p = abs_path + strlen(root);
+   while(*p == '/')
+      p++;
+   if(!*p)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "an allowed directory itself cannot be changed", "path");
+   int cur = open(root, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
+   if(cur < 0)
+      return fs_errno_status(errno, "cannot open allowed directory", "path");
+   while(*p) {
+      const char *end = strchr(p, '/');
+      size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+      xstring comp;
+      comp.nset(p, static_cast<int>(len));
+      p += len;
+      while(*p == '/')
+         p++;
+      if(!fs_name_is_operable(comp, true)) {
+         close(cur);
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path has no usable name", "path");
+      }
+      int err = 0;
+      int next = fs_open_dir_step(cur, comp, O_RDONLY, &err);
+      if(next < 0 && err == ENOENT) {
+         if(mkdirat(cur, comp, 0777) != 0 && errno != EEXIST) {
+            int e = errno;
+            close(cur);
+            return fs_errno_status(e, "cannot create directory", "path");
+         }
+         next = fs_open_dir_step(cur, comp, O_RDONLY, &err);
+      }
+      close(cur);
+      if(next < 0) {
+         if(err == ENOTDIR)
+            return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "a part of the path exists and is not a directory", "path", err);
+         return fs_errno_status(err, err == ELOOP ? "a symbolic link was found in the path" : "cannot open directory",
+                                "path");
+      }
+      cur = next;
+   }
+   close(cur);
+   return ApiStatus::Ok();
+}
+
+// fchmodat() does not change a symlink: where the system cannot refuse to follow one,
+// the file is opened without following it and fchmod() is called on the descriptor.
+ApiStatus LocalFsBackend::ChangeMode(int dir_fd, const char *leaf, mode_t mode) const
+{
+   struct stat sb;
+   if(fstatat(dir_fd, leaf, &sb, AT_SYMLINK_NOFOLLOW) != 0)
+      return fs_errno_status(errno, "cannot inspect path", "path");
+   if(S_ISLNK(sb.st_mode))
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the mode of a symbolic link cannot be changed", "path");
+   if(fchmodat(dir_fd, leaf, mode, AT_SYMLINK_NOFOLLOW) == 0)
+      return ApiStatus::Ok();
+   int e = errno;
+   if(e != ENOTSUP && e != EOPNOTSUPP && e != EINVAL)
+      return fs_errno_status(e, "cannot change the mode", "path");
+   int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+#ifdef O_CLOEXEC
+   flags |= O_CLOEXEC;
+#endif
+   int fd = openat(dir_fd, leaf, flags);
+   if(fd < 0) {
+      e = errno;
+      if(e == ELOOP)
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the mode of a symbolic link cannot be changed", "path", e);
+      return fs_errno_status(e, "cannot change the mode", "path");
+   }
+   struct stat fsb;
+   if(fstat(fd, &fsb) != 0 || S_ISLNK(fsb.st_mode) || fchmod(fd, mode) != 0) {
+      e = errno;
+      close(fd);
+      return fs_errno_status(e, "cannot change the mode", "path");
+   }
+   close(fd);
+   return ApiStatus::Ok();
+}
+
+fs_poll_t LocalFsBackend::Mutate()
+{
+   ConfinedDir pd, pd2;
+   xstring leaf, leaf2;
+   ApiStatus st;
+   switch(mut.kind) {
+   case FsMutation::MAKE_DIR:
+      if(mut.parents) {
+         st = MakeDirs(mut.path);
+         break;
+      }
+      st = OpenParent(mut.path, pd, leaf);
+      if(st.ok() && mkdirat(pd.Fd(), leaf, 0777) != 0)
+         st = fs_errno_status(errno, "cannot create directory", "path");
+      break;
+   case FsMutation::REMOVE_FILE:
+   case FsMutation::REMOVE_DIR: {
+      st = OpenParent(mut.path, pd, leaf);
+      if(!st.ok())
+         break;
+      struct stat sb;
+      if(fstatat(pd.Fd(), leaf, &sb, AT_SYMLINK_NOFOLLOW) != 0) {
+         st = fs_errno_status(errno, "cannot inspect path", "path");
+         break;
+      }
+      // The type is read to give the caller a better word than the system's; the
+      // call below never follows a symlink and fails for the wrong type anyway.
+      if(mut.kind == FsMutation::REMOVE_FILE && S_ISDIR(sb.st_mode)) {
+         st = ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the path is a directory: use rmdir", "path");
+      } else if(mut.kind == FsMutation::REMOVE_DIR && !S_ISDIR(sb.st_mode)) {
+         st = ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the path is not a directory", "path");
+      } else if(unlinkat(pd.Fd(), leaf, mut.kind == FsMutation::REMOVE_DIR ? AT_REMOVEDIR : 0) != 0) {
+         int e = errno;
+         // POSIX lets a system answer a non-empty directory with EEXIST: the same conflict.
+         st = fs_errno_status(e, e == ENOTEMPTY || e == EEXIST ? "the directory is not empty" : "cannot remove the path",
+                              "path");
+      }
+      break;
+   }
+   case FsMutation::RENAME:
+      st = OpenParent(mut.path, pd, leaf);
+      if(st.ok())
+         st = OpenParent(mut.path2, pd2, leaf2);
+      if(st.ok() && renameat(pd.Fd(), leaf, pd2.Fd(), leaf2) != 0)
+         st = fs_errno_status(errno, "cannot rename the path", "path");
+      break;
+   case FsMutation::HARD_LINK:
+      st = OpenParent(mut.path, pd, leaf);
+      if(st.ok())
+         st = OpenParent(mut.path2, pd2, leaf2);
+      if(st.ok() && linkat(pd.Fd(), leaf, pd2.Fd(), leaf2, 0) != 0)
+         st = fs_errno_status(errno, "cannot create the link", "link_path");
+      break;
+   case FsMutation::SYM_LINK: {
+      // The target is text that a later reader resolves from the link's directory.
+      // It may not leave the allowed directories: relative without "..", or an
+      // absolute path that the policy accepts.
+      const char *target = mut.path;
+      if(target[0] == '/') {
+         st = policy.ValidateLocalPath(target);
+      } else if(fs_has_dotdot_component(target)) {
+         st = ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "a symbolic link may not point out of its directory", "target");
+      }
+      if(st.ok())
+         st = OpenParent(mut.path2, pd2, leaf2);
+      if(st.ok() && symlinkat(target, pd2.Fd(), leaf2) != 0)
+         st = fs_errno_status(errno, "cannot create the link", "link_path");
+      break;
+   }
+   case FsMutation::CHANGE_MODE:
+      st = OpenParent(mut.path, pd, leaf);
+      if(st.ok())
+         st = ChangeMode(pd.Fd(), leaf, mut.mode);
+      break;
+   default:
+      st = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "unknown change");
+      break;
+   }
+   if(!st.ok())
+      return Fail(st);
+   state = READY;
+   return FS_READY;
 }
 
 fs_poll_t LocalFsBackend::Fail(const ApiStatus &st)
@@ -282,6 +488,9 @@ fs_poll_t LocalFsBackend::Poll(ApiStatus *err)
       break;
    case READ_START:
       r = OpenRead();
+      break;
+   case MUTATE:
+      r = Mutate();
       break;
    case READY:
    case READING:

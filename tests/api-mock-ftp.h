@@ -58,6 +58,8 @@ inline const char *mock_home(const char *user)
       return "/home/bob";
    if(!strcmp(user, "carol"))
       return "/home/carol";
+   if(!strcmp(user, "olga"))
+      return "/alice";             // a home in the same spelling as another, but in another case
    return "/srv/ftp";
 }
 
@@ -69,6 +71,8 @@ inline bool mock_credentials_ok(const char *user, const char *pass)
       return !strcmp(pass, "bobpass");
    if(!strcmp(user, "carol"))
       return !strcmp(pass, "p%0aw");       // literal text, never decoded
+   if(!strcmp(user, "olga"))
+      return !strcmp(pass, "olgapass");
    return !strcmp(user, "anonymous") || !strcmp(user, "ftp");
 }
 
@@ -182,6 +186,8 @@ class MockFtpServer {
       const MockNode *n = tree.Find(path);
       if(!n)
          return false;
+      if(n->IsDir() && deny_dir_list)
+         return false;               // refused with 550, as a server that does not let this user list
       out.set("");
       if(!n->IsDir()) {
          ListLine(n, out);
@@ -268,6 +274,10 @@ class MockFtpServer {
       } else if(!strncasecmp(line, "PWD", 3)) {
          if(!c.logged_in) {
             Reply(c, "530 Please login with USER and PASS");
+            return;
+         }
+         if(no_pwd) {
+            Reply(c, "502 PWD is not implemented");
             return;
          }
          xstring msg;
@@ -506,10 +516,12 @@ public:
    bool stall_data;        // the data connection is accepted, but no data is sent and no 226 follows
    bool echo_password;     // refusals (550) name the login, password included
    bool drop_data;         // both connections are closed as soon as the data connection is there
+   bool no_pwd;            // PWD is not implemented: the home directory cannot be learned
+   bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
-        stall_data(false), echo_password(false), drop_data(false)
+        stall_data(false), echo_password(false), drop_data(false), no_pwd(false), deny_dir_list(false)
    {
       log.set("");
       g_mock_log = &log;

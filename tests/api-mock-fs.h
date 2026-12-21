@@ -1394,6 +1394,23 @@ public:
          Status(id, tree.Rename(p, q) ? OK : FAILURE, "rename");
          break;
       }
+      case FXP_SYMLINK: {
+         // old path (the text of the link), then the new path (the link)
+         r.String(a);
+         r.String(b);
+         xstring both;
+         both.setf("%s -> %s", b.get(), a.get());
+         Log("SYMLINK", both.get());
+         xstring q;
+         Resolve(b.get(), q);
+         if(tree.Has(q)) {
+            Status(id, FAILURE, "exists");
+         } else {
+            tree.AddLink(q, a);
+            Status(id, OK, "OK");
+         }
+         break;
+      }
       case FXP_SETSTAT: {
          r.String(a);
          unsigned flags = r.U32();

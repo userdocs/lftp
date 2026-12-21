@@ -49,6 +49,8 @@ class FsBackend {
 public:
    virtual ~FsBackend() {}
    virtual bool IsLocal() const = 0;
+   // The protocol of the file system ("file", "ftp", "ftps", "sftp", "fish", "http", "https", "hftp").
+   virtual const char *Protocol() const { return "file"; }
    // follow_leaf: reads that may act on a symlink's target. No network access.
    virtual ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved) = 0;
    // need: FileInfo bits the caller cannot do without; the backend may ask the server for each missing one
@@ -81,6 +83,13 @@ public:
    // the server at once and learns of an error while reading. Never follows a
    // redirect or a symlink below the root.
    virtual ApiStatus StartRead(const char *resolved, long long offset) = 0;
+   // Starts one change; Poll() then tells when it is done (FS_READY) or why it
+   // failed. Whether the target may be changed was decided before: nothing here
+   // protects the working or home directory. A local backend still refuses what
+   // lies outside the allowed directories, the allowed directories themselves, and
+   // follows no symlink. For FsMutation::MAKE_DIR with parents the backend creates
+   // the missing parents (the remote backends leave that to the caller unless the
+   // protocol does it, see Protocol()).
    virtual ApiStatus StartMutation(const FsMutation &m) = 0;
    virtual fs_poll_t Poll(ApiStatus *error) = 0;
    // After FS_READY of a list: the caller owns the set (0 when there is none).

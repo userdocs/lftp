@@ -37,6 +37,7 @@
 #include "api/ConfinedDir.h"
 #include "api/FilesystemService.h"
 #include "api/FsBackend.h"
+#include "api/FsMutate.h"
 #include "api/FsOperation.h"
 #include "api/FsPath.h"
 #include "api/FsTree.h"
@@ -1140,12 +1141,19 @@ static void test_local_listing()
       assert(be.StartList("/etc", false, false, 0).code == LFTP_API_ERR_POLICY_DENIED);
       assert(be.StartList("relative", false, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
 
-      // Mutations come in later tasks. A read is checked like a listing: outside
-      // the roots or relative it is refused at once, and a directory is not a file.
+      // A change is made when it is polled: a missing file is NOT_FOUND there, a path
+      // outside the roots POLICY_DENIED, and a relative one is refused at once. A read
+      // is checked like a listing, and a directory is not a file.
       FsMutation m;
       m.kind = FsMutation::REMOVE_FILE;
       m.path.set(resolved);
-      assert(be.StartMutation(m).code == LFTP_API_ERR_INTERNAL);
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_NOT_FOUND);
+      m.path.set("/etc/passwd");
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_POLICY_DENIED);
+      m.path.set("relative");
+      assert(be.StartMutation(m).code == LFTP_API_ERR_INVALID_ARGUMENT);
       assert(be.StartRead("/etc/passwd", 0).code == LFTP_API_ERR_POLICY_DENIED);
       assert(be.StartRead("relative", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
       assert(be.StartRead(resolved, -1).code == LFTP_API_ERR_INVALID_ARGUMENT);
@@ -4781,6 +4789,1001 @@ static void test_cat_memory_limits()
    remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// mkdir, rm, rmdir, mv, ln and chmod
+// ---------------------------------------------------------------------------
+
+static bool path_exists(const char *path)
+{
+   struct stat st;
+   return lstat(path, &st) == 0;
+}
+
+static bool path_is_dir(const char *path)
+{
+   struct stat st;
+   return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static bool path_is_link(const char *path)
+{
+   struct stat st;
+   return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+static unsigned path_mode(const char *path)
+{
+   struct stat st;
+   assert(lstat(path, &st) == 0);
+   return static_cast<unsigned>(st.st_mode & 07777);
+}
+
+static void read_all(const char *path, xstring &out)
+{
+   out.set("");
+   int fd = open(path, O_RDONLY);
+   assert(fd >= 0);
+   char buf[256];
+   ssize_t n;
+   while((n = read(fd, buf, sizeof(buf))) > 0)
+      out.append(buf, static_cast<size_t>(n));
+   assert(close(fd) == 0);
+}
+
+// root/name as a temporary string (valid until the next call of this kind).
+static const char *under(const xstring &dir, const char *name)
+{
+   return xstring::get_tmp(dir.get()).append('/').append(name).get();
+}
+
+// The service with the policy confined to several roots, and a file: session in `cwd`.
+struct RootsFixture {
+   ApiPolicy policy;
+   BookmarkAliasCacheService bm;
+   SessionSlotService sessions;
+   FilesystemService fs;
+   xstring sid;
+   RootsFixture(const char *const *roots, size_t count, const char *cwd)
+      : bm(policy), sessions(policy, bm), fs(policy, sessions, FilesystemService::DefaultContextResultBytes())
+   {
+      assert(policy.ClearAllowedLocalDirs().ok());
+      for(size_t i = 0; i < count; i++)
+         assert(policy.AddAllowedLocalDir(roots[i]).ok());
+      policy.Seal();
+      xstring url;
+      url.setf("file://%s", cwd);
+      ApiSessionOpenParams p;
+      p.url_or_host.set(url);
+      ApiSessionInfo info;
+      assert(sessions.OpenSession(p, &info).ok());
+      sid.set(S(info.session_id));
+   }
+};
+
+static ApiFsOperation finish_start(FilesystemService &fs, const ApiStatus &st, const ApiFsOperation &started,
+                                   lftp_api_fs_op_kind_t kind)
+{
+   if(!st.ok())
+      (void)fprintf(stderr, "Start failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+   assert(st.ok());
+   assert(started.state == LFTP_API_FS_RUNNING && started.kind == kind);
+   return wait_op(fs, S(started.op_id));
+}
+
+static lftp_api_fs_paths_params_t paths_params(const char *const *paths, size_t n, bool parents = false)
+{
+   lftp_api_fs_paths_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = n;
+   p.parents = parents ? 1 : 0;
+   return p;
+}
+
+static lftp_api_fs_rm_params_t rm_params(const char *const *paths, size_t n)
+{
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = n;
+   return p;
+}
+
+static lftp_api_fs_chmod_params_t chmod_params(const char *const *paths, size_t n, const char *mode)
+{
+   lftp_api_fs_chmod_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = n;
+   p.mode = mode;
+   return p;
+}
+
+static lftp_api_fs_mv_params_t mv_params(const char *from, const char *to, bool overwrite = false)
+{
+   lftp_api_fs_mv_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.from = from;
+   p.to = to;
+   p.overwrite = overwrite ? 1 : 0;
+   return p;
+}
+
+static lftp_api_fs_ln_params_t ln_params(const char *target, const char *link_path, bool symbolic)
+{
+   lftp_api_fs_ln_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.target = target;
+   p.link_path = link_path;
+   p.symbolic = symbolic ? 1 : 0;
+   return p;
+}
+
+static ApiFsOperation run_mkdir(FilesystemService &fs, const char *sid, const char *path, bool parents = false)
+{
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   ApiStatus st = fs.StartMkdir(sid, paths_params(paths, 1, parents), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_MKDIR);
+}
+
+static ApiFsOperation run_rm(FilesystemService &fs, const char *sid, const char *path)
+{
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   ApiStatus st = fs.StartRm(sid, rm_params(paths, 1), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_RM);
+}
+
+static ApiFsOperation run_rmdir(FilesystemService &fs, const char *sid, const char *path)
+{
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   ApiStatus st = fs.StartRmdir(sid, paths_params(paths, 1), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_RMDIR);
+}
+
+static ApiFsOperation run_mv(FilesystemService &fs, const char *sid, const char *from, const char *to,
+                             bool overwrite = false)
+{
+   ApiFsOperation started;
+   ApiStatus st = fs.StartMv(sid, mv_params(from, to, overwrite), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_MV);
+}
+
+static ApiFsOperation run_ln(FilesystemService &fs, const char *sid, const char *target, const char *link_path,
+                             bool symbolic)
+{
+   ApiFsOperation started;
+   ApiStatus st = fs.StartLn(sid, ln_params(target, link_path, symbolic), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_LN);
+}
+
+static ApiFsOperation run_chmod(FilesystemService &fs, const char *sid, const char *path, const char *mode)
+{
+   const char *paths[1] = { path };
+   ApiFsOperation started;
+   ApiStatus st = fs.StartChmod(sid, chmod_params(paths, 1, mode), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_CHMOD);
+}
+
+static void expect_failed(const ApiFsOperation &op, lftp_api_err_t code, long ok, long failed)
+{
+   if(op.state != LFTP_API_FS_FAILED || op.error_code != code || op.items_ok != ok || op.items_failed != failed)
+      (void)fprintf(stderr, "state %d error %d (want %d) ok %ld (want %ld) failed %ld (want %ld): %s\n",
+                    static_cast<int>(op.state), static_cast<int>(op.error_code), static_cast<int>(code), op.items_ok,
+                    ok, op.items_failed, failed, S(op.error_message));
+   assert(op.state == LFTP_API_FS_FAILED && op.error_code == code);
+   assert(op.items_ok == ok && op.items_failed == failed);
+}
+
+static void expect_done(const ApiFsOperation &op, long ok)
+{
+   if(op.state != LFTP_API_FS_DONE || op.items_ok != ok || op.items_failed != 0)
+      (void)fprintf(stderr, "state %d error %d ok %ld (want %ld) failed %ld: %s\n", static_cast<int>(op.state),
+                    static_cast<int>(op.error_code), op.items_ok, ok, op.items_failed, S(op.error_message));
+   assert(op.state == LFTP_API_FS_DONE && op.error_code == LFTP_API_OK && op.items_ok == ok && op.items_failed == 0);
+}
+
+static void test_mutation_basics()
+{
+   xstring base, root, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "a");
+   write_text(p, "alpha");
+   join_path(p, root, "dir-empty");
+   make_dir(p);
+   join_path(p, root, "dir-full");
+   make_dir(p);
+   join_path(q, p, "inner");
+   write_text(q, "x");
+   join_path(p, root, "*");
+   write_text(p, "star");
+   join_path(p, root, "b1");
+   write_text(p, "b1");
+   join_path(p, root, "target-file");
+   write_text(p, "sentinel");
+   join_path(p, root, "link");
+   make_link("target-file", p);
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      // mkdir: a new directory; the same again is a conflict, and with parents it is not
+      join_path(p, root, "new");
+      expect_done(run_mkdir(f.fs, f.sid, "new"), 1);
+      assert(path_is_dir(p));
+      expect_failed(run_mkdir(f.fs, f.sid, "new"), LFTP_API_ERR_CONFLICT, 0, 1);
+      expect_done(run_mkdir(f.fs, f.sid, "new", true), 1);
+      expect_failed(run_mkdir(f.fs, f.sid, "a"), LFTP_API_ERR_CONFLICT, 0, 1);
+      expect_failed(run_mkdir(f.fs, f.sid, "a", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      // a missing parent
+      expect_failed(run_mkdir(f.fs, f.sid, "no/such/dir"), LFTP_API_ERR_NOT_FOUND, 0, 1);
+      assert(!path_exists(under(root, "no")));
+      expect_done(run_mkdir(f.fs, f.sid, "p/q/r", true), 1);
+      assert(path_is_dir(under(root, "p/q/r")));
+      expect_failed(run_mkdir(f.fs, f.sid, "a/under-a-file", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      // a symlink inside the operand is resolved once, at the start (design D3)
+      join_path(p, root, "dir-link");
+      make_link("dir-empty", p);
+      expect_done(run_mkdir(f.fs, f.sid, "dir-link/x", true), 1);
+      assert(path_is_dir(under(root, "dir-empty/x")));
+      assert(rmdir(under(root, "dir-empty/x")) == 0);
+      assert(unlink(under(root, "dir-link")) == 0);
+      // two operands
+      {
+         const char *two[2] = { "t1", "t2" };
+         ApiFsOperation started;
+         ApiStatus st = f.fs.StartMkdir(f.sid, paths_params(two, 2), &started);
+         expect_done(finish_start(f.fs, st, started, LFTP_API_FS_MKDIR), 2);
+      }
+
+      // rm: a file; a directory is refused and stays
+      expect_done(run_rm(f.fs, f.sid, "b1"), 1);
+      assert(!path_exists(under(root, "b1")));
+      expect_failed(run_rm(f.fs, f.sid, "dir-empty"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(path_is_dir(under(root, "dir-empty")));
+      // a file named "*": wildcards are not expanded (patterns = 0)
+      expect_done(run_rm(f.fs, f.sid, "*"), 1);
+      assert(!path_exists(under(root, "*")));
+      assert(path_exists(under(root, "a")));
+      // a symlink: the link goes, the target stays
+      expect_done(run_rm(f.fs, f.sid, "link"), 1);
+      assert(!path_exists(under(root, "link")));
+      xstring text;
+      read_all(under(root, "target-file"), text);
+      assert(!strcmp(text, "sentinel"));
+
+      // rmdir: a file is refused, a directory with content is a conflict
+      expect_failed(run_rmdir(f.fs, f.sid, "a"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      expect_failed(run_rmdir(f.fs, f.sid, "dir-full"), LFTP_API_ERR_CONFLICT, 0, 1);
+      assert(path_exists(under(root, "dir-full/inner")));
+      expect_done(run_rmdir(f.fs, f.sid, "dir-empty"), 1);
+      assert(!path_exists(under(root, "dir-empty")));
+      // a symlink to a directory is not a directory to rmdir
+      join_path(p, root, "dl");
+      make_link("dir-full", p);
+      expect_failed(run_rmdir(f.fs, f.sid, "dl"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(path_is_link(p));
+      // a path with a trailing slash
+      expect_done(run_rmdir(f.fs, f.sid, "t1/"), 1);
+      assert(!path_exists(under(root, "t1")));
+
+      // mv, ln and chmod leave the same kind of record
+      expect_done(run_mv(f.fs, f.sid, "a", "a2"), 1);
+      assert(!path_exists(under(root, "a")) && path_exists(under(root, "a2")));
+      expect_done(run_ln(f.fs, f.sid, "a2", "hard", false), 1);
+      expect_done(run_chmod(f.fs, f.sid, "a2", "600"), 1);
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+static void test_partial_failure()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "ok1");
+   write_text(p, "1");
+   join_path(p, root, "ok2");
+   write_text(p, "2");
+   {
+      FsFixture f(root);
+      const char *paths[3] = { "ok1", "missing", "ok2" };
+      ApiFsOperation started;
+      ApiStatus st = f.fs.StartRm(f.sid, rm_params(paths, 3), &started);
+      ApiFsOperation op = finish_start(f.fs, st, started, LFTP_API_FS_RM);
+      expect_failed(op, LFTP_API_ERR_NOT_FOUND, 2, 1);
+      xarray_p<ApiFsItemError> &errs = error_scratch();
+      assert(f.fs.GetItemErrors(S(op.op_id), errs).ok());
+      assert(errs.count() == 1);
+      assert(!strcmp(S(errs[0]->path), "missing") && errs[0]->code == LFTP_API_ERR_NOT_FOUND);
+      assert(errs[0]->sys_errno == ENOENT);
+      assert(!path_exists(under(root, "ok1")));
+      assert(!path_exists(under(root, "ok2")));
+   }
+   remove_all(base);
+}
+
+// Every value that rm, rmdir, chmod and the source of mv refuse (design D6): the
+// Start call fails, and no operation exists.
+static void check_refused(FilesystemService &fs, const char *sid, const char *target, const char *what)
+{
+   const char *paths[1] = { target };
+   ApiFsOperation out;
+   ApiStatus st[4];
+   st[0] = fs.StartRm(sid, rm_params(paths, 1), &out);
+   st[1] = fs.StartRmdir(sid, paths_params(paths, 1), &out);
+   st[2] = fs.StartChmod(sid, chmod_params(paths, 1, "700"), &out);
+   st[3] = fs.StartMv(sid, mv_params(target, "moved-away"), &out);
+   for(int i = 0; i < 4; i++) {
+      if(st[i].code != LFTP_API_ERR_INVALID_ARGUMENT)
+         (void)fprintf(stderr, "%s '%s' (call %d): code %d: %s\n", what, target, i, static_cast<int>(st[i].code),
+                       S(st[i].message));
+      assert(st[i].code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   xarray_p<ApiFsOperation> &list = operation_scratch();
+   assert(fs.ListOperations(list).ok());
+   assert(list.count() == 0);
+}
+
+static void test_refused_targets()
+{
+   xstring base, root, home, sub, p, dotdot_home, sub_dotdot;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(home, root, "home");
+   make_dir(home);
+   join_path(sub, root, "sub");
+   make_dir(sub);
+   join_path(p, sub, "keep");
+   write_text(p, "k");
+   join_path(p, home, "keep");
+   write_text(p, "k");
+   join_path(dotdot_home, root, "sub/../home");
+   join_path(sub_dotdot, root, "sub/..");
+   {
+      HomeGuard hg(home);
+      FsFixture f(root);
+      // a second session whose directory is `sub`
+      xstring sub_sid;
+      f.OpenFileSession(sub, sub_sid);
+      const char *refused[] = {
+         "", "/", "//", ".", "./", "~", "~/", "~user", "~root/x", "..", "../home", "a/../b", "sub/..",
+         root.get(), home.get(), base.get(), "/tmp", dotdot_home.get(), sub_dotdot.get()
+      };
+      for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+         check_refused(f.fs, f.sid, refused[i], "root session");
+         check_refused(f.fs, sub_sid, refused[i], "sub session");
+      }
+      // the home by a relative name from the session in `root`; the other session's own directory
+      check_refused(f.fs, f.sid, "home", "relative home");
+      check_refused(f.fs, f.sid, "./home", "relative home");
+      check_refused(f.fs, sub_sid, sub, "own directory");
+      assert(path_exists(under(sub, "keep")));
+      assert(path_exists(under(home, "keep")));
+      // what is below them is fine
+      expect_done(run_rm(f.fs, sub_sid, "keep"), 1);
+      expect_done(run_rm(f.fs, f.sid, "home/keep"), 1);
+   }
+   remove_all(base);
+}
+
+// Allowed directories are refused by their absolute path, nested ones too, and so
+// are the ancestors of a nested one.
+static void test_refused_roots()
+{
+   xstring base, a, b, outer, mid, inner_root, work, p;
+   make_base(base);
+   join_path(a, base, "a");
+   make_dir(a);
+   join_path(b, base, "b");
+   make_dir(b);
+   join_path(outer, base, "outer");
+   make_dir(outer);
+   join_path(mid, outer, "mid");
+   make_dir(mid);
+   join_path(inner_root, mid, "deep");
+   make_dir(inner_root);
+   join_path(work, outer, "work");
+   make_dir(work);
+   join_path(p, inner_root, "keep");
+   write_text(p, "k");
+   {
+      HomeGuard hg("/nonexistent-home");
+      const char *roots[] = { a.get(), b.get(), outer.get(), inner_root.get() };
+      RootsFixture f(roots, 4, work);
+      check_refused(f.fs, f.sid, a, "other root");
+      check_refused(f.fs, f.sid, b, "other root");
+      check_refused(f.fs, f.sid, outer, "outer root");
+      check_refused(f.fs, f.sid, inner_root, "nested root");
+      // an ancestor of the nested root, which is no root itself
+      check_refused(f.fs, f.sid, mid, "ancestor of a nested root");
+      assert(path_exists(under(inner_root, "keep")));
+      // what is below a nested root is not a root
+      expect_done(run_rm(f.fs, f.sid, under(inner_root, "keep")), 1);
+      join_path(p, mid, "x");
+      write_text(p, "x");
+      expect_done(run_rm(f.fs, f.sid, p), 1);
+   }
+   remove_all(base);
+}
+
+// A symlinked $HOME is refused under both of its names, for every call that must
+// protect the home; and an unset HOME makes "~" unusable but nothing else.
+static void test_symlinked_home()
+{
+   xstring base, root, real, link, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(real, root, "realhome");
+   make_dir(real);
+   join_path(p, real, "keep");
+   write_text(p, "k");
+   join_path(link, root, "homelink");
+   make_link("realhome", link);
+   {
+      HomeGuard hg(link);
+      FsFixture f(root);
+      // as typed (the link itself) and canonical (the directory), absolute and relative
+      const char *names[] = { link.get(), real.get(), "homelink", "realhome", "./homelink", "./realhome", "~", "~/" };
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+         check_refused(f.fs, f.sid, names[i], "symlinked home");
+      assert(path_exists(under(real, "keep")));
+      assert(path_is_link(link) && path_is_dir(real));
+      // what is below the home is fine, by either name
+      expect_done(run_rm(f.fs, f.sid, "homelink/keep"), 1);
+   }
+   {
+      // no HOME at all: "~" is refused as it is, a name below it cannot be placed
+      // (CONFLICT, final on a local session), a plain name can
+      HomeGuard hg(0);
+      FsFixture f(root);
+      const char *paths[1] = { "~" };
+      ApiFsOperation out;
+      assert(f.fs.StartRm(f.sid, rm_params(paths, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      paths[0] = "~/x";
+      assert(f.fs.StartRm(f.sid, rm_params(paths, 1), &out).code == LFTP_API_ERR_CONFLICT);
+      join_path(p, root, "plain");
+      write_text(p, "p");
+      expect_done(run_rm(f.fs, f.sid, "plain"), 1);
+   }
+   remove_all(base);
+}
+
+static void test_mv_and_ln_targets()
+{
+   xstring base, root, outside, p, q, text;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(outside, base, "outside");
+   write_text(outside, "outside");
+   join_path(p, root, "x");
+   write_text(p, "x-content");
+   join_path(p, root, "y");
+   write_text(p, "y-content");
+   join_path(p, root, "d");
+   make_dir(p);
+   join_path(p, root, "d2");
+   make_dir(p);
+   join_path(p, root, "sl");
+   make_link("x", p);
+   {
+      FsFixture f(root);
+      // an existing target is a conflict and nothing moves
+      expect_failed(run_mv(f.fs, f.sid, "x", "y"), LFTP_API_ERR_CONFLICT, 0, 1);
+      read_all(under(root, "y"), text);
+      assert(path_exists(under(root, "x")) && !strcmp(text, "y-content"));
+      // overwrite replaces a file ...
+      expect_done(run_mv(f.fs, f.sid, "x", "y", true), 1);
+      read_all(under(root, "y"), text);
+      assert(!path_exists(under(root, "x")) && !strcmp(text, "x-content"));
+      // ... and never a directory or a symlink
+      join_path(p, root, "z");
+      write_text(p, "z-content");
+      expect_failed(run_mv(f.fs, f.sid, "z", "d", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      expect_failed(run_mv(f.fs, f.sid, "z", "sl", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      assert(path_exists(p) && path_is_dir(under(root, "d")));
+      assert(path_is_link(under(root, "sl")));
+      // a directory is not replaced by a directory either
+      expect_failed(run_mv(f.fs, f.sid, "d", "d2", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      // a trailing slash appends the name of the source
+      expect_done(run_mv(f.fs, f.sid, "z", "d/"), 1);
+      assert(path_exists(under(root, "d/z")));
+      expect_done(run_mv(f.fs, f.sid, "d/z", "./"), 1);
+      assert(path_exists(under(root, "z")));
+      // a directory that is not there, a source that is not there
+      expect_failed(run_mv(f.fs, f.sid, "z", "nodir/"), LFTP_API_ERR_NOT_FOUND, 0, 1);
+      expect_failed(run_mv(f.fs, f.sid, "nothing", "elsewhere"), LFTP_API_ERR_NOT_FOUND, 0, 1);
+      // outside the allowed directory, and arguments that are no names
+      ApiFsOperation out;
+      assert(f.fs.StartMv(f.sid, mv_params("z", outside), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartMv(f.sid, mv_params(outside, "z2"), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartMv(f.sid, mv_params("z", "../z2"), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartMv(f.sid, mv_params("z", ""), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMv(f.sid, mv_params("z", "."), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMv(f.sid, mv_params("z", "d/.."), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      read_all(outside, text);
+      assert(!strcmp(text, "outside"));
+
+      // symbolic links: relative and absolute-inside targets are fine
+      expect_done(run_ln(f.fs, f.sid, "z", "ls1", true), 1);
+      char buf[64];
+      ssize_t n = readlink(under(root, "ls1"), buf, sizeof(buf) - 1);
+      assert(n == 1 && buf[0] == 'z');
+      expect_done(run_ln(f.fs, f.sid, under(root, "z"), "ls2", true), 1);
+      assert(path_is_link(under(root, "ls2")));
+      // a target that leaves the allowed directory is refused, before anything is made
+      assert(f.fs.StartLn(f.sid, ln_params("../out", "bad1", true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartLn(f.sid, ln_params("/etc/passwd", "bad2", true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartLn(f.sid, ln_params(outside, "bad3", true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartLn(f.sid, ln_params("d/../../out", "bad4", true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      // ... and so is a hard link to a file outside
+      assert(f.fs.StartLn(f.sid, ln_params(outside, "bad5", false), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartLn(f.sid, ln_params("../outside", "bad6", false), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartLn(f.sid, ln_params("z", "../bad7", true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      static const char *const bad[] = { "bad1", "bad2", "bad3", "bad4", "bad5", "bad6" };
+      for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++)
+         assert(!path_exists(under(root, bad[i])));
+      // a hard link inside shares the file
+      expect_done(run_ln(f.fs, f.sid, "z", "hard", false), 1);
+      struct stat s1, s2;
+      join_path(p, root, "z");
+      join_path(q, root, "hard");
+      assert(stat(p, &s1) == 0 && stat(q, &s2) == 0);
+      assert(s1.st_ino == s2.st_ino && s1.st_nlink == 2);
+      // a link name that is taken, a missing source
+      expect_failed(run_ln(f.fs, f.sid, "z", "hard", false), LFTP_API_ERR_CONFLICT, 0, 1);
+      expect_failed(run_ln(f.fs, f.sid, "z", "ls1", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      expect_failed(run_ln(f.fs, f.sid, "nothing", "hard2", false), LFTP_API_ERR_NOT_FOUND, 0, 1);
+      assert(f.fs.StartLn(f.sid, ln_params("", "x", true), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartLn(f.sid, ln_params("x", "", true), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   remove_all(base);
+}
+
+static void test_chmod_modes()
+{
+   xstring base, root, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "f");
+   write_text(p, "f");
+   assert(chmod(p, 0600) == 0);
+   join_path(q, root, "dir");
+   make_dir(q);
+   join_path(q, root, "lnk");
+   make_link("f", q);
+   {
+      FsFixture f(root);
+      expect_done(run_chmod(f.fs, f.sid, "f", "644"), 1);
+      assert(path_mode(p) == 0644);
+      expect_done(run_chmod(f.fs, f.sid, "f", "u+x"), 1);
+      assert(path_mode(p) == 0744);
+      expect_done(run_chmod(f.fs, f.sid, "f", "go-rwx"), 1);
+      assert(path_mode(p) == 0700);
+      expect_done(run_chmod(f.fs, f.sid, "f", "u=rw,g=r,o="), 1);
+      assert(path_mode(p) == 0640);
+      join_path(q, root, "dir");
+      expect_done(run_chmod(f.fs, f.sid, "dir", "750"), 1);
+      assert(path_mode(q) == 0750);
+      // bad strings and forbidden bits are refused before anything is touched
+      const char *paths[1] = { "f" };
+      lftp_api_fs_chmod_params_t cp = chmod_params(paths, 1, 0);
+      ApiFsOperation out;
+      static const char *const invalid[] = { "zzz", "", "888", "u+q", "9" };
+      for(size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+         cp.mode = invalid[i];
+         assert(f.fs.StartChmod(f.sid, cp, &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      cp.mode = 0;
+      assert(f.fs.StartChmod(f.sid, cp, &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      static const char *const special[] = { "4755", "2755", "6755", "u+s", "g+s", "a+s", "u=rwxs", "04000" };
+      for(size_t i = 0; i < sizeof(special) / sizeof(special[0]); i++) {
+         cp.mode = special[i];
+         ApiStatus st = f.fs.StartChmod(f.sid, cp, &out);
+         if(st.code != LFTP_API_ERR_POLICY_DENIED)
+            (void)fprintf(stderr, "mode %s: code %d\n", special[i], static_cast<int>(st.code));
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      }
+      assert(path_mode(p) == 0640);
+      // the sticky bit is allowed; a setuid bit that is there can be removed, and a
+      // relative mode that leaves it alone is not refused
+      expect_done(run_chmod(f.fs, f.sid, "f", "1755"), 1);
+      assert(path_mode(p) == 01755);
+      assert(chmod(p, 04755) == 0);
+      expect_done(run_chmod(f.fs, f.sid, "f", "u-x"), 1);
+      assert(path_mode(p) == 04655);
+      expect_done(run_chmod(f.fs, f.sid, "f", "a-s"), 1);
+      assert(path_mode(p) == 0655);
+      // a symbolic link: its target is not changed
+      assert(chmod(p, 0640) == 0);
+      expect_failed(run_chmod(f.fs, f.sid, "lnk", "777"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(path_mode(p) == 0640);
+      expect_failed(run_chmod(f.fs, f.sid, "lnk", "u+x"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(path_mode(p) == 0640);
+      expect_failed(run_chmod(f.fs, f.sid, "missing", "644"), LFTP_API_ERR_NOT_FOUND, 0, 1);
+      // recursion comes later
+      cp.mode = "644";
+      cp.recursive = 1;
+      assert(f.fs.StartChmod(f.sid, cp, &out).code == LFTP_API_ERR_INTERNAL);
+   }
+   remove_all(base);
+}
+
+// A directory above the target swapped for a symlink to a sentinel after the
+// operation started: the sentinel is not touched (design D3, review focus 1).
+static void test_mutation_swap()
+{
+   static const char *const kinds[] = { "rm", "rmdir", "mv-source", "mv-target", "ln-symbolic", "ln-hard", "chmod",
+                                        "mkdir", "mkdir-parents" };
+   for(size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+      xstring base, root, d, moved, sentinel, p;
+      make_base(base);
+      join_path(root, base, "root");
+      make_dir(root);
+      join_path(d, root, "d");
+      make_dir(d);
+      join_path(moved, root, "d.real");
+      join_path(sentinel, base, "sentinel");
+      make_dir(sentinel);
+      // the same names on both sides: what a stray call would hit
+      join_path(p, d, "victim");
+      write_text(p, "inside");
+      join_path(p, d, "vdir");
+      make_dir(p);
+      join_path(p, sentinel, "victim");
+      write_text(p, "sentinel");
+      assert(chmod(p, 0600) == 0);
+      join_path(p, sentinel, "vdir");
+      make_dir(p);
+      {
+         FsFixture f(root);
+         ApiFsOperation started;
+         ApiStatus st;
+         const char *one[1];
+         switch(k) {
+         case 0:
+            one[0] = "d/victim";
+            st = f.fs.StartRm(f.sid, rm_params(one, 1), &started);
+            break;
+         case 1:
+            one[0] = "d/vdir";
+            st = f.fs.StartRmdir(f.sid, paths_params(one, 1), &started);
+            break;
+         case 2:
+            st = f.fs.StartMv(f.sid, mv_params("d/victim", "moved"), &started);
+            break;
+         case 3:
+            st = f.fs.StartMv(f.sid, mv_params("d/victim", "d/renamed"), &started);
+            break;
+         case 4:
+            st = f.fs.StartLn(f.sid, ln_params("victim", "d/newlink", true), &started);
+            break;
+         case 5:
+            st = f.fs.StartLn(f.sid, ln_params("d/victim", "d/hard", false), &started);
+            break;
+         case 6:
+            one[0] = "d/victim";
+            st = f.fs.StartChmod(f.sid, chmod_params(one, 1, "777"), &started);
+            break;
+         case 7:
+            one[0] = "d/newdir";
+            st = f.fs.StartMkdir(f.sid, paths_params(one, 1), &started);
+            break;
+         default:
+            one[0] = "d/sub/newdir";
+            st = f.fs.StartMkdir(f.sid, paths_params(one, 1, true), &started);
+            break;
+         }
+         assert(st.ok());
+         // the swap, between Start and the first tick
+         rename_to(d, moved);
+         make_link(sentinel, d);
+         ApiFsOperation op = wait_op(f.fs, S(started.op_id));
+         if(op.state != LFTP_API_FS_FAILED || op.error_code != LFTP_API_ERR_POLICY_DENIED)
+            (void)fprintf(stderr, "%s: state %d error %d: %s\n", kinds[k], static_cast<int>(op.state),
+                          static_cast<int>(op.error_code), S(op.error_message));
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED);
+         assert(op.items_ok == 0);
+      }
+      // the sentinel is as it was
+      xstring text;
+      read_all(under(sentinel, "victim"), text);
+      assert(!strcmp(text, "sentinel") && path_mode(under(sentinel, "victim")) == 0600);
+      assert(path_is_dir(under(sentinel, "vdir")));
+      static const char *const never[] = { "renamed", "newlink", "hard", "newdir", "sub" };
+      for(size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++)
+         assert(!path_exists(under(sentinel, never[i])));
+      assert(!path_exists(under(base, "moved")));
+      remove_all(base);
+   }
+}
+
+// Arguments that are wrong everywhere.
+static void test_mutation_arguments()
+{
+   xstring base, root, outside, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(outside, base, "outside");
+   make_dir(outside);
+   {
+      FsFixture f(root);
+      ApiFsOperation out;
+      const char *none[1] = { 0 };
+      assert(f.fs.StartMkdir(f.sid, paths_params(none, 0), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMkdir(f.sid, paths_params(0, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMkdir(f.sid, paths_params(none, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      const char *empty[1] = { "" };
+      assert(f.fs.StartMkdir(f.sid, paths_params(empty, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMkdir("", paths_params(empty, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      const char *one[1] = { "x" };
+      assert(f.fs.StartMkdir("nope", paths_params(one, 1), &out).code == LFTP_API_ERR_NOT_FOUND);
+      // 1000 operands are the most; a path is at most 4096 bytes
+      RefArray<xstring> names;
+      xarray<const char *> many;
+      for(int i = 0; i < 1001; i++) {
+         xstring *n = new xstring;
+         n->setf("many%d", i);
+         names.append(n);
+         many.append(names[i]->get());
+      }
+      assert(f.fs.StartMkdir(f.sid, paths_params(many.get(), 1001), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      ApiFsOperation done;
+      ApiStatus st = f.fs.StartMkdir(f.sid, paths_params(many.get(), 1000), &done);
+      expect_done(finish_start(f.fs, st, done, LFTP_API_FS_MKDIR), 1000);
+      xstring big;
+      big.set("");
+      for(int i = 0; i < 4097; i++)
+         big.append('a');
+      const char *bigp[1] = { big.get() };
+      assert(f.fs.StartMkdir(f.sid, paths_params(bigp, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      // URL forms and a path outside
+      const char *url[1] = { "file:///tmp/x" };
+      assert(f.fs.StartMkdir(f.sid, paths_params(url, 1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      const char *out_dir[1] = { outside.get() };
+      assert(f.fs.StartMkdir(f.sid, paths_params(out_dir, 1), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      const char *up[1] = { "../x" };
+      assert(f.fs.StartMkdir(f.sid, paths_params(up, 1), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      join_path(p, outside, "x");
+      assert(!path_exists(p));
+      // rm with patterns or recursive is not available yet
+      lftp_api_fs_rm_params_t rp = rm_params(one, 1);
+      rp.patterns = 1;
+      assert(f.fs.StartRm(f.sid, rp, &out).code == LFTP_API_ERR_INTERNAL);
+      rp.patterns = 0;
+      rp.recursive = 1;
+      assert(f.fs.StartRm(f.sid, rp, &out).code == LFTP_API_ERR_INTERNAL);
+      // a limit that is negative
+      lftp_api_fs_paths_params_t pp = paths_params(one, 1);
+      pp.limits.timeout_ms = -1;
+      assert(f.fs.StartMkdir(f.sid, pp, &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      lftp_api_fs_mv_params_t mp = mv_params("x", "y");
+      mp.timeout_ms = -1;
+      assert(f.fs.StartMv(f.sid, mp, &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   remove_all(base);
+}
+
+// The small corrections to fs_check_mutation_target(), and the FTP-only comparison
+// for servers whose VMS and Windows paths lftp shows in Unix form.
+static void test_ftp_alias_and_path_corrections()
+{
+   // a "~bob" base is a Unix one: brackets and colons are ordinary there
+   assert(fs_check_mutation_target("a[1].txt", "~bob", "~bob", "path").ok());
+   assert(fs_check_mutation_target("a:b", "~bob", "~bob", "path").ok());
+   assert(fs_check_mutation_target("a[1].txt", "/home/bob", "/home/bob", "path").ok());
+   // a cwd of a form of its own still makes them unknown
+   assert(fs_check_mutation_target("a[1].txt", "DISK$USER:[ALICE]", "", "path").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_mutation_target("a[1].txt", "~", "DISK$USER:[ALICE]", "path").code == LFTP_API_ERR_CONFLICT);
+   // "~" and "~bob" themselves stay refused
+   assert(fs_check_mutation_target("~", "~bob", "~bob", "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target("~bob", "~bob", "~bob", "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // a target of 4096 bytes against a long cwd, and the parents of a long cwd
+   xstring name(""), long_cwd(""), ancestor("");
+   for(int i = 0; i < 4096; i++)
+      name.append('n');
+   assert(name.length() == 4096);
+   assert(fs_check_mutation_target(name, "/", "", "path").ok());
+   assert(fs_check_mutation_target(name, "", "", "path").ok());
+   assert(fs_check_mutation_target(name, "~", "/home/a", "path").ok());
+   long_cwd.set("/");
+   for(int i = 0; i < 2000; i++)
+      long_cwd.append('x');
+   ancestor.set(long_cwd);
+   long_cwd.append('/');
+   for(int i = 0; i < 2000; i++)
+      long_cwd.append('y');
+   assert(fs_check_mutation_target(name, long_cwd, "/home/a", "path").ok());
+   assert(fs_check_mutation_target(long_cwd, long_cwd, "/home/a", "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(fs_check_mutation_target(ancestor, long_cwd, "/home/a", "path").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   xstring below;
+   below.setf("%s/sub", long_cwd.get());
+   assert(fs_check_mutation_target(below, long_cwd, "/home/a", "path").ok());
+   assert(fs_check_ftp_alias(name, long_cwd, "/home/a", "path").ok());
+
+   // FTP: the same place in another case or with trailing dots
+   static const struct { const char *path, *cwd, *home; lftp_api_err_t want; } cases[] = {
+      { "/ALICE", "/alice", "/alice", LFTP_API_ERR_CONFLICT },
+      { "/Alice/", "/pub", "/alice", LFTP_API_ERR_CONFLICT },
+      { "/alice.", "/pub", "/alice", LFTP_API_ERR_CONFLICT },
+      { "/PUB", "/pub/sub", "/alice", LFTP_API_ERR_CONFLICT },
+      { "/PUB/Sub", "/pub/sub", "/alice", LFTP_API_ERR_CONFLICT },
+      { "ALICE", "/", "/alice", LFTP_API_ERR_CONFLICT },
+      { "~/..", "/x", "/alice/home", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "/ALICE/x", "/alice", "/alice", LFTP_API_OK },
+      { "/alice/x", "/srv", "/alice", LFTP_API_OK },
+      { "/other", "/srv", "/alice", LFTP_API_OK },
+      { "x", "/srv", "/alice", LFTP_API_OK },
+      { "a:b", "/srv", "/alice", LFTP_API_OK },
+      { "/ALICE", "/srv", "", LFTP_API_OK },
+      { "[ALICE]", "/srv", "/alice", LFTP_API_ERR_CONFLICT },
+      { "[ALICE]x", "~", "", LFTP_API_ERR_CONFLICT },
+      { "DISK$USER:[ALICE]", "/srv", "/alice", LFTP_API_ERR_CONFLICT },
+      { "dua0:[alice.sub]", "/srv", "/alice", LFTP_API_ERR_CONFLICT },
+      { "...", "/srv", "/alice", LFTP_API_ERR_CONFLICT },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      ApiStatus st = fs_check_mutation_target(cases[i].path, cases[i].cwd, cases[i].home, "path");
+      if(st.ok())
+         st = fs_check_ftp_alias(cases[i].path, cases[i].cwd, cases[i].home, "path");
+      if(st.code != cases[i].want)
+         (void)fprintf(stderr, "ftp alias '%s' cwd '%s' home '%s': code %d, want %d\n", cases[i].path, cases[i].cwd,
+                       cases[i].home, static_cast<int>(st.code), static_cast<int>(cases[i].want));
+      assert(st.code == cases[i].want);
+   }
+}
+
+// A backend that does what it is told when it is told to be ready, to see what the
+// operation does between a change that has been sent and the timeout.
+class SlowMutationBackend : public FsBackend {
+public:
+   int started;
+   bool ready;
+   SlowMutationBackend() : started(0), ready(false) {}
+   bool IsLocal() const { return true; }
+   ApiStatus Resolve(const char *, bool, xstring *) { return ApiStatus::Ok(); }
+   ApiStatus StartList(const char *, bool, bool, unsigned) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &)
+   {
+      started++;
+      return ApiStatus::Ok();
+   }
+   fs_poll_t Poll(ApiStatus *) { return ready ? FS_READY : FS_PENDING; }
+   FileSet *TakeList(bool *) { return 0; }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/");
+      if(home)
+         home->set("");
+   }
+};
+
+// A change that has been confirmed is counted even when the timeout passes in the
+// same step (the service settles before it looks at the clock).
+static void test_mutation_settles_before_timeout()
+{
+   SlowMutationBackend *be = new SlowMutationBackend;
+   lftp_api_fs_limits_t asked;
+   memset(&asked, 0, sizeof(asked));
+   asked.timeout_ms = 20;
+   FsLimits lim;
+   assert(fs_resolve_limits(asked, &lim).ok());
+   long long ctx = 0;
+   FsMutateOperation op(be, LFTP_API_FS_RM, "t1", "s1", lim, &ctx, 1LL << 30);
+   FsMutation m;
+   m.kind = FsMutation::REMOVE_FILE;
+   m.path.set("/x/y");
+   op.Append(m)->label.set("y");
+   assert(op.Begin().ok());
+   op.Tick();            // the change is sent and not confirmed yet
+   assert(op.IsRunning() && be->started == 1 && op.Info().items_ok == 0);
+   usleep(40000);        // past the deadline
+   be->ready = true;     // ... and the confirmation arrives
+   op.Settle();
+   assert(op.Info().items_ok == 1);
+   assert(op.CheckTimeout(fs_monotonic_ms()));
+   assert(op.Info().state == LFTP_API_FS_FAILED && op.Info().error_code == LFTP_API_ERR_TIMEOUT);
+   assert(op.Info().items_ok == 1);
+}
+
+// A remote file system that is told what one entry looks like, and that counts the
+// changes it is asked for.
+class ScriptedRemoteBackend : public FsBackend {
+public:
+   const char *proto;
+   FileInfo::type type;
+   bool typed;
+   int *changes;   // the operation frees the backend when it ends: the count lives outside
+   ScriptedRemoteBackend(const char *p, bool has_type, FileInfo::type t, int *count)
+      : proto(p), type(t), typed(has_type), changes(count) {}
+   bool IsLocal() const { return false; }
+   const char *Protocol() const { return proto; }
+   ApiStatus Resolve(const char *, bool, xstring *) { return ApiStatus::Ok(); }
+   ApiStatus StartList(const char *, bool, bool, unsigned) { return ApiStatus::Ok(); }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &)
+   {
+      (*changes)++;
+      return ApiStatus::Ok();
+   }
+   fs_poll_t Poll(ApiStatus *) { return FS_READY; }
+   FileSet *TakeList(bool *was_directory)
+   {
+      if(was_directory)
+         *was_directory = false;
+      FileSet *set = new FileSet;
+      FileInfo *fi = new FileInfo("x");
+      if(typed)
+         fi->SetType(type);
+      set->Add(fi);
+      return set;
+   }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/pub");
+      if(home)
+         home->set("/");
+   }
+};
+
+// rm sends a DELETE on HTTP only for what the server says is a plain file; a
+// directory is refused by its own check, anything else (a link, a redirect, an
+// entry of no known type) by this one.
+static void test_http_rm_takes_plain_files_only()
+{
+   struct Case { bool typed; FileInfo::type type; bool deleted; };
+   static const Case cases[] = {
+      { true, FileInfo::NORMAL, true }, { true, FileInfo::DIRECTORY, false }, { true, FileInfo::SYMLINK, false },
+      { true, FileInfo::REDIRECT, false }, { false, FileInfo::NORMAL, false },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      int changes = 0;
+      ScriptedRemoteBackend *be = new ScriptedRemoteBackend("http", cases[i].typed, cases[i].type, &changes);
+      lftp_api_fs_limits_t asked;
+      memset(&asked, 0, sizeof(asked));
+      FsLimits lim;
+      assert(fs_resolve_limits(asked, &lim).ok());
+      long long ctx = 0;
+      FsMutateOperation op(be, LFTP_API_FS_RM, "t1", "s1", lim, &ctx, 1LL << 30);
+      FsMutation m;
+      m.kind = FsMutation::REMOVE_FILE;
+      m.path.set("/pub/x");
+      op.Append(m)->label.set("x");
+      assert(op.Begin().ok());
+      for(int step = 0; step < 100 && op.IsRunning(); step++) {
+         op.Settle();
+         op.Tick();
+      }
+      assert(!op.IsRunning());
+      if(changes != (cases[i].deleted ? 1 : 0))
+         (void)fprintf(stderr, "case %d: %d changes, state %d, error %d\n", static_cast<int>(i), changes,
+                       static_cast<int>(op.Info().state), static_cast<int>(op.Info().error_code));
+      assert(changes == (cases[i].deleted ? 1 : 0));
+      if(cases[i].deleted)
+         assert(op.Info().state == LFTP_API_FS_DONE);
+      else
+         assert(op.Info().state == LFTP_API_FS_FAILED && op.Info().error_code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -4837,5 +5840,17 @@ int main(int argc, char **argv)
    test_cat_swap_race();
    test_cat_progress_and_memory();
    test_cat_memory_limits();
+   test_ftp_alias_and_path_corrections();
+   test_mutation_basics();
+   test_partial_failure();
+   test_refused_targets();
+   test_refused_roots();
+   test_symlinked_home();
+   test_mv_and_ln_targets();
+   test_chmod_modes();
+   test_mutation_swap();
+   test_mutation_arguments();
+   test_mutation_settles_before_timeout();
+   test_http_rm_takes_plain_files_only();
    return 0;
 }

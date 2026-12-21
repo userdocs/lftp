@@ -116,6 +116,10 @@ public:
                const FsLimits &lim, long long *ctx_bytes, long long ctx_cap);
    virtual ~FsOperation();
 
+   // Called before the timeout is checked: takes a result that has already
+   // arrived, so that a timeout in the same step cannot lose a confirmed change.
+   // Never ends the operation. Only called while RUNNING.
+   virtual void Settle() {}
    // One bounded step. Only called while RUNNING.
    virtual void Tick() = 0;
 

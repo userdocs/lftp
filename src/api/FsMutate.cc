@@ -1,0 +1,675 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include <config.h>
+#include <stdlib.h>
+#include <string.h>
+CDECL_BEGIN
+#include "modechange.h"
+CDECL_END
+#include "api/FsMutate.h"
+#include "api/ApiText.h"
+#include "api/FsPath.h"
+
+namespace lftp_api {
+
+// Local changes made in one tick (design D2).
+static const int mutations_per_tick = 64;
+
+static bool proto_is_http(const char *p)
+{
+   return !strcmp(p, "http") || !strcmp(p, "https") || !strcmp(p, "hftp");
+}
+
+static bool proto_is_ftp(const char *p)
+{
+   return !strncmp(p, "ftp", 3);
+}
+
+static bool proto_is_fish(const char *p)
+{
+   return !strcmp(p, "fish");
+}
+
+// Protocols whose mkdir takes a "create the parents too" flag that works.
+static bool proto_makes_parents(const char *p)
+{
+   return proto_is_ftp(p) || !strcmp(p, "sftp");
+}
+
+FsMutateOperation::FsMutateOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id,
+                                     const char *session_id, const FsLimits &lim, long long *ctx_bytes,
+                                     long long ctx_cap)
+   : FsOperation(be, kind, op_id, session_id, lim, ctx_bytes, ctx_cap),
+     cur(0), stage(ST_START), need_location(false), ftp(false), chmod_spec(0), tick_items(0),
+     look_started(false), look_ok(false), run_started(false), in_listing(false), in_listing_file(false),
+     comps_absolute(false), ci(0), failed(false)
+{
+}
+
+FsMutateOperation::~FsMutateOperation()
+{
+   free(chmod_spec);
+}
+
+void FsMutateOperation::SetModeChange(struct mode_change *spec)
+{
+   free(chmod_spec);
+   chmod_spec = spec;
+}
+
+FsMutateItem *FsMutateOperation::Append(const FsMutation &m)
+{
+   FsMutateItem *it = new FsMutateItem;
+   it->m.kind = m.kind;
+   it->m.path.set(m.path);
+   it->m.path2.set(m.path2);
+   it->m.parents = m.parents;
+   it->m.mode = m.mode;
+   items.append(it);
+   return it;
+}
+
+void FsMutateOperation::DropPendingWork()
+{
+   look_set.unset();
+   stage = ST_END;
+}
+
+// Whether the target may be changed, by the rules of fs_check_mutation_target()
+// (and, on FTP, of fs_check_ftp_alias()). True: the answer cannot be given before
+// the cwd and the home are known (a CONFLICT for that reason, or an acceptance
+// with no home); the caller asks again after a listing has connected. With
+// final_pass nothing is deferred: what the check says now stands.
+bool FsMutateOperation::CheckProtect(const FsMutateItem &it, const char *cwd, const char *home, bool final_pass,
+                                     ApiStatus *st) const
+{
+   *st = fs_check_mutation_target(it.typed, cwd, home, it.field);
+   if(!final_pass && (st->code == LFTP_API_ERR_CONFLICT || (st->ok() && !api_has(home))))
+      return true;
+   if(!st->ok())
+      return false;
+   if(ftp)
+      *st = fs_check_ftp_alias(it.typed, cwd, home, it.field);
+   return false;
+}
+
+ApiStatus FsMutateOperation::Begin()
+{
+   ftp = proto_is_ftp(Backend()->Protocol());
+   if(Backend()->IsLocal())
+      return ApiStatus::Ok();   // nothing is learned later: the caller has checked with what it knows
+   xstring_c cwd, home;
+   Backend()->GetLocation(&cwd, &home);
+   for(int i = 0; i < items.count(); i++) {
+      const FsMutateItem &it = *items[i];
+      if(!it.protect)
+         continue;
+      ApiStatus st;
+      if(CheckProtect(it, api_nz(cwd), api_nz(home), false, &st))
+         need_location = true;
+      else if(!st.ok())
+         return st;
+   }
+   return ApiStatus::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Waiting for a listing
+// ---------------------------------------------------------------------------
+
+// Always a fresh listing: a cached one could hide a change, and would not connect.
+ApiStatus FsMutateOperation::StartLook(const char *path, bool itself, unsigned need)
+{
+   look_set.unset();
+   look_ok = false;
+   ApiStatus st = Backend()->StartList(path, itself, true, need);
+   if(st.ok())
+      look_started = true;
+   return st;
+}
+
+// True when the listing has ended (look_ok says whether it worked).
+bool FsMutateOperation::PollLook()
+{
+   ApiStatus err;
+   fs_poll_t r = Backend()->Poll(&err);
+   if(r == FS_PENDING)
+      return false;
+   look_started = false;
+   if(r == FS_FAILED) {
+      look_ok = false;
+      look_err = err;
+      return true;
+   }
+   bool was_directory = false;
+   look_set = Backend()->TakeList(&was_directory);
+   look_ok = look_set.get() != 0;
+   if(!look_ok)
+      look_err = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "the listing has no result");
+   return true;
+}
+
+static bool entry_is(const FileInfo &fi, FileInfo::type t)
+{
+   return fi.Has(FileInfo::TYPE) && fi.filetype == t;
+}
+
+// ---------------------------------------------------------------------------
+// Items
+// ---------------------------------------------------------------------------
+
+void FsMutateOperation::NextItem()
+{
+   cur++;
+   tick_items++;
+   stage = ST_ITEM;
+   run_started = false;
+   look_started = false;
+   look_set.unset();
+}
+
+void FsMutateOperation::ItemOk()
+{
+   Record().items_ok++;
+   NextItem();
+}
+
+void FsMutateOperation::ItemFail(const ApiStatus &st)
+{
+   AddItemError(Cur().label, st);
+   if(!failed) {
+      failed = true;
+      first_error = st;
+   }
+   NextItem();
+}
+
+// One poll of the change that is running. True when it has ended, in either way.
+bool FsMutateOperation::PollRun()
+{
+   ApiStatus err;
+   fs_poll_t r = Backend()->Poll(&err);
+   if(r == FS_PENDING)
+      return false;
+   run_started = false;
+   if(r == FS_READY) {
+      ItemOk();
+      return true;
+   }
+   // A mkdir that the server refused: perhaps the directory is there already.
+   if(Cur().m.kind == FsMutation::MAKE_DIR && !Backend()->IsLocal()) {
+      run_error = err;
+      stage = ST_AFTER_MKDIR;
+      look_started = false;
+      return true;
+   }
+   ItemFail(err);
+   return true;
+}
+
+void FsMutateOperation::Settle()
+{
+   if(IsRunning() && stage == ST_RUN && run_started)
+      PollRun();
+}
+
+// Learns the cwd and home with a listing of the first target, which connects.
+bool FsMutateOperation::StageStart()
+{
+   if(!need_location) {
+      stage = ST_ITEM;
+      return true;
+   }
+   for(int i = 0; i < items.count(); i++) {
+      if(!items[i]->protect)
+         continue;
+      ApiStatus st = StartLook(items[i]->m.path, true, 0);
+      if(!st.ok()) {
+         Finish(st);
+         return false;
+      }
+      stage = ST_LOCATE;
+      return true;
+   }
+   stage = ST_ITEM;
+   return true;
+}
+
+// The home is known now (if the server tells): every target is checked again,
+// before the first change.
+bool FsMutateOperation::StageLocate()
+{
+   if(!PollLook())
+      return false;
+   look_set.unset();
+   xstring_c cwd, home;
+   Backend()->GetLocation(&cwd, &home);
+   for(int i = 0; i < items.count(); i++) {
+      const FsMutateItem &it = *items[i];
+      if(!it.protect)
+         continue;
+      ApiStatus st;
+      CheckProtect(it, api_nz(cwd), api_nz(home), true, &st);
+      if(!st.ok()) {
+         Finish(st);
+         return false;
+      }
+   }
+   // A listing that failed, and left the home unknown, did not even connect; a missing
+   // target is no reason to stop (the item reports it in its turn).
+   if(!look_ok && !api_has(home) && look_err.code != LFTP_API_ERR_NOT_FOUND) {
+      Finish(look_err);
+      return false;
+   }
+   stage = ST_ITEM;
+   return true;
+}
+
+static void add_components(const char *path, StringSet &out_prefixes, StringSet &out_names, bool *absolute)
+{
+   *absolute = path[0] == '/';
+   xstring prefix(*absolute ? "/" : "");
+   const char *p = path;
+   while(*p) {
+      while(*p == '/')
+         p++;
+      if(!*p)
+         break;
+      const char *end = strchr(p, '/');
+      size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+      xstring name;
+      name.nset(p, static_cast<int>(len));
+      p += len;
+      if(!strcmp(name, "."))
+         continue;
+      xstring next;
+      fs_join(prefix, name, next);
+      out_prefixes.Append(next);
+      out_names.Append(name);
+      prefix.set(next);
+   }
+}
+
+bool FsMutateOperation::StageItem()
+{
+   if(cur >= items.count()) {
+      stage = ST_END;
+      return true;
+   }
+   FsMutateItem &it = Cur();
+   const bool local = Backend()->IsLocal();
+   const char *proto = Backend()->Protocol();
+   run_started = false;
+   look_started = false;
+   in_listing = false;
+   in_listing_file = false;
+   switch(it.m.kind) {
+   case FsMutation::CHANGE_MODE:
+      stage = it.relative_mode ? ST_PRELIST : ST_RUN;
+      break;
+   case FsMutation::REMOVE_FILE:
+      // HTTP would delete a directory (and what is below it) for a plain DELETE, and
+      // FISH `rm -f` succeeds for a name that is not there: ask first.
+      stage = (!local && (proto_is_http(proto) || proto_is_fish(proto))) ? ST_PRELIST : ST_RUN;
+      break;
+   case FsMutation::RENAME:
+   case FsMutation::HARD_LINK:
+   case FsMutation::SYM_LINK:
+      stage = !it.target_absent ? ST_RUN : (local ? ST_TGT_LOOK : ST_TGT_PARENT);
+      break;
+   case FsMutation::MAKE_DIR:
+      if(!local && it.m.parents && !proto_makes_parents(proto)) {
+         comps.Empty();
+         comp_names.Empty();
+         add_components(it.m.path, comps, comp_names, &comps_absolute);
+         ci = 0;
+         stage = comps.Count() > 0 ? ST_COMP : ST_RUN;
+      } else {
+         stage = ST_RUN;
+      }
+      break;
+   default:
+      stage = ST_RUN;
+      break;
+   }
+   return true;
+}
+
+bool FsMutateOperation::StagePrelist()
+{
+   FsMutateItem &it = Cur();
+   if(!look_started) {
+      ApiStatus st = StartLook(it.m.path, true, it.m.kind == FsMutation::CHANGE_MODE ? FileInfo::MODE : 0u);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(!look_ok) {
+      if(it.m.kind == FsMutation::REMOVE_FILE && proto_is_http(Backend()->Protocol())
+         && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+         // A redirect is no plain file (a link, or a collection under another name).
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the server redirects this path: it is not a plain file",
+                                   "path"));
+         return true;
+      }
+      ItemFail(look_err);
+      return true;
+   }
+   FileInfo *fi = look_set->count() > 0 ? (*look_set)[0] : 0;
+   if(!fi) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file", "path"));
+      return true;
+   }
+   if(it.m.kind == FsMutation::REMOVE_FILE) {
+      const char *proto = Backend()->Protocol();
+      if(proto_is_http(proto) && !entry_is(*fi, FileInfo::NORMAL)) {
+         // Only a plain file: a DELETE of anything else may take a whole tree with it.
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+                                   "the path is not a plain file: a directory is removed with rm and recursive", "path"));
+         return true;
+      }
+      if(entry_is(*fi, FileInfo::DIRECTORY)) {
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the path is a directory: use rmdir", "path"));
+         return true;
+      }
+      stage = ST_RUN;
+      return true;
+   }
+   // CHANGE_MODE with a relative mode: the old mode is needed.
+   if(!fi->Has(FileInfo::MODE)) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the old mode", "path"));
+      return true;
+   }
+   const mode_t old_mode = static_cast<mode_t>(fi->mode & 07777);
+   const mode_t new_mode = static_cast<mode_t>(mode_adjust(old_mode, false, 022, chmod_spec, 0) & 07777);
+   if(it.no_special_bits && (new_mode & 06000 & ~old_mode)) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode"));
+      return true;
+   }
+   it.m.mode = new_mode;
+   stage = ST_RUN;
+   return true;
+}
+
+// The target's parent must list, and must not hold the name.
+bool FsMutateOperation::StageTargetParent()
+{
+   FsMutateItem &it = Cur();
+   xstring parent, leaf;
+   fs_split(it.m.path2, parent, leaf);
+   if(!look_started) {
+      ApiStatus st = StartLook(parent.length() > 0 ? parent.get() : ".", false, 0);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(!look_ok) {
+      ItemFail(look_err);   // not listed: nothing proves that the target is not there
+      return true;
+   }
+   for(int i = 0; i < look_set->count(); i++) {
+      const FileInfo &fi = *(*look_set)[i];
+      if(fi.name && !strcmp(fi.name, leaf)) {
+         in_listing = true;
+         in_listing_file = entry_is(fi, FileInfo::NORMAL);
+      }
+   }
+   stage = ST_TGT_LOOK;
+   return true;
+}
+
+bool FsMutateOperation::StageTargetLook()
+{
+   FsMutateItem &it = Cur();
+   if(!look_started) {
+      ApiStatus st = StartLook(it.m.path2, true, 0);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   bool exists = false, is_file = false;
+   if(look_ok && look_set->count() > 0) {
+      exists = true;
+      is_file = entry_is(*(*look_set)[0], FileInfo::NORMAL);
+   } else if(!look_ok && look_err.code != LFTP_API_ERR_NOT_FOUND) {
+      ItemFail(look_err);   // refused, or the connection failed: absent is not proved
+      return true;
+   }
+   if(!exists && in_listing) {
+      exists = true;
+      is_file = in_listing_file;
+   }
+   if(exists && !(it.overwrite && it.m.kind == FsMutation::RENAME && is_file)) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the target exists", "to"));
+      return true;
+   }
+   if(exists && !strcmp(Backend()->Protocol(), "sftp")) {
+      // The rename is sent without the overwrite flag (a version below 5 has none, and
+      // the only other way is to delete the target first, which would lose it if the
+      // rename then failed): the server would refuse, so do not send it.
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "SFTP cannot replace an existing file", "to"));
+      return true;
+   }
+   stage = ST_RUN;
+   return true;
+}
+
+bool FsMutateOperation::StageRun()
+{
+   FsMutateItem &it = Cur();
+   if(!run_started) {
+      // Everything has been checked: this is the first thing that is sent.
+      ApiStatus st = Backend()->StartMutation(it.m);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+      run_started = true;
+   }
+   if(!PollRun())
+      return false;
+   return true;
+}
+
+bool FsMutateOperation::StageAfterMkdir()
+{
+   FsMutateItem &it = Cur();
+   if(!look_started) {
+      ApiStatus st = StartLook(it.m.path, true, 0);
+      if(!st.ok()) {
+         ItemFail(run_error);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(look_ok && look_set->count() > 0) {
+      if(entry_is(*(*look_set)[0], FileInfo::DIRECTORY) && it.m.parents)
+         ItemOk();
+      else if(entry_is(*(*look_set)[0], FileInfo::DIRECTORY))
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the directory exists", "path"));
+      else
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the path exists and is not a directory", "path"));
+      return true;
+   }
+   ItemFail(run_error);   // not there: the first answer was the real one
+   return true;
+}
+
+// mkdir -p where the protocol cannot do it (FISH, HTTP): the components one by one.
+bool FsMutateOperation::StageComp()
+{
+   if(ci >= comps.Count()) {
+      ItemOk();
+      return true;
+   }
+   if(!look_started) {
+      ApiStatus st = StartLook(comps[ci], true, 0);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(look_ok && look_set->count() > 0) {
+      if(entry_is(*(*look_set)[0], FileInfo::NORMAL)) {
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "a part of the path exists and is not a directory", "path"));
+         return true;
+      }
+      ci++;   // there (a directory, or a link that may lead to one)
+      return true;
+   }
+   if(!look_ok && look_err.code != LFTP_API_ERR_NOT_FOUND) {
+      ItemFail(look_err);
+      return true;
+   }
+   // Not found, which a refusal also looks like: the parent has to list without it.
+   stage = ST_COMP_PARENT;
+   return true;
+}
+
+bool FsMutateOperation::StageCompParent()
+{
+   if(!look_started) {
+      const char *parent = ci > 0 ? comps[ci - 1] : (comps_absolute ? "/" : ".");
+      ApiStatus st = StartLook(parent, false, 0);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(!look_ok) {
+      ItemFail(look_err);
+      return true;
+   }
+   for(int i = 0; i < look_set->count(); i++) {
+      const FileInfo &fi = *(*look_set)[i];
+      if(fi.name && !strcmp(fi.name, comp_names[ci])) {
+         ci++;   // listed after all
+         stage = ST_COMP;
+         return true;
+      }
+   }
+   stage = ST_COMP_RUN;
+   return true;
+}
+
+bool FsMutateOperation::StageCompRun()
+{
+   if(!run_started) {
+      FsMutation m;
+      m.kind = FsMutation::MAKE_DIR;
+      m.path.set(comps[ci]);
+      m.parents = false;
+      ApiStatus st = Backend()->StartMutation(m);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+      run_started = true;
+   }
+   ApiStatus err;
+   fs_poll_t r = Backend()->Poll(&err);
+   if(r == FS_PENDING)
+      return false;
+   run_started = false;
+   if(r == FS_FAILED) {
+      ItemFail(err);
+      return true;
+   }
+   ci++;
+   stage = ST_COMP;
+   return true;
+}
+
+void FsMutateOperation::StageEnd()
+{
+   if(failed)
+      Finish(first_error);
+   else
+      Finish(ApiStatus::Ok());
+}
+
+void FsMutateOperation::Tick()
+{
+   tick_items = 0;
+   for(;;) {
+      if(!IsRunning() || !Backend())
+         return;
+      if(tick_items >= mutations_per_tick)
+         return;   // the next tick goes on
+      bool go = true;
+      switch(stage) {
+      case ST_START:
+         go = StageStart();
+         break;
+      case ST_LOCATE:
+         go = StageLocate();
+         break;
+      case ST_ITEM:
+         go = StageItem();
+         break;
+      case ST_PRELIST:
+         go = StagePrelist();
+         break;
+      case ST_TGT_PARENT:
+         go = StageTargetParent();
+         break;
+      case ST_TGT_LOOK:
+         go = StageTargetLook();
+         break;
+      case ST_RUN:
+         go = StageRun();
+         break;
+      case ST_AFTER_MKDIR:
+         go = StageAfterMkdir();
+         break;
+      case ST_COMP:
+         go = StageComp();
+         break;
+      case ST_COMP_PARENT:
+         go = StageCompParent();
+         break;
+      case ST_COMP_RUN:
+         go = StageCompRun();
+         break;
+      case ST_END:
+      default:
+         StageEnd();
+         return;
+      }
+      if(!go)
+         return;
+   }
+}
+
+} // namespace lftp_api

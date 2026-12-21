@@ -464,6 +464,50 @@ typedef struct lftp_api_fs_cat_params {
    long timeout_ms;         /* 0: 300000 */
 } lftp_api_fs_cat_params_t;
 
+/* Mutations. Each acts on the named entries themselves (a symbolic link is
+   removed, renamed or linked, never followed) and ends with the first failed
+   item's error code, items_ok, items_failed and one item error per failure.
+   A target that is the working directory, the home directory, an ancestor of
+   either, the root, "~user", an allowed directory or an ancestor of one is
+   refused (INVALID_ARGUMENT), and so is a ".." component. Until recursion and
+   wildcards come, patterns and recursive must be 0 (INTERNAL otherwise). */
+typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */
+   const char *const *paths;
+   size_t path_count;
+   int parents;             /* mkdir only: create missing parents; an existing directory is not an error */
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_paths_params_t;
+
+typedef struct lftp_api_fs_rm_params {
+   const char *const *paths;
+   size_t path_count;
+   int patterns;            /* 1: expand wildcards ("mrm") */
+   int recursive;           /* 1: remove directories with their contents */
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_rm_params_t;
+
+typedef struct lftp_api_fs_mv_params {
+   const char *from;
+   const char *to;          /* a trailing "/" appends the name of "from" */
+   int overwrite;           /* 1: replace an existing file, never a directory */
+   long timeout_ms;
+} lftp_api_fs_mv_params_t;
+
+typedef struct lftp_api_fs_ln_params {
+   const char *target;
+   const char *link_path;
+   int symbolic;
+   long timeout_ms;
+} lftp_api_fs_ln_params_t;
+
+typedef struct lftp_api_fs_chmod_params {
+   const char *const *paths;
+   size_t path_count;
+   const char *mode;        /* "644", "u+x,go-w" */
+   int recursive;
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_chmod_params_t;
+
 #ifdef __cplusplus
 }
 #endif

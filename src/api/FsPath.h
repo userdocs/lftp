@@ -85,9 +85,21 @@ bool fs_has_dotdot_component(const char *path);
 // compared: a "~" target while the home is not known (unless the cwd is "~"-based
 // too); an absolute target (leading '/' or a drive) while the cwd is "~"-based
 // with an unknown home, is "~user", or the mode is unknown; and a "~" target in
-// the unknown mode. An ordinary relative name is accepted in every mode.
+// the unknown mode. An ordinary relative name is accepted in every mode, with
+// these exceptions: in the unknown mode, a name with one of :[]<>\ is CONFLICT
+// only when the cwd or the home is of a form of its own (it starts with neither
+// '/' nor '~'; a "~bob" base is a Unix one, and "a[1].txt" there is a plain name);
+// in the Windows mode the spellings listed above are refused.
 // Aliases that only the server knows (symlinks, mounts) are not seen here.
 ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field);
+
+// FTP only, after fs_check_mutation_target() accepted the target: lftp shows the
+// paths of some VMS and Windows servers in Unix form, so "/ALICE" can be the home
+// directory "/alice". CONFLICT for a target that equals the cwd, the home or an
+// ancestor of either when case and trailing dots are ignored, for a target that
+// starts with "[" or "NAME:[", and for one that cannot be reduced (a component
+// of only dots). A cwd or home that is not known is not compared.
+ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field);
 
 } // namespace lftp_api
 

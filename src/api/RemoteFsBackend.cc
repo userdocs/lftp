@@ -94,9 +94,56 @@ ApiStatus RemoteFsBackend::StartRead(const char *resolved, long long offset)
    return ApiStatus::Ok();
 }
 
-ApiStatus RemoteFsBackend::StartMutation(const FsMutation & /*m*/)
+ApiStatus RemoteFsBackend::StartMutation(const FsMutation &m)
 {
-   return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "changing remote files is not supported yet");
+   info.unset();
+   body.unset();
+   result.unset();
+   fa->Close();
+   state = IDLE;
+   if(!api_has(m.path))
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path is empty", "path");
+   fa->SetCwd(origin);
+   switch(m.kind) {
+   case FsMutation::MAKE_DIR:
+      fa->Mkdir(m.path, m.parents);
+      break;
+   case FsMutation::REMOVE_FILE:
+   case FsMutation::REMOVE_DIR:
+   case FsMutation::CHANGE_MODE: {
+      // As FinderJob does: go into the directory without a check (nothing is sent
+      // for it) and act on the plain name. "~bob" is a home directory to a server
+      // and "bm:x" a bookmark to lftp, so such a name gets "./" in front.
+      xstring parent, leaf;
+      fs_split(m.path, parent, leaf);
+      if(!fs_name_is_operable(leaf, false))
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path has no usable file name", "path");
+      if(parent.length() > 0)
+         fa->Chdir(parent, false);
+      xstring name;
+      fs_join("", leaf, name);
+      if(m.kind == FsMutation::REMOVE_FILE)
+         fa->Remove(name);
+      else if(m.kind == FsMutation::REMOVE_DIR)
+         fa->RemoveDir(name);
+      else
+         fa->Chmod(name, static_cast<int>(m.mode & 07777));
+      break;
+   }
+   case FsMutation::RENAME:
+   case FsMutation::HARD_LINK:
+   case FsMutation::SYM_LINK:
+      if(!api_has(m.path2))
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "second path is empty", "path");
+      fa->Open2(m.path, m.path2,
+                m.kind == FsMutation::RENAME ? FileAccess::RENAME
+                : m.kind == FsMutation::HARD_LINK ? FileAccess::LINK : FileAccess::SYMLINK);
+      break;
+   default:
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "unknown change");
+   }
+   state = CHANGING;
+   return ApiStatus::Ok();
 }
 
 void RemoteFsBackend::FailRead()
@@ -113,7 +160,27 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
 {
    switch(state) {
    case READY:
+   case CHANGED:
       return FS_READY;
+   case CHANGING: {
+      const int res = fa->Done();
+      if(res == FileAccess::IN_PROGRESS)
+         return FS_PENDING;
+      if(res < 0) {
+         // The text first: Close() clears it.
+         xstring_c text;
+         api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
+         last_error = ApiStatus::Error(api_map_access_error(res),
+                                       text.get() && *text.get() ? text.get() : "the change failed");
+         fa->Close();
+         state = FAILED;
+         *error = last_error;
+         return FS_FAILED;
+      }
+      fa->Close();
+      state = CHANGED;
+      return FS_READY;
+   }
    case READING:
       if(body.get() && body->Error())
          FailRead();

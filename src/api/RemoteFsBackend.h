@@ -42,7 +42,7 @@ namespace lftp_api {
 // Member order matters: `info` and `body` are released first. Its PrepareToDie() uses the
 // session, and `ref` only points at `fa` without owning it.
 class RemoteFsBackend : public FsBackend {
-   enum state_t { IDLE, LISTING, READY, READING, FAILED };
+   enum state_t { IDLE, LISTING, READY, READING, CHANGING, CHANGED, FAILED };
 
    SMTaskRef<FileAccess> fa;
    FileAccessRefS ref;
@@ -66,11 +66,15 @@ public:
    ~RemoteFsBackend();
 
    bool IsLocal() const { return false; }
+   const char *Protocol() const { return fa->GetProto(); }
    // Nothing is looked up here: the operand goes to the server as typed, relative
    // to the clone's directory. An empty operand is ".".
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need);
    ApiStatus StartRead(const char *resolved, long long offset);
+   // The change is one FileAccess request in the directory the operation started
+   // in. A name that starts with "~" (or is in URL form) goes as "./name". The error
+   // text is read before the request is closed.
    ApiStatus StartMutation(const FsMutation &m);
    fs_poll_t Poll(ApiStatus *error);
    // Names without lftp's "./" in front of a name that starts with "~".

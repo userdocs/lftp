@@ -22,6 +22,7 @@
 
 #include <dirent.h>
 #include "api/ApiPolicy.h"
+#include "api/ConfinedDir.h"
 #include "api/FsBackend.h"
 
 namespace lftp_api {
@@ -34,7 +35,7 @@ namespace lftp_api {
 // runs, through the same walk, with O_NOFOLLOW | O_NONBLOCK, and is read only if
 // fstat() says it is a regular file (a FIFO or a directory is INVALID_ARGUMENT).
 class LocalFsBackend : public FsBackend {
-   enum state_t { IDLE, LIST_START, LIST_READ, READY, READ_START, READING, FAILED };
+   enum state_t { IDLE, LIST_START, LIST_READ, READY, READ_START, READING, MUTATE, FAILED };
 
    const ApiPolicy &policy;
    xstring_c cwd;
@@ -46,6 +47,7 @@ class LocalFsBackend : public FsBackend {
    int read_fd;              // the file of a StartRead(), once opened
    long long read_pos;       // where the next Read() starts
    FileSet *set;
+   FsMutation mut;           // the change of a StartMutation()
    ApiStatus last_error;
    // Set by SetScanLimit() for the next StartList(), then in force for that scan.
    long next_max_entries;
@@ -66,6 +68,10 @@ class LocalFsBackend : public FsBackend {
    fs_poll_t OpenList();
    fs_poll_t OpenRead();
    fs_poll_t ReadEntries();
+   fs_poll_t Mutate();
+   ApiStatus OpenParent(const char *abs_path, ConfinedDir &parent_dir, xstring &leaf) const;
+   ApiStatus MakeDirs(const char *abs_path) const;
+   ApiStatus ChangeMode(int dir_fd, const char *leaf, mode_t mode) const;
 
 public:
    LocalFsBackend(const ApiPolicy &pol, const char *session_cwd);

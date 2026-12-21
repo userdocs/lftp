@@ -57,6 +57,8 @@ set(liblftp_api_la_SOURCES
   api/FsOperation.cc
   api/FsTree.h
   api/FsTree.cc
+  api/FsMutate.h
+  api/FsMutate.cc
   api/FilesystemService.h
   api/FilesystemService.cc
   api/SessionSlotService.h

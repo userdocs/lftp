@@ -18,6 +18,7 @@
  */
 
 #include <config.h>
+#include <ctype.h>
 #include <string.h>
 #include "api/FsPath.h"
 #include "api/ApiText.h"
@@ -444,7 +445,11 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
          return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
             "cannot tell where '~' is: use a name in the current directory", field);
       }
-      if(strpbrk(path, ":[]<>\\")) {
+      // Only a cwd or home of a form of its own ("DISK$USER:[ALICE]") makes the
+      // brackets and colons of a target mean something else than a name: a "~bob"
+      // base is a Unix one, and "a[1].txt" there is a plain name.
+      const bool foreign = (*cwd && cwd[0] != '/' && cwd[0] != '~') || (*home && home[0] != '/' && home[0] != '~');
+      if(foreign && strpbrk(path, ":[]<>\\")) {
          return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
             "cannot tell where this is: use a plain name in the current directory", field);
       }
@@ -466,6 +471,115 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
    if(target.base != here.base || (mode == MODE_UNKNOWN && kind == KIND_ROOTED)) {
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
          "cannot tell where this is: change to an absolute directory first", field);
+   }
+   return ApiStatus::Ok();
+}
+
+namespace {
+
+// Components for the case-blind comparison of an FTP path: ASCII letters lowered,
+// trailing dots dropped, ".." collapsed by text. A component of only dots, or a
+// ".." above the first component, makes the path "lost".
+void fold_path(const char *p, StringSet &comps, bool &lost)
+{
+   const char *comp;
+   size_t len;
+   while(next_component(p, MODE_UNIX, comp, len)) {
+      if(is_dotdot(comp, len)) {
+         int n = comps.Count();
+         if(n == 0)
+            lost = true;
+         else
+            comps.Remove(n - 1);
+         continue;
+      }
+      size_t keep = len;
+      while(keep > 0 && comp[keep - 1] == '.')
+         keep--;
+      if(keep == 0) {
+         lost = true;
+         continue;
+      }
+      xstring c;
+      for(size_t i = 0; i < keep; i++) {
+         char ch = comp[i];
+         if(ch >= 'A' && ch <= 'Z')
+            ch = static_cast<char>(ch - 'A' + 'a');
+         c.append(ch);
+      }
+      comps.Append(c.get());
+   }
+}
+
+// "~", "~/x" and "~/" become home + rest; text that does not start with '~' stays.
+// False when the home is needed and not known.
+bool expand_home(const char *p, const char *home, xstring &out)
+{
+   if(p[0] == '~' && (!p[1] || p[1] == '/')) {
+      if(home[0] != '/')
+         return false;
+      out.setf("%s/%s", home, p + 1);
+      return true;
+   }
+   out.set(p);
+   return true;
+}
+
+} // namespace
+
+ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field)
+{
+   path = api_nz(path);
+   cwd = api_nz(cwd);
+   home = api_nz(home);
+
+   // "[DIR]" and "NAME:[DIR]" are VMS directory specifications.
+   if(path[0] == '[')
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what a VMS directory specification stands for", field);
+   size_t n = 0;
+   while(path[n] && (isalnum(static_cast<unsigned char>(path[n])) || path[n] == '$' || path[n] == '_' || path[n] == '-'))
+      n++;
+   if(n > 0 && path[n] == ':' && path[n + 1] == '[')
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what a VMS directory specification stands for", field);
+
+   // The three as absolute paths, where that can be told; what cannot is left to
+   // fs_check_mutation_target(), which refused or accepted it by its own rules.
+   xstring here, home_abs, target;
+   const bool home_known = home[0] == '/';
+   if(!expand_home(*cwd ? cwd : "~", home, here))
+      here.set("");
+   if(home_known)
+      home_abs.set(home);
+   if(path[0] == '/') {
+      target.set(path);
+   } else if(path[0] == '~') {
+      if(!expand_home(path, home, target))
+         return ApiStatus::Ok();
+   } else if(here.length() > 0 && here.get()[0] == '/') {
+      target.setf("%s/%s", here.get(), path);
+   } else {
+      return ApiStatus::Ok();
+   }
+
+   StringSet t, c, h;
+   bool t_lost = false, c_lost = false, h_lost = false;
+   fold_path(target, t, t_lost);
+   if(here.length() > 0 && here.get()[0] == '/')
+      fold_path(here, c, c_lost);
+   else
+      c_lost = true;
+   if(home_known)
+      fold_path(home_abs, h, h_lost);
+   else
+      h_lost = true;
+   // A target that cannot be told apart from its parents is not compared at all.
+   if(t_lost)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what this path stands for on this server", field);
+   const bool near_cwd = !c_lost && is_prefix_of(t, c);
+   const bool near_home = !h_lost && is_prefix_of(t, h);
+   if(near_cwd || near_home) {
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+         "this may be the current or the home directory, spelled in another case: change directory first", field);
    }
    return ApiStatus::Ok();
 }
