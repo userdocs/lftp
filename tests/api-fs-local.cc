@@ -2744,13 +2744,74 @@ static void test_memory_limit_for_inspection()
    }
 }
 
+// What the backend adds up for a scan is a lower bound of what the operation
+// charges for the same entries, and the difference is exactly the text the
+// operation holds that the backend does not count (owner and group).
+static void test_scan_bytes_are_a_lower_bound()
+{
+   const int count = 40;
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, count, "f");   // names of one length, so that every entry weighs the same
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+   const long long overhead = static_cast<long long>(sizeof(ApiFsEntry));
+   const long long weight = overhead + 2 * (static_cast<long long>(strlen("f000")) + 1);
+   {
+      LocalFsBackend be(policy, root);
+      xstring resolved;
+      assert(be.Resolve(".", true, &resolved).ok());
+      ApiStatus err;
+      bool was_dir = false;
+      // the scan stops at the first entry that takes the sum past the limit
+      be.SetScanLimit(0, 39 * weight - 1, overhead);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err) == FS_READY);
+      FileSet *set = be.TakeList(&was_dir);
+      assert(set && set->count() == 39);
+      delete set;
+      be.SetScanLimit(0, 39 * weight, overhead);
+      assert(be.StartList(resolved, false, false, 0).ok());
+      assert(run_poll(be, &err) == FS_READY);
+      set = be.TakeList(&was_dir);
+      assert(set && set->count() == count);
+      delete set;
+   }
+   {
+      long long ctx = 0;
+      FsListOperation op(new LocalFsBackend(policy, root), "t1", "s1", default_limits(0), &ctx, 1LL << 30);
+      xstring resolved;
+      {
+         LocalFsBackend probe(policy, root);
+         assert(probe.Resolve(".", true, &resolved).ok());
+      }
+      assert(op.Begin("", resolved, false, false, false).ok());
+      tick_to_end(op);
+      assert(op.Info().state == LFTP_API_FS_DONE && op.EntryCount() == count);
+      long long text = 0;
+      for(int i = 0; i < count; i++) {
+         const ApiFsEntry *e = op.EntryAt(i);
+         text += static_cast<long long>(strlen(S(e->user))) + 1 + static_cast<long long>(strlen(S(e->group))) + 1;
+      }
+      assert(ctx >= count * weight);
+      assert(ctx == count * weight + text);
+   }
+   remove_all(base);
+}
+
 // A directory of 100 000 entries does not make a tick slow, whatever the order
 // in which the file system returns the names. Prints the longest tick.
 static void test_large_directory_ticks()
 {
    const char *env = getenv("LFTP_API_TEST_BIG_DIR");
-   if(!env)
-      return;   // slow: LFTP_API_TEST_BIG_DIR=1 makes it run
+   if(!env) {
+      (void)fprintf(stderr, "SKIP test_large_directory_ticks: slow, LFTP_API_TEST_BIG_DIR=1 makes it run\n");
+      return;
+   }
    xstring base, root;
    make_base(base);
    join_path(root, base, "root");
@@ -2788,6 +2849,639 @@ static void test_large_directory_ticks()
    remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// find, du and glob
+// ---------------------------------------------------------------------------
+
+static lftp_api_fs_find_params_t find_params(const char *path, bool limit_depth = false, long max_depth = 0)
+{
+   lftp_api_fs_find_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   p.limit_depth = limit_depth ? 1 : 0;
+   p.max_depth = max_depth;
+   return p;
+}
+
+static lftp_api_fs_du_params_t du_params(const char *path)
+{
+   lftp_api_fs_du_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   return p;
+}
+
+static lftp_api_fs_glob_params_t glob_params(const char *pattern, lftp_api_fs_glob_type_t type = LFTP_API_FS_GLOB_ANY)
+{
+   lftp_api_fs_glob_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.pattern = pattern;
+   p.type = type;
+   return p;
+}
+
+static ApiFsOperation started_op(FsFixture &f, const ApiStatus &st, const ApiFsOperation &started,
+                                 lftp_api_fs_op_kind_t kind, xstring &op_id)
+{
+   if(!st.ok())
+      (void)fprintf(stderr, "Start failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+   assert(st.ok());
+   assert(started.state == LFTP_API_FS_RUNNING && started.kind == kind);
+   op_id.set(S(started.op_id));
+   return wait_op(f.fs, op_id);
+}
+
+static ApiFsOperation run_find(FsFixture &f, const lftp_api_fs_find_params_t &p, xstring &op_id)
+{
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartFind(f.sid, p, &started);
+   return started_op(f, st, started, LFTP_API_FS_FIND, op_id);
+}
+
+static ApiFsOperation run_du(FsFixture &f, const lftp_api_fs_du_params_t &p, xstring &op_id)
+{
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartDu(f.sid, p, &started);
+   return started_op(f, st, started, LFTP_API_FS_DU, op_id);
+}
+
+static ApiFsOperation run_glob(FsFixture &f, const lftp_api_fs_glob_params_t &p, xstring &op_id)
+{
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartGlob(f.sid, p, &started);
+   return started_op(f, st, started, LFTP_API_FS_GLOB, op_id);
+}
+
+static void write_sized(const xstring &path, int bytes)
+{
+   xstring text("");
+   for(int i = 0; i < bytes; i++)
+      text.append('x');
+   write_text(path, text);
+}
+
+// base/r/{a/{f1(100),b/{f2(2000)}},c(10),.hid,link->a}; root is base/r's parent
+static void make_scan_tree(const xstring &base, xstring &root)
+{
+   xstring r, a, b, p;
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(r, root, "r");
+   make_dir(r);
+   join_path(a, r, "a");
+   make_dir(a);
+   join_path(b, a, "b");
+   make_dir(b);
+   join_path(p, a, "f1");
+   write_sized(p, 100);
+   join_path(p, b, "f2");
+   write_sized(p, 2000);
+   join_path(p, r, "c");
+   write_sized(p, 10);
+   join_path(p, r, ".hid");
+   write_sized(p, 0);
+   join_path(p, r, "link");
+   make_link("a", p);
+}
+
+// The paths of the entries, in order, joined with a space.
+static void path_list(xarray_p<ApiFsEntry> &list, xstring &out)
+{
+   out.set("");
+   for(int i = 0; i < list.count(); i++) {
+      if(i)
+         out.append(' ');
+      out.append(S(list[i]->path));
+   }
+}
+
+static void test_find()
+{
+   xstring base, root;
+   make_base(base);
+   make_scan_tree(base, root);
+   {
+      FsFixture f(root);
+      xstring id, paths;
+      ApiFsOperation done = run_find(f, find_params("r"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+      assert(done.entry_count == 8 && done.truncated == 0 && done.items_failed == 0);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      path_list(list, paths);
+      assert(!strcmp(paths, "r r/.hid r/a r/a/b r/a/b/f2 r/a/f1 r/c r/link"));
+      assert(list[0]->depth == 0 && list[1]->depth == 1 && list[4]->depth == 3);
+      assert(list[0]->type == LFTP_API_FS_TYPE_DIRECTORY && !strcmp(S(list[0]->name), "r"));
+      assert(find_entry(list, "link")->type == LFTP_API_FS_TYPE_SYMLINK);
+      assert(find_entry(list, "f2")->has_size && find_entry(list, "f2")->size == 2000);
+      // a path with trailing slashes is named as typed, without them
+      done = run_find(f, find_params("r//"), id);
+      assert(done.state == LFTP_API_FS_DONE && !strcmp(S(fetch_entries(f, id)[1]->path), "r/.hid"));
+
+      // an explicit depth is not truncation
+      done = run_find(f, find_params("r", true, 1), id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == 0);
+      path_list(fetch_entries(f, id), paths);
+      assert(!strcmp(paths, "r r/.hid r/a r/c r/link"));
+      done = run_find(f, find_params("r", true, 0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1 && done.truncated == 0);
+      // the cap is
+      lftp_api_fs_find_params_t p = find_params("r");
+      p.limits.depth_cap = 1;
+      done = run_find(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_DEPTH && done.entry_count == 5);
+      // a depth that fits below the cap does not set the flag
+      p.limit_depth = 1;
+      p.max_depth = 1;
+      done = run_find(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == 0 && done.entry_count == 5);
+
+      // every entry that is scanned counts: 8 fit exactly, 7 do not
+      p = find_params("r");
+      p.limits.max_entries = 8;
+      done = run_find(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 8 && done.truncated == 0);
+      p.limits.max_entries = 7;
+      done = run_find(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 7 && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      p.limits.max_entries = 3;
+      done = run_find(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 3 && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      // which entries of a cut listing are kept is up to the directory order
+      assert(!strcmp(S(fetch_entries(f, id)[0]->path), "r"));
+
+      // a missing start fails the operation; a file is its own tree
+      done = run_find(f, find_params("nope"), id);
+      assert(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+      done = run_find(f, find_params("r/c"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      assert(fetch_entries(f, id)[0]->type == LFTP_API_FS_TYPE_FILE);
+      // bad arguments are refused before an operation exists
+      ApiFsOperation none;
+      p = find_params("r", true, -1);
+      assert(f.fs.StartFind(f.sid, p, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      p = find_params("../r");
+      assert(f.fs.StartFind(f.sid, p, &none).code == LFTP_API_ERR_POLICY_DENIED);
+      p = find_params("r");
+      p.limits.depth_cap = 257;
+      assert(f.fs.StartFind(f.sid, p, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   remove_all(base);
+}
+
+// Links are entries, never trees: nothing outside the root is read.
+static void test_find_does_not_follow_links()
+{
+   xstring base, root, p, q, outside;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "real");
+   make_dir(p);
+   join_path(q, p, "x");
+   write_sized(q, 5);
+   join_path(outside, base, "outside");
+   make_dir(outside);
+   join_path(q, outside, "sentinel");
+   write_sized(q, 7777);
+   join_path(p, root, "out");
+   make_link(outside, p);
+   join_path(p, root, "rel");
+   make_link("real", p);
+   {
+      FsFixture f(root);
+      xstring id, paths;
+      ApiFsOperation done = run_find(f, find_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.items_failed == 0);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      path_list(list, paths);
+      assert(!strcmp(paths, ". out real real/x rel"));
+      assert(find_entry(list, "out")->type == LFTP_API_FS_TYPE_SYMLINK);
+      assert(strstr(paths, "sentinel") == 0);
+      done = run_du(f, du_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count < 7777);
+      done = run_glob(f, glob_params("*/*"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      assert(!strcmp(S(fetch_entries(f, id)[0]->path), "real/x"));
+      // a typed base is resolved like any operand: through a link to outside it is refused
+      ApiFsOperation none;
+      assert(f.fs.StartGlob(f.sid, glob_params("out/*"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+   }
+   remove_all(base);
+}
+
+// The listing of r/z fails after r was listed: the failure is one item, the rest is there.
+static void test_find_unreadable_subdirectory()
+{
+   xstring base, root, r, a, z, p, outside;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(r, root, "r");
+   make_dir(r);
+   join_path(a, r, "a");
+   make_dir(a);
+   add_files(a, 600, "f");
+   join_path(z, r, "z");
+   make_dir(z);
+   join_path(p, z, "inner");
+   make_file(p);
+   join_path(outside, base, "outside");
+   make_dir(outside);
+   join_path(p, outside, "sentinel");
+   make_file(p);
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      assert(f.fs.StartFind(f.sid, find_params("r"), &op).ok());
+      xstring id, z_moved;
+      id.set(S(op.op_id));
+      // step until an entry below r/a is reported: r is listed completely by then
+      bool below = false;
+      for(int i = 0; i < 10000 && !below; i++) {
+         fs_step(f.fs);
+         assert(f.fs.GetOperation(id, &op).ok());
+         assert(op.state == LFTP_API_FS_RUNNING);
+         xarray_p<ApiFsEntry> &list = fetch_entries(f, id, 0, 10000);
+         for(int k = 0; k < list.count(); k++) {
+            if(!strncmp(S(list[k]->path), "r/a/", 4))
+               below = true;
+         }
+      }
+      assert(below);
+      join_path(z_moved, r, "z.moved");
+      rename_to(z, z_moved);
+      make_link(outside, z);
+      op = wait_op(f.fs, id);
+      assert(op.state == LFTP_API_FS_DONE && op.error_code == LFTP_API_OK);
+      assert(op.items_failed == 1);
+      // r, a, 600 files, z; z.moved was not in the listing of r
+      assert(op.entry_count == 603);
+      xarray_p<ApiFsItemError> &errors = error_scratch();
+      assert(f.fs.GetItemErrors(id, errors).ok());
+      assert(errors.count() == 1 && !strcmp(S(errors[0]->path), "r/z"));
+      assert(errors[0]->code == LFTP_API_ERR_POLICY_DENIED);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id, 0, 10000);
+      for(int k = 0; k < list.count(); k++)
+         assert(!strstr(S(list[k]->path), "sentinel"));
+   }
+   remove_all(base);
+}
+
+// An entry whose attributes cannot be read is reported, never entered, and its reason is an item error.
+static void check_find_unreadable_entry(const char *root)
+{
+   FsFixture f(root);
+   xstring id;
+   ApiFsOperation done = run_find(f, find_params("ro"), id);
+   assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   assert(done.entry_count == 3 && done.items_failed == 2);
+   xstring paths;
+   xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+   path_list(list, paths);
+   assert(!strcmp(paths, "ro ro/a ro/b"));
+   assert(list[1]->type == LFTP_API_FS_TYPE_UNKNOWN && list[2]->type == LFTP_API_FS_TYPE_UNKNOWN);
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   assert(f.fs.GetItemErrors(id, errors).ok());
+   assert(errors.count() == 2 && !strcmp(S(errors[0]->path), "ro/a") && !strcmp(S(errors[1]->path), "ro/b"));
+   assert(errors[0]->code == LFTP_API_ERR_POLICY_DENIED && errors[0]->sys_errno == EACCES);
+}
+
+static void test_find_unreadable_entries()
+{
+   xstring base, root, ro, p;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(ro, root, "ro");
+   make_dir(root);
+   make_dir(ro);
+   join_path(p, ro, "a");
+   make_file(p);
+   join_path(p, ro, "b");
+   make_file(p);
+   assert(chmod(base, 0755) == 0);
+   assert(chmod(root, 0755) == 0);
+   assert(chmod(ro, 0444) == 0);
+   if(getuid() == 0) {
+      pid_t pid = fork();
+      assert(pid >= 0);
+      if(pid == 0) {
+         if(setgid(65534) != 0 || setuid(65534) != 0)
+            _exit(1);
+         check_find_unreadable_entry(root);
+         _exit(0);
+      }
+      int status = 0;
+      assert(waitpid(pid, &status, 0) == pid);
+      assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+   } else {
+      check_find_unreadable_entry(root);
+   }
+   assert(chmod(ro, 0700) == 0);
+   remove_all(base);
+}
+
+static void test_find_at_the_root()
+{
+   xstring base, root;
+   make_base(base);
+   make_scan_tree(base, root);
+   {
+      // the session's directory is the allowed root itself
+      FsFixture f(root);
+      xstring id, paths;
+      ApiFsOperation done = run_find(f, find_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 9);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      assert(!strcmp(S(list[0]->path), ".") && list[0]->type == LFTP_API_FS_TYPE_DIRECTORY);
+      assert(find_entry(list, "f2") != 0 && !strcmp(S(find_entry(list, "f2")->path), "r/a/b/f2"));
+      done = run_find(f, find_params(""), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 9);
+      done = run_du(f, du_params(0), id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 2111);
+      done = run_du(f, du_params(""), id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 2111);
+      xstring op_id;
+      done = run_list(f, list_params(0, true), op_id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      done = run_glob(f, glob_params("r/*"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+   }
+   remove_all(base);
+}
+
+static void du_entries(xarray_p<ApiFsEntry> &list, xstring &out)
+{
+   out.set("");
+   for(int i = 0; i < list.count(); i++)
+      out.appendf("%s%s=%lld/%lld", i ? " " : "", S(list[i]->path), list[i]->size, list[i]->du_files);
+}
+
+static void test_du()
+{
+   xstring base, root;
+   make_base(base);
+   make_scan_tree(base, root);
+   {
+      FsFixture f(root);
+      xstring id, text;
+      // exact bytes; the link counts as its own size (1), a directory as nothing
+      ApiFsOperation done = run_du(f, du_params("r"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+      assert(done.byte_count == 2111 && done.entry_count == 3 && done.truncated == 0);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/a/b=2000/1 r/a=2100/2 r=2111/5"));
+      assert(fetch_entries(f, id)[2]->depth == 0 && fetch_entries(f, id)[0]->depth == 2);
+
+      lftp_api_fs_du_params_t p = du_params("r");
+      p.block_size = 1024;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 2048 + 1024 + 1024 + 0 + 1024);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/a/b=2048/1 r/a=3072/2 r=5120/5"));
+
+      p = du_params("r");
+      p.separate_dirs = 1;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 2111);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/a/b=2000/1 r/a=100/1 r=11/3"));
+
+      p = du_params("r");
+      p.all_files = 1;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 8);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/.hid=0/1 r/a/b/f2=2000/1 r/a/b=2000/1 r/a/f1=100/1 r/a=2100/2 r/c=10/1 r/link=1/1 r=2111/5"));
+      assert(find_entry(fetch_entries(f, id), "f2")->type == LFTP_API_FS_TYPE_FILE);
+
+      static const char *const excluded[] = { "f*" };
+      p = du_params("r");
+      p.exclude_globs = excluded;
+      p.exclude_count = 1;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 11);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/a/b=0/0 r/a=0/0 r=11/3"));
+
+      // max_depth is the deepest directory reported; all levels are counted
+      p = du_params("r");
+      p.limit_depth = 1;
+      p.max_depth = 0;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1 && done.byte_count == 2111 && done.truncated == 0);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r=2111/5"));
+      p.max_depth = 1;
+      done = run_du(f, p, id);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/a=2100/2 r=2111/5"));
+      // a file
+      done = run_du(f, du_params("r/c"), id);
+      assert(done.state == LFTP_API_FS_DONE && done.byte_count == 10);
+      du_entries(fetch_entries(f, id), text);
+      assert(!strcmp(text, "r/c=10/1"));
+
+      // the depth cap cuts the tree and says so
+      p = du_params("r");
+      p.limits.depth_cap = 1;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_DEPTH);
+      // scanned entries count, reported or not
+      p = du_params("r");
+      p.limits.max_entries = 5;
+      done = run_du(f, p, id);
+      assert(done.state == LFTP_API_FS_DONE && (done.truncated & LFTP_API_FS_TRUNC_ENTRIES));
+
+      ApiFsOperation none;
+      p = du_params("r");
+      p.block_size = -1;
+      assert(f.fs.StartDu(f.sid, p, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      p = du_params("r");
+      p.exclude_count = 1;   // no array
+      assert(f.fs.StartDu(f.sid, p, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   remove_all(base);
+}
+
+static void glob_paths(FsFixture &f, const lftp_api_fs_glob_params_t &p, xstring &paths, ApiFsOperation *out = 0)
+{
+   xstring id;
+   ApiFsOperation done = run_glob(f, p, id);
+   assert(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   path_list(fetch_entries(f, id), paths);
+   if(out)
+      *out = done;
+}
+
+static void test_glob()
+{
+   xstring base, root, r, p, q;
+   make_base(base);
+   make_scan_tree(base, root);
+   join_path(r, root, "r");
+   // lit/{*, x}: a name that is a wildcard
+   join_path(p, r, "lit");
+   make_dir(p);
+   join_path(q, p, "*");
+   make_file(q);
+   join_path(q, p, "x");
+   make_file(q);
+   {
+      FsFixture f(r.get());   // the session's directory is r, the allowed root too
+      xstring paths;
+      ApiFsOperation done;
+      glob_paths(f, glob_params("*"), paths, &done);
+      assert(!strcmp(paths, "a c link lit") && done.truncated == 0);
+      glob_paths(f, glob_params("a/*"), paths);
+      assert(!strcmp(paths, "a/b a/f1"));
+      glob_paths(f, glob_params("*/f?"), paths);
+      assert(!strcmp(paths, "a/f1"));
+      glob_paths(f, glob_params("[ac]"), paths);
+      assert(!strcmp(paths, "a c"));
+      glob_paths(f, glob_params(".h*"), paths);
+      assert(!strcmp(paths, ".hid"));
+      glob_paths(f, glob_params("lit/*"), paths);
+      assert(!strcmp(paths, "lit/* lit/x"));
+      glob_paths(f, glob_params("lit/\\*"), paths);
+      assert(!strcmp(paths, "lit/*"));
+      glob_paths(f, glob_params("zz*"), paths, &done);
+      assert(!strcmp(paths, "") && done.entry_count == 0);
+      glob_paths(f, glob_params("a//b/*"), paths);
+      assert(!strcmp(paths, "a/b/f2"));
+      glob_paths(f, glob_params("a/b"), paths);   // no wildcard: the path itself
+      assert(!strcmp(paths, "a/b"));
+      glob_paths(f, glob_params("a/nope"), paths);
+      assert(!strcmp(paths, ""));
+
+      // type filters: links are kept by both, as Glob::add does
+      glob_paths(f, glob_params("*", LFTP_API_FS_GLOB_DIRS), paths);
+      assert(!strcmp(paths, "a link lit"));
+      glob_paths(f, glob_params("*", LFTP_API_FS_GLOB_FILES), paths);
+      assert(!strcmp(paths, "c link"));
+      glob_paths(f, glob_params("a/*", LFTP_API_FS_GLOB_FILES), paths);
+      assert(!strcmp(paths, "a/f1"));
+
+      // a link is a result, never a directory to look into
+      glob_paths(f, glob_params("l*/*"), paths);
+      assert(!strcmp(paths, "lit/* lit/x"));
+      // "link" has no wildcard, so it is the base, resolved like an operand
+      glob_paths(f, glob_params("link/*"), paths);
+      assert(!strcmp(paths, "link/b link/f1"));
+
+      // the paths are operands: a result can be listed again
+      xstring id;
+      glob_paths(f, glob_params("lit/\\*"), paths);
+      ApiFsOperation lst = run_list(f, list_params("lit/*", true), id);
+      assert(lst.state == LFTP_API_FS_DONE && lst.entry_count == 1);
+
+      // every scanned entry counts, matched or not (r holds .hid, a, c, link, lit)
+      lftp_api_fs_glob_params_t gp = glob_params("zz*");
+      gp.limits.max_entries = 4;
+      done = run_glob(f, gp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 0 && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      gp.limits.max_entries = 5;
+      done = run_glob(f, gp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == 0);
+
+      ApiFsOperation none;
+      assert(f.fs.StartGlob(f.sid, glob_params("../*"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartGlob(f.sid, glob_params("a/../*"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartGlob(f.sid, glob_params(""), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartGlob(f.sid, glob_params(0), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartGlob(f.sid, glob_params("bm:x/*"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartGlob(f.sid, glob_params("/etc/*"), &none).code == LFTP_API_ERR_POLICY_DENIED);
+   }
+   remove_all(base);
+}
+
+// The result memory limit cuts a walk and says so, also for entries that are scanned but not kept.
+static void test_walk_memory_limit()
+{
+   xstring base, root, d;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(d, root, "d");
+   make_dir(d);
+   add_files(d, 600, "f");
+   {
+      FsFixture f(root);
+      xstring id;
+      lftp_api_fs_find_params_t fp = find_params("d");
+      fp.limits.max_result_bytes = 20000;
+      ApiFsOperation done = run_find(f, fp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_MEMORY);
+      assert(done.entry_count > 10 && done.entry_count < 300);
+      lftp_api_fs_glob_params_t gp = glob_params("d/zz*");
+      gp.limits.max_result_bytes = 20000;
+      done = run_glob(f, gp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 0 && done.truncated == LFTP_API_FS_TRUNC_MEMORY);
+      lftp_api_fs_du_params_t dp = du_params("d");
+      dp.limits.max_result_bytes = 20000;
+      done = run_du(f, dp, id);
+      assert(done.state == LFTP_API_FS_DONE && (done.truncated & LFTP_API_FS_TRUNC_MEMORY));
+      assert(done.byte_count == 0);   // empty files
+      // the entry limit, with the same tree
+      gp = glob_params("d/zz*");
+      gp.limits.max_entries = 599;
+      done = run_glob(f, gp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_ENTRIES);
+      gp.limits.max_entries = 600;
+      done = run_glob(f, gp, id);
+      assert(done.state == LFTP_API_FS_DONE && done.truncated == 0);
+   }
+   remove_all(base);
+}
+
+// A walk that is cancelled or whose context goes away holds no stale state.
+static void test_walk_cancel_and_teardown()
+{
+   xstring base, root;
+   make_base(base);
+   make_scan_tree(base, root);
+   const int before = count_open_descriptors();
+   {
+      FsFixture f(root);
+      ApiFsOperation op;
+      assert(f.fs.StartFind(f.sid, find_params("r"), &op).ok());
+      xstring id(S(op.op_id));
+      assert(f.fs.CancelOperation(id).ok());
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      assert(f.fs.ReleaseOperation(id).ok());
+      // cancelled in the middle of a directory that is held in memory: the results stay
+      xstring big;
+      join_path(big, root, "r/a");
+      add_files(big, 600, "g");
+      for(int kind = 0; kind < 2; kind++) {
+         if(kind == 0)
+            assert(f.fs.StartFind(f.sid, find_params("r"), &op).ok());
+         else
+            assert(f.fs.StartDu(f.sid, du_params("r"), &op).ok());
+         id.set(S(op.op_id));
+         for(int i = 0; i < 100; i++) {
+            fs_step(f.fs);
+            assert(f.fs.GetOperation(id, &op).ok());
+            // a du reports directories when they are complete: it is stopped after two steps
+            if(op.state != LFTP_API_FS_RUNNING || (kind == 0 ? op.entry_count >= 3 : i >= 1))
+               break;
+         }
+         assert(op.state == LFTP_API_FS_RUNNING);
+         assert(f.fs.CancelOperation(id).ok());
+         assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+         for(int i = 0; i < 5; i++)
+            fs_step(f.fs);
+         assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+         assert(f.fs.ReleaseOperation(id).ok());
+      }
+      // left running when the fixture goes away, for each kind
+      assert(f.fs.StartFind(f.sid, find_params("r"), &op).ok());
+      assert(f.fs.StartDu(f.sid, du_params("r"), &op).ok());
+      assert(f.fs.StartGlob(f.sid, glob_params("r/*/*"), &op).ok());
+   }
+   assert(count_open_descriptors() == before);
+   remove_all(base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -2819,6 +3513,16 @@ int main(int argc, char **argv)
    test_list_scan_is_bounded();
    test_start_entry_of_itself();
    test_memory_limit_for_inspection();
+   test_scan_bytes_are_a_lower_bound();
    test_large_directory_ticks();
+   test_find();
+   test_find_does_not_follow_links();
+   test_find_unreadable_subdirectory();
+   test_find_unreadable_entries();
+   test_find_at_the_root();
+   test_du();
+   test_glob();
+   test_walk_memory_limit();
+   test_walk_cancel_and_teardown();
    return 0;
 }

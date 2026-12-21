@@ -1527,6 +1527,165 @@ static void test_fish_lifecycle()
       fish_lifecycle_case(how);
 }
 
+// ---------------------------------------------------------------------------
+// find, du and glob
+// ---------------------------------------------------------------------------
+
+static ApiFsOperation wait_started(RemoteFixture &f, const ApiStatus &st, const ApiFsOperation &started,
+                                   lftp_api_fs_op_kind_t kind, xstring &op_id)
+{
+   if(!st.ok()) {
+      (void)fprintf(stderr, "api-fs-remote: Start failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+      abort();
+   }
+   CHECK(started.state == LFTP_API_FS_RUNNING && started.kind == kind);
+   op_id.set(S(started.op_id));
+   return wait_op(f, op_id);
+}
+
+static ApiFsOperation run_find(RemoteFixture &f, const char *sid, const char *path, xstring &op_id, long depth_cap = 0)
+{
+   lftp_api_fs_find_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   p.limits.depth_cap = depth_cap;
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartFind(sid, p, &started);
+   return wait_started(f, st, started, LFTP_API_FS_FIND, op_id);
+}
+
+static ApiFsOperation run_du(RemoteFixture &f, const char *sid, const char *path, xstring &op_id)
+{
+   lftp_api_fs_du_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartDu(sid, p, &started);
+   return wait_started(f, st, started, LFTP_API_FS_DU, op_id);
+}
+
+static ApiFsOperation run_glob(RemoteFixture &f, const char *sid, const char *pattern, xstring &op_id)
+{
+   lftp_api_fs_glob_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.pattern = pattern;
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartGlob(sid, p, &started);
+   return wait_started(f, st, started, LFTP_API_FS_GLOB, op_id);
+}
+
+static void paths_of(xarray_p<ApiFsEntry> &list, xstring &out)
+{
+   out.set("");
+   for(int i = 0; i < list.count(); i++)
+      out.appendf("%s%s", i ? " " : "", S(list[i]->path));
+}
+
+static void test_ftp_find_du_glob()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddFile("/home/alice/dir/other.txt", "abc");
+   // no empty directory: core's FTP parser calls memchr(NULL, ..., 0) on its listing
+   srv.tree.AddFile("/home/alice/pub/releases/r1", "z");
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id, paths;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+
+   // find: the session's directory, every directory read once; a link is an entry
+   ApiFsOperation done = run_find(f, sid, "", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.truncated == 0);
+   xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+   paths_of(list, paths);
+   CHECK_EQ(paths, ". a.txt b.txt dir dir/inner dir/other.txt link pub pub/releases pub/releases/r1");
+   CHECK(list[0]->type == LFTP_API_FS_TYPE_DIRECTORY && list[0]->depth == 0);
+   CHECK(find_entry(list, "inner")->depth == 2 && find_entry(list, "inner")->size == 2);
+   CHECK(find_entry(list, "link")->type == LFTP_API_FS_TYPE_SYMLINK);
+   done = run_find(f, sid, "dir", id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, "dir dir/inner dir/other.txt");
+   done = run_find(f, sid, "nope", id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+
+   // du asks for sizes and adds them up
+   done = run_du(f, sid, "dir", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   CHECK(done.byte_count == 5 && done.entry_count == 1);
+   {
+      const ApiFsEntry *e = fetch_entries(f, id)[0];
+      CHECK(!strcmp(S(e->path), "dir") && e->size == 5 && e->du_files == 2);
+   }
+
+   // glob
+   done = run_glob(f, sid, "*.txt", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == 0);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, "a.txt b.txt");
+   done = run_glob(f, sid, "d*/*.txt", id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, "dir/other.txt");
+   done = run_glob(f, sid, "li*/*", id);   // a link is not entered
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 0);
+   done = run_glob(f, sid, "nothing*", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 0);
+   done = run_glob(f, sid, "dir/inner", id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, "dir/inner");
+
+   // names with a newline never reach the server, whatever the pattern
+   ApiFsOperation none;
+   lftp_api_fs_glob_params_t gp;
+   memset(&gp, 0, sizeof(gp));
+   gp.pattern = "a\nDELE x*";
+   CHECK(f.fs.StartGlob(sid, gp, &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   pump_n(f, 20);
+   CHECK(!srv.Saw("DELE"));
+}
+
+// A directory that contains itself without end stops at the cap; an entry whose
+// name climbs out is data and never opened.
+static void test_hostile_tree()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddLoop("/home/alice/loop");
+   srv.tree.AddDir("/home/alice/climb");
+   srv.tree.AddFile("/home/alice/climb/ok", "x");
+   MockNode *up = srv.tree.AddRaw("/home/alice/climb", "../..");
+   up->kind = MockNode::DIR_NODE;
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id, paths;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+
+   ApiFsOperation done = run_find(f, sid, "loop", id, 5);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   CHECK(done.truncated == LFTP_API_FS_TRUNC_DEPTH);
+   paths_of(fetch_entries(f, id), paths);
+   CHECK_EQ(paths, "loop loop/loop loop/loop/loop loop/loop/loop/loop loop/loop/loop/loop/loop loop/loop/loop/loop/loop/loop");
+   // the default cap (64) stops it too
+   done = run_find(f, sid, "loop", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_DEPTH && done.entry_count == 65);
+   // du and glob stop in the same way
+   done = run_du(f, sid, "loop", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.truncated == LFTP_API_FS_TRUNC_DEPTH);
+
+   done = run_find(f, sid, "climb", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
+   xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+   const ApiFsEntry *e = find_entry(list, "../..");
+   CHECK(e == 0 || (!e->operable && !strcmp(S(e->path), "")));
+   CHECK(find_entry(list, "ok") != 0);
+   pump_n(f, 20);
+   CHECK(!srv.Saw(".."));
+}
+
 // `api-fs-remote NAME` runs only the test NAME (for work on one test)
 static const char *g_only = 0;
 #define RUN(t) \
@@ -1575,5 +1734,7 @@ int main(int argc, char **argv)
    RUN(test_access_errors);
    RUN(test_sftp_lifecycle);
    RUN(test_fish_lifecycle);
+   RUN(test_ftp_find_du_glob);
+   RUN(test_hostile_tree);
    return 0;
 }

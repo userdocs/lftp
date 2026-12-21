@@ -612,7 +612,7 @@ Four leaks exist today:
     ```
 - `byte_count` of a `du` operation is the total. A `du` entry has `size` (sum) and `du_files` (count), so `du -F` needs no option. Human-readable units and sorting are left to the client.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
   Local tree `r/{a/{f1(100),b/{f2(2000)}},c(10),.hid,link->a}`:
   - `test_find()`: preorder by name: `r`, `r/.hid`, `r/a`, `r/a/b`, `r/a/b/f2`, `r/a/f1`, `r/c`, `r/link`; the link is not entered. `max_depth = 1` stops at `r/a` without a truncation flag. `depth_cap = 1` without `limit_depth` sets `TRUNC_DEPTH`.
@@ -622,13 +622,13 @@ Four leaks exist today:
   - `test_glob()`: `*`, `a/*`, `*/f?`, `[ac]`, `\*` (literal), `*/f?` finds `a/f1` and not `link/f1`, no match (`DONE`, 0 entries), `.h*`; `*` does not return `.hid`. `GLOB_DIRS` keeps symlinks, as `Glob::add` does. `../*` gives `POLICY_DENIED`.
   - Remote, in `api-fs-remote`: `find` and `glob` on FTP; `test_hostile_tree()`: a mock directory that contains itself without end stops at `depth_cap` with `TRUNC_DEPTH`, and an FTP child directory named `"../.."` is listed but never opened (mock log).
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartFind`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartFind`.
 
-- [ ] **Step 3: Implement.** The walk keeps one `FileSet` per level and lists one directory at a time. Before each listing it calls `FsBackend::SetScanLimit` with what is left of the operation's entry and memory limits (local backend; remote listings are read whole by core). When the backend reports that its scan stopped at the limit, the operation sets `TRUNC_ENTRIES` or `TRUNC_MEMORY` itself, so a budget freed by another operation during the scan cannot cut a list without a flag. Also: a test compares the backend's byte sum with the sum of `entry_bytes` over a real listing; the re-inspection charge in `FsOperation.cc` uses the `api_nz` strings; the 100 000-entry tick test prints `SKIP` (or registers as skipped) when `LFTP_API_TEST_BIG_DIR` is unset. Patterns are matched one component at a time with `fnmatch(FNM_PERIOD)`; leading components without wildcards are unquoted (`Glob::UnquoteWildcards`) and become the base, resolved like any operand. From the first wildcard on, every component is matched against a listing, and a symlink is never entered: it can only be the last component of a match. Every scanned entry counts towards `max_entries`, including entries that do not match. A local entry with neither `TYPE` nor `MODE` could not be inspected: it is reported through `Failed` (code and errno from an `itself` listing) and never entered.
+- [x] **Step 3: Implement.** The walk keeps one `FileSet` per level and lists one directory at a time. Before each listing it calls `FsBackend::SetScanLimit` with what is left of the operation's entry and memory limits (local backend; remote listings are read whole by core). When the backend reports that its scan stopped at the limit, the operation sets `TRUNC_ENTRIES` or `TRUNC_MEMORY` itself, so a budget freed by another operation during the scan cannot cut a list without a flag. Also: a test compares the backend's byte sum with the sum of `entry_bytes` over a real listing; the re-inspection charge in `FsOperation.cc` uses the `api_nz` strings; the 100 000-entry tick test prints `SKIP` (or registers as skipped) when `LFTP_API_TEST_BIG_DIR` is unset. Patterns are matched one component at a time with `fnmatch(FNM_PERIOD)`; leading components without wildcards are unquoted (`Glob::UnquoteWildcards`) and become the base, resolved like any operand. From the first wildcard on, every component is matched against a listing, and a symlink is never entered: it can only be the last component of a match. Every scanned entry counts towards `max_entries`, including entries that do not match. A local entry with neither `TYPE` nor `MODE` could not be inspected: it is reported through `Failed` (code and errno from an `itself` listing) and never entered.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add find, du and glob operations`
+- [x] **Step 5: Commit** — `feat(api): add find, du and glob operations`
 
 ---
 

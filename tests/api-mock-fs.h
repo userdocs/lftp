@@ -74,6 +74,8 @@ struct MockNode {
 
 class MockTree {
    RefArray<MockNode> nodes;
+   xstring_c loop_path;   // a directory that contains itself (AddLoop); "" when there is none
+   MockNode loop_node;    // its one child: the same directory again
 
    MockTree(const MockTree &);
    MockTree &operator=(const MockTree &);
@@ -150,10 +152,43 @@ public:
       nodes.append(n);
       return n;
    }
-   MockNode *Find(const char *path) const
+   // A directory whose only child is itself: ".../loop/loop/loop" is ".../loop",
+   // without end, as on a server with a directory hard link or a bind mount.
+   void AddLoop(const char *path)
    {
-      if(!path)
+      AddDir(path);
+      xstring dir, name;
+      Split(path, dir, name);
+      loop_path.set(path);
+      loop_node.kind = MockNode::DIR_NODE;
+      loop_node.dir.set(path);
+      loop_node.name.set(name.get());
+      loop_node.mode = 0755;
+   }
+   // The path with every "loop/loop/..." folded back into the loop directory.
+   void Fold(const char *path, xstring &out) const
+   {
+      out.set(path);
+      if(!loop_path.get() || !loop_path.get()[0])
+         return;
+      xstring prefix;
+      prefix.setf("%s/%s", loop_path.get(), loop_node.name.get());
+      for(;;) {
+         const char *rest = out.get() + prefix.length();
+         if(strncmp(out.get(), prefix.get(), prefix.length()) != 0 || (*rest && *rest != '/'))
+            return;
+         xstring folded;
+         folded.setf("%s%s", loop_path.get(), rest);
+         out.set(folded.get());
+      }
+   }
+   MockNode *Find(const char *given) const
+   {
+      if(!given)
          return 0;
+      xstring path_text;
+      Fold(given, path_text);
+      const char *path = path_text.get();
       xstring p;
       for(int i = 0; i < nodes.count(); i++) {
          nodes[i]->Path(p);
@@ -169,13 +204,18 @@ public:
       return n && n->IsDir();
    }
    // The nodes whose parent is `dir`, in insertion order.
-   int Children(const char *dir, xarray<MockNode *> &out) const
+   int Children(const char *given, xarray<MockNode *> &out) const
    {
       out.truncate();
+      xstring dir_text;
+      Fold(given, dir_text);
+      const char *dir = dir_text.get();
       for(int i = 1; i < nodes.count(); i++) {
          if(!strcmp(nodes[i]->dir.get(), dir))
             out.append(nodes[i].get_non_const());
       }
+      if(loop_path.get() && !strcmp(loop_path.get(), dir))
+         out.append(const_cast<MockNode *>(&loop_node));
       return out.count();
    }
    bool Remove(const char *path)

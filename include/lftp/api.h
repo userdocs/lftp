@@ -413,6 +413,38 @@ typedef struct lftp_api_fs_list_params {
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_list_params_t;
 
+typedef struct lftp_api_fs_find_params {
+   const char *path;        /* NULL or "": the session's directory */
+   int limit_depth;         /* 1: use max_depth; 0: down to limits.depth_cap */
+   long max_depth;          /* 0: only the path itself */
+   int refresh;
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_find_params_t;
+
+typedef struct lftp_api_fs_du_params {
+   const char *path;        /* NULL or "": the session's directory */
+   int limit_depth;
+   long max_depth;          /* deepest directory reported; all levels are counted */
+   int all_files;           /* report files too */
+   int separate_dirs;       /* do not add subdirectories to their parent */
+   long long block_size;    /* round each file up to this size; 0: exact bytes */
+   const char *const *exclude_globs;   /* matched against the name */
+   size_t exclude_count;
+   int refresh;
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_du_params_t;
+
+typedef enum lftp_api_fs_glob_type {
+   LFTP_API_FS_GLOB_ANY = 0, LFTP_API_FS_GLOB_FILES = 1, LFTP_API_FS_GLOB_DIRS = 2
+} lftp_api_fs_glob_type_t;
+
+typedef struct lftp_api_fs_glob_params {
+   const char *pattern;
+   lftp_api_fs_glob_type_t type;
+   int refresh;
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_glob_params_t;
+
 #ifdef __cplusplus
 }
 #endif

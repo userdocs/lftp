@@ -72,6 +72,7 @@ struct ApiFsOperation {
 };
 
 class FsOperation;
+class FsBackend;
 
 // Filesystem operations. Every Start* call checks its arguments and returns an
 // operation at once; TickOperations() (called once per scheduler step, after
@@ -103,6 +104,13 @@ class FilesystemService {
    int RunningCount() const;
    void StoreWorker(const char *session_id, FileAccess *fa);
    void DropWorker(const char *session_id);
+   // The steps every start shares. The operand of a local session is checked
+   // before this (fs_check_operand); `remote_text` is what a remote session
+   // must also find free of control characters.
+   ApiStatus PrepareBackend(const char *session_id, const char *operand, bool follow_leaf, const char *remote_text,
+                            const char *field, Ref<FsBackend> &backend, xstring *resolved);
+   ApiStatus CheckRoom() const;
+   void NextId(xstring &id) const;
 
 public:
    // Result memory of one context when nothing else is asked for.
@@ -115,6 +123,14 @@ public:
    void TickOperations();
 
    ApiStatus StartList(const char *session_id, const lftp_api_fs_list_params_t &p, ApiFsOperation *out);
+   // find: the path itself, then its tree in order of name, depth first. Links are
+   // entries and never entered.
+   ApiStatus StartFind(const char *session_id, const lftp_api_fs_find_params_t &p, ApiFsOperation *out);
+   // du: one entry per directory (and per file with all_files) with the sum of the
+   // sizes (size) and the number of files (du_files) below it; byte_count is the total.
+   ApiStatus StartDu(const char *session_id, const lftp_api_fs_du_params_t &p, ApiFsOperation *out);
+   // glob: the entries whose path matches the pattern, component by component.
+   ApiStatus StartGlob(const char *session_id, const lftp_api_fs_glob_params_t &p, ApiFsOperation *out);
    ApiStatus GetOperation(const char *op_id, ApiFsOperation *out) const;
    ApiStatus ListOperations(xarray_p<ApiFsOperation> &out) const;
    // max_count 0: up to 1000. At most 10 000 per call. An offset past the end gives an empty array.

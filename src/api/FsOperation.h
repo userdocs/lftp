@@ -43,6 +43,12 @@ ApiStatus fs_resolve_limits(const lftp_api_fs_limits_t &asked, FsLimits *out);
 // CLOCK_MONOTONIC in milliseconds.
 long long fs_monotonic_ms();
 
+// The API type of an entry. The local lister gives no type to a FIFO, a socket
+// or a device (it has a mode only): OTHER, on a local backend.
+lftp_api_fs_type_t fs_entry_type(const FileInfo &fi, bool local);
+// Everything of an entry that comes from the FileInfo (not path, depth or operable).
+void fs_fill_entry(ApiFsEntry *e, const FileInfo &fi, bool local);
+
 // One running operation of FilesystemService. A plain object in the service's
 // table, not an SMTask; the objects inside its backend are tasks and are
 // advanced by SMTask::Schedule(). Every Tick() does a bounded amount of work.

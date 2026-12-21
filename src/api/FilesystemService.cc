@@ -23,6 +23,7 @@
 #include "api/ApiText.h"
 #include "api/FsOperation.h"
 #include "api/FsPath.h"
+#include "api/FsTree.h"
 #include "api/LocalFsBackend.h"
 #include "api/RemoteFsBackend.h"
 
@@ -35,6 +36,9 @@ static const int max_held_ops = 64;
 static const long long start_headroom_bytes = 4096;
 static const long default_entries_per_call = 1000;
 static const long max_entries_per_call = 10000;
+// Operands per call and bytes per operand.
+static const size_t max_operands = 1000;
+static const size_t max_operand_bytes = 4096;
 
 ApiFsEntry::ApiFsEntry()
    : operable(true), type(LFTP_API_FS_TYPE_UNKNOWN), depth(0),
@@ -175,6 +179,51 @@ void FilesystemService::TickOperations()
    }
 }
 
+ApiStatus FilesystemService::PrepareBackend(const char *session_id, const char *operand, bool follow_leaf,
+                                            const char *remote_text, const char *field, Ref<FsBackend> &backend,
+                                            xstring *resolved)
+{
+   FileAccess *raw = 0;
+   ApiStatus st = sessions.CloneForOperation(session_id, &raw);
+   if(!st.ok())
+      return st;
+   SMTaskRef<FileAccess> clone(raw);
+   if(!strcmp(clone->GetProto(), "file")) {
+      // A file: session needs nothing but its directory from the clone.
+      xstring_c cwd;
+      cwd.set(api_nz(clone->GetCwd().path.get()));
+      clone.unset();
+      if(!api_has(cwd))
+         return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
+      backend = new LocalFsBackend(policy, cwd);
+   } else {
+      // A remote name may not carry a control character: the server would take it for a command.
+      st = fs_check_operand(remote_text, false, field);
+      if(!st.ok())
+         return st;
+      backend = new RemoteFsBackend(clone.borrow());
+   }
+   return backend->Resolve(operand, follow_leaf, resolved);
+}
+
+ApiStatus FilesystemService::CheckRoom() const
+{
+   if(RunningCount() >= max_running_ops)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many running operations", "session_id");
+   if(ops.count() >= max_held_ops)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many operations are held: release finished ones",
+                              "session_id");
+   if(context_bytes + start_headroom_bytes > context_cap)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "the results held by this context are too large: release some",
+                              "session_id");
+   return ApiStatus::Ok();
+}
+
+void FilesystemService::NextId(xstring &id) const
+{
+   id.setf("f%lu", next_id + 1);
+}
+
 ApiStatus FilesystemService::StartList(const char *session_id, const lftp_api_fs_list_params_t &p,
                                        ApiFsOperation *out)
 {
@@ -198,50 +247,172 @@ ApiStatus FilesystemService::StartList(const char *session_id, const lftp_api_fs
    if(!st.ok())
       return st;
 
-   // 3. The session's identity and directory, as they are now; 4. the backend.
-   FileAccess *raw = 0;
-   st = sessions.CloneForOperation(session_id, &raw);
-   if(!st.ok())
-      return st;
-   SMTaskRef<FileAccess> clone(raw);
+   // 3. The session's identity and directory, as they are now; 4. the backend;
+   // 5. the path, confined by the policy before anything is opened.
    Ref<FsBackend> backend;
-   if(!strcmp(clone->GetProto(), "file")) {
-      // A file: session needs nothing but its directory from the clone.
-      xstring_c cwd;
-      cwd.set(api_nz(clone->GetCwd().path.get()));
-      clone.unset();
-      if(!api_has(cwd))
-         return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
-      backend = new LocalFsBackend(policy, cwd);
-   } else {
-      // A remote name may not carry a control character: the server would take it for a command.
-      st = fs_check_operand(operand, false, "path");
-      if(!st.ok())
-         return st;
-      backend = new RemoteFsBackend(clone.borrow());
-   }
-
-   // 5. The path, confined by the policy before anything is opened.
    xstring resolved;
-   st = backend->Resolve(operand, !p.itself, &resolved);
+   st = PrepareBackend(session_id, operand, !p.itself, operand, "path", backend, &resolved);
    if(!st.ok())
       return st;
 
    // 6. Limits of the context.
-   if(RunningCount() >= max_running_ops)
-      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many running operations", "session_id");
-   if(ops.count() >= max_held_ops)
-      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many operations are held: release finished ones",
-                              "session_id");
-   if(context_bytes + start_headroom_bytes > context_cap)
-      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "the results held by this context are too large: release some",
-                              "session_id");
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
 
    // 7. The operation. An id is used only by an operation that exists.
    xstring id;
-   id.setf("f%lu", next_id + 1);
+   NextId(id);
    FsListOperation *op = new FsListOperation(backend.borrow(), id, session_id, lim, &context_bytes, context_cap);
    st = op->Begin(api_has(p.path) ? p.path : "", resolved, p.itself != 0, p.refresh != 0, p.exact != 0);
+   if(!st.ok()) {
+      delete op;
+      return st;
+   }
+   next_id++;
+   ops.append(op);
+   if(out)
+      *out = op->Info();
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::StartFind(const char *session_id, const lftp_api_fs_find_params_t &p,
+                                       ApiFsOperation *out)
+{
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
+   if(out)
+      *out = ApiFsOperation();
+   if(!api_has(session_id))
+      return api_bad_arg("session id is required", "session_id");
+   FsLimits lim;
+   ApiStatus st = fs_resolve_limits(p.limits, &lim);
+   if(!st.ok())
+      return st;
+   if(p.limit_depth && p.max_depth < 0)
+      return api_bad_arg("max_depth is negative", "max_depth");
+   const char *operand = api_has(p.path) ? p.path : ".";
+   st = fs_check_operand(operand, true, "path");
+   if(!st.ok())
+      return st;
+   Ref<FsBackend> backend;
+   xstring resolved;
+   st = PrepareBackend(session_id, operand, true, operand, "path", backend, &resolved);
+   if(!st.ok())
+      return st;
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
+   xstring id;
+   NextId(id);
+   FsWalkOperation *op = new FsWalkOperation(backend.borrow(), LFTP_API_FS_FIND, id, session_id, lim, &context_bytes,
+                                             context_cap, p.limit_depth ? p.max_depth : -1, p.refresh != 0);
+   st = op->BeginFind(api_has(p.path) ? p.path : "", resolved);
+   if(!st.ok()) {
+      delete op;
+      return st;
+   }
+   next_id++;
+   ops.append(op);
+   if(out)
+      *out = op->Info();
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::StartDu(const char *session_id, const lftp_api_fs_du_params_t &p, ApiFsOperation *out)
+{
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
+   if(out)
+      *out = ApiFsOperation();
+   if(!api_has(session_id))
+      return api_bad_arg("session id is required", "session_id");
+   FsLimits lim;
+   ApiStatus st = fs_resolve_limits(p.limits, &lim);
+   if(!st.ok())
+      return st;
+   if(p.limit_depth && p.max_depth < 0)
+      return api_bad_arg("max_depth is negative", "max_depth");
+   if(p.block_size < 0)
+      return api_bad_arg("block_size is negative", "block_size");
+   if(p.exclude_count > max_operands || (p.exclude_count > 0 && !p.exclude_globs))
+      return api_bad_arg("exclude_globs is missing or has too many entries", "exclude_globs");
+   for(size_t i = 0; i < p.exclude_count; i++) {
+      if(!api_has(p.exclude_globs[i]) || strlen(p.exclude_globs[i]) > max_operand_bytes)
+         return api_bad_arg("an exclude glob is empty or too long", "exclude_globs");
+   }
+   const char *operand = api_has(p.path) ? p.path : ".";
+   st = fs_check_operand(operand, true, "path");
+   if(!st.ok())
+      return st;
+   Ref<FsBackend> backend;
+   xstring resolved;
+   st = PrepareBackend(session_id, operand, true, operand, "path", backend, &resolved);
+   if(!st.ok())
+      return st;
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
+   xstring id;
+   NextId(id);
+   FsWalkOperation *op = new FsWalkOperation(backend.borrow(), LFTP_API_FS_DU, id, session_id, lim, &context_bytes,
+                                             context_cap, -1, p.refresh != 0);
+   st = op->BeginDu(api_has(p.path) ? p.path : "", resolved, p.limit_depth ? p.max_depth : -1, p.all_files != 0,
+                    p.separate_dirs != 0, p.block_size, p.exclude_globs, p.exclude_count);
+   if(!st.ok()) {
+      delete op;
+      return st;
+   }
+   next_id++;
+   ops.append(op);
+   if(out)
+      *out = op->Info();
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::StartGlob(const char *session_id, const lftp_api_fs_glob_params_t &p,
+                                       ApiFsOperation *out)
+{
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
+   if(out)
+      *out = ApiFsOperation();
+   if(!api_has(session_id))
+      return api_bad_arg("session id is required", "session_id");
+   FsLimits lim;
+   ApiStatus st = fs_resolve_limits(p.limits, &lim);
+   if(!st.ok())
+      return st;
+   if(p.type != LFTP_API_FS_GLOB_ANY && p.type != LFTP_API_FS_GLOB_FILES && p.type != LFTP_API_FS_GLOB_DIRS)
+      return api_bad_arg("unknown type", "type");
+   if(!api_has(p.pattern))
+      return api_bad_arg("pattern is required", "pattern");
+   st = fs_check_operand(p.pattern, true, "pattern");
+   if(!st.ok())
+      return st;
+   // The base (the components before the first wildcard) is an operand like any
+   // other; the rest is matched against listings.
+   xstring base, rest;
+   bool trailing_slash = false;
+   fs_glob_split(p.pattern, base, rest, &trailing_slash);
+   const lftp_api_fs_glob_type_t type = (trailing_slash && p.type == LFTP_API_FS_GLOB_ANY) ? LFTP_API_FS_GLOB_DIRS : p.type;
+   const char *operand = base.length() > 0 ? base.get() : ".";
+   Ref<FsBackend> backend;
+   xstring resolved;
+   st = PrepareBackend(session_id, operand, rest.length() > 0, p.pattern, "pattern", backend, &resolved);
+   if(!st.ok())
+      return st;
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
+   xstring id;
+   NextId(id);
+   FsWalkOperation *op = new FsWalkOperation(backend.borrow(), LFTP_API_FS_GLOB, id, session_id, lim, &context_bytes,
+                                             context_cap, -1, p.refresh != 0);
+   st = op->BeginGlob(base, resolved, rest, type);
    if(!st.ok()) {
       delete op;
       return st;

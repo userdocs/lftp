@@ -1,0 +1,213 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#ifndef API_FS_TREE_H
+#define API_FS_TREE_H
+
+#include "lftp/api.h"
+#include "api/ApiStatus.h"
+#include "api/FsBackend.h"
+#include "api/FsOperation.h"
+#include "FileSet.h"
+#include "Ref.h"
+#include "xarray.h"
+#include "xstring.h"
+
+namespace lftp_api {
+
+// One entry met by a walk.
+struct FsScanNode {
+   xstring_c path;          // the operand that names it; "" when !operable
+   lftp_api_fs_type_t type;
+   bool operable;           // false: a name that must never be sent to a server (it is data)
+   bool has_mode;
+   unsigned mode;
+   int depth;               // the start path is 0
+   FsScanNode() : type(LFTP_API_FS_TYPE_UNKNOWN), operable(true), has_mode(false), mode(0), depth(0) {}
+};
+
+// What a walk reports to. Called from FsTreeScan::Poll() only.
+class FsScanSink {
+public:
+   virtual ~FsScanSink() {}
+   // An entry. False: stop the walk, a limit was reached.
+   virtual bool Visit(const FileInfo &fi, const FsScanNode &node) = 0;
+   // After the last child of a directory that Visit() was called for (at once
+   // when it is not entered). Not called for a pattern walk, nor after a stop.
+   virtual void Leave(const FsScanNode &dir) = 0;
+   // A directory, or an entry that could not be inspected, could not be read.
+   virtual void Failed(const FsScanNode &node, const ApiStatus &st) = 0;
+   // The result memory still free, for the next listing (at least 1).
+   virtual long long BudgetBytes() = 0;
+   // True for an entry that is skipped altogether: not reported, not entered.
+   virtual bool Excluded(const FileInfo & /*fi*/) { return false; }
+};
+
+// The walk of find, du and glob (and, in Task 8, of the scan before a recursive
+// delete): one directory is listed at a time, one FileSet is kept per level, a
+// symlink is never entered, and a name that is not operable is reported and never
+// opened. Every Poll() does a bounded amount of work.
+//
+// Limits: every entry that a listing returns counts (reported or not) towards
+// max_entries, and the start path counts too. When a listing holds more than
+// what is left, the walk reads no further directory: the entries it already holds
+// are still reported, and EntriesCut() is true. The same holds for the result
+// memory (MemoryCut()). A directory that lies at depth_cap is not entered
+// (DepthWasCut()); one that lies at max_depth is not entered either, and that is
+// not a cut.
+class FsTreeScan {
+   struct Frame {
+      xstring_c resolved;     // path of the directory for the backend
+      xstring_c typed;        // path of the directory as an operand ("" for none)
+      int depth;
+      int comp_pos;           // pattern walks: offset of the component matched here
+      Ref<FileSet> set;
+      int next;
+      int limit;              // entries of `set` to process
+      bool listed;
+      bool listing_started;
+      bool is_start;
+      FsScanNode node;        // the directory (tree walks), for Leave()
+      Frame() : depth(0), comp_pos(0), next(0), limit(0), listed(false), listing_started(false), is_start(false) {}
+   };
+   enum phase_t { IDLE, START_ITSELF, WALK, FINISHED };
+
+   FsBackend &backend;
+   FsScanSink &sink;
+   long max_depth;           // -1: no explicit limit
+   long depth_cap;
+   long max_entries;
+   long long entry_overhead;
+   unsigned need;
+   bool refresh;
+   bool pattern_mode;
+   phase_t phase;
+   long scanned;
+   bool cut;                 // no more directories are read; the held entries are still processed
+   bool stopped;
+   bool entries_cut, memory_cut, depth_cut;
+   RefArray<Frame> stack;
+   // start of a walk
+   xstring_c start_resolved, start_typed;
+   bool start_started;
+   // pattern walks
+   xstring pattern;          // "a*/b?" : components joined with '/', no empty ones
+   lftp_api_fs_glob_type_t glob_type;
+   // the entry whose attributes could not be read, being asked for why
+   bool inspecting;
+   FsScanNode inspect_node;
+
+   FsTreeScan(const FsTreeScan &);
+   FsTreeScan &operator=(const FsTreeScan &);
+
+   bool Local() const { return backend.IsLocal(); }
+   void ChildPaths(const Frame &f, const char *name, xstring &resolved, xstring &typed) const;
+   void PushFrame(const char *resolved, const char *typed, int depth, int comp_pos, bool is_start,
+                  const FsScanNode *node);
+   fs_poll_t PollStart(ApiStatus *error);
+   fs_poll_t PollWalk(ApiStatus *error);
+   fs_poll_t PollInspect();
+   bool BeginListing(Frame &f, ApiStatus *st);
+   bool TakeListing(Frame &f, ApiStatus *st);
+   bool ProcessEntry(Frame &f, FileInfo *fi, bool *pushed);
+   void PopFrame();
+   bool ShouldEnter(const FsScanNode &dir);
+   bool TypeAllowed(const FileInfo &fi) const;
+
+public:
+   // max_depth: the deepest directory that is entered (the start is 0), -1 for no
+   // limit but the cap.
+   FsTreeScan(FsBackend &be, FsScanSink &snk, long max_depth, bool refresh_cache);
+   // The cap (a directory at this depth is not entered, and that is a cut), the
+   // entries the walk may scan (the start included), what an entry weighs in the
+   // result (for the memory limit) and the FileInfo bits the backend must supply.
+   void SetLimits(long depth_cap_value, long max_entries_value, long long entry_overhead_value);
+   void SetNeed(unsigned bits) { need = bits; }
+   // Visits the start path, then its tree. `resolved` is for the backend, `typed`
+   // names the start as an operand ("" for the session's directory).
+   ApiStatus StartTree(const char *resolved, const char *typed);
+   // `pattern` is what follows the base: components separated by single '/', no
+   // wildcard-free prefix. Empty: the base itself is the one candidate.
+   ApiStatus StartPattern(const char *resolved_base, const char *typed_base, const char *pattern_rest,
+                          lftp_api_fs_glob_type_t type);
+   // FS_READY: the walk is over (also when it was stopped by a limit). FS_FAILED
+   // only when the start itself fails, with *error set.
+   fs_poll_t Poll(ApiStatus *error);
+   bool DepthWasCut() const { return depth_cut; }
+   bool EntriesCut() const { return entries_cut; }
+   bool MemoryCut() const { return memory_cut; }
+   // Entries scanned so far.
+   long Scanned() const { return scanned; }
+   // Drops what the walk holds (the listings of its levels); it cannot go on.
+   void Abandon();
+};
+
+// Splits a glob into the typed base (leading components without wildcards, with
+// the quoting removed) and the rest (from the first component with a wildcard).
+// `*`, `?` and `[` are wildcards unless quoted with a backslash. Empty components
+// go; a trailing '/' sets *dirs_only. A leading '/' is kept in the base.
+void fs_glob_split(const char *pattern, xstring &base, xstring &rest, bool *dirs_only);
+
+// The three operations on a walk.
+class FsWalkOperation : public FsOperation, private FsScanSink {
+   struct DuDir {
+      ApiFsEntry *entry;
+      long long size, files;
+      int depth;
+      DuDir() : entry(0), size(0), files(0), depth(0) {}
+      ~DuDir() { delete entry; }
+   };
+   FsTreeScan scan;
+   RefArray<xstring_c> excludes;
+   RefArray<DuDir> du_stack;
+   long long du_max_depth;       // -1: report every directory
+   long long du_total;
+   long long block_size;
+   bool all_files, separate_dirs;
+   bool halted;                  // an entry did not fit
+
+   void DropPendingWork();
+   void FinishWalk();
+   bool VisitDu(const FileInfo &fi, const FsScanNode &node);
+   void LeaveDu();
+   // FsScanSink
+   bool Visit(const FileInfo &fi, const FsScanNode &node);
+   void Leave(const FsScanNode &dir);
+   void Failed(const FsScanNode &node, const ApiStatus &st);
+   long long BudgetBytes() { return BudgetLeft(); }
+   bool Excluded(const FileInfo &fi);
+
+public:
+   FsWalkOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
+                   const FsLimits &lim, long long *ctx_bytes, long long ctx_cap, long walk_max_depth, bool refresh_cache);
+   // find: `operand` as typed ("" for the session's directory), `resolved` from Resolve().
+   ApiStatus BeginFind(const char *operand, const char *resolved);
+   // du; exclude_globs are copied.
+   // report_depth: the deepest directory reported (-1: all); every level is counted.
+   ApiStatus BeginDu(const char *operand, const char *resolved, long report_depth, bool report_files, bool separate,
+                     long long block, const char *const *exclude_globs, size_t exclude_count);
+   // glob; `base_typed` and `rest` from fs_glob_split(), `resolved_base` from Resolve().
+   ApiStatus BeginGlob(const char *base_typed, const char *resolved_base, const char *rest,
+                       lftp_api_fs_glob_type_t type);
+   void Tick();
+};
+
+} // namespace lftp_api
+
+#endif // API_FS_TREE_H

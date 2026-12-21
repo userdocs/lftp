@@ -263,57 +263,61 @@ void FsListOperation::EntryPath(const char *name, bool operable, xstring &out) c
    }
 }
 
-void FsListOperation::FillEntry(ApiFsEntry *e, FileInfo *fi) const
+lftp_api_fs_type_t fs_entry_type(const FileInfo &fi, bool local)
 {
-   e->name.set(fi->name.get());
-   if(fi->Has(FileInfo::TYPE)) {
-      switch(fi->filetype) {
+   if(fi.Has(FileInfo::TYPE)) {
+      switch(fi.filetype) {
       case FileInfo::NORMAL:
-         e->type = LFTP_API_FS_TYPE_FILE;
-         break;
+         return LFTP_API_FS_TYPE_FILE;
       case FileInfo::DIRECTORY:
-         e->type = LFTP_API_FS_TYPE_DIRECTORY;
-         break;
+         return LFTP_API_FS_TYPE_DIRECTORY;
       case FileInfo::SYMLINK:
-         e->type = LFTP_API_FS_TYPE_SYMLINK;
-         break;
+         return LFTP_API_FS_TYPE_SYMLINK;
       case FileInfo::REDIRECT:
-         e->type = LFTP_API_FS_TYPE_REDIRECT;
-         break;
+         return LFTP_API_FS_TYPE_REDIRECT;
       case FileInfo::UNKNOWN:
       default:
-         e->type = LFTP_API_FS_TYPE_UNKNOWN;
-         break;
+         return LFTP_API_FS_TYPE_UNKNOWN;
       }
-   } else if(fi->Has(FileInfo::MODE) && Backend()->IsLocal()) {
-      // The local lister gives no type to a FIFO, a socket or a device.
-      e->type = LFTP_API_FS_TYPE_OTHER;
-   } else {
-      e->type = LFTP_API_FS_TYPE_UNKNOWN;
    }
-   if(fi->Has(FileInfo::SIZE) && fi->size >= 0) {
+   // The local lister gives no type to a FIFO, a socket or a device.
+   if(fi.Has(FileInfo::MODE) && local)
+      return LFTP_API_FS_TYPE_OTHER;
+   return LFTP_API_FS_TYPE_UNKNOWN;
+}
+
+void fs_fill_entry(ApiFsEntry *e, const FileInfo &fi, bool local)
+{
+   e->name.set(fi.name.get());
+   e->type = fs_entry_type(fi, local);
+   if(fi.Has(FileInfo::SIZE) && fi.size >= 0) {
       e->has_size = true;
-      e->size = fi->size;
+      e->size = fi.size;
    }
-   if(fi->Has(FileInfo::DATE) && fi->date.is_set()) {
+   if(fi.Has(FileInfo::DATE) && fi.date.ts != NO_DATE && fi.date.ts != NO_DATE_YET) {
       e->has_mtime = true;
-      e->mtime = fi->date.ts;
-      e->mtime_precision = fi->date.ts_prec;
+      e->mtime = fi.date.ts;
+      e->mtime_precision = fi.date.ts_prec;
    }
-   if(fi->Has(FileInfo::MODE)) {
+   if(fi.Has(FileInfo::MODE)) {
       e->has_mode = true;
-      e->mode = static_cast<unsigned>(fi->mode & 07777);
+      e->mode = static_cast<unsigned>(fi.mode & 07777);
    }
-   e->user.set(api_nz(fi->user));
-   e->group.set(api_nz(fi->group));
-   e->nlinks = fi->Has(FileInfo::NLINKS) ? fi->nlinks : 0;
+   e->user.set(api_nz(fi.user));
+   e->group.set(api_nz(fi.group));
+   e->nlinks = fi.Has(FileInfo::NLINKS) ? fi.nlinks : 0;
    if(e->type == LFTP_API_FS_TYPE_SYMLINK) {
-      e->link_target.set(api_nz(fi->symlink));
+      e->link_target.set(api_nz(fi.symlink));
    } else if(e->type == LFTP_API_FS_TYPE_REDIRECT) {
       xstring red;
-      ApiPolicy::RedactEmbeddedUrls(api_nz(fi->symlink), red);
+      ApiPolicy::RedactEmbeddedUrls(api_nz(fi.symlink), red);
       e->link_target.set(red.get() ? red.get() : "");
    }
+}
+
+void FsListOperation::FillEntry(ApiFsEntry *e, FileInfo *fi) const
+{
+   fs_fill_entry(e, *fi, Backend()->IsLocal());
 }
 
 void FsListOperation::DropPendingWork()
