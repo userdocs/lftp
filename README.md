@@ -1,5 +1,15 @@
 LFTP
 ====
+
+> [!CAUTION]
+> **Not production ready.** This fork is for testing only. Do not use it for real workloads or with data or credentials you care about.
+
+> [!IMPORTANT]
+> **This expansion is entirely AI-generated.** Everything this fork adds to the main [lftp](https://github.com/lavv17/lftp) project, including the native API (`liblftp-api`) and the CMake build, was created by AI (Anthropic's Claude and Google's Gemini), steered by human prompting and the [Superpowers](https://github.com/obra/superpowers) skills. It is not part of, or endorsed by, the main project.
+
+> [!WARNING]
+> **Work in progress.** Features are incomplete, and the API and build options can change or break at any time.
+
 Command line driven, shell-like, reliable file transfer program. It supports a number of protocols and even BitTorrent with DHT! IPv6 is fully supported too.
 
 To build from GIT sources, run `autogen.sh` script to create Makefiles. You will need autoconf, libtool, gettext-devel, automake, gnulib.
