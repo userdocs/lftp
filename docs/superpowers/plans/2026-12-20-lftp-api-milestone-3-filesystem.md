@@ -669,7 +669,7 @@ Four leaks exist today:
   - Remote: split the path; `SetCwd(origin)`, `Chdir(parent, false)`, `Open(leaf, FileAccess::RETRIEVE, offset)`; read through `IOBufferFileAccess` on `ref` with `SetMaxBuffered(65536)`. Read one byte past the limit to tell "exact" from "longer", then close. Release the buffer before `fa`, like `info`.
   - Core fixes carried over from the Task 4 review, each with a test:
     - `src/Http.cc:1245-1253` clears `propfind` and then calls `propfind->ErrorText()` and `ErrorFatal()`: a NULL dereference when a PROPFIND reply body fails. Copy what is needed first (HTTP mock with `http:use-propfind` on).
-    - `src/GetFileInfo.cc` (info-array request for `~name`): with `http:use-propfind` on, the reply is named `~bob`, not `./~bob`, and is merged as a second entry, so the file is reported missing. When the first entry has no size or date, also look for the bare name. Use the `./` form only when the directory has a `/` before its last component.
+    - `src/GetFileInfo.cc` (info-array request for `~name`): with `http:use-propfind` on, the reply is named `~bob`, not `./~bob`, and is merged as a second entry, so the file is reported missing. When the first entry has no size or date, also look for the bare name. Use the `./` form only when the resolved directory (the cwd after `Chdir`) has a `/` before its last component.
     - `src/SFtp.cc:2140` (`SFtpDirList`): `fset` can be NULL when the session was closed; same fix as in `SFtpListInfo`. `src/SFtp.cc:2250`: pass `err` to `SetErrorCached` (no test needed, not reachable today).
     - `fish_lifecycle_case` in `tests/api-fs-remote.cc`: the fake `ls` creates a marker file, and the test waits for it before it cancels.
 

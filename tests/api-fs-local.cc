@@ -4677,7 +4677,7 @@ static void test_cat_progress_and_memory()
       assert(f.fs.ReleaseOperation(id).ok());
       assert(count_open_descriptors() == fds);
 
-      // a timeout after some bytes: FAILED, and nothing can be read
+      // a timeout after some bytes: FAILED, and the bytes read so far stay readable
       lftp_api_fs_cat_params_t cp = cat_params("f", 0, 1000000);
       cp.timeout_ms = 400;
       assert(f.fs.StartCat(f.sid, cp, &op).ok());
@@ -4687,9 +4687,9 @@ static void test_cat_progress_and_memory()
       usleep(600000);
       fs_step(f.fs);
       assert(f.fs.GetOperation(id, &op).ok());
-      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.byte_count == 0);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.byte_count > 0);
       cat_data(f, id, got);
-      assert(got.length() == 0);
+      assert(got.length() > 0 && static_cast<long long>(got.length()) == op.byte_count);
       assert(f.fs.ReleaseOperation(id).ok());
       assert(count_open_descriptors() == fds);
    }
@@ -4723,6 +4723,33 @@ static void test_cat_memory_limits()
       ApiFsOperation none;
       assert(f.fs.StartCat(f.sid, cat_params("f50", 0, 60000), &none).ok());   // 50000 of 100000 are free
       assert(f.fs.ReleaseOperation(id2).ok());
+   }
+   {
+      // a timed-out cat keeps its bytes, and the memory they take, until it is released
+      FsFixture f(root, 100000);
+      xstring id1, id2, got;
+      lftp_api_fs_cat_params_t cp = cat_params("f70", 0, 70000);
+      cp.timeout_ms = 400;
+      ApiFsOperation op;
+      assert(f.fs.StartCat(f.sid, cp, &op).ok());
+      id1.set(S(op.op_id));
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id1, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.byte_count > 0);
+      usleep(600000);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id1, &op).ok());
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.byte_count > 0);
+      const long long held = op.byte_count;
+      cat_data(f, id1, got);
+      assert(static_cast<long long>(got.length()) == held && !memcmp(got.get(), bytes.get(), got.length()));
+      // the bytes are still charged: 50000 more do not fit beside them
+      op = run_cat(f, cat_params("f50", 0, 60000), id2);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      assert(f.fs.ReleaseOperation(id2).ok());
+      assert(f.fs.GetOperation(id1, &op).ok() && op.byte_count == held);
+      assert(f.fs.ReleaseOperation(id1).ok());
+      op = run_cat(f, cat_params("f50", 0, 60000), id2);   // dropped: the memory is back
+      assert(op.state == LFTP_API_FS_DONE && op.byte_count == 50000);
    }
    {
       // the context's memory is smaller than the file: an error, or a flagged cut

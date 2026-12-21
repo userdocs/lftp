@@ -91,6 +91,7 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    li=0;
    from_cache=0;
    was_directory=false;
+   verify_in_dir=false;
    prepend_path=true;
    saved_error_code=FA::OK;
 
@@ -141,7 +142,10 @@ void GetFileInfo::MakeVerifyFileName()
    session->SetCwd(origdir);
    session->Chdir(dir, false);
 
-   verify_fn.set(basename_ptr(session->GetCwd()));
+   const char *cwd=session->GetCwd();
+   const char *bn=basename_ptr(cwd);
+   verify_fn.set(bn);
+   verify_in_dir=(bn>cwd);   // the resolved directory has a "/" before its last component
 
    /* go back */
    session->SetCwd(pwd);
@@ -433,9 +437,9 @@ int GetFileInfo::Do()
 		 MakeVerifyFileName();
 
 	 /* A name that starts with ~ is a home directory to the server
-	  * unless it is relative: ask for "./~name". A bare "~name" is a
+	  * unless it is relative (decided from the resolved directory): ask for "./~name". A bare "~name" is a
 	  * home directory by itself, and asked for as typed. */
-	 const bool dot_tilde=(verify_fn[0]=='~' && basename_ptr(dir)>dir.get());
+	 const bool dot_tilde=(verify_fn[0]=='~' && verify_in_dir);
 	 FileInfo *fi=new FileInfo(dot_tilde ? TildeName(verify_fn) : xstring::get_tmp(verify_fn));
 	 fi->need=need;
 	 /* We need to do at least one. */

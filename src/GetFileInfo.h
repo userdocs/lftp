@@ -43,6 +43,8 @@ class GetFileInfo : public ListInfo
    /* In showdir mode, we make sure the path actually exists; this is
     * the filename to look for. */
    xstring verify_fn;
+   /* the resolved directory has a "/" before its last component */
+   bool verify_in_dir;
 
    bool showdir;
 

@@ -2248,6 +2248,26 @@ static void test_http_propfind_tilde_name()
    assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
 }
 
+// The session's directory /pub/~bob/ does not exist; listing "." falls back to
+// /pub/ and must ask for "./~bob" (this directory's name), never for "~bob",
+// which the server maps to the decoy /~bob.
+static void test_http_dot_in_missing_tilde_dir()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/~bob", "123456789012");   // the decoy
+   srv.tree.AddFile("/pub/plain", "abc");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid, id;
+   http_url(srv, "", "/pub/~bob/", url);
+   open_session(f, url, sid);
+   for(int exact = 0; exact < 2; exact++) {
+      ApiFsOperation done = run_list(f, sid, list_params(".", false, true, exact != 0), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   }
+   CHECK(!srv.Saw(" /~bob "));   // the decoy was never requested
+}
+
 // A PROPFIND reply whose body is not valid ends the request with an error and
 // does not crash the client. (The session fails first, so this does not reach
 // the buffer branch that the test below sets up.)
@@ -2414,6 +2434,7 @@ int main(int argc, char **argv)
    RUN(test_http_cat);
    RUN(test_sftp_cat);
    RUN(test_http_propfind_tilde_name);
+   RUN(test_http_dot_in_missing_tilde_dir);
    RUN(test_http_propfind_bad_body);
    RUN(test_http_propfind_error_branch);
    RUN(test_sftp_dirlist_session_closed);

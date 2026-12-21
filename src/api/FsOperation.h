@@ -104,8 +104,9 @@ protected:
    // Cancel and timeout call this after the backend is gone: free what the
    // operation still holds for its remaining work (not the results).
    virtual void DropPendingWork() {}
-   // The operation has just become FAILED (Finish() with an error, or a timeout):
-   // results that must not be read after a failure are freed here.
+   // Finish() has made the operation FAILED with an error: results that must not
+   // be read after such a failure are freed here. A timeout and a cancel keep
+   // their results and do not call this.
    virtual void OnFailed() {}
 
 public:
@@ -172,14 +173,14 @@ public:
 
 // `cat`: the bytes of one regular file, held in memory (charged to the operation
 // and the context). Reads one byte more than max_bytes to tell a file of exactly
-// that size from a longer one. After a failure no byte can be read.
+// that size from a longer one. After a failure other than a timeout no byte can be read; a timeout or a cancel keeps what was read.
 class FsCatOperation : public FsOperation {
    enum phase_t { OPENING, READING };
 
    phase_t phase;
    long long max_bytes;
    bool allow_truncate;
-   Ref<xstring> data;      // freed on failure, so that nothing is left to read
+   Ref<xstring> data;      // freed on a failure (not a timeout), so that nothing is left to read
    size_t reserved;        // what `data` has room for: grown by doubling, never above max_bytes
 
    void DropData();
@@ -195,7 +196,8 @@ public:
    // operation must be dropped.
    ApiStatus Begin(const char *resolved_path, long long offset);
    void Tick();
-   // Up to max bytes (0: all) from offset of what is held; nothing after a failure.
+   // Up to max bytes (0: all) from offset of what is held; nothing after a failure
+   // other than a timeout.
    void CopyData(long long offset, long long max, xstring *out) const;
 };
 

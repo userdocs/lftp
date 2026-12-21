@@ -236,8 +236,7 @@ bool FsOperation::CheckTimeout(long long now_ms)
    DropPendingWork();
    rec.state = LFTP_API_FS_FAILED;
    rec.error_code = LFTP_API_ERR_TIMEOUT;
-   rec.error_message.set("operation timed out");
-   OnFailed();
+   rec.error_message.set("operation timed out");   // no OnFailed(): a timeout keeps the results so far
    return true;
 }
 
@@ -604,7 +603,7 @@ void FsCatOperation::Tick()
 void FsCatOperation::CopyData(long long offset, long long max, xstring *out) const
 {
    out->set("");
-   if(!data.get() || Info().state == LFTP_API_FS_FAILED || offset < 0 || offset >= static_cast<long long>(data->length()))
+   if(!data.get() || offset < 0 || offset >= static_cast<long long>(data->length()))
       return;
    long long avail = static_cast<long long>(data->length()) - offset;
    if(max > 0 && max < avail)

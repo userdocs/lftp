@@ -137,7 +137,7 @@ public:
    ApiStatus StartCat(const char *session_id, const lftp_api_fs_cat_params_t &p, ApiFsOperation *out);
    // Copies the bytes of a cat that were received, from `offset`, at most
    // `max_bytes` of them (0: all), also while the operation is RUNNING. The data
-   // may contain NUL: use out->length(). A FAILED operation holds none. Any other
+   // may contain NUL: use out->length(). A FAILED operation holds none, except after a timeout. Any other
    // kind of operation: INVALID_ARGUMENT.
    ApiStatus ReadOperationData(const char *op_id, long long offset, long long max_bytes, xstring *out) const;
    ApiStatus GetOperation(const char *op_id, ApiFsOperation *out) const;

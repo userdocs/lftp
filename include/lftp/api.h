@@ -452,7 +452,8 @@ typedef struct lftp_api_fs_glob_params {
    with offset and length while it runs or after it is DONE. A file longer than
    max_bytes is PAYLOAD_TOO_LARGE and none of its bytes can be read; with
    allow_truncate the first max_bytes bytes are kept and TRUNC_BYTES is set. A
-   FAILED operation (a timeout too) holds no data. Only the file itself is read:
+   FAILED operation holds no data, except after a timeout (TIMEOUT or a cancel keep
+   the bytes read so far, still counted until the operation is dropped). Only the file itself is read:
    a symbolic link is followed on file: sessions only inside the allowed
    directories, and a remote redirect is never followed (REMOTE_PROTOCOL). */
 typedef struct lftp_api_fs_cat_params {
