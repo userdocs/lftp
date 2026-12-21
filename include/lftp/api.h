@@ -448,6 +448,21 @@ typedef struct lftp_api_fs_glob_params {
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_glob_params_t;
 
+/* cat: the bytes of one regular file, held in memory by the operation and read
+   with offset and length while it runs or after it is DONE. A file longer than
+   max_bytes is PAYLOAD_TOO_LARGE and none of its bytes can be read; with
+   allow_truncate the first max_bytes bytes are kept and TRUNC_BYTES is set. A
+   FAILED operation (a timeout too) holds no data. Only the file itself is read:
+   a symbolic link is followed on file: sessions only inside the allowed
+   directories, and a remote redirect is never followed (REMOTE_PROTOCOL). */
+typedef struct lftp_api_fs_cat_params {
+   const char *path;
+   long long offset;        /* first byte, >= 0; past the end: DONE with no bytes */
+   long long max_bytes;     /* 0: 1 MiB; at most 16 MiB */
+   int allow_truncate;      /* 0: a longer file fails with PAYLOAD_TOO_LARGE */
+   long timeout_ms;         /* 0: 300000 */
+} lftp_api_fs_cat_params_t;
+
 #ifdef __cplusplus
 }
 #endif

@@ -24,6 +24,7 @@
 #include "api/FsBackend.h"
 #include "FileAccess.h"
 #include "GetFileInfo.h"
+#include "buffer.h"
 #include "Ref.h"
 #include "SMTask.h"
 
@@ -34,14 +35,19 @@ namespace lftp_api {
 // through GetFileInfo, the way "cls" does. Redirects found in a listing are not
 // followed outside the session's own site (FileAccess::RestrictRedirects).
 //
-// Member order matters: `info` is released first. Its PrepareToDie() uses the
+// A file is read with Open(RETRIEVE) through an IOBufferFileAccess that holds at
+// most 64 KiB, in the directory of its parent. Nothing from the server is
+// followed: a redirect is an error (REMOTE_PROTOCOL).
+//
+// Member order matters: `info` and `body` are released first. Its PrepareToDie() uses the
 // session, and `ref` only points at `fa` without owning it.
 class RemoteFsBackend : public FsBackend {
-   enum state_t { IDLE, LISTING, READY, FAILED };
+   enum state_t { IDLE, LISTING, READY, READING, FAILED };
 
    SMTaskRef<FileAccess> fa;
    FileAccessRefS ref;
    SMTaskRef<GetFileInfo> info;
+   SMTaskRef<IOBufferFileAccess> body;   // the file of a StartRead(); released before `fa`, like `info`
    FileAccess::Path origin;     // the clone's directory when the operation started
    state_t state;
    ApiStatus last_error;
@@ -50,6 +56,9 @@ class RemoteFsBackend : public FsBackend {
 
    RemoteFsBackend(const RemoteFsBackend &);
    RemoteFsBackend &operator=(const RemoteFsBackend &);
+
+   // The error of a failed read: the buffer's text, redacted, and the session's code.
+   void FailRead();
 
 public:
    // Takes ownership of `access` (a clone that no one else refers to).

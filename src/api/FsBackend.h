@@ -75,6 +75,11 @@ public:
          *by_bytes = false;
       return false;
    }
+   // A regular file from `offset` on. Poll() gives FS_READY once the file is open
+   // (and refused or missing otherwise); Read() then delivers its bytes. A local
+   // backend opens and checks the file on the first Poll(); a remote one asks
+   // the server at once and learns of an error while reading. Never follows a
+   // redirect or a symlink below the root.
    virtual ApiStatus StartRead(const char *resolved, long long offset) = 0;
    virtual ApiStatus StartMutation(const FsMutation &m) = 0;
    virtual fs_poll_t Poll(ApiStatus *error) = 0;
@@ -85,7 +90,8 @@ public:
    // inspected: only its name is known. The reason (the errno) comes from listing
    // that path with `itself`. A FIFO or device has MODE but no TYPE.
    virtual FileSet *TakeList(bool *was_directory) = 0;
-   // Bytes copied to buf; 0 with *eof false means "nothing yet".
+   // Bytes copied to buf (at most size); 0 with *eof false means "nothing yet", 0
+   // with *eof true the end of the file. -1: the read failed, and Poll() says why.
    virtual int Read(char *buf, int size, bool *eof) = 0;
    virtual void Abort() = 0;
    // Current cwd and home; home is "" while unknown.

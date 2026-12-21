@@ -1244,13 +1244,16 @@ int Http::Do()
    {
       if(propfind->Error())
       {
+	 // read what is needed before the buffer goes
+	 xstring propfind_error(propfind->ErrorText());
+	 const bool propfind_fatal=propfind->ErrorFatal();
 	 propfind=0;
 	 if(mode==CHANGE_DIR)
 	 {
-	    SetError(NO_FILE,propfind->ErrorText());
+	    SetError(NO_FILE,propfind_error);
 	    return MOVED;
 	 }
-	 if(propfind->ErrorFatal())
+	 if(propfind_fatal)
 	    fileset_for_info->next();
 	 Disconnect();
 	 return MOVED;

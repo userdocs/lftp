@@ -655,15 +655,15 @@ Four leaks exist today:
   - `ApiStatus FilesystemService::StartCat(const char *session_id, const lftp_api_fs_cat_params_t &p, ApiFsOperation *out);`
   - `ApiStatus FilesystemService::ReadOperationData(const char *op_id, long long offset, long long max_bytes, xstring *out) const;` — copies bytes already received, also while `RUNNING`. Data may contain NUL: use `out->length()`. On an operation that is not `cat`: `INVALID_ARGUMENT`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
   - Both backends: exact content with NUL and CRLF bytes; empty file; `offset` in the middle and past the end (`DONE`, 0 bytes). A file of exactly `max_bytes` is `DONE` without a flag. One byte more: `FAILED`, `PAYLOAD_TOO_LARGE`, the data is dropped; with `allow_truncate`: `DONE`, `TRUNC_BYTES`, exactly `max_bytes` bytes. `max_bytes` of 16 MiB + 1: `StartCat` returns `PAYLOAD_TOO_LARGE`.
   - Local: a directory and a FIFO give `INVALID_ARGUMENT` at once (the FIFO must not block). `test_cat_swap()` (Review Focus 1): swap the file for a symlink to the sentinel after start: `POLICY_DENIED`, no sentinel byte readable.
   - Remote: a file `dir/~bob` on FTP and HTTP is requested as `./~bob` below `dir`, never as `~bob` or `/~bob` (log); FTP, HTTP and SFTP content; `offset` on FTP sends `REST`; an HTTP 302 gives `REMOTE_PROTOCOL` without a second connection; cancel during a stalled transfer.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartCat`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, unknown `StartCat`.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
   - Local: `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)`, `fstat`, `S_ISREG`, `pread`.
   - Remote: split the path; `SetCwd(origin)`, `Chdir(parent, false)`, `Open(leaf, FileAccess::RETRIEVE, offset)`; read through `IOBufferFileAccess` on `ref` with `SetMaxBuffered(65536)`. Read one byte past the limit to tell "exact" from "longer", then close. Release the buffer before `fa`, like `info`.
@@ -673,9 +673,9 @@ Four leaks exist today:
     - `src/SFtp.cc:2140` (`SFtpDirList`): `fset` can be NULL when the session was closed; same fix as in `SFtpListInfo`. `src/SFtp.cc:2250`: pass `err` to `SetErrorCached` (no test needed, not reachable today).
     - `fish_lifecycle_case` in `tests/api-fs-remote.cc`: the fake `ls` creates a marker file, and the test waits for it before it cancels.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add bounded cat operations`
+- [x] **Step 5: Commit** — `feat(api): add bounded cat operations`
 
 ---
 

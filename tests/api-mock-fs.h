@@ -48,6 +48,18 @@ static const xstring *g_mock_log = 0;
 
 static const long long MOCK_MTIME = 1577836800;   // 2020-01-01 00:00:00 UTC
 
+// n bytes with NUL, CR and LF among them, the same in every test and mock.
+inline void mock_pattern(xstring &out, size_t n)
+{
+   static const char head[] = { 'a', 0, 'b', '\r', '\n', 'c', '\r', 0, '\n' };
+   out.set("");
+   out.get_space(n);   // filled in place: appending byte by byte is quadratic under a sanitizer
+   char *b = out.get_non_const();
+   for(size_t i = 0; i < n; i++)
+      b[i] = i < sizeof(head) ? head[i] : static_cast<char>((i * 131 + i / 7) & 0xFF);
+   out.set_length(n);
+}
+
 // One entry of a MockTree. A raw entry is listed under `dir` with exactly the
 // name given, whatever it contains; it has no children.
 struct MockNode {
@@ -352,7 +364,7 @@ struct MockHttpClient {
 };
 
 // HTTP/1.1 over a MockTree: GET (directories give an Apache style index page),
-// HEAD, DELETE, MKCOL and MOVE; PROPFIND is answered with 405. Redirects, hidden
+// HEAD (both with Range), DELETE, MKCOL and MOVE; PROPFIND is answered with 405 unless EnablePropfind(). Redirects, hidden
 // files, Basic authentication and a held HEAD answer are switches.
 class MockHttpServer {
    enum { MAX_CLIENTS = 8 };
@@ -377,6 +389,8 @@ class MockHttpServer {
    RefArray<Failure> failures;
    xstring_c auth_user, auth_pass;
    xstring_c hold_path;
+   bool propfind_on;
+   bool propfind_garbage;
 
    MockHttpServer(const MockHttpServer &);
    MockHttpServer &operator=(const MockHttpServer &);
@@ -425,6 +439,8 @@ class MockHttpServer {
       case 200: return "OK";
       case 201: return "Created";
       case 204: return "No Content";
+      case 206: return "Partial Content";
+      case 207: return "Multi-Status";
       case 301: return "Moved Permanently";
       case 302: return "Found";
       case 401: return "Unauthorized";
@@ -432,19 +448,70 @@ class MockHttpServer {
       case 404: return "Not Found";
       case 405: return "Method Not Allowed";
       case 409: return "Conflict";
+      case 416: return "Requested Range Not Satisfiable";
       case 500: return "Internal Server Error";
       default: return "Status";
       }
    }
-   void Answer(MockHttpClient &c, int code, const char *extra_headers, const char *type, const char *body,
-               bool head_only)
+   // The body may hold NUL bytes.
+   void AnswerBytes(MockHttpClient &c, int code, const char *extra_headers, const char *type, const char *body,
+                    size_t len, bool head_only)
    {
       xstring r;
       r.setf("HTTP/1.1 %d %s\r\nContent-Length: %d\r\nContent-Type: %s\r\n%s\r\n", code, Reason(code),
-             static_cast<int>(strlen(body)), type, extra_headers);
+             static_cast<int>(len), type, extra_headers);
       if(!head_only)
-         r.append(body);
+         r.append(body, len);
       c.out.append(r);
+   }
+   void Answer(MockHttpClient &c, int code, const char *extra_headers, const char *type, const char *body,
+               bool head_only)
+   {
+      AnswerBytes(c, code, extra_headers, type, body, strlen(body), head_only);
+   }
+   // PROPFIND (Depth 0 or 1) of an existing path as a multi-status reply.
+   // slash: the path ended in "/": a file is not there then, as for GET.
+   void Propfind(MockHttpClient &c, const char *raw, const char *plain, bool slash)
+   {
+      const MockNode *n = tree.Find(plain);
+      if(!n || (slash && !n->IsDir())) {
+         Answer(c, 404, "", "text/plain", "not found", false);
+         return;
+      }
+      if(propfind_garbage) {
+         c.out.append("HTTP/1.1 207 Multi-Status\r\nTransfer-Encoding: chunked\r\nContent-Type: text/xml\r\n\r\nzz\r\n");
+         return;
+      }
+      xstring xml;
+      xml.set("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n");
+      AppendProps(n, plain, xml);
+      if(n->IsDir() && strstr(raw, "\r\nDepth: 1\r\n")) {
+         xarray<MockNode *> kids;
+         tree.Children(plain, kids);
+         for(int i = 0; i < kids.count(); i++) {
+            if(kids[i]->hidden)   // left out of listings; asking for it by name finds it
+               continue;
+            xstring kid;
+            kids[i]->Path(kid);
+            AppendProps(kids[i], kid, xml);
+         }
+      }
+      xml.append("</D:multistatus>\n");
+      AnswerBytes(c, 207, "", "text/xml; charset=\"utf-8\"", xml.get(), xml.length(), false);
+   }
+   static void AppendProps(const MockNode *n, const char *path, xstring &xml)
+   {
+      xstring esc, href;
+      Escape(path, esc);
+      href.set(esc.get());
+      if(n->IsDir() && href.last_char() != '/')
+         href.append('/');
+      xml.appendf("<D:response><D:href>%s</D:href><D:propstat><D:prop>", href.get());
+      if(!n->IsDir())
+         xml.appendf("<D:getcontentlength>%d</D:getcontentlength>", static_cast<int>(n->content.length()));
+      xml.append("<D:getlastmodified>Wed, 01 Jan 2020 00:00:00 GMT</D:getlastmodified>");
+      xml.append(n->IsDir() ? "<D:resourcetype><D:collection/></D:resourcetype>" : "<D:resourcetype/>");
+      xml.append("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n");
    }
    static void Escape(const char *s, xstring &out)
    {
@@ -533,14 +600,17 @@ class MockHttpServer {
          Answer(c, 401, "WWW-Authenticate: Basic realm=\"mock\"\r\n", "text/plain", "auth required", head);
          return;
       }
-      if(!strcmp(method.get(), "PROPFIND")) {
-         Answer(c, 405, "Allow: GET, HEAD, DELETE, MKCOL, MOVE\r\n", "text/plain", "no", false);
-         return;
-      }
       xstring plain;   // the path without a trailing slash
       plain.set(path.get());
       while(plain.length() > 1 && plain.last_char() == '/')
          plain.truncate(plain.length() - 1);
+      if(!strcmp(method.get(), "PROPFIND")) {
+         if(propfind_on)
+            Propfind(c, raw.get(), plain.get(), path.last_char() == '/');
+         else
+            Answer(c, 405, "Allow: GET, HEAD, DELETE, MKCOL, MOVE\r\n", "text/plain", "no", false);
+         return;
+      }
 
       if(!strcmp(method.get(), "GET") || head) {
          const Failure *fail = FindFailure(plain.get(), head);
@@ -581,7 +651,22 @@ class MockHttpServer {
          char date[64];
          strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", &tmv);
          hdr.setf("Last-Modified: %s\r\n", date);
-         Answer(c, 200, hdr, "application/octet-stream", n->content, head);
+         const size_t total = n->content.length();
+         const char *range = strstr(raw.get(), "\r\nRange: bytes=");
+         if(range && !head) {
+            const long long first = atoll(range + 16);
+            if(first >= static_cast<long long>(total)) {
+               hdr.appendf("Content-Range: bytes */%d\r\n", static_cast<int>(total));
+               Answer(c, 416, hdr, "text/plain", "", false);
+               return;
+            }
+            hdr.appendf("Content-Range: bytes %lld-%d/%d\r\n", first, static_cast<int>(total) - 1,
+                        static_cast<int>(total));
+            AnswerBytes(c, 206, hdr, "application/octet-stream", n->content.get() + first,
+                        total - static_cast<size_t>(first), false);
+            return;
+         }
+         AnswerBytes(c, 200, hdr, "application/octet-stream", n->content.get(), total, head);
          return;
       }
       if(!strcmp(method.get(), "DELETE")) {
@@ -716,7 +801,7 @@ public:
       }
    }
 
-   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0)
+   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), propfind_on(false), propfind_garbage(false), accepted(0)
    {
       log.set("");
       g_mock_log = &log;
@@ -731,6 +816,13 @@ public:
          close(listen_fd);
    }
    int Port() const { return port_number; }
+   // PROPFIND is answered with a multi-status reply (the session needs http:use-propfind on to ask).
+   // garbage: the reply is chunked and its first chunk size is not a number.
+   void EnablePropfind(bool garbage = false)
+   {
+      propfind_on = true;
+      propfind_garbage = garbage;
+   }
    // GET and HEAD of `path` answer with a redirect.
    void AddRedirect(const char *path, int code, const char *location)
    {
@@ -750,7 +842,7 @@ public:
       x->get_only = get_only;
       failures.append(x);
    }
-   // Index pages leave this entry out; the entry itself still exists.
+   // Index pages and PROPFIND listings leave this entry out; the entry itself still exists.
    void Hide(const char *path)
    {
       MockNode *n = tree.Find(path);
@@ -1119,6 +1211,16 @@ class Server {
       }
       if(!strcmp(mode, "stall"))
          stall_opendir = true;
+      if(!strcmp(mode, "data")) {
+         // files to read: bytes with NUL and CRLF, one that takes several READs, a "~" name
+         xstring bytes;
+         mock_pattern(bytes, 1000);
+         tree.AddFile("/home/test/bin.dat")->content.set(bytes);
+         mock_pattern(bytes, 100000);
+         tree.AddFile("/home/test/big.dat")->content.set(bytes);
+         tree.AddFile("/home/test/sub/~tilde", "tilde file");
+         tree.AddFile("/home/test/empty.dat");
+      }
    }
 
 public:
@@ -1328,7 +1430,8 @@ public:
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
 // closes the connection. `mode` is "plain", "hostile" (names that are data, among them
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
-// `locked` that refuses everything) or "stall" (OPENDIR is never answered),
+// `locked` that refuses everything), "stall" (OPENDIR is never answered) or "data" (the
+// plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
 // optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control
 // characters as \xNN.

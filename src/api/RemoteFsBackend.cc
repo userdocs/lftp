@@ -34,8 +34,9 @@ RemoteFsBackend::RemoteFsBackend(FileAccess *access)
 
 RemoteFsBackend::~RemoteFsBackend()
 {
-   // `info` first, whatever the member order does: it uses the session.
+   // `info` and `body` first, whatever the member order does: they use the session.
    info.unset();
+   body.unset();
 }
 
 ApiStatus RemoteFsBackend::Resolve(const char *operand, bool /*follow_leaf*/, xstring *resolved)
@@ -64,9 +65,33 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    return ApiStatus::Ok();
 }
 
-ApiStatus RemoteFsBackend::StartRead(const char * /*resolved*/, long long /*offset*/)
+ApiStatus RemoteFsBackend::StartRead(const char *resolved, long long offset)
 {
-   return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "reading remote files is not supported yet");
+   info.unset();
+   body.unset();
+   result.unset();
+   fa->Close();
+   state = IDLE;
+   if(offset < 0)
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "offset is negative", "offset");
+   xstring parent, leaf;
+   fs_split(resolved, parent, leaf);
+   if(!fs_name_is_operable(leaf, false))
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path has no usable file name", "path");
+   fa->SetCwd(origin);
+   // The directory is entered without a check (nothing is sent for it), and the
+   // file is asked for by a plain name: "~bob" is a home directory to a server,
+   // and "bm:x" a bookmark to lftp, so such a name gets "./" in front.
+   if(parent.length() > 0)
+      fa->Chdir(parent, false);
+   xstring name;
+   fs_join("", leaf, name);
+   fa->Open(name, FileAccess::RETRIEVE, offset);
+   IOBufferFileAccess *b = new IOBufferFileAccess(ref);
+   b->SetMaxBuffered(65536);
+   body = b;
+   state = READING;
+   return ApiStatus::Ok();
 }
 
 ApiStatus RemoteFsBackend::StartMutation(const FsMutation & /*m*/)
@@ -74,11 +99,28 @@ ApiStatus RemoteFsBackend::StartMutation(const FsMutation & /*m*/)
    return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "changing remote files is not supported yet");
 }
 
+void RemoteFsBackend::FailRead()
+{
+   xstring_c text;
+   api_redact_error_text(body.get() ? api_nz(body->ErrorText()) : "", fa->GetPassword(), text);
+   last_error = ApiStatus::Error(api_map_access_error(fa->GetErrorCode()),
+                                 text.get() && *text.get() ? text.get() : "reading the file failed");
+   body.unset();
+   state = FAILED;
+}
+
 fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
 {
    switch(state) {
    case READY:
       return FS_READY;
+   case READING:
+      if(body.get() && body->Error())
+         FailRead();
+      else
+         return FS_READY;
+      *error = last_error;
+      return FS_FAILED;
    case FAILED:
       *error = last_error;
       return FS_FAILED;
@@ -131,16 +173,41 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
    return out;
 }
 
-int RemoteFsBackend::Read(char * /*buf*/, int /*size*/, bool *eof)
+int RemoteFsBackend::Read(char *buf, int size, bool *eof)
 {
    if(eof)
-      *eof = true;
+      *eof = false;
+   if(state != READING || !body.get()) {
+      if(state != FAILED) {
+         last_error = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no file is open");
+         state = FAILED;
+      }
+      return -1;
+   }
+   // An error wins over bytes that came before it: the file is not whole.
+   if(body->Error()) {
+      FailRead();
+      return -1;
+   }
+   const char *data = 0;
+   int len = 0;
+   body->Get(&data, &len);
+   if(len > 0) {
+      if(len > size)
+         len = size;
+      memcpy(buf, data, static_cast<size_t>(len));
+      body->Skip(len);
+      return len;
+   }
+   if(!data && eof)
+      *eof = true;   // the end of the file
    return 0;
 }
 
 void RemoteFsBackend::Abort()
 {
    info.unset();
+   body.unset();
    result.unset();
    state = IDLE;
    if(fa.get())

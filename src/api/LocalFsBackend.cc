@@ -77,7 +77,7 @@ static FileInfo *make_info(const char *info_name, const struct stat &st, int dir
 }
 
 LocalFsBackend::LocalFsBackend(const ApiPolicy &pol, const char *session_cwd)
-   : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), set(0),
+   : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), read_fd(-1), read_pos(0), set(0),
      next_max_entries(0), next_max_bytes(0), next_overhead(0),
      scan_max_entries(0), scan_max_bytes(0), scan_overhead(0), scan_count(0), scan_bytes(0),
      scan_cut(false), scan_cut_bytes(false)
@@ -94,6 +94,10 @@ void LocalFsBackend::Reset()
    if(dir)
       closedir(dir);
    dir = 0;
+   if(read_fd >= 0)
+      close(read_fd);
+   read_fd = -1;
+   read_pos = 0;
    delete set;
    set = 0;
    path.unset();
@@ -229,10 +233,19 @@ ApiStatus LocalFsBackend::StartList(const char *resolved, bool only_itself, bool
 
 ApiStatus LocalFsBackend::StartRead(const char *resolved, long long offset)
 {
-   (void)resolved;
-   (void)offset;
    Reset();
-   return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "not implemented");
+   if(!resolved || resolved[0] != '/')
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is not absolute", "path");
+   if(offset < 0)
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "offset is negative", "offset");
+   if(!policy.ContainingRoot(resolved))
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
+   // As for a listing, nothing is opened yet: the path is walked from the root
+   // on the first Poll(), so that no earlier check can be raced.
+   path.set(resolved);
+   read_pos = offset;
+   state = READ_START;
+   return ApiStatus::Ok();
 }
 
 ApiStatus LocalFsBackend::StartMutation(const FsMutation &m)
@@ -247,6 +260,9 @@ fs_poll_t LocalFsBackend::Fail(const ApiStatus &st)
    if(dir)
       closedir(dir);
    dir = 0;
+   if(read_fd >= 0)
+      close(read_fd);
+   read_fd = -1;
    delete set;
    set = 0;
    last_error = st;
@@ -264,7 +280,11 @@ fs_poll_t LocalFsBackend::Poll(ApiStatus *err)
    case LIST_READ:
       r = ReadEntries();
       break;
+   case READ_START:
+      r = OpenRead();
+      break;
    case READY:
+   case READING:
       r = FS_READY;
       break;
    case FAILED:
@@ -352,6 +372,51 @@ fs_poll_t LocalFsBackend::OpenList()
    return ReadEntries();
 }
 
+fs_poll_t LocalFsBackend::OpenRead()
+{
+   const char *root = policy.ContainingRoot(path);
+   if(!root)
+      return Fail(ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path"));
+   if(!strcmp(root, path))   // a root is a directory
+      return Fail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the path is not a regular file", "path"));
+   xstring parent, leaf;
+   fs_split(path, parent, leaf);
+   if(!fs_name_is_operable(leaf, true))
+      return Fail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path has no usable last component", "path"));
+   ConfinedDir pd;
+   ApiStatus st = pd.Open(policy, parent, false);
+   if(!st.ok())
+      return Fail(st);
+   // Never a symlink (the walk found the real file; a swap since is refused) and
+   // never blocking on a FIFO: a file that is not regular is refused below.
+   int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+#ifdef O_CLOEXEC
+   flags |= O_CLOEXEC;
+#endif
+   int fd = openat(pd.Fd(), leaf, flags);
+   if(fd < 0) {
+      int e = errno;
+      struct stat sb;
+      // A symlink is ELOOP whatever the system reported (EMLINK, ENOTDIR, EFTYPE).
+      if(e != ENOENT && fstatat(pd.Fd(), leaf, &sb, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(sb.st_mode))
+         e = ELOOP;
+      return Fail(fs_errno_status(e, e == ELOOP ? "a symbolic link was found in the path" : "cannot open file", "path"));
+   }
+   struct stat fsb;
+   if(fstat(fd, &fsb) != 0) {
+      int e = errno;
+      close(fd);
+      return Fail(fs_errno_status(e, "cannot inspect file", "path"));
+   }
+   if(!S_ISREG(fsb.st_mode)) {
+      close(fd);
+      return Fail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the path is not a regular file", "path"));
+   }
+   read_fd = fd;
+   state = READING;
+   return FS_READY;
+}
+
 fs_poll_t LocalFsBackend::ReadEntries()
 {
    const int dir_fd = dirfd(dir);
@@ -410,11 +475,37 @@ FileSet *LocalFsBackend::TakeList(bool *was_directory)
 
 int LocalFsBackend::Read(char *buf, int size, bool *eof)
 {
-   (void)buf;
-   (void)size;
    if(eof)
       *eof = false;
-   return -1;
+   if(state != READING || read_fd < 0 || size <= 0) {
+      if(state != FAILED) {
+         last_error = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no file is open");
+         state = FAILED;
+      }
+      return -1;
+   }
+   // An offset this far out is past the end of any file we are asked for, and
+   // must not overflow off_t when the bytes read are added.
+   if(read_pos > (1LL << 62)) {
+      if(eof)
+         *eof = true;
+      return 0;
+   }
+   ssize_t n;
+   do {
+      n = pread(read_fd, buf, static_cast<size_t>(size), static_cast<off_t>(read_pos));
+   } while(n < 0 && errno == EINTR);
+   if(n < 0) {
+      Fail(fs_errno_status(errno, "cannot read file", "path"));
+      return -1;
+   }
+   if(n == 0) {
+      if(eof)
+         *eof = true;
+      return 0;
+   }
+   read_pos += n;
+   return static_cast<int>(n);
 }
 
 } // namespace lftp_api

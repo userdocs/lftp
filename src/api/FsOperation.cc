@@ -127,6 +127,16 @@ bool FsOperation::Charge(long long bytes)
    return true;
 }
 
+void FsOperation::Uncharge(long long bytes)
+{
+   if(bytes > result_bytes)
+      bytes = result_bytes;
+   if(bytes <= 0)
+      return;
+   result_bytes -= bytes;
+   *context_bytes -= bytes;
+}
+
 bool FsOperation::HoldBytes(long long bytes)
 {
    if(bytes < 0 || *context_bytes + bytes > context_cap)
@@ -203,6 +213,7 @@ void FsOperation::Finish(const ApiStatus &st)
       rec.state = LFTP_API_FS_FAILED;
       rec.error_code = st.code;
       api_redact_error_text(st.message.get() ? st.message.get() : lftp_api_err_name(st.code), 0, rec.error_message);
+      OnFailed();
    }
 }
 
@@ -226,6 +237,7 @@ bool FsOperation::CheckTimeout(long long now_ms)
    rec.state = LFTP_API_FS_FAILED;
    rec.error_code = LFTP_API_ERR_TIMEOUT;
    rec.error_message.set("operation timed out");
+   OnFailed();
    return true;
 }
 
@@ -481,6 +493,123 @@ void FsListOperation::Inspect()
       Record().items_ok = EntryCount() - Record().items_failed;
       Finish(ApiStatus::Ok());
    }
+}
+
+// ---------------------------------------------------------------------------
+// FsCatOperation
+// ---------------------------------------------------------------------------
+
+// Bytes read from the backend in one call, and in one tick (design D2).
+static const int cat_chunk_bytes = 16384;
+static const long long cat_tick_bytes = 65536;
+
+FsCatOperation::FsCatOperation(FsBackend *be, const char *op_id, const char *session_id, const FsLimits &lim,
+                               long long *ctx_bytes, long long ctx_cap, long long max_bytes_to_hold, bool truncate_ok)
+   : FsOperation(be, LFTP_API_FS_CAT, op_id, session_id, lim, ctx_bytes, ctx_cap),
+     phase(OPENING), max_bytes(max_bytes_to_hold), allow_truncate(truncate_ok), data(new xstring), reserved(0)
+{
+}
+
+ApiStatus FsCatOperation::Begin(const char *resolved_path, long long offset)
+{
+   return Backend()->StartRead(resolved_path, offset);
+}
+
+void FsCatOperation::DropData()
+{
+   Uncharge(static_cast<long long>(data.get() ? data->length() : 0));
+   data.unset();   // freed, not just emptied: nothing stays to be read
+   Record().byte_count = 0;
+}
+
+void FsCatOperation::Fail(const ApiStatus &st)
+{
+   Finish(st);   // OnFailed() drops the data
+}
+
+void FsCatOperation::Over(int flag, const char *why)
+{
+   if(!allow_truncate) {
+      Fail(ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE, why, "max_bytes"));
+      return;
+   }
+   Record().truncated |= flag;
+   Finish(ApiStatus::Ok());
+}
+
+void FsCatOperation::Tick()
+{
+   FsBackend *be = Backend();
+   if(!be)
+      return;
+   ApiStatus err;
+   if(phase == OPENING) {
+      fs_poll_t r = be->Poll(&err);
+      if(r == FS_PENDING)
+         return;
+      if(r == FS_FAILED) {
+         Fail(err);
+         return;
+      }
+      phase = READING;
+   }
+   char buf[cat_chunk_bytes];
+   long long budget = cat_tick_bytes;
+   while(budget > 0) {
+      const long long kept = static_cast<long long>(data->length());
+      // At the limit one more byte tells "exactly max_bytes" from "longer".
+      const bool probing = kept >= max_bytes;
+      int want = cat_chunk_bytes;
+      if(probing)
+         want = 1;
+      else if(max_bytes - kept < want)
+         want = static_cast<int>(max_bytes - kept);
+      bool eof = false;
+      int n = be->Read(buf, want, &eof);
+      if(n < 0) {
+         if(be->Poll(&err) != FS_FAILED)
+            err = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "read failed");
+         Fail(err);
+         return;
+      }
+      if(n == 0) {
+         if(eof)
+            Finish(ApiStatus::Ok());
+         return;
+      }
+      budget -= n;
+      if(probing) {
+         Over(LFTP_API_FS_TRUNC_BYTES, "the file is longer than max_bytes");
+         return;
+      }
+      if(!Charge(n)) {
+         Over(LFTP_API_FS_TRUNC_MEMORY, "the file does not fit in the result memory");
+         return;
+      }
+      if(data->length() + static_cast<size_t>(n) > reserved) {
+         // room for what is coming, by doubling: xstring itself grows by 32 bytes
+         reserved = reserved * 2 > data->length() + static_cast<size_t>(n) ? reserved * 2
+                                                                           : data->length() + static_cast<size_t>(n);
+         if(reserved < 65536)
+            reserved = 65536;
+         if(reserved > static_cast<size_t>(max_bytes))
+            reserved = static_cast<size_t>(max_bytes);
+         data->get_space(reserved);
+      }
+      data->append(buf, static_cast<size_t>(n));
+      Record().byte_count = static_cast<long long>(data->length());
+   }
+}
+
+void FsCatOperation::CopyData(long long offset, long long max, xstring *out) const
+{
+   out->set("");
+   if(!data.get() || Info().state == LFTP_API_FS_FAILED || offset < 0 || offset >= static_cast<long long>(data->length()))
+      return;
+   long long avail = static_cast<long long>(data->length()) - offset;
+   if(max > 0 && max < avail)
+      avail = max;
+   out->append(data->get() + offset, static_cast<size_t>(avail));
 }
 
 } // namespace lftp_api

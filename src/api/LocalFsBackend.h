@@ -30,9 +30,11 @@ namespace lftp_api {
 // and chdir()s. Every access starts at the outermost allowed root and walks down
 // with ConfinedDir, so a component swapped for a symlink after Resolve() is
 // refused (POLICY_DENIED) and never followed. A listing is read at most 256
-// entries per Poll().
+// entries per Poll(). A file is opened when the first Poll() of its StartRead()
+// runs, through the same walk, with O_NOFOLLOW | O_NONBLOCK, and is read only if
+// fstat() says it is a regular file (a FIFO or a directory is INVALID_ARGUMENT).
 class LocalFsBackend : public FsBackend {
-   enum state_t { IDLE, LIST_START, LIST_READ, READY, FAILED };
+   enum state_t { IDLE, LIST_START, LIST_READ, READY, READ_START, READING, FAILED };
 
    const ApiPolicy &policy;
    xstring_c cwd;
@@ -41,6 +43,8 @@ class LocalFsBackend : public FsBackend {
    bool list_itself;
    bool is_directory;
    DIR *dir;
+   int read_fd;              // the file of a StartRead(), once opened
+   long long read_pos;       // where the next Read() starts
    FileSet *set;
    ApiStatus last_error;
    // Set by SetScanLimit() for the next StartList(), then in force for that scan.
@@ -60,6 +64,7 @@ class LocalFsBackend : public FsBackend {
    bool ScanFull() const;
    fs_poll_t Fail(const ApiStatus &st);
    fs_poll_t OpenList();
+   fs_poll_t OpenRead();
    fs_poll_t ReadEntries();
 
 public:

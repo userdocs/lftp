@@ -39,6 +39,9 @@ static const long max_entries_per_call = 10000;
 // Operands per call and bytes per operand.
 static const size_t max_operands = 1000;
 static const size_t max_operand_bytes = 4096;
+// `cat` (design D5).
+static const long long cat_default_bytes = 1024LL * 1024;
+static const long long cat_max_bytes = 16LL * 1024 * 1024;
 
 ApiFsEntry::ApiFsEntry()
    : operable(true), type(LFTP_API_FS_TYPE_UNKNOWN), depth(0),
@@ -421,6 +424,85 @@ ApiStatus FilesystemService::StartGlob(const char *session_id, const lftp_api_fs
    ops.append(op);
    if(out)
       *out = op->Info();
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::StartCat(const char *session_id, const lftp_api_fs_cat_params_t &p, ApiFsOperation *out)
+{
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
+   if(out)
+      *out = ApiFsOperation();
+   if(!api_has(session_id))
+      return api_bad_arg("session id is required", "session_id");
+   if(p.offset < 0)
+      return api_bad_arg("offset is negative", "offset");
+   if(p.max_bytes < 0)
+      return api_bad_arg("max_bytes is negative", "max_bytes");
+   if(p.max_bytes > cat_max_bytes)
+      return ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE, "max_bytes is above 16 MiB", "max_bytes");
+   // The operation's own memory limit is not what the caller asks for: only the
+   // timeout is, and the bytes held are checked against max_bytes.
+   lftp_api_fs_limits_t asked;
+   memset(&asked, 0, sizeof(asked));
+   asked.timeout_ms = p.timeout_ms;
+   FsLimits lim;
+   ApiStatus st = fs_resolve_limits(asked, &lim);
+   if(!st.ok())
+      return st;
+   if(!api_has(p.path))
+      return api_bad_arg("path is required", "path");
+   st = fs_check_operand(p.path, true, "path");
+   if(!st.ok())
+      return st;
+   // A name that ends in a slash is a directory, and "." and ".." are too.
+   xstring leaf_check, leaf;
+   fs_split(p.path, leaf_check, leaf);
+   if(p.path[strlen(p.path) - 1] == '/' || !fs_name_is_operable(leaf, true))
+      return api_bad_arg("path does not name a file", "path");
+   Ref<FsBackend> backend;
+   xstring resolved;
+   st = PrepareBackend(session_id, p.path, true, p.path, "path", backend, &resolved);
+   if(!st.ok())
+      return st;
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
+   xstring id;
+   NextId(id);
+   FsCatOperation *op = new FsCatOperation(backend.borrow(), id, session_id, lim, &context_bytes, context_cap,
+                                           p.max_bytes ? p.max_bytes : cat_default_bytes, p.allow_truncate != 0);
+   st = op->Begin(resolved, p.offset);
+   if(!st.ok()) {
+      delete op;
+      return st;
+   }
+   next_id++;
+   ops.append(op);
+   if(out)
+      *out = op->Info();
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::ReadOperationData(const char *op_id, long long offset, long long max_bytes,
+                                               xstring *out) const
+{
+   if(!out)
+      return api_bad_arg("output pointer is null", "out");
+   out->set("");
+   if(!api_has(op_id))
+      return api_bad_arg("operation id is required", "op_id");
+   if(offset < 0)
+      return api_bad_arg("offset is negative", "offset");
+   if(max_bytes < 0)
+      return api_bad_arg("max_bytes is negative", "max_bytes");
+   FsOperation *op = FindOp(op_id);
+   if(!op)
+      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such operation", "op_id");
+   if(op->Info().kind != LFTP_API_FS_CAT)
+      return api_bad_arg("the operation is not a cat", "op_id");
+   static_cast<const FsCatOperation *>(op)->CopyData(offset, max_bytes, out);
    return ApiStatus::Ok();
 }
 

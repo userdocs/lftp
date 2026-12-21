@@ -433,8 +433,10 @@ int GetFileInfo::Do()
 		 MakeVerifyFileName();
 
 	 /* A name that starts with ~ is a home directory to the server
-	  * unless it is relative: ask for "./~name". */
-	 FileInfo *fi=new FileInfo(verify_fn[0]=='~' ? TildeName(verify_fn) : xstring::get_tmp(verify_fn));
+	  * unless it is relative: ask for "./~name". A bare "~name" is a
+	  * home directory by itself, and asked for as typed. */
+	 const bool dot_tilde=(verify_fn[0]=='~' && basename_ptr(dir)>dir.get());
+	 FileInfo *fi=new FileInfo(dot_tilde ? TildeName(verify_fn) : xstring::get_tmp(verify_fn));
 	 fi->need=need;
 	 /* We need to do at least one. */
 	 if(!fi->need)
@@ -462,7 +464,15 @@ int GetFileInfo::Do()
       session->Close();
 
       {
-	 FileInfo *fi=get_info[0];
+	 const FileInfo *fi=get_info[0];
+	 if(!fi->HasAny(fi->SIZE|fi->DATE) && verify_fn[0]=='~')
+	 {
+	    /* HTTP with PROPFIND names the reply "~name", not "./~name",
+	     * and it is merged in as an entry of its own. */
+	    const FileInfo *bare=get_info.FindByName(verify_fn);
+	    if(bare && bare!=fi)
+	       fi=bare;
+	 }
 	 if(!fi->HasAny(fi->SIZE|fi->DATE))
 	 {
 	    /* We didn't get any information.  The file probably doesn't

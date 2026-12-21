@@ -81,6 +81,8 @@ protected:
    // Takes `bytes` from this operation's and the context's result memory.
    // False, with nothing taken, when either limit would be exceeded.
    bool Charge(long long bytes);
+   // Gives back `bytes` that Charge() took.
+   void Uncharge(long long bytes);
    // Takes ownership of e. False (e is gone) when max_entries or the result
    // memory is reached; the matching LFTP_API_FS_TRUNC_* bit is then set.
    bool AddEntry(ApiFsEntry *e);
@@ -102,6 +104,9 @@ protected:
    // Cancel and timeout call this after the backend is gone: free what the
    // operation still holds for its remaining work (not the results).
    virtual void DropPendingWork() {}
+   // The operation has just become FAILED (Finish() with an error, or a timeout):
+   // results that must not be read after a failure are freed here.
+   virtual void OnFailed() {}
 
 public:
    // Takes ownership of the backend. ctx_bytes is the context's counter of
@@ -163,6 +168,35 @@ public:
    ApiStatus Begin(const char *operand, const char *resolved_path, bool itself_only, bool refresh_cache,
                    bool exact);
    void Tick();
+};
+
+// `cat`: the bytes of one regular file, held in memory (charged to the operation
+// and the context). Reads one byte more than max_bytes to tell a file of exactly
+// that size from a longer one. After a failure no byte can be read.
+class FsCatOperation : public FsOperation {
+   enum phase_t { OPENING, READING };
+
+   phase_t phase;
+   long long max_bytes;
+   bool allow_truncate;
+   Ref<xstring> data;      // freed on failure, so that nothing is left to read
+   size_t reserved;        // what `data` has room for: grown by doubling, never above max_bytes
+
+   void DropData();
+   void Fail(const ApiStatus &st);
+   // The file has more than the operation may hold: fail, or keep what is held.
+   void Over(int flag, const char *why);
+   void OnFailed() { DropData(); }
+
+public:
+   FsCatOperation(FsBackend *be, const char *op_id, const char *session_id, const FsLimits &lim,
+                  long long *ctx_bytes, long long ctx_cap, long long max_bytes_to_hold, bool truncate_ok);
+   // `resolved_path` from FsBackend::Resolve(). Starts the backend; on an error the
+   // operation must be dropped.
+   ApiStatus Begin(const char *resolved_path, long long offset);
+   void Tick();
+   // Up to max bytes (0: all) from offset of what is held; nothing after a failure.
+   void CopyData(long long offset, long long max, xstring *out) const;
 };
 
 } // namespace lftp_api

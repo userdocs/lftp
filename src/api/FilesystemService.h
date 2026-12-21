@@ -131,6 +131,15 @@ public:
    ApiStatus StartDu(const char *session_id, const lftp_api_fs_du_params_t &p, ApiFsOperation *out);
    // glob: the entries whose path matches the pattern, component by component.
    ApiStatus StartGlob(const char *session_id, const lftp_api_fs_glob_params_t &p, ApiFsOperation *out);
+   // cat: the bytes of one regular file (at most 1 MiB, or max_bytes up to 16 MiB).
+   // A limit above the maximum is PAYLOAD_TOO_LARGE, a negative offset or limit
+   // INVALID_ARGUMENT. The file is opened (and checked) when the operation runs.
+   ApiStatus StartCat(const char *session_id, const lftp_api_fs_cat_params_t &p, ApiFsOperation *out);
+   // Copies the bytes of a cat that were received, from `offset`, at most
+   // `max_bytes` of them (0: all), also while the operation is RUNNING. The data
+   // may contain NUL: use out->length(). A FAILED operation holds none. Any other
+   // kind of operation: INVALID_ARGUMENT.
+   ApiStatus ReadOperationData(const char *op_id, long long offset, long long max_bytes, xstring *out) const;
    ApiStatus GetOperation(const char *op_id, ApiFsOperation *out) const;
    ApiStatus ListOperations(xarray_p<ApiFsOperation> &out) const;
    // max_count 0: up to 1000. At most 10 000 per call. An offset past the end gives an empty array.

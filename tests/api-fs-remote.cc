@@ -41,6 +41,9 @@
 #include "LsCache.h"
 #include "ResMgr.h"
 #include "SMTask.h"
+#include "ArgV.h"
+#include "FileSet.h"
+#include "Http.h"
 #include "bookmark.h"
 #include "misc.h"
 #include "url.h"
@@ -1472,13 +1475,17 @@ static void fish_lifecycle_case(int how)
    Dirs d;
    assert(mkdir(d.sub("fish-root"), 0700) == 0);
    write_file(d.sub("fish-root/a.txt"), "hello");
-   xstring script;
-   make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nexec sleep 20\n", script);
+   xstring script, marker, ls_body;
+   marker.set(d.sub("ls-ran"));
+   // the fake `ls` leaves a marker file when the listing reaches it, and never answers
+   ls_body.setf("#!/bin/sh\n: > '%s'\nexec sleep 20\n", marker.get());
+   make_fish_script_with_ls(d, d.sub("fish-root"), ls_body, script);
    set_fish_program(script);
    const int pooled = pool_count();
    RemoteFixture *f = new RemoteFixture;
    xstring sid, id;
    open_mock_verified(*f, "fish", sid);
+   CHECK(access(marker, F_OK) != 0);   // opening the session does not run `ls`
 
    lftp_api_fs_list_params_t p = list_params(0);
    if(how == 3)
@@ -1491,10 +1498,13 @@ static void fish_lifecycle_case(int how)
       op = wait_op(*f, id);
       CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
    } else {
-      // the listing is asked for; give the session time to send it
-      pump_n(*f, 200);
+      // the listing is asked for; wait until the fake `ls` has run, then give the session time to settle
+      for(int i = 0; i < PUMP_LIMIT && access(marker, F_OK) != 0; i++)
+         pump(*f);
+      CHECK(access(marker, F_OK) == 0);
       if(now_ms() - t0 > reach_ms)
          reach_ms = now_ms() - t0;
+      pump_n(*f, 30);
       assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
       if(how == 0) {
          assert(f->sessions.CloseSession(sid, true).ok());
@@ -1859,6 +1869,491 @@ static void test_remote_walk_refresh()
    CHECK(srv.Count("LIST") == 2 * first);
 }
 
+// ---------------------------------------------------------------------------
+// cat
+// ---------------------------------------------------------------------------
+
+static lftp_api_fs_cat_params_t cat_params(const char *path, long long offset = 0, long long max_bytes = 0,
+                                           bool allow_truncate = false)
+{
+   lftp_api_fs_cat_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   p.offset = offset;
+   p.max_bytes = max_bytes;
+   p.allow_truncate = allow_truncate ? 1 : 0;
+   return p;
+}
+
+static ApiFsOperation run_cat(RemoteFixture &f, const char *sid, const lftp_api_fs_cat_params_t &p, xstring &op_id)
+{
+   ApiFsOperation op;
+   ApiStatus st = f.fs.StartCat(sid, p, &op);
+   if(!st.ok()) {
+      (void)fprintf(stderr, "api-fs-remote: StartCat failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+      abort();
+   }
+   CHECK(op.kind == LFTP_API_FS_CAT && op.state == LFTP_API_FS_RUNNING);
+   op_id.set(S(op.op_id));
+   return wait_op(f, op_id);
+}
+
+static void cat_bytes(RemoteFixture &f, const char *op_id, xstring &out)
+{
+   assert(f.fs.ReadOperationData(op_id, 0, 0, &out).ok());
+}
+
+static bool same_bytes(const xstring &a, const xstring &b)
+{
+   return a.length() == b.length() && (a.length() == 0 || memcmp(a.get(), b.get(), a.length()) == 0);
+}
+
+// The content of the operation is exactly `expected`.
+static void check_cat(RemoteFixture &f, const char *sid, const lftp_api_fs_cat_params_t &p, const xstring &expected,
+                      int flags = 0)
+{
+   xstring id, got;
+   ApiFsOperation op = run_cat(f, sid, p, id);
+   if(op.state != LFTP_API_FS_DONE)
+      (void)fprintf(stderr, "api-fs-remote: cat of %s ended %d, error %d \"%s\"\n", p.path, static_cast<int>(op.state),
+                    static_cast<int>(op.error_code), S(op.error_message));
+   CHECK(op.state == LFTP_API_FS_DONE && op.error_code == LFTP_API_OK);
+   CHECK(op.truncated == flags);
+   CHECK(op.byte_count == static_cast<long long>(expected.length()));
+   cat_bytes(f, id, got);
+   CHECK(same_bytes(got, expected));
+   assert(f.fs.ReleaseOperation(id).ok());
+}
+
+static void check_cat_fails(RemoteFixture &f, const char *sid, const lftp_api_fs_cat_params_t &p, lftp_api_err_t code)
+{
+   xstring id, got;
+   ApiFsOperation op = run_cat(f, sid, p, id);
+   if(op.state != LFTP_API_FS_FAILED || op.error_code != code)
+      (void)fprintf(stderr, "api-fs-remote: cat of %s ended %d, error %d \"%s\"\n", p.path, static_cast<int>(op.state),
+                    static_cast<int>(op.error_code), S(op.error_message));
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == code);
+   CHECK(op.byte_count == 0);
+   cat_bytes(f, id, got);
+   CHECK(got.length() == 0);   // a failed cat holds nothing
+   assert(f.fs.ReleaseOperation(id).ok());
+}
+
+// The cases every protocol must pass: bin (1000 bytes), big (100000) and empty.
+static void common_cat_cases(RemoteFixture &f, const char *sid, const char *bin, const char *big, const char *empty,
+                             const char *missing)
+{
+   xstring bytes, big_bytes, none, expect;
+   mock_pattern(bytes, 1000);
+   mock_pattern(big_bytes, 100000);
+   none.set("");
+   check_cat(f, sid, cat_params(bin), bytes);
+   check_cat(f, sid, cat_params(empty), none);
+   check_cat(f, sid, cat_params(big, 0, 200000), big_bytes);   // more than the 64 KiB the buffer holds
+   check_cat(f, sid, cat_params(big), big_bytes);
+   expect.nset(bytes.get() + 400, static_cast<int>(bytes.length()) - 400);
+   check_cat(f, sid, cat_params(bin, 400), expect);
+   check_cat(f, sid, cat_params(bin, 1000), none);
+   check_cat(f, sid, cat_params(bin, 7000), none);
+   expect.nset(big_bytes.get() + 65000, 35000);
+   check_cat(f, sid, cat_params(big, 65000), expect);
+   // exactly max_bytes is no truncation, one byte more is an error, or a cut with allow_truncate
+   check_cat(f, sid, cat_params(bin, 0, 1000), bytes);
+   check_cat_fails(f, sid, cat_params(bin, 0, 999), LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+   expect.nset(bytes.get(), 999);
+   check_cat(f, sid, cat_params(bin, 0, 999, true), expect, LFTP_API_FS_TRUNC_BYTES);
+   check_cat_fails(f, sid, cat_params(big, 0, 70000), LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+   expect.nset(big_bytes.get(), 70000);
+   check_cat(f, sid, cat_params(big, 0, 70000, true), expect, LFTP_API_FS_TRUNC_BYTES);
+   check_cat_fails(f, sid, cat_params(missing), LFTP_API_ERR_NOT_FOUND);
+   ApiFsOperation none_op;
+   CHECK(f.fs.StartCat(sid, cat_params(bin, 0, 16LL * 1024 * 1024 + 1), &none_op).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+   CHECK(f.fs.StartCat(sid, cat_params(bin, -1), &none_op).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(f.fs.StartCat(sid, cat_params("dir/"), &none_op).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(f.fs.StartCat(sid, cat_params("bm:x"), &none_op).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(f.fs.StartCat(sid, cat_params("a\nDELE b"), &none_op).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   xstring list_id;
+   run_list(f, sid, list_params(0), list_id);
+   xstring got;
+   CHECK(f.fs.ReadOperationData(list_id, 0, 0, &got).code == LFTP_API_ERR_INVALID_ARGUMENT);
+}
+
+static void ftp_cat_tree(MockFtpServer &srv)
+{
+   xstring bytes;
+   ftp_tree(srv);
+   mock_pattern(bytes, 1000);
+   srv.tree.AddFile("/home/alice/bin.dat")->content.set(bytes);
+   mock_pattern(bytes, 100000);
+   srv.tree.AddFile("/home/alice/big.dat")->content.set(bytes);
+   srv.tree.AddFile("/home/alice/empty.dat");
+   srv.tree.AddFile("/home/alice/dir/~bob", "bob in dir");
+   srv.tree.AddFile("/home/alice/~bob", "BOB AT THE TOP");
+}
+
+static void test_ftp_cat()
+{
+   const int pooled = pool_count();
+   {
+      MockFtpServer srv;
+      ftp_cat_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      common_cat_cases(f, sid, "bin.dat", "big.dat", "empty.dat", "nope.dat");
+      CHECK(ftp_command(srv, "REST"));
+      CHECK(srv.Saw("REST 400") && srv.Saw("REST 65000"));
+      // in a directory, by an absolute path, and by a path with a name that is a home directory
+      xstring bytes, want;
+      mock_pattern(bytes, 1000);
+      check_cat(f, sid, cat_params("/home/alice/bin.dat"), bytes);
+      want.set("bob in dir");
+      check_cat(f, sid, cat_params("dir/~bob"), want);
+      want.set("BOB AT THE TOP");
+      check_cat(f, sid, cat_params("./~bob"), want);
+      // the name is asked for as "./~bob" below its directory, never as "~bob"
+      CHECK(srv.Saw("RETR ./~bob"));
+      CHECK(!srv.Saw("RETR ~bob") && !srv.Saw("RETR /~bob") && !srv.Saw("RETR dir/~bob"));
+      // no command was injected by a name
+      CHECK(!srv.Saw("DELE"));
+      // a directory is not a file
+      check_cat_fails(f, sid, cat_params("dir"), LFTP_API_ERR_NOT_FOUND);
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   SMTask::CollectGarbage();
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+// Cancel, timeout, closing the session and destroying the context while a
+// transfer is stalled (how: 0 close, 1 destroy, 2 cancel, 3 time out).
+static void cat_lifecycle_case(int how)
+{
+   static long reach_ms = 1;
+   MockFtpServer srv;
+   ftp_cat_tree(srv);
+   srv.stall_data = true;
+   RemoteFixture *f = new RemoteFixture;
+   f->servers.ftp = &srv;
+   xstring url, sid, id;
+   ftp_url(srv, "alice", "goodpass", url);
+   const int pooled = pool_count();
+   open_session(*f, url, sid);
+
+   lftp_api_fs_cat_params_t p = cat_params("big.dat");
+   if(how == 3)
+      p.timeout_ms = stall_timeout_ms(reach_ms);
+   ApiFsOperation op;
+   const long t0 = now_ms();
+   assert(f->fs.StartCat(sid, p, &op).ok());
+   id.set(S(op.op_id));
+   if(how == 3) {
+      op = wait_op(*f, id);
+      CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+      xstring got;
+      cat_bytes(*f, id, got);
+      CHECK(got.length() == 0 && op.byte_count == 0);
+   } else {
+      wait_log(*f, srv, "RETR");
+      if(now_ms() - t0 > reach_ms)
+         reach_ms = now_ms() - t0;
+      pump_n(*f, 30);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.byte_count == 0);
+      if(how == 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      } else if(how == 2) {
+         assert(f->fs.CancelOperation(id).ok());
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      }
+   }
+   if(how != 1) {
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      pump_n(*f, 30);
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      assert(f->fs.ReleaseOperation(id).ok());
+      if(how != 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+      }
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   for(int i = 0; i < 30; i++) {
+      srv.Step();
+      usleep(300);
+   }
+   CHECK(srv.OpenClients() == 0);
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+static void test_cat_lifecycle()
+{
+   for(int how = 0; how < 4; how++)
+      cat_lifecycle_case(how);
+}
+
+// A finished cat leaves its connection for the next operation of the session.
+static void test_cat_reuses_the_connection()
+{
+   MockFtpServer srv;
+   ftp_cat_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, bytes, tail;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   mock_pattern(bytes, 1000);
+   check_cat(f, sid, cat_params("bin.dat"), bytes);
+   check_cat(f, sid, cat_params("bin.dat"), bytes);
+   tail.nset(bytes.get() + 10, static_cast<int>(bytes.length()) - 10);
+   check_cat(f, sid, cat_params("bin.dat", 10), tail);
+   CHECK(srv.accepted == 1);
+}
+
+static void test_http_cat()
+{
+   const int pooled = pool_count();
+   {
+      MockHttpServer srv, other;
+      xstring bytes, want;
+      srv.tree.AddDir("/pub");
+      mock_pattern(bytes, 1000);
+      srv.tree.AddFile("/pub/bin.dat")->content.set(bytes);
+      mock_pattern(bytes, 100000);
+      srv.tree.AddFile("/pub/big.dat")->content.set(bytes);
+      srv.tree.AddFile("/pub/empty.dat");
+      srv.tree.AddFile("/pub/dir/~bob", "bob in dir");
+      srv.tree.AddFile("/~bob", "DECOY: THE RESOURCE /~bob");
+      srv.tree.AddFile("/pub/dir/moved", "x");
+      srv.tree.AddFile("/pub/to_other", "x");
+      srv.tree.AddFile("/pub/to_same", "x");
+      srv.tree.AddFile("/pub/a.txt", "hello");
+      xstring loc;
+      loc.setf("http://u:secret@127.0.0.1:%d/x", other.Port());
+      srv.AddRedirect("/pub/to_other", 302, loc);
+      srv.AddRedirect("/pub/to_same", 302, "/pub/a.txt");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      f.servers.http2 = &other;
+      xstring url, sid;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      common_cat_cases(f, sid, "bin.dat", "big.dat", "empty.dat", "nope.dat");
+      CHECK(srv.Saw("Range: bytes=400-"));
+      want.set("bob in dir");
+      check_cat(f, sid, cat_params("dir/~bob"), want);
+      CHECK(!srv.Saw(" /~bob "));   // the decoy resource was never asked for
+      // a redirect is an error: no second request, no other connection, no password in the text
+      const int gets = srv.Count("GET /pub/to_same ");
+      for(int i = 0; i < 2; i++) {
+         xstring id;
+         ApiFsOperation op = run_cat(f, sid, cat_params(i ? "to_other" : "to_same"), id);
+         CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+         CHECK(!strstr(S(op.error_message), "secret"));
+         xstring got;
+         cat_bytes(f, id, got);
+         CHECK(got.length() == 0);
+         assert(f.fs.ReleaseOperation(id).ok());
+      }
+      CHECK(srv.Count("GET /pub/to_same ") == gets + 1);
+      CHECK(!srv.Saw("GET /pub/a.txt "));
+      CHECK(other.accepted == 0);
+      // a directory without its slash is a redirect too
+      check_cat_fails(f, sid, cat_params("dir"), LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(other.accepted == 0);
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   SMTask::CollectGarbage();
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+static void test_sftp_cat()
+{
+   Dirs d;
+   set_sftp_program("data", d.sub("sftp.log"));
+   const int pooled = pool_count();
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      common_cat_cases(f, sid, "bin.dat", "big.dat", "empty.dat", "nope.dat");
+      xstring want;
+      want.set("tilde file");
+      check_cat(f, sid, cat_params("sub/~tilde"), want);
+      xstring text;
+      read_text(d.sub("sftp.log"), text);
+      // the name is below its directory and never alone or at the root
+      CHECK(strstr(text.get(), "OPEN /home/test/sub/~tilde\n"));
+      CHECK(!strstr(text.get(), "OPEN ~tilde") && !strstr(text.get(), "OPEN /~tilde"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   SMTask::CollectGarbage();
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+// ---------------------------------------------------------------------------
+// Core fixes
+// ---------------------------------------------------------------------------
+
+// With http:use-propfind on, the reply to a request for "./~bob" is named "~bob":
+// it must be taken for the file that was asked for.
+static void test_http_propfind_tilde_name()
+{
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/~bob", "12345");
+   srv.tree.AddFile("/~bob", "123456789012");   // the decoy
+   srv.tree.AddFile("/pub/plain", "abc");
+   srv.Hide("/pub/~bob");   // left out of the PROPFIND listing of /pub/: it is asked for by name
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   {
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      for(int exact = 0; exact < 2; exact++) {
+         ApiFsOperation done = run_list(f, sid, list_params("./~bob", false, true, exact != 0), id);
+         if(done.state != LFTP_API_FS_DONE)
+            (void)fprintf(stderr, "api-fs-remote: list ended %d, error %d \"%s\"\n", static_cast<int>(done.state),
+                          static_cast<int>(done.error_code), S(done.error_message));
+         CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+         const ApiFsEntry *e = fetch_entries(f, id)[0];
+         CHECK(!strcmp(S(e->name), "~bob") && e->has_size && e->size == 5);
+      }
+      CHECK(srv.Saw("PROPFIND"));
+      CHECK(!srv.Saw(" /~bob "));   // the decoy was never requested
+      // the same with sub/~bob in a directory the session is not in
+      srv.tree.AddFile("/pub/sub/~bob", "xyz");
+      srv.Hide("/pub/sub/~bob");
+      ApiFsOperation done = run_list(f, sid, list_params("sub/~bob", false, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      CHECK(fetch_entries(f, id)[0]->size == 3);
+      // an ordinary file still works, and a missing one is missing
+      done = run_list(f, sid, list_params("plain", false, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      done = run_list(f, sid, list_params("./~nobody", false, true), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// A PROPFIND reply whose body is not valid ends the request with an error and
+// does not crash the client. (The session fails first, so this does not reach
+// the buffer branch that the test below sets up.)
+static void test_http_propfind_bad_body()
+{
+   MockHttpServer srv;
+   srv.EnablePropfind(true);
+   srv.tree.AddFile("/pub/~bob", "12345");
+   srv.tree.AddFile("/pub/a.txt", "hello");
+   srv.Hide("/pub/~bob");
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   {
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      ApiFsOperation done = run_list(f, sid, list_params("./~bob", false, true, true), id);
+      CHECK(done.state == LFTP_API_FS_FAILED);
+      done = run_list(f, sid, list_params("a.txt", false, true, true), id);
+      CHECK(done.state == LFTP_API_FS_FAILED || done.state == LFTP_API_FS_DONE);
+      CHECK(srv.Saw("PROPFIND"));
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// Http::Do on an error in the buffer of a PROPFIND reply: the text and the
+// "fatal" flag are read before the buffer is released.
+// Access to three members that no code outside the classes reaches: an explicit
+// instantiation is the one place where the access rules do not apply. Only the
+// test that needs a state the protocol never produces uses them.
+template<typename Tag, typename Tag::type Member> struct StealMember {
+   friend typename Tag::type steal(Tag) { return Member; }
+};
+struct HttpPropfindMember { typedef SMTaskRef<IOBuffer> Http::*type; friend type steal(HttpPropfindMember); };
+struct AccessModeMember { typedef int FileAccess::*type; friend type steal(AccessModeMember); };
+struct AccessInfoSetMember { typedef FileSet *FileAccess::*type; friend type steal(AccessInfoSetMember); };
+template struct StealMember<HttpPropfindMember, &Http::propfind>;
+template struct StealMember<AccessModeMember, &FileAccess::mode>;
+template struct StealMember<AccessInfoSetMember, &FileAccess::fileset_for_info>;
+
+static void test_http_propfind_error_branch()
+{
+   for(int how = 0; how < 2; how++) {
+      SMTaskRef<FileAccess> fa(FileAccess::New("http", "127.0.0.1", 0));
+      CHECK(fa.get() != 0);
+      Http *h = static_cast<Http *>(fa.get_non_const());
+      FileSet info_set;
+      FileInfo *fi = new FileInfo("x");
+      fi->need = FileInfo::SIZE;
+      info_set.Add(fi);
+      info_set.rewind();
+      fa.get_non_const()->*steal(AccessModeMember()) = how == 0 ? FileAccess::CHANGE_DIR : FileAccess::ARRAY_INFO;
+      fa.get_non_const()->*steal(AccessInfoSetMember()) = &info_set;
+      IOBuffer *buf = new IOBuffer(IOBuffer::GET);
+      buf->SetError("reply body failed", true);
+      h->*steal(HttpPropfindMember()) = buf;
+      (void)h->Do();
+      CHECK((h->*steal(HttpPropfindMember())).get() == 0);
+      if(how == 0) {
+         // the session fails with the text of the buffer
+         CHECK(h->GetErrorCode() == FileAccess::NO_FILE);
+         CHECK(strstr(h->StrError(FileAccess::NO_FILE), "reply body failed") != 0);
+      } else {
+         // a fatal error moves on to the next file of the request
+         CHECK(info_set.curr_index() >= 1 || info_set.curr() == 0);
+      }
+      fa.get_non_const()->*steal(AccessInfoSetMember()) = 0;
+      fa->Close();
+   }
+}
+
+// SFtpDirList takes the file set of the session at the end of a listing; a
+// session that was closed under it has none.
+static void test_sftp_dirlist_session_closed()
+{
+   Dirs d;
+   set_sftp_program("plain", d.sub("sftp.log"));
+   SMTaskRef<FileAccess> session(FileAccess::New("sftp", "mocksftpdirlist", 0));
+   assert(session.get() != 0);
+   session->Connect("mocksftpdirlist", 0);
+   session->Login("test", "pw");
+   ArgV *args = new ArgV("ls");
+   args->Append("");
+   SMTaskRef<DirList> list(session->MakeDirList(args));
+   assert(list.get() != 0);
+   // run until the listing is requested of the server, then close the session
+   int i;
+   for(i = 0; i < PUMP_LIMIT && !(session->IsOpen() && session->OpenMode() == FileAccess::LONG_LIST); i++) {
+      SMTask::Schedule();
+      SMTask::CollectGarbage();
+      usleep(300);
+   }
+   CHECK(i < PUMP_LIMIT);
+   session->Close();
+   for(i = 0; i < 200 && !list->Done() && !list->Error(); i++) {
+      SMTask::Schedule();
+      SMTask::CollectGarbage();
+      usleep(300);
+   }
+   // no crash is the point; the listing ended with an error or with what it had
+   list.unset();
+   session.unset();
+   SMTask::CollectGarbage();
+}
+
 // `api-fs-remote NAME` runs only the test NAME (for work on one test)
 static const char *g_only = 0;
 #define RUN(t) \
@@ -1913,5 +2408,14 @@ int main(int argc, char **argv)
    RUN(test_glob_missing_base_everywhere);
    RUN(test_remote_walk_limits);
    RUN(test_remote_walk_refresh);
+   RUN(test_ftp_cat);
+   RUN(test_cat_lifecycle);
+   RUN(test_cat_reuses_the_connection);
+   RUN(test_http_cat);
+   RUN(test_sftp_cat);
+   RUN(test_http_propfind_tilde_name);
+   RUN(test_http_propfind_bad_body);
+   RUN(test_http_propfind_error_branch);
+   RUN(test_sftp_dirlist_session_closed);
    return 0;
 }

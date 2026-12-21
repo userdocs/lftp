@@ -1140,12 +1140,23 @@ static void test_local_listing()
       assert(be.StartList("/etc", false, false, 0).code == LFTP_API_ERR_POLICY_DENIED);
       assert(be.StartList("relative", false, false, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
 
-      // Reads and mutations come in later tasks.
+      // Mutations come in later tasks. A read is checked like a listing: outside
+      // the roots or relative it is refused at once, and a directory is not a file.
       FsMutation m;
       m.kind = FsMutation::REMOVE_FILE;
       m.path.set(resolved);
       assert(be.StartMutation(m).code == LFTP_API_ERR_INTERNAL);
-      assert(be.StartRead(resolved, 0).code == LFTP_API_ERR_INTERNAL);
+      assert(be.StartRead("/etc/passwd", 0).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(be.StartRead("relative", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(be.StartRead(resolved, -1).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(be.StartRead(resolved, 0).ok());   // "missing": found out when it is opened
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_NOT_FOUND);
+      assert(be.Resolve("dir", true, &resolved).ok());
+      assert(be.StartRead(resolved, 0).ok());
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      char rbuf[8];
+      bool reof = true;
+      assert(be.Read(rbuf, sizeof(rbuf), &reof) == -1 && !reof);
 
       // Aborting in the middle of a listing closes everything.
       be.Abort();
@@ -4183,6 +4194,566 @@ static void test_walk_timeout()
    remove_all(base);
 }
 
+// ---------------------------------------------------------------------------
+// cat on file: sessions
+// ---------------------------------------------------------------------------
+
+static lftp_api_fs_cat_params_t cat_params(const char *path, long long offset = 0, long long max_bytes = 0,
+                                           bool allow_truncate = false)
+{
+   lftp_api_fs_cat_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   p.offset = offset;
+   p.max_bytes = max_bytes;
+   p.allow_truncate = allow_truncate ? 1 : 0;
+   return p;
+}
+
+static ApiFsOperation run_cat(FsFixture &f, const lftp_api_fs_cat_params_t &p, xstring &op_id)
+{
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartCat(f.sid, p, &started);
+   if(!st.ok())
+      (void)fprintf(stderr, "StartCat failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+   assert(st.ok());
+   assert(started.state == LFTP_API_FS_RUNNING && started.kind == LFTP_API_FS_CAT);
+   op_id.set(S(started.op_id));
+   return wait_op(f.fs, op_id);
+}
+
+// Bytes with NUL and CRLF in them: byte i of the pattern.
+static void make_pattern(xstring &out, size_t n)
+{
+   static const char head[] = { 'a', 0, 'b', '\r', '\n', 'c', '\r', 0, '\n' };
+   out.set("");
+   out.get_space(n);   // filled in place: appending byte by byte is quadratic under a sanitizer
+   char *b = out.get_non_const();
+   for(size_t i = 0; i < n; i++)
+      b[i] = i < sizeof(head) ? head[i] : static_cast<char>((i * 131 + i / 7) & 0xFF);
+   out.set_length(n);
+}
+
+static void write_bytes(const xstring &path, const xstring &bytes)
+{
+   int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+   assert(fd >= 0);
+   size_t done = 0;
+   while(done < bytes.length()) {
+      ssize_t n = write(fd, bytes.get() + done, bytes.length() - done);
+      assert(n > 0);
+      done += static_cast<size_t>(n);
+   }
+   assert(close(fd) == 0);
+}
+
+static bool same_bytes(const xstring &a, const xstring &b)
+{
+   return a.length() == b.length() && (a.length() == 0 || memcmp(a.get(), b.get(), a.length()) == 0);
+}
+
+// What ReadOperationData gives for the whole operation.
+static void cat_data(FsFixture &f, const char *op_id, xstring &out, long long offset = 0, long long max = 0)
+{
+   assert(f.fs.ReadOperationData(op_id, offset, max, &out).ok());
+}
+
+static void check_cat_content(FsFixture &f, const lftp_api_fs_cat_params_t &p, const xstring &expected, int flags = 0)
+{
+   xstring id, got;
+   ApiFsOperation op = run_cat(f, p, id);
+   assert(op.state == LFTP_API_FS_DONE && op.error_code == LFTP_API_OK);
+   assert(op.truncated == flags);
+   assert(op.byte_count == static_cast<long long>(expected.length()));
+   cat_data(f, id, got);
+   assert(same_bytes(got, expected));
+   assert(f.fs.ReleaseOperation(id).ok());
+}
+
+static void test_cat_content()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   xstring bytes, empty, expect;
+   make_pattern(bytes, 1000);
+   empty.set("");
+   join_path(p, root, "data.bin");
+   write_bytes(p, bytes);
+   join_path(p, root, "empty");
+   write_bytes(p, empty);
+   join_path(p, root, "sub");
+   make_dir(p);
+   join_path(p, root, "sub/inner.bin");
+   write_bytes(p, bytes);
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      // the whole file, bytes untouched (NUL, CR and LF among them)
+      assert(memchr(bytes.get(), 0, bytes.length()) && memchr(bytes.get(), '\r', bytes.length()));
+      check_cat_content(f, cat_params("data.bin"), bytes);
+      check_cat_content(f, cat_params("sub/inner.bin"), bytes);
+      xstring abs;
+      join_path(abs, root, "data.bin");
+      check_cat_content(f, cat_params(abs), bytes);
+      check_cat_content(f, cat_params("empty"), empty);
+      // an offset in the middle, at the last byte, at the end and past it
+      expect.nset(bytes.get() + 400, static_cast<int>(bytes.length()) - 400);
+      check_cat_content(f, cat_params("data.bin", 400), expect);
+      expect.nset(bytes.get() + 999, 1);
+      check_cat_content(f, cat_params("data.bin", 999), expect);
+      check_cat_content(f, cat_params("data.bin", 1000), empty);
+      check_cat_content(f, cat_params("data.bin", 5000), empty);
+      check_cat_content(f, cat_params("data.bin", (1LL << 62) + 5), empty);
+      check_cat_content(f, cat_params("data.bin", 9000000000000000000LL), empty);
+      check_cat_content(f, cat_params("empty", 3), empty);
+
+      // exactly max_bytes is not a truncation; one byte more is an error
+      check_cat_content(f, cat_params("data.bin", 0, 1000), bytes);
+      xstring id, got;
+      ApiFsOperation op = run_cat(f, cat_params("data.bin", 0, 999), id);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      assert(op.byte_count == 0 && op.truncated == 0);
+      cat_data(f, id, got);
+      assert(got.length() == 0);   // nothing of the file can be read
+      assert(f.fs.ReleaseOperation(id).ok());
+      // ... or the first max_bytes bytes with allow_truncate
+      expect.nset(bytes.get(), 999);
+      check_cat_content(f, cat_params("data.bin", 0, 999, true), expect, LFTP_API_FS_TRUNC_BYTES);
+      expect.nset(bytes.get() + 400, 100);
+      check_cat_content(f, cat_params("data.bin", 400, 100, true), expect, LFTP_API_FS_TRUNC_BYTES);
+      expect.nset(bytes.get() + 400, 600);
+      check_cat_content(f, cat_params("data.bin", 400, 600, true), expect);
+      // the default limit is 1 MiB
+      xstring big;
+      make_pattern(big, 1024 * 1024 + 1);
+      join_path(p, root, "big.bin");
+      write_bytes(p, big);
+      op = run_cat(f, cat_params("big.bin"), id);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      assert(f.fs.ReleaseOperation(id).ok());
+      expect.nset(big.get(), 1024 * 1024);
+      check_cat_content(f, cat_params("big.bin", 0, 0, true), expect, LFTP_API_FS_TRUNC_BYTES);
+      check_cat_content(f, cat_params("big.bin", 0, 1024 * 1024 + 1), big);
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+static void test_cat_arguments()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "f");
+   write_text(p, "hello");
+   {
+      FsFixture f(root);
+      ApiFsOperation out;
+      const long long mib16 = 16LL * 1024 * 1024;
+      // above the maximum: PAYLOAD_TOO_LARGE; negative or missing: INVALID_ARGUMENT
+      assert(f.fs.StartCat(f.sid, cat_params("f", 0, mib16 + 1), &out).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      assert(f.fs.StartCat(f.sid, cat_params("f", 0, 1LL << 40), &out).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      assert(f.fs.StartCat(f.sid, cat_params("f", 0, -1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params("f", -1), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params(0), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params(""), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params("."), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params("f/"), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat(f.sid, cat_params("bm:x"), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat("", cat_params("f"), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartCat("nope", cat_params("f"), &out).code == LFTP_API_ERR_NOT_FOUND);
+      lftp_api_fs_cat_params_t cp = cat_params("f");
+      cp.timeout_ms = -1;
+      assert(f.fs.StartCat(f.sid, cp, &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      // nothing was started
+      assert(held_operations(f) == 0);
+      // 16 MiB exactly is allowed
+      xstring id;
+      ApiFsOperation op = run_cat(f, cat_params("f", 0, mib16), id);
+      assert(op.state == LFTP_API_FS_DONE && op.byte_count == 5);
+      // ReadOperationData: offset and length, bad arguments, other kinds
+      xstring got;
+      assert(f.fs.ReadOperationData(id, 1, 3, &got).ok() && got.length() == 3 && !memcmp(got.get(), "ell", 3));
+      assert(f.fs.ReadOperationData(id, 4, 100, &got).ok() && got.length() == 1 && got[0] == 'o');
+      assert(f.fs.ReadOperationData(id, 5, 0, &got).ok() && got.length() == 0);
+      assert(f.fs.ReadOperationData(id, 99, 0, &got).ok() && got.length() == 0);
+      assert(f.fs.ReadOperationData(id, -1, 0, &got).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ReadOperationData(id, 0, -1, &got).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ReadOperationData(id, 0, 0, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ReadOperationData("", 0, 0, &got).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ReadOperationData("f999", 0, 0, &got).code == LFTP_API_ERR_NOT_FOUND);
+      xstring list_id;
+      run_list(f, list_params(0), list_id);
+      got.set("stale");
+      assert(f.fs.ReadOperationData(list_id, 0, 0, &got).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(got.length() == 0);
+   }
+   remove_all(base);
+}
+
+// A directory, a FIFO and the root are not regular files; the FIFO must not block.
+static void test_cat_refuses_what_is_not_a_file()
+{
+   xstring base, root, p, fifo, outside;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "dir");
+   make_dir(p);
+   join_path(fifo, root, "fifo");
+   assert(mkfifo(fifo, 0600) == 0);
+   join_path(outside, base, "outside");
+   write_text(outside, "outside");
+   join_path(p, root, "link-out");
+   make_link(outside, p);
+   join_path(p, root, "real");
+   write_text(p, "real file");
+   join_path(p, root, "link-in");
+   make_link("real", p);
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      const char *const bad[] = { "dir", fifo.get(), root.get(), "fifo" };
+      for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+         xstring id, got;
+         ApiFsOperation op = run_cat(f, cat_params(bad[i]), id);
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_INVALID_ARGUMENT);
+         cat_data(f, id, got);
+         assert(got.length() == 0);
+      }
+      // a link out of the root is refused before anything is opened
+      ApiFsOperation out;
+      assert(f.fs.StartCat(f.sid, cat_params("link-out"), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartCat(f.sid, cat_params(outside), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartCat(f.sid, cat_params("../outside"), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      // a link to a file inside is followed, as `cat` does
+      xstring want;
+      want.set("real file");
+      check_cat_content(f, cat_params("link-in"), want);
+      // a missing file
+      xstring id;
+      ApiFsOperation op = run_cat(f, cat_params("missing"), id);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_NOT_FOUND);
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+// Review focus 1: a file or a directory above it swapped for a symlink to a
+// sentinel after the operation started; no byte of the sentinel can be read.
+static void test_cat_swap()
+{
+   xstring base, root, outside, f_path, f_moved, d_path, d_moved, p, q;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(outside, base, "outside");
+   join_path(f_path, root, "file");
+   join_path(f_moved, root, "file.moved");
+   join_path(d_path, root, "d");
+   join_path(d_moved, root, "d.moved");
+   make_dir(root);
+   make_dir(outside);
+   write_text(f_path, "the real file");
+   make_dir(d_path);
+   join_path(p, d_path, "inner");
+   write_text(p, "the real inner file");
+   join_path(p, outside, "sentinel");
+   write_text(p, "SENTINEL SECRET");
+   join_path(q, outside, "inner");
+   write_text(q, "SENTINEL SECRET TOO");
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      for(int round = 0; round < 3; round++) {
+         xstring id, got;
+         ApiFsOperation op;
+         assert(f.fs.StartCat(f.sid, cat_params("file"), &op).ok());
+         id.set(S(op.op_id));
+         rename_to(f_path, f_moved);
+         make_link(p, f_path);   // file -> outside/sentinel
+         op = wait_op(f.fs, id);
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED);
+         assert(op.byte_count == 0);
+         cat_data(f, id, got);
+         assert(got.length() == 0);
+         assert(strstr(S(op.error_message), "SENTINEL") == 0);
+         assert(f.fs.ReleaseOperation(id).ok());
+         remove_name(f_path);
+         rename_to(f_moved, f_path);
+      }
+      // swapped for a link to another file inside the root: refused as well
+      {
+         xstring id, got, other;
+         join_path(other, root, "other");
+         write_text(other, "another file in the root");
+         ApiFsOperation op;
+         assert(f.fs.StartCat(f.sid, cat_params("file"), &op).ok());
+         id.set(S(op.op_id));
+         rename_to(f_path, f_moved);
+         make_link("other", f_path);
+         op = wait_op(f.fs, id);
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED);
+         cat_data(f, id, got);
+         assert(got.length() == 0);
+         assert(f.fs.ReleaseOperation(id).ok());
+         remove_name(f_path);
+         rename_to(f_moved, f_path);
+         remove_name(other);
+      }
+      // a directory on the way swapped for a link to a directory outside
+      {
+         xstring id, got;
+         ApiFsOperation op;
+         assert(f.fs.StartCat(f.sid, cat_params("d/inner"), &op).ok());
+         id.set(S(op.op_id));
+         rename_to(d_path, d_moved);
+         make_link(outside, d_path);
+         op = wait_op(f.fs, id);
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED);
+         cat_data(f, id, got);
+         assert(got.length() == 0);
+         assert(f.fs.ReleaseOperation(id).ok());
+         remove_name(d_path);
+         rename_to(d_moved, d_path);
+      }
+      // a file swapped for a FIFO: refused, and the loop does not block
+      {
+         xstring id, got;
+         ApiFsOperation op;
+         assert(f.fs.StartCat(f.sid, cat_params("file"), &op).ok());
+         id.set(S(op.op_id));
+         rename_to(f_path, f_moved);
+         assert(mkfifo(f_path, 0600) == 0);
+         op = wait_op(f.fs, id);
+         assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(f.fs.ReleaseOperation(id).ok());
+         remove_name(f_path);
+         rename_to(f_moved, f_path);
+      }
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+// A forked process swaps a file between itself and a link to a sentinel as fast
+// as it can while cats run: every result is the real file or an error.
+static void test_cat_swap_race()
+{
+   xstring base, root, outside, a, a_moved, a_link, p;
+   make_base(base);
+   join_path(root, base, "root");
+   join_path(outside, base, "outside");
+   join_path(a, root, "a");
+   join_path(a_moved, root, "a.f");
+   join_path(a_link, root, "a.l");
+   make_dir(root);
+   make_dir(outside);
+   xstring real, secret;
+   make_pattern(real, 3000);
+   secret.set("SENTINEL SECRET ");
+   for(int i = 0; i < 100; i++)
+      secret.append("SENTINEL SECRET ");
+   write_bytes(a, real);
+   join_path(p, outside, "sentinel");
+   write_bytes(p, secret);
+   make_link(p, a_link);
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      void (*old_abort)(int) = signal(SIGABRT, kill_swapper_on_abort);
+      const pid_t parent = getpid();
+      pid_t pid = fork();
+      assert(pid >= 0);
+      if(pid == 0)
+         swapper_main(a, a_moved, a_link, parent);
+      swapper_pid = pid;
+      long ok = 0, denied = 0, not_found = 0, other_errors = 0, bad = 0;
+      struct timespec t0;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      while(seconds_since(t0) < 2.0) {
+         ApiFsOperation op;
+         ApiStatus started = f.fs.StartCat(f.sid, cat_params("a"), &op);
+         if(!started.ok()) {
+            // the leaf was a link to the outside, or between two renames, when the path was checked
+            if(started.code == LFTP_API_ERR_POLICY_DENIED)
+               denied++;
+            else if(started.code == LFTP_API_ERR_NOT_FOUND)
+               not_found++;
+            else
+               bad++;
+            continue;
+         }
+         xstring id, got;
+         id.set(S(op.op_id));
+         op = wait_op(f.fs, id);
+         cat_data(f, id, got);
+         if(op.state == LFTP_API_FS_DONE) {
+            if(same_bytes(got, real))
+               ok++;
+            else
+               bad++;
+         } else if(op.state == LFTP_API_FS_FAILED) {
+            if(got.length() != 0)
+               bad++;
+            if(op.error_code == LFTP_API_ERR_POLICY_DENIED)
+               denied++;
+            else if(op.error_code == LFTP_API_ERR_NOT_FOUND)
+               not_found++;
+            else
+               other_errors++;
+         } else {
+            bad++;
+         }
+         assert(f.fs.ReleaseOperation(id).ok());
+      }
+      kill(pid, SIGKILL);
+      int status = 0;
+      pid_t waited = waitpid(pid, &status, 0);
+      swapper_pid = -1;
+      (void)signal(SIGABRT, old_abort);
+      (void)fprintf(stderr, "cat swap race: real=%ld symlink=%ld missing=%ld other=%ld bad=%ld\n", ok, denied,
+                    not_found, other_errors, bad);
+      assert(waited == pid);
+      assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+      assert(bad == 0);
+      assert(ok > 0);
+      assert(denied > 0);
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+// What was read can be read while the operation runs; a cancelled one keeps it,
+// a failed one (timeout, too long) holds nothing, and every case frees its memory.
+static void test_cat_progress_and_memory()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   xstring bytes;
+   make_pattern(bytes, 200000);
+   join_path(p, root, "f");
+   write_bytes(p, bytes);
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      xstring id, got;
+      ApiFsOperation op;
+      assert(f.fs.StartCat(f.sid, cat_params("f", 0, 1000000), &op).ok());
+      id.set(S(op.op_id));
+      long long last = 0;
+      int ticks = 0;
+      for(;;) {
+         assert(f.fs.GetOperation(id, &op).ok());
+         // what is held can be read at once, and is a prefix of the file
+         cat_data(f, id, got);
+         assert(static_cast<long long>(got.length()) == op.byte_count);
+         assert(got.length() <= bytes.length() && !memcmp(got.get(), bytes.get(), got.length()));
+         assert(op.byte_count >= last && op.byte_count - last <= 65536);   // one tick reads at most 64 KiB
+         last = op.byte_count;
+         if(op.state != LFTP_API_FS_RUNNING)
+            break;
+         fs_step(f.fs);
+         ticks++;
+         assert(ticks < 1000);
+      }
+      assert(op.state == LFTP_API_FS_DONE && op.byte_count == 200000 && ticks >= 3);
+      assert(f.fs.ReleaseOperation(id).ok());
+
+      // cancelled after the first tick: the bytes already read stay readable
+      assert(f.fs.StartCat(f.sid, cat_params("f", 0, 1000000), &op).ok());
+      id.set(S(op.op_id));
+      fs_step(f.fs);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.byte_count > 0);
+      assert(f.fs.CancelOperation(id).ok());
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      cat_data(f, id, got);
+      assert(got.length() > 0 && static_cast<long long>(got.length()) == op.byte_count);
+      assert(f.fs.ReleaseOperation(id).ok());
+      assert(count_open_descriptors() == fds);
+
+      // a timeout after some bytes: FAILED, and nothing can be read
+      lftp_api_fs_cat_params_t cp = cat_params("f", 0, 1000000);
+      cp.timeout_ms = 400;
+      assert(f.fs.StartCat(f.sid, cp, &op).ok());
+      id.set(S(op.op_id));
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.byte_count > 0);
+      usleep(600000);
+      fs_step(f.fs);
+      assert(f.fs.GetOperation(id, &op).ok());
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.byte_count == 0);
+      cat_data(f, id, got);
+      assert(got.length() == 0);
+      assert(f.fs.ReleaseOperation(id).ok());
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+// The bytes a cat holds count against the operation's and the context's memory,
+// and a failed one gives them back at once.
+static void test_cat_memory_limits()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   xstring bytes, small;
+   make_pattern(bytes, 70000);
+   make_pattern(small, 50000);
+   join_path(p, root, "f70");
+   write_bytes(p, bytes);
+   join_path(p, root, "f50");
+   write_bytes(p, small);
+   {
+      // a failure frees what it held, before it is released: the same cat fits again
+      FsFixture f(root, 100000);
+      xstring id1, id2, got;
+      ApiFsOperation op = run_cat(f, cat_params("f70", 0, 60000), id1);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      op = run_cat(f, cat_params("f50", 0, 60000), id2);
+      assert(op.state == LFTP_API_FS_DONE && op.byte_count == 50000);   // 60000 + 50000 would not fit
+      // the result holds the memory until it is released
+      ApiFsOperation none;
+      assert(f.fs.StartCat(f.sid, cat_params("f50", 0, 60000), &none).ok());   // 50000 of 100000 are free
+      assert(f.fs.ReleaseOperation(id2).ok());
+   }
+   {
+      // the context's memory is smaller than the file: an error, or a flagged cut
+      FsFixture f(root, 40000);
+      xstring id, got;
+      ApiFsOperation op = run_cat(f, cat_params("f50", 0, 60000), id);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      cat_data(f, id, got);
+      assert(got.length() == 0);
+      assert(f.fs.ReleaseOperation(id).ok());
+      op = run_cat(f, cat_params("f50", 0, 60000, true), id);
+      assert(op.state == LFTP_API_FS_DONE && (op.truncated & LFTP_API_FS_TRUNC_MEMORY) && op.byte_count > 0
+             && op.byte_count < 50000);
+      cat_data(f, id, got);
+      assert(static_cast<long long>(got.length()) == op.byte_count && !memcmp(got.get(), small.get(), got.length()));
+   }
+   {
+      // exactly 16 MiB fits the default memory limit of an operation
+      xstring big, id, got;
+      make_pattern(big, static_cast<size_t>(16) << 20);
+      join_path(p, root, "f16");
+      write_bytes(p, big);
+      FsFixture f(root);
+      ApiFsOperation op = run_cat(f, cat_params("f16", 0, 16LL * 1024 * 1024), id);
+      assert(op.state == LFTP_API_FS_DONE && op.byte_count == 16LL * 1024 * 1024 && op.truncated == 0);
+      cat_data(f, id, got);
+      assert(same_bytes(got, big));
+   }
+   remove_all(base);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-fs-local";
@@ -4232,5 +4803,12 @@ int main(int argc, char **argv)
    test_cut_is_reported_when_room_grows();
    test_walk_holds_and_releases_memory();
    test_walk_timeout();
+   test_cat_content();
+   test_cat_arguments();
+   test_cat_refuses_what_is_not_a_file();
+   test_cat_swap();
+   test_cat_swap_race();
+   test_cat_progress_and_memory();
+   test_cat_memory_limits();
    return 0;
 }

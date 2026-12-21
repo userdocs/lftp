@@ -2139,6 +2139,12 @@ int SFtpDirList::Do()
    {
       if(!fset && session->IsOpen())
 	 fset=session.Cast<SFtp>()->GetFileSet();
+      if(!fset && use_file_set)
+      {
+	 // the session was closed under the listing: there is no file set
+	 SetError(session->StrError(FA::NO_HOST));
+	 return MOVED;
+      }
       FileAccess::cache->Add(session,dir,FA::LONG_LIST,FA::OK,ubuf,fset);
       if(use_file_set)
       {
@@ -2247,7 +2253,7 @@ int SFtpListInfo::Do()
       {
 	 if(err)
 	 {
-	    SetErrorCached(cache_buffer);
+	    SetErrorCached(cache_buffer,err);
 	    return MOVED;
 	 }
 	 ubuf=new IOBuffer(IOBuffer::GET);
