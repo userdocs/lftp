@@ -1,0 +1,558 @@
+/*
+ * lftp - file transfer program
+ *
+ * Copyright (c) 2026 by lftp contributors
+ *
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+// A single-threaded non-blocking loopback FTP server over a MockTree, for the
+// API tests. It speaks the commands lftp uses to log in, change directories,
+// list (PASV and LIST), read (REST, RETR, SIZE, MDTM) and change files (DELE,
+// RMD, MKD, RNFR/RNTO, SITE CHMOD, SITE LINK, SITE SYMLINK). A test calls
+// Step() while it drives the scheduler.
+
+#ifndef API_MOCK_FTP_H
+#define API_MOCK_FTP_H
+
+#include "api-mock-fs.h"
+
+struct MockClient {
+   int fd;
+   int ordinal;
+   xstring in;
+   xstring out;
+   xstring user;
+   xstring pass;
+   xstring cwd;
+   bool logged_in;
+   bool closing;
+   int pasv_fd;          // listening socket of the last PASV
+   int data_fd;          // accepted data connection
+   bool xfer_pending;    // a transfer was announced with 150 and waits for its data connection
+   xstring payload;
+   xstring rnfr;
+   long long rest;
+   MockClient()
+      : fd(-1), ordinal(0), logged_in(false), closing(false), pasv_fd(-1), data_fd(-1), xfer_pending(false), rest(0)
+   {
+   }
+};
+
+inline const char *mock_home(const char *user)
+{
+   if(!strcmp(user, "alice"))
+      return "/home/alice";
+   if(!strcmp(user, "bob"))
+      return "/home/bob";
+   if(!strcmp(user, "carol"))
+      return "/home/carol";
+   return "/srv/ftp";
+}
+
+inline bool mock_credentials_ok(const char *user, const char *pass)
+{
+   if(!strcmp(user, "alice"))
+      return !strcmp(pass, "goodpass");
+   if(!strcmp(user, "bob"))
+      return !strcmp(pass, "bobpass");
+   if(!strcmp(user, "carol"))
+      return !strcmp(pass, "p%0aw");       // literal text, never decoded
+   return !strcmp(user, "anonymous") || !strcmp(user, "ftp");
+}
+
+class MockFtpServer {
+   enum { MAX_CLIENTS = 8 };
+   int listen_fd;
+   int port_number;
+   int next_ordinal;
+   MockClient clients[MAX_CLIENTS];
+
+   MockFtpServer(const MockFtpServer &);
+   MockFtpServer &operator=(const MockFtpServer &);
+
+   void Reply(MockClient &c, const char *text)
+   {
+      c.out.append(text);
+      c.out.append("\r\n");
+   }
+   // A refusal; with echo_password the text names the login, as some servers do.
+   void Refuse(MockClient &c, const char *text)
+   {
+      xstring msg;
+      if(echo_password)
+         msg.setf("550 %s (login %s:%s)", text, c.user.get(), c.pass.get());
+      else
+         msg.setf("550 %s", text);
+      Reply(c, msg);
+   }
+   void CloseData(MockClient &c)
+   {
+      if(c.data_fd >= 0)
+         close(c.data_fd);
+      c.data_fd = -1;
+      if(c.pasv_fd >= 0)
+         close(c.pasv_fd);
+      c.pasv_fd = -1;
+      c.xfer_pending = false;
+      c.payload.set("");
+   }
+   void Drop(MockClient &c)
+   {
+      CloseData(c);
+      if(c.fd >= 0)
+         close(c.fd);
+      c.fd = -1;
+      c.in.set("");
+      c.out.set("");
+   }
+   void Accept()
+   {
+      for(;;) {
+         int fd = accept(listen_fd, 0, 0);
+         if(fd < 0)
+            return;
+         if(fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+            close(fd);
+            continue;
+         }
+         MockClient *slot = 0;
+         for(int i = 0; i < MAX_CLIENTS; i++) {
+            if(clients[i].fd < 0) {
+               slot = &clients[i];
+               break;
+            }
+         }
+         if(!slot) {
+            close(fd);
+            continue;
+         }
+         slot->fd = fd;
+         slot->ordinal = ++next_ordinal;
+         slot->user.set("");
+         slot->pass.set("");
+         slot->cwd.set("/");
+         slot->logged_in = false;
+         slot->closing = false;
+         slot->rest = 0;
+         accepted++;
+         Reply(*slot, "220 mock ftp ready");
+      }
+   }
+   // One `ls -l` line.
+   static void ListLine(const MockNode *n, xstring &out)
+   {
+      char kind = n->kind == MockNode::DIR_NODE ? 'd' : n->kind == MockNode::LINK_NODE ? 'l' : '-';
+      char perm[10];
+      static const char bits[] = "rwxrwxrwx";
+      for(int i = 0; i < 9; i++)
+         perm[i] = (n->mode & (0400u >> i)) ? bits[i] : '-';
+      perm[9] = 0;
+      time_t t = static_cast<time_t>(n->mtime);
+      struct tm tmv;
+      gmtime_r(&t, &tmv);
+      char date[32];
+      strftime(date, sizeof(date), "%b %e  %Y", &tmv);
+      long long size = n->kind == MockNode::DIR_NODE ? 4096 : static_cast<long long>(n->content.length());
+      out.setf("%c%s   1 owner    group    %8lld %s %s", kind, perm, size, date, n->name.get());
+      if(n->kind == MockNode::LINK_NODE)
+         out.appendf(" -> %s", n->content.get());
+      out.append("\r\n");
+   }
+   // The text of a LIST: a directory's entries, or the one entry of a file.
+   bool ListText(const char *arg, const char *cwd, xstring &out)
+   {
+      while(*arg == '-') {                // options such as -a
+         arg += strcspn(arg, " ");
+         arg += strspn(arg, " ");
+      }
+      xstring path;
+      mock_resolve_path(*arg ? arg : ".", cwd, path);
+      const MockNode *n = tree.Find(path);
+      if(!n)
+         return false;
+      out.set("");
+      if(!n->IsDir()) {
+         ListLine(n, out);
+         return true;
+      }
+      xarray<MockNode *> kids;
+      tree.Children(path, kids);
+      for(int i = 0; i < kids.count(); i++) {
+         xstring line;
+         ListLine(kids[i], line);
+         out.append(line);
+      }
+      return true;
+   }
+   void Pasv(MockClient &c)
+   {
+      CloseData(c);
+      int port = 0;
+      c.pasv_fd = mock_listen(&port);
+      xstring msg;
+      msg.setf("227 Entering Passive Mode (127,0,0,1,%d,%d)", port / 256, port % 256);
+      Reply(c, msg);
+   }
+   // Announces a transfer; the data goes out when the data connection is there.
+   bool StartTransfer(MockClient &c, const xstring &data)
+   {
+      if(c.pasv_fd < 0 && c.data_fd < 0) {
+         Reply(c, "425 Use PASV first");
+         return false;
+      }
+      c.payload.set(data);
+      c.xfer_pending = true;
+      Reply(c, "150 Opening data connection");
+      return true;
+   }
+   void Line(MockClient &c, const char *line)
+   {
+      xstring entry;
+      entry.setf("c%d %s\n", c.ordinal, line);
+      log.append(entry);
+
+      const char *arg = strchr(line, ' ');
+      arg = arg ? arg + 1 : "";
+      if(!strncasecmp(line, "USER ", 5)) {
+         c.user.set(arg);
+         c.logged_in = false;
+         Reply(c, "331 password required");
+      } else if(!strncasecmp(line, "PASS ", 5)) {
+         c.pass.set(arg);
+         if(stall_pass)
+            return;
+         const char *user = c.user.get() ? c.user.get() : "";
+         if(!strcmp(user, "dave")) {
+            xstring msg;
+            msg.setf("530 Login incorrect: %s is not valid for dave", arg);
+            Reply(c, msg);
+         } else if(!strcmp(user, "frank") || !strcmp(user, "gina")) {
+            // frank echoes the password raw, gina percent-encoded, both next to URLs
+            // that carry somebody else's password, some right after a delimiter
+            xstring pw;
+            pw.set(!strcmp(user, "gina") ? url::encode(arg, URL_PASS_UNSAFE).get() : arg);
+            xstring msg;
+            msg.setf("530 Login incorrect: [%s] see ftp://bob:hunter2@h/x and http://zed:hunter3@h2/"
+                     " or (ftp://yan:hunter4@h4/) =http://xi:hunter5@h5/", pw.get());
+            Reply(c, msg);
+         } else if(!strcmp(user, "iris")) {
+            // the URL follows a percent-encoded space, as in the encoded form of " ftp"
+            xstring pw;
+            pw.set(url::encode(arg, URL_PASS_UNSAFE).get());
+            xstring msg;
+            msg.setf("530 Login incorrect: see%%20ftp://bob:hunter2@h/x and [%s]", pw.get());
+            Reply(c, msg);
+         } else if(mock_credentials_ok(user, arg)) {
+            c.logged_in = true;
+            c.cwd.set(mock_home(user));
+            Reply(c, "230 logged in");
+         } else {
+            xstring msg;
+            msg.setf("530 Login incorrect for ftp://%s:%s@127.0.0.1", user, arg);
+            Reply(c, msg);
+         }
+      } else if(!strncasecmp(line, "PWD", 3)) {
+         if(!c.logged_in) {
+            Reply(c, "530 Please login with USER and PASS");
+            return;
+         }
+         xstring msg;
+         msg.setf("257 \"%s\" is the current directory", c.cwd.get());
+         Reply(c, msg);
+      } else if(!strncasecmp(line, "CWD", 3) && (line[3] == 0 || line[3] == ' ')) {
+         // lftp walks into a directory one component at a time, relative to the cwd;
+         // a bare CWD means the home directory
+         xstring target;
+         mock_resolve_path(line[3] == 0 ? mock_home(c.user.get()) : arg, c.cwd.get(), target);
+         if(c.logged_in && tree.IsDir(target.get())) {
+            c.cwd.set(target.get());
+            Reply(c, "250 directory changed");
+         } else {
+            Refuse(c, "No such directory");
+         }
+      } else if(!strncasecmp(line, "QUIT", 4)) {
+         quits++;
+         Reply(c, "221 Bye");
+         c.closing = true;
+      } else if(!strncasecmp(line, "TYPE ", 5)) {
+         Reply(c, "200 type set");
+      } else if(!strncasecmp(line, "SYST", 4)) {
+         Reply(c, "215 UNIX Type: L8");
+      } else if(c.logged_in && !strncasecmp(line, "PASV", 4)) {
+         Pasv(c);
+      } else if(c.logged_in && (!strncasecmp(line, "LIST", 4) || !strncasecmp(line, "NLST", 4))) {
+         xstring text;
+         if(!ListText(line[4] == ' ' ? line + 5 : "", c.cwd.get(), text))
+            Refuse(c, "No such file or directory");
+         else
+            (void)StartTransfer(c, text);
+      } else if(c.logged_in && !strncasecmp(line, "REST ", 5)) {
+         c.rest = atoll(arg);
+         Reply(c, "350 restarting");
+      } else if(c.logged_in && !strncasecmp(line, "RETR ", 5)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         const MockNode *n = tree.Find(path);
+         if(!n || n->IsDir()) {
+            Refuse(c, "No such file");
+         } else {
+            xstring data;
+            size_t off = static_cast<size_t>(c.rest);
+            if(off > n->content.length())
+               off = n->content.length();
+            data.nset(n->content.get() + off, static_cast<int>(n->content.length() - off));
+            c.rest = 0;
+            (void)StartTransfer(c, data);
+         }
+      } else if(c.logged_in && !strncasecmp(line, "SIZE ", 5)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         const MockNode *n = tree.Find(path);
+         if(!n || n->IsDir()) {
+            Refuse(c, "not a plain file");
+         } else {
+            xstring msg;
+            msg.setf("213 %d", static_cast<int>(n->content.length()));
+            Reply(c, msg);
+         }
+      } else if(c.logged_in && !strncasecmp(line, "MDTM ", 5)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         const MockNode *n = tree.Find(path);
+         if(!n || n->IsDir()) {
+            Refuse(c, "not a plain file");
+         } else {
+            time_t t = static_cast<time_t>(n->mtime);
+            struct tm tmv;
+            gmtime_r(&t, &tmv);
+            char stamp[32];
+            strftime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", &tmv);
+            xstring msg;
+            msg.setf("213 %s", stamp);
+            Reply(c, msg);
+         }
+      } else if(c.logged_in && !strncasecmp(line, "DELE ", 5)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         const MockNode *n = tree.Find(path);
+         if(n && !n->IsDir() && tree.Remove(path))
+            Reply(c, "250 deleted");
+         else
+            Refuse(c, "cannot delete");
+      } else if(c.logged_in && !strncasecmp(line, "RMD ", 4)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         xarray<MockNode *> kids;
+         if(tree.IsDir(path) && tree.Children(path, kids) == 0 && tree.Remove(path))
+            Reply(c, "250 removed");
+         else
+            Refuse(c, "cannot remove");
+      } else if(c.logged_in && !strncasecmp(line, "MKD ", 4)) {
+         xstring path;
+         mock_resolve_path(arg, c.cwd.get(), path);
+         if(tree.Has(path)) {
+            Refuse(c, "exists");
+         } else {
+            tree.AddDir(path);
+            Reply(c, "257 created");
+         }
+      } else if(c.logged_in && !strncasecmp(line, "RNFR ", 5)) {
+         mock_resolve_path(arg, c.cwd.get(), c.rnfr);
+         if(tree.Has(c.rnfr))
+            Reply(c, "350 ready for RNTO");
+         else
+            Refuse(c, "no such file");
+      } else if(c.logged_in && !strncasecmp(line, "RNTO ", 5)) {
+         xstring to;
+         mock_resolve_path(arg, c.cwd.get(), to);
+         if(c.rnfr.length() > 0 && tree.Rename(c.rnfr, to))
+            Reply(c, "250 renamed");
+         else
+            Refuse(c, "cannot rename");
+         c.rnfr.set("");
+      } else if(c.logged_in && !strncasecmp(line, "SITE CHMOD ", 11)) {
+         char *end = 0;
+         unsigned long mode = strtoul(arg + 6, &end, 8);
+         xstring path;
+         mock_resolve_path(end && *end ? end + 1 : "", c.cwd.get(), path);
+         MockNode *n = tree.Find(path);
+         if(n) {
+            n->mode = static_cast<unsigned>(mode & 07777);
+            Reply(c, "200 mode changed");
+         } else {
+            Refuse(c, "no such file");
+         }
+      } else if(c.logged_in && (!strncasecmp(line, "SITE SYMLINK ", 13) || !strncasecmp(line, "SITE LINK ", 10))) {
+         const bool sym = !strncasecmp(line, "SITE SYMLINK ", 13);
+         const char *rest = line + (sym ? 13 : 10);
+         const char *sp = strchr(rest, ' ');
+         if(!sp) {
+            Refuse(c, "usage");
+            return;
+         }
+         xstring target, name, path;
+         target.nset(rest, static_cast<int>(sp - rest));
+         mock_resolve_path(sp + 1, c.cwd.get(), name);
+         if(tree.Has(name)) {
+            Refuse(c, "exists");
+            return;
+         }
+         if(sym) {
+            tree.AddLink(name, target);
+         } else {
+            mock_resolve_path(target, c.cwd.get(), path);
+            const MockNode *src = tree.Find(path);
+            if(!src || src->IsDir()) {
+               Refuse(c, "no such file");
+               return;
+            }
+            tree.AddFile(name, src->content.get(), src->mode);
+         }
+         Reply(c, "200 link created");
+      } else if(c.logged_in && !strncasecmp(line, "ABOR", 4)) {
+         CloseData(c);
+         Reply(c, "226 aborted");
+      } else {
+         Reply(c, "502 command not implemented");
+      }
+   }
+   void Serve(MockClient &c)
+   {
+      if(!mock_recv_all(c.fd, c.in)) {
+         if(!c.closing)
+            eofs++;
+         Drop(c);
+         return;
+      }
+      for(;;) {
+         const char *start = c.in.get();
+         const char *nl = start ? strchr(start, '\n') : 0;
+         if(!nl)
+            break;
+         size_t len = static_cast<size_t>(nl - start);
+         xstring line;
+         line.nset(start, static_cast<int>(len));
+         line.chomp('\r');
+         c.in.set_substr(0, len + 1, "");
+         Line(c, line.get() ? line.get() : "");
+         if(c.fd < 0)
+            return;
+      }
+   }
+   // Accepts the data connection and sends what a transfer announced.
+   void ServeData(MockClient &c)
+   {
+      if(c.pasv_fd >= 0 && c.data_fd < 0) {
+         int d = accept(c.pasv_fd, 0, 0);
+         if(d >= 0) {
+            if(fcntl(d, F_SETFL, O_NONBLOCK) != 0) {
+               close(d);
+            } else {
+               c.data_fd = d;
+               close(c.pasv_fd);
+               c.pasv_fd = -1;
+            }
+         }
+      }
+      if(!c.xfer_pending || c.data_fd < 0 || stall_data)
+         return;
+      if(!mock_send_some(c.data_fd, c.payload)) {
+         CloseData(c);
+         Reply(c, "426 connection closed");
+         return;
+      }
+      if(c.payload.length() == 0) {
+         CloseData(c);
+         Reply(c, "226 Transfer complete");
+      }
+   }
+   void Flush(MockClient &c)
+   {
+      if(c.fd >= 0 && !mock_send_some(c.fd, c.out)) {
+         Drop(c);
+         return;
+      }
+      if(c.fd >= 0 && c.closing && c.out.length() == 0)
+         Drop(c);
+   }
+
+public:
+   MockTree tree;
+   xstring log;
+   int accepted;
+   int quits;
+   int eofs;
+   bool stall_pass;
+   bool stall_data;        // the data connection is accepted, but no data is sent and no 226 follows
+   bool echo_password;     // refusals (550) name the login, password included
+
+   MockFtpServer()
+      : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
+        stall_data(false), echo_password(false)
+   {
+      log.set("");
+      g_mock_log = &log;
+      listen_fd = mock_listen(&port_number);
+      static const char *const dirs[] = {
+         "/home", "/home/alice", "/home/alice/pub", "/home/alice/pub/releases", "/home/bob", "/home/carol",
+         "/srv", "/srv/ftp"
+      };
+      for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+         tree.AddDir(dirs[i]);
+   }
+   ~MockFtpServer()
+   {
+      g_mock_log = 0;
+      for(int i = 0; i < MAX_CLIENTS; i++)
+         Drop(clients[i]);
+      if(listen_fd >= 0)
+         close(listen_fd);
+   }
+   int Port() const { return port_number; }
+   void Step()
+   {
+      Accept();
+      for(int i = 0; i < MAX_CLIENTS; i++) {
+         if(clients[i].fd >= 0)
+            Serve(clients[i]);
+         if(clients[i].fd >= 0)
+            ServeData(clients[i]);
+         if(clients[i].fd >= 0)
+            Flush(clients[i]);
+      }
+   }
+   int OpenClients() const
+   {
+      int n = 0;
+      for(int i = 0; i < MAX_CLIENTS; i++) {
+         if(clients[i].fd >= 0)
+            n++;
+      }
+      return n;
+   }
+   bool Saw(const char *needle) const { return strstr(log.get() ? log.get() : "", needle) != 0; }
+   int Count(const char *needle) const
+   {
+      int n = 0;
+      const char *p = log.get() ? log.get() : "";
+      while((p = strstr(p, needle)) != 0) {
+         n++;
+         p += strlen(needle);
+      }
+      return n;
+   }
+};
+
+#endif // API_MOCK_FTP_H

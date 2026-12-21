@@ -518,9 +518,9 @@ Four leaks exist today:
   - `class RemoteFsBackend : public FsBackend { public: explicit RemoteFsBackend(FileAccess *fa); ... };` — **takes ownership of `fa`**. `TakeAccess` aborts, closes the object, calls `ResumeSlave()` on it if a full `IOBufferFileAccess` left it suspended (`src/buffer.cc:771`), and hands it over. `StartRead` and `StartMutation` return `LFTP_API_ERR_INTERNAL` until Tasks 6 and 7.
   - `tests/api-mock-fs.h`: `MockTree` (an in-memory tree with `AddDir`, `AddFile`, `AddRaw(dir, name)` for hostile names, `Has`), used by `MockFtpServer` (now with `PASV`, `LIST`, `RETR`, `REST`, `SIZE`, `MDTM`, `DELE`, `RMD`, `MKD`, `RNFR`/`RNTO`, `SITE CHMOD`, `SITE LINK`, `SITE SYMLINK`, and a stall switch), by `MockHttpServer` (`GET`, `HEAD`, `DELETE`, `MKCOL`, `MOVE`, Basic authentication, index pages that can hide files, `Location` replies; `PROPFIND` answers 405), and by `int mock_sftp_main(const char *mode)` (SFTP version 3 on stdin and stdout). Every mock records the raw requests in `log` (the SFTP one in a file).
 
-- [ ] **Step 1: Move the FTP mock to its header.** `api-sessions` must pass unchanged.
+- [x] **Step 1: Move the FTP mock to its header.** `api-sessions` must pass unchanged.
 
-- [ ] **Step 2: Write the failing tests in `tests/api-fs-remote.cc`**
+- [x] **Step 2: Write the failing tests in `tests/api-fs-remote.cc`**
 
   - `test_ftp_list()`: structured entries over a data connection: size, type, mode, symlink target; `itself`; a missing directory gives `NOT_FOUND`; a second list uses the cache (no second `LIST` in the log), and `refresh = 1` sends one. Without `exact` the log has no `MDTM` or `SIZE`; with `exact = 1` it has one per file.
   - `test_http_list()`: the index page of the HTTP mock; a 404 gives `NOT_FOUND`.
@@ -532,9 +532,9 @@ Four leaks exist today:
   - `test_http_credentials_end_with_the_session()` (Review Focus 6): list as `alice` with the right password; close the session; a new session as `alice` with a wrong password gets 401 and never sends the old `Authorization` value (mock log). After a listing with a relative redirect the `SessionPool` count is unchanged.
   - `test_connection_reuse()`: three lists in a row cause one login; after `LoginSession` the next list logs in again.
 
-- [ ] **Step 3: Run `bash tools/dev/verify.sh static`** — expected: FAIL, remote sessions are refused.
+- [x] **Step 3: Run `bash tools/dev/verify.sh static`** — expected: FAIL, remote sessions are refused.
 
-- [ ] **Step 4: Implement `RemoteFsBackend`**
+- [x] **Step 4: Implement `RemoteFsBackend`**
 
   - Members in this order: `SMTaskRef<FileAccess> fa`, `FileAccessRefS ref` (non-owning; `GetFileInfo` keeps a reference to it), `SMTaskRef<GetFileInfo> info`. `Abort()` and the destructor release `info` first: its `PrepareToDie` uses the session (`src/GetFileInfo.cc:108`).
   - `StartList`: `fa->SetCwd(origin)`, then `new GetFileInfo(ref, path, itself)`, `DontPrependPath()`, `Need(need)`, `UseCache(!refresh)`. `need` decides the cost: with `DATE` or a missing `SIZE`, core sends one `MDTM`/`SIZE`/`HEAD` per entry (`src/NetAccess.cc:588-591`), also for names that are not operable. Callers pass `NAME | TYPE` for `list` without `exact`, walks, patterns and `rm`; plus `SIZE` for `du`; plus `MODE` for a relative `chmod`; `ALL_INFO` only for `list` with `exact`. Fields the listing contains anyway are always returned. `origin` is the clone's cwd at start; an empty path becomes `"."`.
@@ -542,9 +542,9 @@ Four leaks exist today:
   - Errors: `api_map_access_error(info->ErrorCode())`, text through `api_redact_error_text`.
   - Idle worker: the service stores the object from `TakeWorker()` under the session id in an `SMTaskRef`, replacing the previous one.
 
-- [ ] **Step 5: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 5: Run `bash tools/dev/verify.sh`** — expected: all gates PASS with 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 6: Commit** — `feat(api): list remote directories through operation-owned connections`
+- [x] **Step 6: Commit** — `feat(api): list remote directories through operation-owned connections`
 
 ---
 

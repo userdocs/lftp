@@ -995,7 +995,10 @@ int remove_tags(char *buf)
       buf[i] = 0;
      }
    }
-   return ++zero;
+   // The text is compacted and terminated now; its length is what is left. (The
+   // old "++zero" gave 1 for an empty text, and callers then wrote a terminator
+   // one byte past it.)
+   return strlen(buf);
 }
 
 void rtrim(char *s)

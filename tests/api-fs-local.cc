@@ -1883,15 +1883,19 @@ static void test_list_operation()
       done = run_list(f, list_params(0), id);
       assert(!strcmp(S(done.op_id), "f8"));
 
-      // A remote session cannot be listed yet.
+      // A remote session starts an operation of its own (api-fs-remote lists through
+      // it); here it is cancelled before it reaches a server, and a bad operand
+      // is still refused first.
       ApiSessionOpenParams rp;
       rp.url_or_host.set("ftp://127.0.0.1:1/");
       ApiSessionInfo ri;
       assert(f.sessions.OpenSession(rp, &ri).ok());
-      ApiStatus st = f.fs.StartList(ri.session_id, list_params(0), &none);
-      assert(st.code == LFTP_API_ERR_INTERNAL);
-      assert(strstr(S(st.message), "remote sessions are not supported yet"));
+      assert(f.fs.StartList(ri.session_id, list_params("a\nb"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartList(ri.session_id, list_params(0), &none).ok());
+      assert(f.fs.CancelOperation(none.op_id).ok());
+      assert(f.fs.ReleaseOperation(none.op_id).ok());
       assert(f.sessions.CloseSession(ri.session_id, true).ok());
+      f.fs.ReleaseSession(ri.session_id, true);
 
       // The record that is returned may be the one the arguments come from.
       ApiFsOperation again;

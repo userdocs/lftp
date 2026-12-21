@@ -1,6 +1,6 @@
 check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
 if WITH_API
-  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local
+  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote
 endif
 check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
 
@@ -14,10 +14,14 @@ AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/lib -I$(top_srcdir)/trio -
 if WITH_MODULES
   PROTO_FTP =
   PROTO_HTTP =
+  PROTO_SFTP =
+  PROTO_FISH =
   TESTS_ENVIRONMENT = LFTP_MODULE_PATH=$(top_builddir)/src/.libs:$(builddir)/.libs
 else
   PROTO_FTP  = $(top_builddir)/src/proto-ftp.la
   PROTO_HTTP = $(top_builddir)/src/proto-http.la
+  PROTO_SFTP = $(top_builddir)/src/proto-sftp.la
+  PROTO_FISH = $(top_builddir)/src/proto-fish.la
 endif
 
 LIBTASKS = $(top_builddir)/src/liblftp-tasks.la
@@ -52,6 +56,10 @@ if WITH_API
   api_fs_local_SOURCES = api-fs-local.cc
   api_fs_local_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
   api_fs_local_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
+
+  api_fs_remote_SOURCES = api-fs-remote.cc
+  api_fs_remote_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  api_fs_remote_LDADD = $(top_builddir)/src/liblftp-api.la $(PROTO_FTP) $(PROTO_HTTP) $(PROTO_SFTP) $(PROTO_FISH) $(LIBJOBS) $(LIBTASKS)
 endif
 
 check_LTLIBRARIES = module1.la
@@ -59,4 +67,4 @@ module1_la_SOURCES = module1.cc
 module1_la_LDFLAGS  = -module -avoid-version -rpath $(abs_builddir)/.libs
 
 TESTS = $(check_PROGRAMS) $(check_SCRIPTS)
-EXTRA_DIST = $(check_SCRIPTS)
+EXTRA_DIST = $(check_SCRIPTS) api-mock-ftp.h api-mock-fs.h

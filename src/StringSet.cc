@@ -82,7 +82,8 @@ void StringSet::AppendFormat(const char *f,...)
 void StringSet::MoveHere(StringSet &o)
 {
    set.set(o.set);
-   o.set.borrow();
+   // The strings now belong to `set`; only the pointer array of `o` is left to free.
+   xfree(o.set.borrow());
 }
 
 char *StringSet::Pop(int i)

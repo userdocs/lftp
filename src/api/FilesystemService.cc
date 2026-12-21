@@ -24,6 +24,7 @@
 #include "api/FsOperation.h"
 #include "api/FsPath.h"
 #include "api/LocalFsBackend.h"
+#include "api/RemoteFsBackend.h"
 
 namespace lftp_api {
 
@@ -197,23 +198,30 @@ ApiStatus FilesystemService::StartList(const char *session_id, const lftp_api_fs
    if(!st.ok())
       return st;
 
-   // 3. The session's identity and directory, as they are now.
+   // 3. The session's identity and directory, as they are now; 4. the backend.
    FileAccess *raw = 0;
    st = sessions.CloneForOperation(session_id, &raw);
    if(!st.ok())
       return st;
    SMTaskRef<FileAccess> clone(raw);
-   if(strcmp(clone->GetProto(), "file") != 0)
-      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "remote sessions are not supported yet", "session_id");
-   // A file: session needs nothing but its directory from the clone.
-   xstring_c cwd;
-   cwd.set(api_nz(clone->GetCwd().path.get()));
-   clone.unset();
-   if(!api_has(cwd))
-      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
+   Ref<FsBackend> backend;
+   if(!strcmp(clone->GetProto(), "file")) {
+      // A file: session needs nothing but its directory from the clone.
+      xstring_c cwd;
+      cwd.set(api_nz(clone->GetCwd().path.get()));
+      clone.unset();
+      if(!api_has(cwd))
+         return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
+      backend = new LocalFsBackend(policy, cwd);
+   } else {
+      // A remote name may not carry a control character: the server would take it for a command.
+      st = fs_check_operand(operand, false, "path");
+      if(!st.ok())
+         return st;
+      backend = new RemoteFsBackend(clone.borrow());
+   }
 
-   // 4. The backend; 5. the path, confined by the policy before anything is opened.
-   Ref<FsBackend> backend(new LocalFsBackend(policy, cwd));
+   // 5. The path, confined by the policy before anything is opened.
    xstring resolved;
    st = backend->Resolve(operand, !p.itself, &resolved);
    if(!st.ok())

@@ -240,7 +240,11 @@ ApiStatus FsListOperation::Begin(const char *operand, const char *resolved_path,
    resolved.set(resolved_path);
    itself = itself_only;
    refresh = refresh_cache;
-   unsigned need = exact ? (FileInfo::SIZE | FileInfo::DATE) : 0;
+   // What the caller cannot do without. A remote backend asks the server for each
+   // missing bit of every entry (one request per file), so only `exact` asks for more.
+   unsigned need = FileInfo::NAME | FileInfo::TYPE;
+   if(exact)
+      need |= FileInfo::SIZE | FileInfo::DATE;
    // A directory is read no further than this operation could keep.
    Backend()->SetScanLimit(Limits().max_entries, BudgetLeft(), static_cast<long long>(sizeof(ApiFsEntry)));
    return Backend()->StartList(resolved_path, itself, refresh, need);

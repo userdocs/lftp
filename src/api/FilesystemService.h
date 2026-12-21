@@ -128,6 +128,8 @@ public:
    // worker of this service: the owner of the session calls this afterwards, with
    // cancel_running true when the operations must not go on.
    void ReleaseSession(const char *session_id, bool cancel_running);
+   // Idle connections kept for the next operation, one per session at most.
+   int IdleWorkerCount() const { return workers.count(); }
 };
 
 } // namespace lftp_api
