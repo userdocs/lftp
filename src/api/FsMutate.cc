@@ -47,6 +47,24 @@ static bool proto_is_fish(const char *p)
    return !strcmp(p, "fish");
 }
 
+// A FISH listing that succeeded always holds ".", because of `ls -la`. When the server refuses
+// to read the directory the error goes to stderr and the listing is empty, yet successful: it
+// proves nothing about the names in it.
+bool FsMutateOperation::ParentListingRefused()
+{
+   if(!proto_is_fish(Backend()->Protocol()))
+      return false;
+   for(int i = 0; i < look_set->count(); i++) {
+      const char *n = (*look_set)[i]->name;
+      while(n && *n == ' ')   // a uutils `ls` indents the names when one of them has a quote
+         n++;
+      if(n && !strcmp(n, "."))
+         return false;
+   }
+   ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server did not list the parent directory", "path"));
+   return true;
+}
+
 // Protocols whose mkdir takes a "create the parents too" flag that works.
 static bool proto_makes_parents(const char *p)
 {
@@ -485,6 +503,8 @@ bool FsMutateOperation::StageChmodParent()
       ItemFail(look_err);   // the parent is not listed: the type of the name is not known
       return true;
    }
+   if(ParentListingRefused())
+      return true;
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, leaf))
@@ -538,6 +558,8 @@ bool FsMutateOperation::StageTargetParent()
       ItemFail(look_err);   // not listed: nothing proves that the target is not there
       return true;
    }
+   if(ParentListingRefused())
+      return true;
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, leaf)) {
@@ -702,6 +724,8 @@ bool FsMutateOperation::StageCompParent()
       ItemFail(look_err);
       return true;
    }
+   if(ParentListingRefused())
+      return true;
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, comp_names[ci])) {

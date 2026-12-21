@@ -3580,6 +3580,44 @@ static void hidden_link_fish_case()
    f.fs.ReleaseSession(sid, true);
 }
 
+// A parent listing that the server refuses is empty, but successful: it proves nothing.
+static void test_fish_refused_parent_listing()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/dir"), 0700) == 0);
+   assert(symlink("missing", d.sub("fish-root/dir/d")) == 0);
+   assert(mkdir(d.sub("fish-root/open"), 0700) == 0);
+   write_file(d.sub("fish-root/a"), "a");
+   write_file(d.sub("fish-root/b"), "b");
+   write_file(d.sub("fish-root/dir/f"), "f");
+   assert(chmod(d.sub("fish-root/dir/f"), 0644) == 0);
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"),
+      "#!/bin/sh\ncase \"$PWD:$*\" in */dir:-la*|*-la*/dir) echo \"ls: cannot open directory 'dir': Permission denied\" >&2; exit 2;; esac\n"
+      "exec /bin/ls \"$@\"\n", script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   struct stat st;
+   MutCall c = m_mv(f, sid, "a", "dir/d", false);
+   CHECK_CALL("fish mv onto a name in a refused listing", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(lstat(d.sub("fish-root/dir/d"), &st) == 0 && S_ISLNK(st.st_mode));
+   CHECK(lstat(d.sub("fish-root/a"), &st) == 0);
+   c = m_chmod(f, sid, "dir/f", "600");
+   CHECK_CALL("fish chmod in a refused listing", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(stat(d.sub("fish-root/dir/f"), &st) == 0 && (st.st_mode & 07777) == 0644);
+   c = m_mkdir(f, sid, "dir/new/deeper", true);
+   CHECK_CALL("fish mkdir -p in a refused listing", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(lstat(d.sub("fish-root/dir/new"), &st) != 0);
+   c = m_mv(f, sid, "b", "open/b", false);
+   CHECK_CALL("fish mv into an empty readable directory", c, c.done());
+   CHECK(stat(d.sub("fish-root/open/b"), &st) == 0);
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
 static void test_hidden_links_are_not_changed()
 {
    hidden_link_ftp_case();
@@ -3778,6 +3816,7 @@ int main(int argc, char **argv)
    RUN(test_remote_ln_keeps_link_text);
    RUN(test_mkdir_parents_types);
    RUN(test_hidden_links_are_not_changed);
+   RUN(test_fish_refused_parent_listing);
    RUN(test_change_counted_before_timeout);
    return 0;
 }

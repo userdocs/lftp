@@ -114,6 +114,7 @@ class FsMutateOperation : public FsOperation {
    bool StagePrelist();
    bool StageChmodParent();
    bool StageChmodLook();
+   bool ParentListingRefused();
    bool PlanChmod(const FileInfo &fi);
    bool StageTargetParent();
    bool StageTargetLook();
