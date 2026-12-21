@@ -46,7 +46,9 @@ void fs_join(const char *dir, const char *name, xstring &out)
    name = api_nz(name);
    xstring r;
    if(!*dir) {
-      if(*name == '~')
+      // "~x" is a home directory, "bm:x", "slot:x" and "file:x" are URLs: with
+      // nothing before them they would not be valid operands, so they get "./".
+      if(*name == '~' || api_looks_like_url(name))
          r.set("./");
       r.append(name);
    } else {

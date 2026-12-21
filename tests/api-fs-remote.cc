@@ -27,9 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
+#include "api/ApiText.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
 #include "api/SessionSlotService.h"
@@ -236,6 +238,17 @@ static void open_verified(RemoteFixture &f, const char *url, xstring &id)
    wait_ready(f, id);
 }
 
+// Opens a verified SFTP or FISH session on a host name that no earlier test used:
+// a connection that an earlier test left in the pool would be taken over, with its
+// old directory and its old log file.
+static void open_mock_verified(RemoteFixture &f, const char *scheme, xstring &id)
+{
+   static int serial = 0;
+   xstring url;
+   url.setf("%s://test:pw@mock%s%d", scheme, scheme, ++serial);
+   open_verified(f, url, id);
+}
+
 // Opens a session without verifying it.
 static void open_session(RemoteFixture &f, const char *url, xstring &id)
 {
@@ -363,6 +376,43 @@ static void pump_n(RemoteFixture &f, int n)
 {
    for(int i = 0; i < n; i++)
       pump(f);
+}
+
+static long now_ms()
+{
+   struct timespec ts;
+   (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+   return static_cast<long>(ts.tv_sec) * 1000 + static_cast<long>(ts.tv_nsec / 1000000);
+}
+
+// A timeout for an operation that must end by timing out: long enough, whatever
+// the speed of the machine, for the same operation to have reached the stalled
+// server, which the cases that do not time out have measured (`reach_ms`).
+static long stall_timeout_ms(long reach_ms)
+{
+   const long t = 4 * reach_ms;
+   return t < 400 ? 400 : t;
+}
+
+// True when a line of the server's log is the command `verb` (the log has "cN COMMAND ...").
+static bool ftp_command(const MockFtpServer &srv, const char *verb)
+{
+   const size_t n = strlen(verb);
+   const char *p = srv.log.get() ? srv.log.get() : "";
+   while(*p) {
+      if(*p == 'c') {
+         const char *q = p + 1;
+         while(*q >= '0' && *q <= '9')
+            q++;
+         if(q > p + 1 && *q == ' ' && !strncasecmp(q + 1, verb, n) && (q[1 + n] == ' ' || q[1 + n] == '\n'))
+            return true;
+      }
+      p = strchr(p, '\n');
+      if(!p)
+         break;
+      p++;
+   }
+   return false;
 }
 
 // Pumps until the server has seen `needle`.
@@ -595,11 +645,17 @@ static void test_http_list()
    CHECK(e && e->operable && !strcmp(S(e->path), "a.txt") && e->has_size && e->size == 5);
    CHECK(find_entry(list, "b.bin")->size == 10);
    CHECK(find_entry(list, "sub")->type == LFTP_API_FS_TYPE_DIRECTORY);
+   // without exact the index is all that is read: no request per entry
+   CHECK(!srv.Saw("HEAD /pub/a.txt") && !srv.Saw("HEAD /pub/b.bin") && !srv.Saw("HEAD /pub/sub"));
    done = run_list(f, sid, list_params("sub"), id);
    CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
    CHECK(!strcmp(S(fetch_entries(f, id)[0]->path), "sub/inner"));
    done = run_list(f, sid, list_params("nope"), id);
    CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   // exact asks for each entry
+   done = run_list(f, sid, list_params(0, false, true, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+   CHECK(srv.Saw("HEAD /pub/a.txt") && srv.Saw("HEAD /pub/b.bin"));
 }
 
 // Review focus 3: a redirect in a listing is data, never a connection.
@@ -699,6 +755,9 @@ static void test_http_redirect_default_port()
 // session is closed, the time runs out, or the context goes away.
 static void held_redirect_case(int how)
 {
+   // how 0 measures how long the server takes to see the held HEAD; the timeout
+   // of how 1 is a multiple of it, so that no machine is too slow for it
+   static long reach_ms = 1;
    MockHttpServer srv;
    srv.tree.AddFile("/pub/sub", "x");
    srv.tree.AddDir("/sub");
@@ -711,20 +770,26 @@ static void held_redirect_case(int how)
    open_session(*f, url, sid);
    lftp_api_fs_list_params_t p = list_params(0, false, false, true);
    if(how == 1)
-      p.limits.timeout_ms = 300;
+      p.limits.timeout_ms = stall_timeout_ms(reach_ms);
    ApiFsOperation op;
+   const long t0 = now_ms();
    assert(f->fs.StartList(sid, p, &op).ok());
    id.set(S(op.op_id));
-   wait_http_log(*f, srv, "HEAD /sub/");
-   pump_n(*f, 20);
-   assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
-   if(how == 0) {
-      assert(f->sessions.CloseSession(sid, true).ok());
-      f->fs.ReleaseSession(sid, true);
-      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
-   } else if(how == 1) {
+   if(how == 1) {
+      // the time is up whether or not the HEAD was seen: assume neither
       op = wait_op(*f, id);
       CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+   } else {
+      wait_http_log(*f, srv, "HEAD /sub/");
+      if(now_ms() - t0 > reach_ms)
+         reach_ms = now_ms() - t0;
+      pump_n(*f, 20);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      if(how == 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      }
    }
    pump_n(*f, 20);
    delete f;   // how == 2: the context goes while the answer is held
@@ -767,7 +832,7 @@ static void test_http_credentials_end_with_the_session()
    http_url(srv, "alice:wrong@", "/pub/", url);
    open_session(f, url, sid);
    done = run_list(f, sid, list_params(0), id);
-   CHECK(done.state == LFTP_API_FS_FAILED);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
    CHECK(strstr(srv.log.get() + mark, right.get()) == 0);
    CHECK(strstr(srv.log.get() + mark, " /pub/ HTTP") != 0 && strstr(srv.log.get() + mark, wrong.get()) != 0);
    assert(f.sessions.CloseSession(sid, true).ok());
@@ -819,7 +884,7 @@ static void test_sftp_open_and_list()
    set_sftp_program("plain", d.sub("sftp.log"));
    RemoteFixture f;
    xstring sid, id;
-   open_verified(f, "sftp://test:pw@mocksftp", sid);
+   open_mock_verified(f, "sftp", sid);
    xstring text;
    read_text(d.sub("sftp.log"), text);
    CHECK(strstr(text.get(), "INIT") && strstr(text.get(), "REALPATH"));
@@ -855,7 +920,7 @@ static void test_fish_open_and_list()
    set_fish_program(script);
    RemoteFixture f;
    xstring sid, id;
-   open_verified(f, "fish://test:pw@mockfish", sid);
+   open_mock_verified(f, "fish", sid);
 
    ApiFsOperation done = run_list(f, sid, list_params(0), id);
    CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK);
@@ -884,7 +949,7 @@ static void test_hostile_names_stay_data()
    {
       RemoteFixture f;
       xstring sid, id;
-      open_verified(f, "sftp://test:pw@mocksftp", sid);
+      open_mock_verified(f, "sftp", sid);
       ApiFsOperation done = run_list(f, sid, list_params(0), id);
       CHECK(done.state == LFTP_API_FS_DONE);
       xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
@@ -898,6 +963,20 @@ static void test_hostile_names_stay_data()
       done = run_list(f, sid, list_params("./~root"), id);
       CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
       CHECK(!strcmp(S(fetch_entries(f, id)[0]->name), "~root"));
+      // a name that is a URL when typed bare gets "./" in front, so that its path
+      // is a valid operand: list it again
+      static const char *const url_like[][2] = { { "bm:x", "./bm:x" }, { "slot:y", "./slot:y" }, { "file:z", "./file:z" } };
+      for(size_t i = 0; i < sizeof(url_like) / sizeof(url_like[0]); i++) {
+         done = run_list(f, sid, list_params(0), id);
+         CHECK(done.state == LFTP_API_FS_DONE);
+         e = find_entry(fetch_entries(f, id), url_like[i][0]);
+         CHECK(e != 0 && e->operable && !strcmp(S(e->path), url_like[i][1]));
+         xstring operand;
+         operand.set(S(e->path));
+         done = run_list(f, sid, list_params(operand), id);
+         CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+         CHECK(!strcmp(S(fetch_entries(f, id)[0]->name), url_like[i][0]));
+      }
       // and a client operand with a newline is refused before anything starts
       ApiFsOperation none;
       CHECK(f.fs.StartList(sid, list_params("a\nDELE victim"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
@@ -905,6 +984,8 @@ static void test_hostile_names_stay_data()
    }
    xstring text;
    read_text(d.sub("sftp.log"), text);
+   // the log is there (INIT is the first request), so the checks below can fail
+   CHECK(strstr(text.get(), "INIT") != 0 && strstr(text.get(), "OPENDIR") != 0);
    CHECK(!strstr(text.get(), "REMOVE") && !strstr(text.get(), "victim"));
 
    // FTP
@@ -922,9 +1003,13 @@ static void test_hostile_names_stay_data()
       open_session(f, url, sid);
       ApiFsOperation done = run_list(f, sid, list_params(0), id);
       CHECK(done.state == LFTP_API_FS_DONE);
+      // pub, the CR name, ~tilde and ok: lftp's "ls -l" parser drops the names with a
+      // slash, and they must not come back under another name
+      CHECK(done.entry_count == 4);
       xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
-      // lftp's "ls -l" parser drops a name with a slash; if it ever passes one on,
-      // it must be data that cannot be used as an operand
+      CHECK(!any_entry_contains(list, "evil") && !any_entry_contains(list, "passwd"));
+      CHECK(find_entry(list, "../evil") == 0 && find_entry(list, "/etc/passwd") == 0);
+      // were one passed on, it must be data that cannot be used as an operand
       const ApiFsEntry *e = find_entry(list, "../evil");
       CHECK(e == 0 || (!e->operable && !strcmp(S(e->path), "")));
       e = find_entry(list, "/etc/passwd");
@@ -939,6 +1024,14 @@ static void test_hostile_names_stay_data()
       CHECK(f.fs.StartList(sid, list_params("a\rb"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
       pump_n(f, 50);
       CHECK(!srv.Saw("DELE") && !srv.Saw("victim"));
+      // exact asks for the details of every entry, the CR name's too: the CR is
+      // sent with the NUL that makes it part of the name, so no second command
+      // follows it (the mock logs up to the NUL, and a bare CR would show "\rDELE")
+      done = run_list(f, sid, list_params(0, false, true, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 4);
+      CHECK(srv.Saw("MDTM ok"));
+      CHECK(!ftp_command(srv, "DELE") && !srv.Saw("\rDELE") && !srv.Saw("victim"));
+      CHECK(ftp_command(srv, "MDTM") && srv.Saw("MDTM a\r\n"));
    }
 
    // FISH
@@ -950,7 +1043,7 @@ static void test_hostile_names_stay_data()
       set_fish_program(script);
       RemoteFixture f;
       xstring sid;
-      open_verified(f, "fish://test:pw@mockfish", sid);
+      open_mock_verified(f, "fish", sid);
       ApiFsOperation none;
       CHECK(f.fs.StartList(sid, list_params("a\nrm victim"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
       CHECK(f.fs.StartList(sid, list_params("x;rm victim\n"), &none).code == LFTP_API_ERR_INVALID_ARGUMENT);
@@ -961,6 +1054,265 @@ static void test_hostile_names_stay_data()
 }
 
 // ---------------------------------------------------------------------------
+// Missing paths, hidden files, refused access
+// ---------------------------------------------------------------------------
+
+// A fake `ls` in front of the real one on the remote side of a FISH session:
+// "ls -lLd NAME" (what core asks for a path no listing shows) prints `reply`;
+// everything else goes to the real `ls`.
+static void make_fish_script_with_ls(const Dirs &d, const char *dir_arg, const char *ls_body, xstring &script)
+{
+   xstring dir;   // Dirs::sub() returns a buffer that the next call may reuse
+   dir.set(dir_arg);
+   xstring bin;
+   bin.set(d.sub("fake-bin"));
+   assert(mkdir(bin, 0700) == 0);
+   xstring ls;
+   ls.setf("%s/ls", bin.get());
+   write_file(ls, ls_body);
+   assert(chmod(ls, 0700) == 0);
+   script.set(d.sub("fish-server.sh"));
+   xstring body;
+   body.setf("#!/bin/sh\necho FISH:\ncd '%s' || exit 1\nPATH='%s':\"$PATH\"\nexport PATH\nexec /bin/sh\n", dir.get(),
+             bin.get());
+   write_file(script, body);
+   assert(chmod(script, 0700) == 0);
+}
+
+// busybox, BSD and macOS answer a missing path with a message that is not an
+// "ls -l" line, and some servers with nothing: neither may crash the client.
+static void fish_missing_case(const char *ls_body)
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.txt"), "hello");
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"), ls_body, script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   ApiFsOperation done = run_list(f, sid, list_params("nope"), id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   CHECK(done.entry_count == 0);
+   // the connection is still good
+   done = run_list(f, sid, list_params(0), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   done = run_list(f, sid, list_params("a.txt"), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+}
+
+static void test_fish_missing_path_replies()
+{
+   fish_missing_case("#!/bin/sh\ncase \"$1\" in -lLd) echo \"ls: $2: No such file or directory\";; *) exec /bin/ls \"$@\";; esac\n");
+   fish_missing_case("#!/bin/sh\ncase \"$1\" in -lLd) :;; *) exec /bin/ls \"$@\";; esac\n");
+}
+
+// A listed "./~name" can be listed again; it is never asked for as "~name", which
+// FTP servers read as a home directory and HTTP as the resource /~name.
+static void test_tilde_names_list_again()
+{
+   {
+      MockFtpServer srv;
+      srv.tree.AddFile("/home/alice/~tilde", "tt");
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid, id;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_DONE);
+      const ApiFsEntry *e = find_entry(fetch_entries(f, id), "~tilde");
+      CHECK(e != 0 && e->operable && !strcmp(S(e->path), "./~tilde"));
+      done = run_list(f, sid, list_params("./~tilde"), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      e = fetch_entries(f, id)[0];
+      CHECK(!strcmp(S(e->name), "~tilde") && e->has_size && e->size == 2);
+      done = run_list(f, sid, list_params("./~tilde", false, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      CHECK(!strcmp(S(fetch_entries(f, id)[0]->name), "~tilde"));
+      // found in the listing of its directory, so no per-file request was needed
+      CHECK(!srv.Saw("MDTM") && !srv.Saw("SIZE"));
+   }
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/~bob", "12345");
+      srv.tree.AddFile("/~bob", "123456789012");   // the decoy: another resource of another size
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      // The index parser of core leaves out every link that starts with "~", so
+      // the file is not in the listing of /pub/: it is found by asking for it. The
+      // request names "./~bob" (this directory's file), not "~bob" (the resource
+      // /~bob, the decoy).
+      ApiFsOperation done;
+      const ApiFsEntry *e = 0;
+      for(int exact = 0; exact < 2; exact++) {
+         done = run_list(f, sid, list_params("./~bob", false, true, exact != 0), id);
+         CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+         e = fetch_entries(f, id)[0];
+         CHECK(!strcmp(S(e->name), "~bob") && e->has_size && e->size == 5);
+      }
+      CHECK(!srv.Saw(" /~bob "));   // the decoy was never requested
+   }
+}
+
+// A file that its directory's LIST hides is found without `exact`; a directory
+// listing without `exact` asks for nothing per entry.
+static void test_hidden_ftp_file()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddFile("/home/alice/.htaccess", "Options -Indexes");
+   srv.tree.Find("/home/alice/.htaccess")->hidden = true;
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+
+   ApiFsOperation done = run_list(f, sid, list_params(0), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 5);
+   CHECK(find_entry(fetch_entries(f, id), ".htaccess") == 0);
+   CHECK(!srv.Saw("MDTM") && !srv.Saw("SIZE"));
+
+   done = run_list(f, sid, list_params(".htaccess"), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.error_code == LFTP_API_OK && done.entry_count == 1);
+   const ApiFsEntry *e = fetch_entries(f, id)[0];
+   CHECK(!strcmp(S(e->name), ".htaccess") && e->operable && !strcmp(S(e->path), ".htaccess"));
+   CHECK(e->has_mtime);
+   CHECK(srv.Saw("MDTM .htaccess"));
+
+   done = run_list(f, sid, list_params(".htaccess", false, true, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   e = fetch_entries(f, id)[0];
+   CHECK(e->has_size && e->size == 16 && e->has_mtime);
+   // a name that is not there at all stays missing
+   done = run_list(f, sid, list_params(".nothing"), id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+}
+
+// Refused access and failures of the server are not "not found".
+static void test_access_errors()
+{
+   // HTTP
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/a.txt", "hello");
+      srv.tree.AddDir("/pub/forbid");     // the index is refused (GET only)
+      srv.Fail("/pub/forbid", 403, true);
+      srv.tree.AddDir("/pub/locked");     // everything is refused
+      srv.Fail("/pub/locked", 403);
+      srv.tree.AddDir("/pub/broken");
+      srv.Fail("/pub/broken", 500);
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+
+      ApiFsOperation done = run_list(f, sid, list_params("nope"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+      done = run_list(f, sid, list_params("locked"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "403") != 0);
+      done = run_list(f, sid, list_params("broken"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "500") != 0);
+
+      done = run_list(f, sid, list_params("forbid"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "403") != 0 && strstr(S(done.error_message), "[cached]") == 0);
+      const int gets = srv.Count("GET /pub/forbid/");
+      CHECK(gets >= 1);
+      // the same refusal again comes from the cache, with the same code
+      done = run_list(f, sid, list_params("forbid"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "[cached]") != 0);
+      CHECK(srv.Count("GET /pub/forbid/") == gets);
+   }
+   // HTTP: the wrong password (401)
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/a.txt", "hello");
+      srv.RequireAuth("alice", "right");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "alice:wrong@", "/pub/", url);
+      open_session(f, url, sid);
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "401") != 0 && strstr(S(done.error_message), "wrong") == 0);
+   }
+   // SFTP: permission denied
+   {
+      Dirs d;
+      set_sftp_program("denied", d.sub("sftp.log"));
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "sftp", sid);
+      ApiFsOperation done = run_list(f, sid, list_params("locked"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "ermission") != 0);
+      done = run_list(f, sid, list_params("nope"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+      done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_DONE);
+   }
+   // FTP: the login is refused
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid, id;
+      ftp_url(srv, "dave", "secret99", url);
+      open_session(f, url, sid);
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      CHECK(strstr(S(done.error_message), "secret99") == 0);
+   }
+   // FTP: the server goes away in the middle of the listing
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      srv.drop_data = true;
+      // lftp waits before it connects again; not for this test
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, "0") == 0);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid, id;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_FAILED && done.error_code != LFTP_API_ERR_NOT_FOUND);
+      CHECK(done.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, "15") == 0);
+   }
+}
+
+// NO_ACCESS (refused or failed, nothing known about the file) is not "not found"
+// for the API, and it reads like NO_FILE for everybody else.
+static void test_access_error_mapping()
+{
+   CHECK(api_map_access_error(FileAccess::NO_FILE) == LFTP_API_ERR_NOT_FOUND);
+   CHECK(api_map_access_error(FileAccess::NO_ACCESS) == LFTP_API_ERR_REMOTE_PROTOCOL);
+   CHECK(api_map_access_error(FileAccess::LOGIN_FAILED) == LFTP_API_ERR_REMOTE_PROTOCOL);
+   CHECK(api_map_access_error(FileAccess::FATAL) == LFTP_API_ERR_REMOTE_PROTOCOL);
+   CHECK(api_map_access_error(FileAccess::NOT_SUPP) == LFTP_API_ERR_REMOTE_PROTOCOL);
+   CHECK(api_map_access_error(FileAccess::SEE_ERRNO) == LFTP_API_ERR_REMOTE_PROTOCOL);
+   SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "example.test"));
+   CHECK(fa.get() != 0);
+   xstring no_file;
+   no_file.set(fa->StrError(FileAccess::NO_FILE));
+   CHECK(no_file.length() > 0);
+   CHECK_EQ(fa->StrError(FileAccess::NO_ACCESS), no_file.get());
+}
+
+// ---------------------------------------------------------------------------
 // Lifecycle
 // ---------------------------------------------------------------------------
 
@@ -968,6 +1320,10 @@ static void test_hostile_names_stay_data()
 // stall_login: the server never answers PASS; else it never sends the listing.
 static void lifecycle_case(int how, bool stall_login)
 {
+   // The cases that do not time out measure how long the stalled point takes to
+   // be reached; the timeout of case 3 is a multiple of it (cases run in order).
+   static long reach_login_ms = 1, reach_data_ms = 1;
+   long &reach_ms = stall_login ? reach_login_ms : reach_data_ms;
    MockFtpServer srv;
    ftp_tree(srv);
    srv.stall_pass = stall_login;
@@ -981,13 +1337,22 @@ static void lifecycle_case(int how, bool stall_login)
 
    lftp_api_fs_list_params_t p = list_params(0);
    if(how == 3)
-      p.limits.timeout_ms = 400;
+      p.limits.timeout_ms = stall_timeout_ms(reach_ms);
    ApiFsOperation op;
+   const long t0 = now_ms();
    assert(f->fs.StartList(sid, p, &op).ok());
    id.set(S(op.op_id));
-   wait_log(*f, srv, stall_login ? "PASS " : "LIST");
-   pump_n(*f, 30);
-   assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+   if(how == 3) {
+      // the time is up whether or not the server was reached: assume neither
+      op = wait_op(*f, id);
+      CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+   } else {
+      wait_log(*f, srv, stall_login ? "PASS " : "LIST");
+      if(now_ms() - t0 > reach_ms)
+         reach_ms = now_ms() - t0;
+      pump_n(*f, 30);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+   }
 
    if(how == 0) {
       assert(f->sessions.CloseSession(sid, true).ok());
@@ -996,9 +1361,6 @@ static void lifecycle_case(int how, bool stall_login)
    } else if(how == 2) {
       assert(f->fs.CancelOperation(id).ok());
       assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
-   } else if(how == 3) {
-      op = wait_op(*f, id);
-      CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
    }
    if(how != 1) {
       // a cancelled or timed out operation leaves no connection behind
@@ -1030,10 +1392,156 @@ static void test_remote_lifecycle()
    }
 }
 
+// Pumps until the log of the SFTP mock has `needle`.
+static void wait_sftp_log(RemoteFixture &f, const char *log_path_arg, const char *needle)
+{
+   xstring log_path, text;
+   log_path.set(log_path_arg);   // an argument from Dirs::sub() is in a buffer that lftp reuses
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      read_text(log_path, text);
+      if(strstr(text.get(), needle))
+         return;
+      pump(f);
+   }
+   fail_wait(needle);
+}
+
+// Cancel, timeout, closing the session and destroying the context, while a
+// stalled SFTP server holds an operation (how: 0 close, 1 destroy, 2 cancel, 3 time out).
+static void sftp_lifecycle_case(int how)
+{
+   static long reach_ms = 1;
+   Dirs d;
+   set_sftp_program("stall", d.sub("sftp.log"));
+   const int pooled = pool_count();
+   RemoteFixture *f = new RemoteFixture;
+   xstring sid, id;
+   open_mock_verified(*f, "sftp", sid);
+
+   lftp_api_fs_list_params_t p = list_params("sub");
+   if(how == 3)
+      p.limits.timeout_ms = stall_timeout_ms(reach_ms);
+   ApiFsOperation op;
+   const long t0 = now_ms();
+   assert(f->fs.StartList(sid, p, &op).ok());
+   id.set(S(op.op_id));
+   if(how == 3) {
+      op = wait_op(*f, id);
+      CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+   } else {
+      wait_sftp_log(*f, d.sub("sftp.log"), "OPENDIR");
+      if(now_ms() - t0 > reach_ms)
+         reach_ms = now_ms() - t0;
+      pump_n(*f, 30);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      if(how == 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      } else if(how == 2) {
+         assert(f->fs.CancelOperation(id).ok());
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      }
+   }
+   if(how != 1) {
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      pump_n(*f, 30);
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      assert(f->fs.ReleaseOperation(id).ok());
+      if(how != 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+      }
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+static void test_sftp_lifecycle()
+{
+   for(int how = 0; how < 4; how++)
+      sftp_lifecycle_case(how);
+}
+
+// The same for FISH: a fake `ls` that never answers stalls the listing.
+static void fish_lifecycle_case(int how)
+{
+   static long reach_ms = 1;
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.txt"), "hello");
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nexec sleep 20\n", script);
+   set_fish_program(script);
+   const int pooled = pool_count();
+   RemoteFixture *f = new RemoteFixture;
+   xstring sid, id;
+   open_mock_verified(*f, "fish", sid);
+
+   lftp_api_fs_list_params_t p = list_params(0);
+   if(how == 3)
+      p.limits.timeout_ms = stall_timeout_ms(reach_ms);
+   ApiFsOperation op;
+   const long t0 = now_ms();
+   assert(f->fs.StartList(sid, p, &op).ok());
+   id.set(S(op.op_id));
+   if(how == 3) {
+      op = wait_op(*f, id);
+      CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+   } else {
+      // the listing is asked for; give the session time to send it
+      pump_n(*f, 200);
+      if(now_ms() - t0 > reach_ms)
+         reach_ms = now_ms() - t0;
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING);
+      if(how == 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      } else if(how == 2) {
+         assert(f->fs.CancelOperation(id).ok());
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+      }
+   }
+   if(how != 1) {
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      pump_n(*f, 30);
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      assert(f->fs.ReleaseOperation(id).ok());
+      if(how != 0) {
+         assert(f->sessions.CloseSession(sid, true).ok());
+         f->fs.ReleaseSession(sid, true);
+      }
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   CHECK(cache_entries() == 0);
+   CHECK(pool_count() == pooled);
+}
+
+static void test_fish_lifecycle()
+{
+   for(int how = 0; how < 4; how++)
+      fish_lifecycle_case(how);
+}
+
+// `api-fs-remote NAME` runs only the test NAME (for work on one test)
+static const char *g_only = 0;
+#define RUN(t) \
+   do { \
+      if(!g_only || !strcmp(g_only, #t)) \
+         t(); \
+   } while(0)
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
       return mock_sftp_main(argv[2]);
+   // `api-fs-remote NAME` runs only the test NAME
+   if(argc >= 2 && strncmp(argv[1], "--", 2) != 0)
+      g_only = argv[1];
    static char fallback_prog[] = "api-fs-remote";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    if(!realpath(argc > 0 ? argv[0] : fallback_prog, g_self))
@@ -1045,18 +1553,27 @@ int main(int argc, char **argv)
    (void)ResMgr::Set("net:timeout", 0, "20");
    (void)ResMgr::Set("ftp:ssl-allow", 0, "no");
    (void)ResMgr::Set("ftp:use-feat", 0, "no");
-   test_sftp_open_and_list();
-   test_fish_open_and_list();
-   test_ftp_list();
-   test_ftp_error_hides_the_password();
-   test_connection_reuse();
-   test_remove_tags_length();
-   test_http_list();
-   test_http_redirect_stays_data();
-   test_http_redirect_default_port();
-   test_destroy_during_redirect();
-   test_http_credentials_end_with_the_session();
-   test_hostile_names_stay_data();
-   test_remote_lifecycle();
+   if(getenv("API_FS_REMOTE_LOG"))   // lftp's own log on stderr, for work on a failing test
+      (void)ResMgr::Set("log:enabled", 0, "yes");
+   RUN(test_sftp_open_and_list);
+   RUN(test_fish_open_and_list);
+   RUN(test_ftp_list);
+   RUN(test_ftp_error_hides_the_password);
+   RUN(test_connection_reuse);
+   RUN(test_remove_tags_length);
+   RUN(test_http_list);
+   RUN(test_http_redirect_stays_data);
+   RUN(test_http_redirect_default_port);
+   RUN(test_destroy_during_redirect);
+   RUN(test_http_credentials_end_with_the_session);
+   RUN(test_hostile_names_stay_data);
+   RUN(test_access_error_mapping);
+   RUN(test_remote_lifecycle);
+   RUN(test_fish_missing_path_replies);
+   RUN(test_tilde_names_list_again);
+   RUN(test_hidden_ftp_file);
+   RUN(test_access_errors);
+   RUN(test_sftp_lifecycle);
+   RUN(test_fish_lifecycle);
    return 0;
 }

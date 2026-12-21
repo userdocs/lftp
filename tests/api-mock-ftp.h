@@ -190,6 +190,8 @@ class MockFtpServer {
       xarray<MockNode *> kids;
       tree.Children(path, kids);
       for(int i = 0; i < kids.count(); i++) {
+         if(kids[i]->hidden)
+            continue;               // a file that exists but that LIST does not show
          xstring line;
          ListLine(kids[i], line);
          out.append(line);
@@ -437,8 +439,10 @@ class MockFtpServer {
          return;
       }
       for(;;) {
+         // lftp sends a CR in a name as CR NUL: look for the end of the line
+         // past any NUL (a line that holds one is cut at it when it is used)
          const char *start = c.in.get();
-         const char *nl = start ? strchr(start, '\n') : 0;
+         const char *nl = start ? static_cast<const char *>(memchr(start, '\n', c.in.length())) : 0;
          if(!nl)
             break;
          size_t len = static_cast<size_t>(nl - start);
@@ -465,6 +469,10 @@ class MockFtpServer {
                c.pasv_fd = -1;
             }
          }
+      }
+      if(c.xfer_pending && c.data_fd >= 0 && drop_data) {
+         Drop(c);                   // the server dies in the middle of a listing
+         return;
       }
       if(!c.xfer_pending || c.data_fd < 0 || stall_data)
          return;
@@ -497,10 +505,11 @@ public:
    bool stall_pass;
    bool stall_data;        // the data connection is accepted, but no data is sent and no 226 follows
    bool echo_password;     // refusals (550) name the login, password included
+   bool drop_data;         // both connections are closed as soon as the data connection is there
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
-        stall_data(false), echo_password(false)
+        stall_data(false), echo_password(false), drop_data(false)
    {
       log.set("");
       g_mock_log = &log;

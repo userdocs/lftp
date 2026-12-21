@@ -56,7 +56,9 @@ bool api_looks_like_url(const char *text);
 // becomes "***" (fail closed). Pass the session's password, or NULL.
 void api_redact_error_text(const char *raw, const char *password, xstring_c &out);
 
-// NO_FILE is NOT_FOUND; every other FileAccess::status is REMOTE_PROTOCOL.
+// NO_FILE is NOT_FOUND; every other FileAccess::status, NO_ACCESS (the server
+// refused or failed, so nothing is known about the file) included, is
+// REMOTE_PROTOCOL.
 lftp_api_err_t api_map_access_error(int res);
 
 // The part of local path confinement that comes before ApiPolicy::

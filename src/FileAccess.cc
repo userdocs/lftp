@@ -159,6 +159,7 @@ const char *FileAccess::StrError(int err)
    case(NOT_OPEN):   // Actually this means an error in application
       return("Class is not Open()ed");
    case(NO_FILE):
+   case(NO_ACCESS):
       if(error)
 	 return str.vset(_("Access failed: "),error.get(),NULL);
       return(_("File cannot be accessed"));
@@ -557,7 +558,7 @@ void FileAccess::SetError(int ec,const char *e)
 {
    if(ec==SEE_ERRNO && !saved_errno)
       saved_errno=errno;
-   if(ec==NO_FILE && file && file[0] && !strstr(e,file))
+   if((ec==NO_FILE || ec==NO_ACCESS) && file && file[0] && !strstr(e,file))
       error.vset(e," (",file.get(),")",NULL);
    else
       error.set(e);

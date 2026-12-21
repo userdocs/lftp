@@ -707,12 +707,18 @@ int Fish::HandleReplies()
       break;
    case EXPECT_INFO:
    {
-      Ref<FileInfo> new_info(FileInfo::parse_ls_line(message,"GMT"));
+      // The reply can be missing (empty message) or not an "ls -l" line
+      // ("ls: nope: No such file or directory"), and a server may send more
+      // replies than were asked for: never dereference a NULL here.
+      Ref<FileInfo> new_info(message?FileInfo::parse_ls_line(message,"GMT"):0);
       FileInfo *fi=fileset_for_info->curr();
-      while(!fi->need)
+      while(fi && !fi->need)
 	 fi=fileset_for_info->next();
-      fi->Merge(*new_info);
-      fi->need=0;
+      if(fi) {
+	 if(new_info)
+	    fi->Merge(*new_info);
+	 fi->need=0;
+      }
       break;
    }
    case EXPECT_RETR:

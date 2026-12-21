@@ -123,6 +123,14 @@ int GetFileInfo::ListErrorCode()
    return c!=FA::OK ? c : session->GetErrorCode();
 }
 
+// "./" + name, for a name that starts with "~".
+const xstring& GetFileInfo::TildeName(const char *name)
+{
+   xstring& t=xstring::get_tmp("./");
+   t.append(name);
+   return t;
+}
+
 void GetFileInfo::MakeVerifyFileName()
 {
    /* Here we should have the home directory path. Find out
@@ -271,7 +279,7 @@ int GetFileInfo::Do()
 	 session->Close();
          if(!verify_fn)
             MakeVerifyFileName();
-	 if(res==FA::NO_FILE)
+	 if(res==FA::NO_FILE || res==FA::NO_ACCESS)
 	 {
 	    /* If this is a CWD to the parent, and it failed, we
 	     * can't do GetInfoArray. */
@@ -372,6 +380,11 @@ int GetFileInfo::Do()
 
 	 /* Find the file with our filename: */
 	 const FileInfo *file = result->FindByName(verify_fn);
+	 if(!file && verify_fn[0]=='~') {
+	    /* ListInfo names a "~name" entry "./~name" (a bare "~name"
+	     * would mean a home directory): look for it that way too. */
+	    file = result->FindByName(TildeName(verify_fn));
+	 }
 
 	 if(!file) {
 	    /* It doesn't exist, or we have no result (failed). */
@@ -399,6 +412,8 @@ int GetFileInfo::Do()
 	 }
 
 	 FileInfo *copy = new FileInfo(*file);
+	 if(verify_fn[0]=='~' && copy->name.begins_with("./~"))
+	    copy->SetName(verify_fn); // as before: the name that was asked for
 	 result=new FileSet();
 	 result->Add(copy);
       }
@@ -417,7 +432,9 @@ int GetFileInfo::Do()
 	 if(!verify_fn)
 		 MakeVerifyFileName();
 
-	 FileInfo *fi=new FileInfo(verify_fn);
+	 /* A name that starts with ~ is a home directory to the server
+	  * unless it is relative: ask for "./~name". */
+	 FileInfo *fi=new FileInfo(verify_fn[0]=='~' ? TildeName(verify_fn) : xstring::get_tmp(verify_fn));
 	 fi->need=need;
 	 /* We need to do at least one. */
 	 if(!fi->need)
@@ -462,7 +479,10 @@ int GetFileInfo::Do()
 	 was_directory = false;
 
 	 result = new FileSet;
-	 result->Add(new FileInfo(*fi));
+	 FileInfo *found = new FileInfo(*fi);
+	 if(verify_fn[0]=='~')
+	    found->SetName(verify_fn); // as before: the name that was asked for
+	 result->Add(found);
       }
       state=DONE;
       return MOVED;

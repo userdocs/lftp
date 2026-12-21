@@ -89,7 +89,7 @@ void LsCache::Add(const FileAccess *p_loc,const char *a,int m,int e,const char *
    if(l == 0 &&
 	 !res_cache_empty_listings.QueryBool(p_loc->GetHostName()))
       return;
-   if(e!=FA::OK && e!=FA::NO_FILE && e!=FA::NOT_SUPP)
+   if(e!=FA::OK && e!=FA::NO_FILE && e!=FA::NO_ACCESS && e!=FA::NOT_SUPP)
       return;
 
    Trim();

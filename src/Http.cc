@@ -1835,6 +1835,8 @@ int Http::Do()
 	       code=NOT_SUPP;
 	       closure=last_method;
 	    }
+	    else if(status_code!=H_Not_Found && status_code!=H_Gone)
+	       code=NO_ACCESS; // refused or failed: nothing is known about the file
 	    if(closure && closure[0])
 	       err.setf("%s (%s)",status+status_consumed,closure);
 	    else

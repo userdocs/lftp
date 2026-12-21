@@ -315,6 +315,8 @@ public:
       DO_AGAIN,
       NOT_SUPP,
       FRAGILE_FAILED,
+      NO_ACCESS,	// the server refused or failed: nothing is known about the file
+			// (core treats it exactly like NO_FILE)
    };
 
    virtual const char *StrError(int err);

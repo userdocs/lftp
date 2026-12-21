@@ -3042,7 +3042,7 @@ int  Ftp::ReceiveResp()
 
       CheckResp(code);
       m=MOVED;
-      if(error_code==NO_FILE || error_code==LOGIN_FAILED)
+      if(error_code==NO_FILE || error_code==NO_ACCESS || error_code==LOGIN_FAILED)
       {
 	 if(error_code==LOGIN_FAILED)
 	    reconnect_timer.Reset();	// count the reconnect-interval from this moment
@@ -4919,6 +4919,7 @@ void Ftp::SetError(int ec,const char *e)
    case(OK):
    case(NOT_OPEN):
    case(NO_FILE):
+   case(NO_ACCESS):
    case(FILE_MOVED):
    case(STORE_FAILED):
    case(DO_AGAIN):

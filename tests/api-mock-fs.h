@@ -322,12 +322,19 @@ class MockHttpServer {
       xstring_c location;
       Redirect() : code(302) {}
    };
+   struct Failure {
+      xstring_c path;
+      int code;
+      bool get_only;
+      Failure() : code(500), get_only(false) {}
+   };
 
    int listen_fd;
    int port_number;
    int next_ordinal;
    MockHttpClient clients[MAX_CLIENTS];
    RefArray<Redirect> redirects;
+   RefArray<Failure> failures;
    xstring_c auth_user, auth_pass;
    xstring_c hold_path;
 
@@ -385,6 +392,7 @@ class MockHttpServer {
       case 404: return "Not Found";
       case 405: return "Method Not Allowed";
       case 409: return "Conflict";
+      case 500: return "Internal Server Error";
       default: return "Status";
       }
    }
@@ -434,6 +442,14 @@ class MockHttpServer {
       xstring needle;
       needle.setf("\r\nAuthorization: Basic %s\r\n", token.get());
       return strstr(headers.get(), needle.get()) != 0;
+   }
+   const Failure *FindFailure(const char *path, bool head) const
+   {
+      for(int i = 0; i < failures.count(); i++) {
+         if(!strcmp(failures[i]->path.get(), path) && !(failures[i]->get_only && head))
+            return failures[i].get();
+      }
+      return 0;
    }
    const Redirect *FindRedirect(const char *path) const
    {
@@ -487,6 +503,11 @@ class MockHttpServer {
          plain.truncate(plain.length() - 1);
 
       if(!strcmp(method.get(), "GET") || head) {
+         const Failure *fail = FindFailure(plain.get(), head);
+         if(fail) {
+            Answer(c, fail->code, "", "text/plain", "refused", head);
+            return;
+         }
          const Redirect *rd = FindRedirect(path.get());
          if(!rd)
             rd = FindRedirect(plain.get());
@@ -497,7 +518,7 @@ class MockHttpServer {
             return;
          }
          const MockNode *n = tree.Find(plain);
-         if(!n) {
+         if(!n || (!n->IsDir() && path.last_char() == '/')) {   // "file/" is not there, as on Apache
             Answer(c, 404, "", "text/plain", "not found", head);
             return;
          }
@@ -678,6 +699,16 @@ public:
       r->code = code;
       r->location.set(location);
       redirects.append(r);
+   }
+   // GET and HEAD (only GET with get_only) of `path`, with or without a trailing
+   // slash, answer with this status and no listing.
+   void Fail(const char *path, int code, bool get_only = false)
+   {
+      Failure *x = new Failure;
+      x->path.set(path);
+      x->code = code;
+      x->get_only = get_only;
+      failures.append(x);
    }
    // Index pages leave this entry out; the entry itself still exists.
    void Hide(const char *path)
@@ -873,6 +904,8 @@ class Server {
    FILE *logf;
    int next_handle;
    xstring_c home;
+   bool deny_locked;      // mode "denied": everything at or below /home/test/locked is PERMISSION_DENIED
+   bool stall_opendir;    // mode "stall": OPENDIR is read and never answered
 
    void Log(const char *what, const char *arg)
    {
@@ -961,10 +994,20 @@ class Server {
       w.U32(0);   // no attributes
       Send(w);
    }
+   bool IsLocked(const char *resolved) const
+   {
+      static const char locked[] = "/home/test/locked";
+      return deny_locked && !strncmp(resolved, locked, sizeof(locked) - 1)
+          && (resolved[sizeof(locked) - 1] == 0 || resolved[sizeof(locked) - 1] == '/');
+   }
    void Stat(unsigned id, const char *path, bool follow)
    {
       xstring r;
       Resolve(path, r);
+      if(IsLocked(r.get())) {
+         Status(id, PERMISSION_DENIED, "Permission denied");
+         return;
+      }
       MockNode *n = tree.Find(r.get());
       for(int hops = 0; follow && n && n->kind == MockNode::LINK_NODE && hops < 8; hops++) {
          xstring t;
@@ -1019,11 +1062,23 @@ class Server {
          tree.AddRaw("/home/test", "~root");
          tree.AddRaw("/home/test", "../evil");
          tree.AddRaw("/home/test", "bad/name");
+         // names that are URLs when typed bare
+         tree.AddFile("/home/test/bm:x", "bm");
+         tree.AddFile("/home/test/slot:y", "slot");
+         tree.AddFile("/home/test/file:z", "file");
       }
+      if(!strcmp(mode, "denied")) {
+         tree.AddDir("/home/test/locked");
+         tree.AddFile("/home/test/locked/secret.txt", "s");
+         deny_locked = true;
+      }
+      if(!strcmp(mode, "stall"))
+         stall_opendir = true;
    }
 
 public:
-   Server(const char *mode, const char *log_path) : logf(0), next_handle(0)
+   Server(const char *mode, const char *log_path)
+      : logf(0), next_handle(0), deny_locked(false), stall_opendir(false)
    {
       home.set("/home/test");
       BuildTree(mode);
@@ -1078,7 +1133,11 @@ public:
          Log("OPENDIR", a.get());
          xstring p;
          Resolve(a.get(), p);
-         if(!tree.IsDir(p))
+         if(stall_opendir)
+            break;                  // no answer, ever: the client has to give up
+         if(IsLocked(p.get()))
+            Status(id, PERMISSION_DENIED, "Permission denied");
+         else if(!tree.IsDir(p))
             Status(id, NO_SUCH_FILE, "No such directory");
          else
             NewHandle(id, p, true);
@@ -1222,7 +1281,9 @@ public:
 } // namespace mock_sftp
 
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
-// closes the connection. `mode` is "plain" or "hostile", optionally followed by
+// closes the connection. `mode` is "plain", "hostile", "denied" (a directory
+// `locked` that refuses everything) or "stall" (OPENDIR is never answered),
+// optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control
 // characters as \xNN.
 inline int mock_sftp_main(const char *mode)

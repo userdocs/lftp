@@ -34,7 +34,8 @@ bool fs_name_is_operable(const char *name, bool local);
 
 // dir + "/" + name. With an empty dir the name stays as it is, except that a
 // name starting with '~' becomes "./name", so that no server reads it as a
-// home directory.
+// home directory, and so does a name in URL form ("bm:x", "slot:x", "file:x"),
+// so that the result is a valid operand.
 void fs_join(const char *dir, const char *name, xstring &out);
 
 // The last component and the directory before it; trailing slashes are ignored.

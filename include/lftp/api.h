@@ -31,7 +31,7 @@ typedef enum lftp_api_err {
    LFTP_API_ERR_INVALID_ARGUMENT = 1,
    LFTP_API_ERR_UNAUTHORIZED = 2,
    LFTP_API_ERR_POLICY_DENIED = 3,
-   LFTP_API_ERR_NOT_FOUND = 4,
+   LFTP_API_ERR_NOT_FOUND = 4, /* on FTP and FISH this can also mean that access was denied */
    LFTP_API_ERR_CONFLICT = 5,
    LFTP_API_ERR_PAYLOAD_TOO_LARGE = 6,
    LFTP_API_ERR_RATE_LIMITED = 7,

@@ -1526,6 +1526,9 @@ void SFtp::SetError(int code,const Packet *reply)
       return;
    }
    Reply_STATUS *status=(Reply_STATUS*)reply;
+   // The server refused: nothing is known about the file.
+   if(code==NO_FILE && status->GetCode()==SSH_FX_PERMISSION_DENIED)
+      code=NO_ACCESS;
    const char *message=status->GetMessage();
    if(message && *message)
    {
@@ -2271,7 +2274,7 @@ int SFtpListInfo::Do()
       }
       if(ubuf->Error())
       {
-	 SetError(ubuf->ErrorText());
+	 SetError(ubuf->ErrorText(),session->GetErrorCode());
 	 return MOVED;
       }
       if(b)
@@ -2279,6 +2282,12 @@ int SFtpListInfo::Do()
       // eof
       if(!result && session->IsOpen())
 	 result=session.Cast<SFtp>()->GetFileSet();
+      if(!result)
+      {
+	 // the session was closed under the listing: there is no file set
+	 SetError(session->StrError(FA::NO_HOST),FA::NO_HOST);
+	 return MOVED;
+      }
       FileAccess::cache->Add(session,"",FA::LONG_LIST,FA::OK,ubuf,result);
       result->Exclude(exclude_prefix,exclude);
       m=MOVED;

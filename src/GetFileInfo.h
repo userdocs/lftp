@@ -69,6 +69,7 @@ class GetFileInfo : public ListInfo
    void PrepareToDie();
 
    void MakeVerifyFileName();
+   static const xstring& TildeName(const char *name);
    int ListErrorCode();
 
 public:
