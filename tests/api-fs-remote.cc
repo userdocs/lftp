@@ -716,6 +716,41 @@ static void test_http_redirect_stays_data()
    lftp_bookmarks.Remove("loop");
 }
 
+// Merging the HEAD answer of a redirect into the listing must keep the type:
+// a redirect stays a redirect (its target redacted), a same-site redirect to a
+// plain file is that file, also in the second, cached listing.
+static void test_http_redirect_merge_keeps_type()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/plain", "abc");
+   srv.tree.AddFile("/pub/own", "x");
+   srv.tree.AddFile("/pub/foreign", "x");
+   srv.tree.AddFile("/pub/chain", "x");
+   srv.AddRedirect("/pub/own", 302, "/pub/plain");
+   srv.AddRedirect("/pub/foreign", 302, "http://u:secret@other.test/x");
+   srv.AddRedirect("/pub/chain", 302, "/hop");
+   srv.AddRedirect("/hop", 302, "http://u:secret@other.test/y");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid, id;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   for(int pass = 0; pass < 2; pass++) {   // fresh, then from the cache
+      ApiFsOperation done = run_list(f, sid, list_params(0, false, false, pass == 0), id);
+      CHECK(done.state == LFTP_API_FS_DONE);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      const ApiFsEntry *e = find_entry(list, "chain");
+      CHECK(e != 0 && e->type == LFTP_API_FS_TYPE_REDIRECT);
+      e = find_entry(list, "foreign");
+      CHECK(e != 0 && e->type == LFTP_API_FS_TYPE_REDIRECT);
+      e = find_entry(list, "own");
+      CHECK(e != 0 && e->type == LFTP_API_FS_TYPE_FILE);
+      CHECK(!any_entry_contains(list, "secret"));
+   }
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
 // The default port is the same as no port; another port is another site. The
 // server is reached through a proxy, so the session names a host and no port.
 static void redirect_port_case(const char *session_url, const char *same_a, const char *same_b)
@@ -3102,7 +3137,10 @@ static void test_fish_no_command_injection()
       write_file(p, "x");
    }
    xstring script;
-   make_fish_script(d, d.sub("fish-root"), script);
+   // The listing is read for the type of a name. An `ls` (uutils) indents every name but the ones
+   // that have a quote when one of them has: take the indent away.
+   make_fish_script_with_ls(d, d.sub("fish-root"),
+      "#!/bin/sh\n/bin/ls \"$@\" | sed 's/\\([0-9][0-9]:[0-9][0-9]\\)  /\\1 /'\n", script);
    set_fish_program(script);
    RemoteFixture f;
    xstring sid;
@@ -3427,6 +3465,128 @@ static void test_remote_ln_keeps_link_text()
    }
 }
 
+// What a change acts on is typed only from the listing of the directory that holds it. A name that
+// listing leaves out may be a symlink that a lookup (CWD, `ls -lLd`, STAT) describes as its target.
+static void hidden_link_ftp_case()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddLink("/home/alice/hl", "a.txt");
+   srv.tree.Find("/home/alice/hl")->hidden = true;
+   srv.tree.AddLink("/home/alice/hd", "dir");   // CWD enters it: a lookup says "directory"
+   srv.tree.Find("/home/alice/hd")->hidden = true;
+   srv.tree.AddFile("/home/alice/hf", "hidden file");   // MDTM and SIZE find it: a lookup says "file"
+   srv.tree.Find("/home/alice/hf")->hidden = true;
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   MutCall c = m_chmod(f, sid, "hd", "666");
+   CHECK_CALL("ftp chmod of a hidden link to a directory", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_chmod(f, sid, "hd", "g+w");
+   CHECK_CALL("ftp relative chmod of a hidden link", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_chmod(f, sid, "hf", "666");
+   CHECK_CALL("ftp chmod of a hidden file", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_chmod(f, sid, "hl", "666");
+   CHECK_CALL("ftp chmod of a hidden link to a file", c, !c.done());
+   c = m_chmod(f, sid, "nothing", "666");
+   CHECK_CALL("ftp chmod of a missing name", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   const MockNode *a = srv.tree.Find("/home/alice/a.txt");
+   CHECK(a != 0 && (a->mode & 07777) == 0640 && !ftp_command(srv, "SITE"));
+   // a hidden link is no plain file that mv may replace
+   c = m_mv(f, sid, "b.txt", "hf", true);
+   CHECK_CALL("ftp mv overwrite onto a hidden file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   c = m_mv(f, sid, "b.txt", "hl", true);
+   CHECK_CALL("ftp mv overwrite onto a hidden link", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   CHECK(!srv.Saw("RNFR") && exists_in(srv, "/home/alice/b.txt"));
+   const MockNode *hl = srv.tree.Find("/home/alice/hl");
+   CHECK(hl != 0 && hl->kind == MockNode::LINK_NODE);
+   // what is listed still works
+   c = m_chmod(f, sid, "b.txt", "600");
+   CHECK_CALL("ftp chmod of a listed file", c, c.done());
+   c = m_mv(f, sid, "b.txt", "a.txt", true);   // the mock's RNTO refuses an existing target: it is sent
+   CHECK_CALL("ftp mv overwrite onto a listed file", c, !c.failed_with(LFTP_API_ERR_CONFLICT));
+   CHECK(srv.Saw("RNFR"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+static void hidden_link_sftp_case()
+{
+   Dirs d;
+   set_sftp_program("hidden", d.sub("sftp.log"));
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      MutCall c = m_chmod(f, sid, "hl", "666");
+      CHECK_CALL("sftp chmod of a hidden link", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      c = m_chmod(f, sid, "hl", "g+w");
+      CHECK_CALL("sftp relative chmod of a hidden link", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      c = m_chmod(f, sid, "nothing", "666");
+      CHECK_CALL("sftp chmod of a missing name", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+      c = m_chmod(f, sid, "a.txt", "600");
+      CHECK_CALL("sftp chmod of a listed file", c, c.done());
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(strstr(text.get(), "SETSTAT /home/test/a.txt\n") != 0 && !strstr(text.get(), "SETSTAT /home/test/hl"));
+   const char *first = strstr(text.get(), "SETSTAT ");
+   CHECK(first != 0 && strstr(first + 1, "SETSTAT ") == 0);   // only the one for the file
+}
+
+static void hidden_link_fish_case()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/hid"), 0700) == 0);
+   write_file(d.sub("fish-root/hid/secret"), "s");
+   assert(chmod(d.sub("fish-root/hid/secret"), 0600) == 0);
+   write_file(d.sub("fish-root/hid/plain"), "p");
+   write_file(d.sub("fish-root/hid/other"), "o");
+   assert(symlink("secret", d.sub("fish-root/hid/sl")) == 0);
+   // a directory listing leaves `sl` out, while `ls -lLd hid/sl` still describes what it points at
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"),
+      "#!/bin/sh\ncase \"$*\" in *-lLd*) exec /bin/ls \"$@\";; esac\n"
+      "/bin/ls \"$@\" | sed -e '/ sl -> /d' -e '/^sl$/d'\n", script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   struct stat st;
+   MutCall c = m_chmod(f, sid, "hid/sl", "666");
+   CHECK_CALL("fish chmod of a hidden link", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   c = m_chmod(f, sid, "hid/sl", "g+w");
+   CHECK_CALL("fish relative chmod of a hidden link", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(stat(d.sub("fish-root/hid/secret"), &st) == 0 && (st.st_mode & 07777) == 0600);
+   c = m_chmod(f, sid, "hid/nothing", "666");
+   CHECK_CALL("fish chmod of a missing name", c, c.failed_with(LFTP_API_ERR_NOT_FOUND));
+   c = m_mv(f, sid, "hid/plain", "hid/sl", true);
+   CHECK_CALL("fish mv overwrite onto a hidden link", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   struct stat lst;
+   CHECK(lstat(d.sub("fish-root/hid/sl"), &lst) == 0 && S_ISLNK(lst.st_mode));
+   CHECK(stat(d.sub("fish-root/hid/plain"), &st) == 0);
+   c = m_chmod(f, sid, "hid/plain", "600");
+   CHECK_CALL("fish chmod of a listed file", c, c.done());
+   CHECK(stat(d.sub("fish-root/hid/plain"), &st) == 0 && (st.st_mode & 07777) == 0600);
+   c = m_mv(f, sid, "hid/plain", "hid/other", true);
+   CHECK_CALL("fish mv overwrite onto a listed file", c, c.done());
+   CHECK(stat(d.sub("fish-root/hid/plain"), &st) != 0);
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+static void test_hidden_links_are_not_changed()
+{
+   hidden_link_ftp_case();
+   hidden_link_sftp_case();
+   hidden_link_fish_case();
+}
+
 // mkdir with parents, where the protocol cannot do it and the path is walked: the last part must be a
 // directory; an earlier one a directory or a link (the next mkdir proves it).
 static void test_mkdir_parents_types()
@@ -3570,6 +3730,7 @@ int main(int argc, char **argv)
    RUN(test_remove_tags_length);
    RUN(test_http_list);
    RUN(test_http_redirect_stays_data);
+   RUN(test_http_redirect_merge_keeps_type);
    RUN(test_http_redirect_default_port);
    RUN(test_destroy_during_redirect);
    RUN(test_http_credentials_end_with_the_session);
@@ -3616,6 +3777,7 @@ int main(int argc, char **argv)
    RUN(test_remote_chmod_refuses_symlinks);
    RUN(test_remote_ln_keeps_link_text);
    RUN(test_mkdir_parents_types);
+   RUN(test_hidden_links_are_not_changed);
    RUN(test_change_counted_before_timeout);
    return 0;
 }

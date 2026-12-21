@@ -347,8 +347,9 @@ bool FsMutateOperation::StageItem()
    in_listing_file = false;
    switch(it.m.kind) {
    case FsMutation::CHANGE_MODE:
-      // A server's chmod follows a symlink: every remote change looks at the item first.
-      stage = (it.relative_mode || !local) ? ST_PRELIST : ST_RUN;
+      // A server's chmod follows a symlink: every remote change looks at the item first, in
+      // the listing of the directory that holds it.
+      stage = local ? (it.relative_mode ? ST_PRELIST : ST_RUN) : ST_CHM_PARENT;
       break;
    case FsMutation::REMOVE_FILE:
       // HTTP would delete a directory (and what is below it) for a plain DELETE, and
@@ -425,14 +426,23 @@ bool FsMutateOperation::StagePrelist()
       stage = ST_RUN;
       return true;
    }
-   if(it.m.kind == FsMutation::CHANGE_MODE && !Backend()->IsLocal()) {
-      // Only a file or a directory: a symlink would pass the change on to what it points at.
-      if(!fi->Has(FileInfo::TYPE) || fi->filetype == FileInfo::UNKNOWN) {
+   // CHANGE_MODE, local with a relative mode: the old mode is needed.
+   return PlanChmod(*fi);
+}
+
+// The change of a mode, planned from the entry that is to be changed: a remote one only
+// from the entry of the parent's listing. A symbolic link is not changed (a server's chmod
+// passes it on to what it points at).
+bool FsMutateOperation::PlanChmod(const FileInfo &fi)
+{
+   FsMutateItem &it = Cur();
+   if(!Backend()->IsLocal()) {
+      if(!fi.Has(FileInfo::TYPE) || fi.filetype == FileInfo::UNKNOWN) {
          ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the type of the path",
                                    "path"));
          return true;
       }
-      if(fi->filetype != FileInfo::NORMAL && fi->filetype != FileInfo::DIRECTORY) {
+      if(fi.filetype != FileInfo::NORMAL && fi.filetype != FileInfo::DIRECTORY) {
          ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
                                    "the path is not a file or a directory: a symbolic link is not changed", "path"));
          return true;
@@ -442,12 +452,11 @@ bool FsMutateOperation::StagePrelist()
          return true;
       }
    }
-   // CHANGE_MODE with a relative mode: the old mode is needed.
-   if(!fi->Has(FileInfo::MODE)) {
+   if(!fi.Has(FileInfo::MODE)) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the old mode", "path"));
       return true;
    }
-   const mode_t old_mode = static_cast<mode_t>(fi->mode & 07777);
+   const mode_t old_mode = static_cast<mode_t>(fi.mode & 07777);
    const mode_t new_mode = static_cast<mode_t>(mode_adjust(old_mode, false, 022, chmod_spec, 0) & 07777);
    if(it.no_special_bits && (new_mode & 06000 & ~old_mode)) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode"));
@@ -455,6 +464,58 @@ bool FsMutateOperation::StagePrelist()
    }
    it.m.mode = new_mode;
    stage = ST_RUN;
+   return true;
+}
+
+bool FsMutateOperation::StageChmodParent()
+{
+   FsMutateItem &it = Cur();
+   xstring parent, leaf;
+   fs_split(it.m.path, parent, leaf);
+   if(!look_started) {
+      ApiStatus st = StartLook(parent.length() > 0 ? parent.get() : ".", false, FileInfo::MODE);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(!look_ok) {
+      ItemFail(look_err);   // the parent is not listed: the type of the name is not known
+      return true;
+   }
+   for(int i = 0; i < look_set->count(); i++) {
+      const FileInfo &fi = *(*look_set)[i];
+      if(fi.name && !strcmp(fi.name, leaf))
+         return PlanChmod(fi);
+   }
+   stage = ST_CHM_LOOK;
+   return true;
+}
+
+// The listing of the parent lacks the name. A lookup of the path describes what a link points
+// at (CWD, `ls -lLd`, STAT), so it may only tell "not there" from "there, and not known".
+bool FsMutateOperation::StageChmodLook()
+{
+   FsMutateItem &it = Cur();
+   if(!look_started) {
+      ApiStatus st = StartLook(it.m.path, true, 0);
+      if(!st.ok()) {
+         ItemFail(st);
+         return true;
+      }
+   }
+   if(!PollLook())
+      return false;
+   if(look_ok && look_set->count() > 0) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL,
+                                "the server does not list this path, so its type is not known", "path"));
+   } else if(look_ok || look_err.code == LFTP_API_ERR_NOT_FOUND) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file", "path"));
+   } else {
+      ItemFail(look_err);
+   }
    return true;
 }
 
@@ -516,6 +577,12 @@ bool FsMutateOperation::StageTargetLook()
    if(!exists && in_listing) {
       exists = true;
       is_file = in_listing_file && !replace_http;   // the index alone does not prove a plain file
+   }
+   const char *tproto = Backend()->Protocol();
+   if(exists && is_file && !Backend()->IsLocal() && (proto_is_ftp(tproto) || proto_is_fish(tproto)) && !in_listing_file) {
+      // CWD and `ls -lLd` describe what a link points at: only the listing of the parent shows a
+      // plain file, and a name that listing leaves out is not replaced.
+      is_file = false;
    }
    if(exists && !(it.overwrite && it.m.kind == FsMutation::RENAME && is_file)) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the target exists", "to"));
@@ -717,6 +784,12 @@ void FsMutateOperation::Tick()
          break;
       case ST_PRELIST:
          go = StagePrelist();
+         break;
+      case ST_CHM_PARENT:
+         go = StageChmodParent();
+         break;
+      case ST_CHM_LOOK:
+         go = StageChmodLook();
          break;
       case ST_TGT_PARENT:
          go = StageTargetParent();

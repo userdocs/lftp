@@ -61,6 +61,8 @@ class FsMutateOperation : public FsOperation {
       ST_LOCATE,       // ... waiting for the listing that connects
       ST_ITEM,         // begin the current item
       ST_PRELIST,      // the item itself is looked up (its type, or its old mode)
+      ST_CHM_PARENT,   // remote chmod: the parent is listed (the type and the old mode come only from it)
+      ST_CHM_LOOK,     // ... the name is not listed: is it there at all?
       ST_TGT_PARENT,   // the target's parent directory is listed
       ST_TGT_LOOK,     // the target itself is looked up
       ST_RUN,          // the change is running
@@ -110,6 +112,9 @@ class FsMutateOperation : public FsOperation {
    bool StageLocate();
    bool StageItem();
    bool StagePrelist();
+   bool StageChmodParent();
+   bool StageChmodLook();
+   bool PlanChmod(const FileInfo &fi);
    bool StageTargetParent();
    bool StageTargetLook();
    bool StageRun();

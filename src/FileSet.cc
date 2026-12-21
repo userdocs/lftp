@@ -66,8 +66,18 @@ void  FileInfo::MergeInfo(const FileInfo& f,unsigned dif)
       SetSize(f.size);
    if(dif&TYPE)
       SetType(f.filetype);
-   if(dif&SYMLINK_DEF)
-      SetSymlink(f.symlink);
+   // The link text never makes a symlink of what is not one (SetSymlink()
+   // would): it is kept only for a symlink or a redirect. A redirect answer
+   // does replace a type that was only guessed from an index (a listing
+   // merged into the cached one keeps its own TYPE, so dif lacks TYPE).
+   if(dif&SYMLINK_DEF) {
+      if(f.filetype==REDIRECT && (dif&TYPE)==0 && filetype==NORMAL)
+	 filetype=REDIRECT;
+      if(filetype==f.filetype && (filetype==SYMLINK || filetype==REDIRECT)) {
+	 symlink.set(f.symlink);
+	 def(SYMLINK_DEF);
+      }
+   }
    if(dif&USER)
       SetUser(f.user);
    if(dif&GROUP)

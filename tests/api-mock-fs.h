@@ -1185,6 +1185,10 @@ class Server {
       h->listed = true;
       xarray<MockNode *> kids;
       tree.Children(h->path.get(), kids);
+      for(int i = kids.count() - 1; i >= 0; i--) {
+         if(kids[i]->hidden)
+            kids.remove(i);   // exists, and STAT finds it, but the listing does not show it
+      }
       Writer w;
       w.U8(FXP_NAME);
       w.U32(id);
@@ -1224,6 +1228,11 @@ class Server {
          tree.AddDir("/home/test/locked");
          tree.AddFile("/home/test/locked/secret.txt", "s");
          deny_locked = true;
+      }
+      if(!strcmp(mode, "hidden")) {
+         // a link that READDIR does not show, whose STAT follows it to a file
+         tree.AddLink("/home/test/hl", "a.txt");
+         tree.Find("/home/test/hl")->hidden = true;
       }
       if(!strcmp(mode, "stall"))
          stall_opendir = true;
@@ -1463,7 +1472,8 @@ public:
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
 // closes the connection. `mode` is "plain", "hostile" (names that are data, among them
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
-// `locked` that refuses everything), "stall" (OPENDIR is never answered) or "data" (the
+// `locked` that refuses everything), "hidden" (the plain tree and a link `hl` to a.txt that
+// a listing leaves out), "stall" (OPENDIR is never answered) or "data" (the
 // plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
 // optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control
