@@ -791,6 +791,8 @@ Four leaks exist today:
   - `ApiStatus FilesystemService::StartMmv(const char *session_id, const lftp_api_fs_mmv_params_t &p, ApiFsOperation *out);`
   - `patterns` and `recursive` now work in `StartRm` and `StartChmod`.
 
+- **Scan contract (from the Task 5 review).** Nothing is changed when `FsTreeScan::WasCut()` is true or the scan did not end with `FS_READY`. The scan runs with `max_depth = -1`. A directory is removed only after `Leave(dir, true)`, which means that its whole subtree was read and every name in it can be used; otherwise it is reported "not attempted" (an HTTP `DELETE` would remove the unseen files too). Every change uses the node's resolved path, never the typed path resolved again.
+
 - [ ] **Step 1: Write the failing tests**
 
   - `test_recursive_rm()`: removes the tree children first; a symlink inside is removed and its target kept; a directory without `recursive` stays.
