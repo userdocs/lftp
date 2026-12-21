@@ -1259,6 +1259,9 @@ const char *Ftp::path_to_send()
 {
    if(mode==QUOTE_CMD || mode==LIST || mode==LONG_LIST)
       return file;
+   /* the text of a symbolic link is data: do not make it relative to the cwd */
+   if(mode==SYMLINK)
+      return file;
 
    xstring prefix(cwd.path.copy());
    /* two cases:

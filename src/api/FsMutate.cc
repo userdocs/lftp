@@ -59,7 +59,7 @@ FsMutateOperation::FsMutateOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, 
    : FsOperation(be, kind, op_id, session_id, lim, ctx_bytes, ctx_cap),
      cur(0), stage(ST_START), need_location(false), ftp(false), chmod_spec(0), tick_items(0),
      look_started(false), look_ok(false), run_started(false), in_listing(false), in_listing_file(false),
-     comps_absolute(false), ci(0), failed(false)
+     comps_absolute(false), ci(0), comp_probe(false), failed(false)
 {
 }
 
@@ -135,10 +135,13 @@ ApiStatus FsMutateOperation::Begin()
 // ---------------------------------------------------------------------------
 
 // Always a fresh listing: a cached one could hide a change, and would not connect.
-ApiStatus FsMutateOperation::StartLook(const char *path, bool itself, unsigned need)
+// from_server: the name is asked about on the server, not read from its parent's index.
+ApiStatus FsMutateOperation::StartLook(const char *path, bool itself, unsigned need, bool from_server)
 {
    look_set.unset();
    look_ok = false;
+   if(from_server)
+      Backend()->SetNameFromServer();
    ApiStatus st = Backend()->StartList(path, itself, true, need);
    if(st.ok())
       look_started = true;
@@ -169,6 +172,28 @@ bool FsMutateOperation::PollLook()
 static bool entry_is(const FileInfo &fi, FileInfo::type t)
 {
    return fi.Has(FileInfo::TYPE) && fi.filetype == t;
+}
+
+// An existing part of a mkdir -p path. The last part must be a directory; an earlier one
+// a directory or a link, and the next mkdir proves which. Anything else, a file, a
+// redirect, a part of unknown type, blocks the path. On HTTP a name the index lists
+// without a "/" may still be a collection: PART_ASK says the server must be asked.
+enum part_t { PART_OK, PART_ASK, PART_BAD };
+
+static part_t judge_part(const FileInfo &fi, bool last, bool may_ask)
+{
+   if(entry_is(fi, FileInfo::DIRECTORY))
+      return PART_OK;
+   if(entry_is(fi, FileInfo::SYMLINK) && !last)
+      return PART_OK;
+   if(entry_is(fi, FileInfo::NORMAL) && may_ask)
+      return PART_ASK;
+   return PART_BAD;
+}
+
+static ApiStatus part_blocked()
+{
+   return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "a part of the path exists and is not a directory", "path");
 }
 
 // ---------------------------------------------------------------------------
@@ -322,7 +347,8 @@ bool FsMutateOperation::StageItem()
    in_listing_file = false;
    switch(it.m.kind) {
    case FsMutation::CHANGE_MODE:
-      stage = it.relative_mode ? ST_PRELIST : ST_RUN;
+      // A server's chmod follows a symlink: every remote change looks at the item first.
+      stage = (it.relative_mode || !local) ? ST_PRELIST : ST_RUN;
       break;
    case FsMutation::REMOVE_FILE:
       // HTTP would delete a directory (and what is below it) for a plain DELETE, and
@@ -340,6 +366,7 @@ bool FsMutateOperation::StageItem()
          comp_names.Empty();
          add_components(it.m.path, comps, comp_names, &comps_absolute);
          ci = 0;
+         comp_probe = false;
          stage = comps.Count() > 0 ? ST_COMP : ST_RUN;
       } else {
          stage = ST_RUN;
@@ -356,7 +383,10 @@ bool FsMutateOperation::StagePrelist()
 {
    FsMutateItem &it = Cur();
    if(!look_started) {
-      ApiStatus st = StartLook(it.m.path, true, it.m.kind == FsMutation::CHANGE_MODE ? FileInfo::MODE : 0u);
+      // On HTTP an index lists a collection or a redirect as a plain name: the item is
+      // asked about before a DELETE (which takes a collection with all below it).
+      const bool from_server = it.m.kind == FsMutation::REMOVE_FILE && proto_is_http(Backend()->Protocol());
+      ApiStatus st = StartLook(it.m.path, true, it.m.kind == FsMutation::CHANGE_MODE ? FileInfo::MODE : 0u, from_server);
       if(!st.ok()) {
          ItemFail(st);
          return true;
@@ -394,6 +424,23 @@ bool FsMutateOperation::StagePrelist()
       }
       stage = ST_RUN;
       return true;
+   }
+   if(it.m.kind == FsMutation::CHANGE_MODE && !Backend()->IsLocal()) {
+      // Only a file or a directory: a symlink would pass the change on to what it points at.
+      if(!fi->Has(FileInfo::TYPE) || fi->filetype == FileInfo::UNKNOWN) {
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the type of the path",
+                                   "path"));
+         return true;
+      }
+      if(fi->filetype != FileInfo::NORMAL && fi->filetype != FileInfo::DIRECTORY) {
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+                                   "the path is not a file or a directory: a symbolic link is not changed", "path"));
+         return true;
+      }
+      if(!it.relative_mode) {
+         stage = ST_RUN;
+         return true;
+      }
    }
    // CHANGE_MODE with a relative mode: the old mode is needed.
    if(!fi->Has(FileInfo::MODE)) {
@@ -444,8 +491,11 @@ bool FsMutateOperation::StageTargetParent()
 bool FsMutateOperation::StageTargetLook()
 {
    FsMutateItem &it = Cur();
+   // On HTTP an index lists a collection or a redirect as a plain name, and a MOVE that
+   // replaces the target takes a collection with all below it: the server is asked.
+   const bool replace_http = proto_is_http(Backend()->Protocol()) && it.overwrite && it.m.kind == FsMutation::RENAME;
    if(!look_started) {
-      ApiStatus st = StartLook(it.m.path2, true, 0);
+      ApiStatus st = StartLook(it.m.path2, true, 0, replace_http);
       if(!st.ok()) {
          ItemFail(st);
          return true;
@@ -457,13 +507,15 @@ bool FsMutateOperation::StageTargetLook()
    if(look_ok && look_set->count() > 0) {
       exists = true;
       is_file = entry_is(*(*look_set)[0], FileInfo::NORMAL);
+   } else if(!look_ok && replace_http && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+      exists = true;   // a redirect: something is there, and it is no plain file
    } else if(!look_ok && look_err.code != LFTP_API_ERR_NOT_FOUND) {
       ItemFail(look_err);   // refused, or the connection failed: absent is not proved
       return true;
    }
    if(!exists && in_listing) {
       exists = true;
-      is_file = in_listing_file;
+      is_file = in_listing_file && !replace_http;   // the index alone does not prove a plain file
    }
    if(exists && !(it.overwrite && it.m.kind == FsMutation::RENAME && is_file)) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the target exists", "to"));
@@ -529,8 +581,9 @@ bool FsMutateOperation::StageComp()
       ItemOk();
       return true;
    }
+   const bool http = proto_is_http(Backend()->Protocol());
    if(!look_started) {
-      ApiStatus st = StartLook(comps[ci], true, 0);
+      ApiStatus st = StartLook(comps[ci], true, 0, comp_probe);
       if(!st.ok()) {
          ItemFail(st);
          return true;
@@ -539,11 +592,22 @@ bool FsMutateOperation::StageComp()
    if(!PollLook())
       return false;
    if(look_ok && look_set->count() > 0) {
-      if(entry_is(*(*look_set)[0], FileInfo::NORMAL)) {
-         ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "a part of the path exists and is not a directory", "path"));
-         return true;
+      switch(judge_part(*(*look_set)[0], ci + 1 >= comps.Count(), http && !comp_probe)) {
+      case PART_OK:
+         ci++;   // there (a directory, or a link that may lead to one)
+         comp_probe = false;
+         break;
+      case PART_ASK:
+         comp_probe = true;   // the same part again, asked of the server itself
+         break;
+      default:
+         ItemFail(part_blocked());
+         break;
       }
-      ci++;   // there (a directory, or a link that may lead to one)
+      return true;
+   }
+   if(!look_ok && comp_probe && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+      ItemFail(part_blocked());   // a redirect: something else than a directory is there
       return true;
    }
    if(!look_ok && look_err.code != LFTP_API_ERR_NOT_FOUND) {
@@ -574,7 +638,19 @@ bool FsMutateOperation::StageCompParent()
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, comp_names[ci])) {
-         ci++;   // listed after all
+         // listed after all
+         const part_t v = judge_part(fi, ci + 1 >= comps.Count(),
+                                     proto_is_http(Backend()->Protocol()) && !comp_probe);
+         if(v == PART_BAD) {
+            ItemFail(part_blocked());
+            return true;
+         }
+         if(v == PART_OK) {
+            ci++;
+            comp_probe = false;
+         } else {
+            comp_probe = true;
+         }
          stage = ST_COMP;
          return true;
       }
@@ -607,6 +683,7 @@ bool FsMutateOperation::StageCompRun()
       return true;
    }
    ci++;
+   comp_probe = false;
    stage = ST_COMP;
    return true;
 }

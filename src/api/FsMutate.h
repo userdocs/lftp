@@ -92,13 +92,14 @@ class FsMutateOperation : public FsOperation {
    StringSet comp_names;
    bool comps_absolute;
    int ci;
+   bool comp_probe;   // the part is asked about on the server itself (HTTP)
    // the outcome
    bool failed;
    ApiStatus first_error;
 
    FsMutateItem &Cur() { return *items[cur].get_non_const(); }
    void DropPendingWork();
-   ApiStatus StartLook(const char *path, bool itself, unsigned need);
+   ApiStatus StartLook(const char *path, bool itself, unsigned need, bool from_server = false);
    bool PollLook();
    bool CheckProtect(const FsMutateItem &it, const char *cwd, const char *home, bool final_pass, ApiStatus *st) const;
    void ItemOk();

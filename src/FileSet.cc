@@ -66,7 +66,7 @@ void  FileInfo::MergeInfo(const FileInfo& f,unsigned dif)
       SetSize(f.size);
    if(dif&TYPE)
       SetType(f.filetype);
-   if(dif&SYMLINK)
+   if(dif&SYMLINK_DEF)
       SetSymlink(f.symlink);
    if(dif&USER)
       SetUser(f.user);

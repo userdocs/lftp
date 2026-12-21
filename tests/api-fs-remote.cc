@@ -3252,6 +3252,251 @@ static void test_http_delete_is_not_recursive()
    f.fs.ReleaseSession(sid, true);
 }
 
+// An index link without a "/" is only a hint: a collection can be listed that way, and a
+// redirect looks like a file. rm and an overwriting mv ask the server about the name itself.
+static void test_http_index_is_a_hint()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "a");
+   srv.tree.AddFile("/pub/b.txt", "b");
+   srv.tree.AddFile("/pub/c.txt", "c");
+   srv.tree.AddDir("/pub/docs");
+   srv.tree.AddFile("/pub/docs/keep", "k");
+   srv.ListWithoutSlash("/pub/docs");   // answers /pub/docs with 301 to /pub/docs/
+   srv.tree.AddFile("/pub/lnk", "listed as a file");
+   srv.AddRedirect("/pub/lnk", 301, "/pub/lnk/");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   static const char *const names[] = { "docs", "lnk" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      MutCall c = m_rm(f, sid, names[i]);
+      CHECK_CALL(names[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      c = m_mv(f, sid, "a.txt", names[i], true);
+      CHECK_CALL(names[i], c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   }
+   CHECK(!srv.Saw("DELETE") && !srv.Saw("MOVE"));
+   CHECK(srv.tree.Has("/pub/docs/keep") && srv.tree.Has("/pub/lnk") && srv.tree.Has("/pub/a.txt"));
+   // a plain file still works, for both
+   MutCall c = m_mv(f, sid, "a.txt", "c.txt", true);
+   CHECK_CALL("mv overwrite onto a plain file", c, c.done());
+   CHECK(srv.Saw("MOVE /pub/a.txt") && !srv.tree.Has("/pub/a.txt") && srv.tree.Has("/pub/c.txt"));
+   const MockNode *moved = srv.tree.Find("/pub/c.txt");
+   CHECK(moved != 0 && !strcmp(moved->content.get(), "a"));
+   c = m_rm(f, sid, "b.txt");
+   CHECK_CALL("rm a plain file", c, c.done());
+   CHECK(srv.Saw("DELETE /pub/b.txt") && !srv.tree.Has("/pub/b.txt"));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+// chmod follows a symlink on the server: a remote chmod lists the item first and acts only on a
+// file or a directory, with an absolute and with a relative mode.
+static void test_remote_chmod_refuses_symlinks()
+{
+   static const char *const modes[] = { "600", "g+w" };
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);   // link -> a.txt (0640)
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      for(size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+         MutCall c = m_chmod(f, sid, "link", modes[i]);
+         CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      }
+      const MockNode *a = srv.tree.Find("/home/alice/a.txt");
+      CHECK(a != 0 && (a->mode & 07777) == 0640 && !ftp_command(srv, "SITE"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   {
+      Dirs d;
+      set_sftp_program("plain", d.sub("sftp.log"));
+      {
+         RemoteFixture f;
+         xstring sid;
+         open_mock_verified(f, "sftp", sid);
+         for(size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+            MutCall c = m_chmod(f, sid, "link", modes[i]);
+            CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         }
+         MutCall c = m_chmod(f, sid, "a.txt", "600");   // a file still works
+         CHECK_CALL("sftp chmod a file", c, c.done());
+         assert(f.sessions.CloseSession(sid, true).ok());
+         f.fs.ReleaseSession(sid, true);
+      }
+      xstring text;
+      read_text(d.sub("sftp.log"), text);
+      CHECK(!strstr(text.get(), "SETSTAT /home/test/link"));
+      CHECK(strstr(text.get(), "SETSTAT /home/test/a.txt\n") != 0);
+      const char *first = strstr(text.get(), "SETSTAT ");
+      CHECK(first != 0 && strstr(first + 1, "SETSTAT ") == 0);   // the one for the file
+   }
+   {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      write_file(d.sub("fish-root/secret"), "s");
+      assert(chmod(d.sub("fish-root/secret"), 0600) == 0);
+      assert(symlink("secret", d.sub("fish-root/sl")) == 0);
+      assert(symlink("missing", d.sub("fish-root/dangling")) == 0);
+      xstring script;
+      make_fish_script(d, d.sub("fish-root"), script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      struct stat st;
+      for(size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+         MutCall c = m_chmod(f, sid, "sl", modes[i]);
+         CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         c = m_chmod(f, sid, "dangling", modes[i]);
+         CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      }
+      CHECK(stat(d.sub("fish-root/secret"), &st) == 0 && (st.st_mode & 07777) == 0600);
+      MutCall c = m_chmod(f, sid, "secret", "go+r");   // the file itself still works
+      CHECK_CALL("fish chmod the file", c, c.done());
+      CHECK(stat(d.sub("fish-root/secret"), &st) == 0 && (st.st_mode & 07777) == 0644);
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+// The text of a symbolic link is data: a text that starts with the working directory is stored
+// as given, not made relative to it.
+static void test_remote_ln_keeps_link_text()
+{
+   {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      MutCall c = m_ln(f, sid, "/home/alice/a.txt", "dir/abs", true);   // the cwd is /home/alice
+      CHECK_CALL("ftp ln -s with an absolute text", c, c.done());
+      const MockNode *n = srv.tree.Find("/home/alice/dir/abs");
+      CHECK(n != 0 && n->kind == MockNode::LINK_NODE && !strcmp(n->content.get(), "/home/alice/a.txt"));
+      c = m_ln(f, sid, "/home/alice/dir/", "abs2", true);
+      CHECK_CALL("ftp ln -s onto a directory text", c, c.done());
+      n = srv.tree.Find("/home/alice/abs2");
+      CHECK(n != 0 && n->kind == MockNode::LINK_NODE && !strcmp(n->content.get(), "/home/alice/dir/"));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   {
+      Dirs d;
+      set_sftp_program("plain", d.sub("sftp.log"));
+      {
+         RemoteFixture f;
+         xstring sid;
+         open_mock_verified(f, "sftp", sid);
+         MutCall c = m_ln(f, sid, "/home/test/a.txt", "dir-abs", true);   // the cwd is /home/test
+         CHECK_CALL("sftp ln -s with an absolute text", c, c.done());
+         assert(f.sessions.CloseSession(sid, true).ok());
+         f.fs.ReleaseSession(sid, true);
+      }
+      xstring text;
+      read_text(d.sub("sftp.log"), text);
+      CHECK(strstr(text.get(), " -> /home/test/a.txt\n") != 0);
+   }
+   {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      write_file(d.sub("fish-root/a.txt"), "a");
+      xstring script;
+      make_fish_script(d, d.sub("fish-root"), script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      xstring target;
+      target.setf("%s/a.txt", d.sub("fish-root"));   // starts with the cwd
+      MutCall c = m_ln(f, sid, target, "abs", true);
+      CHECK_CALL("fish ln -s with an absolute text", c, c.done());
+      char buf[512];
+      ssize_t n = readlink(d.sub("fish-root/abs"), buf, sizeof(buf) - 1);
+      CHECK(n == static_cast<ssize_t>(target.length()) && !strncmp(buf, target, static_cast<size_t>(n)));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
+// mkdir with parents, where the protocol cannot do it and the path is walked: the last part must be a
+// directory; an earlier one a directory or a link (the next mkdir proves it).
+static void test_mkdir_parents_types()
+{
+   {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      write_file(d.sub("fish-root/file"), "f");
+      assert(mkdir(d.sub("fish-root/real"), 0700) == 0);
+      assert(symlink("file", d.sub("fish-root/sl")) == 0);
+      assert(symlink("missing", d.sub("fish-root/dangling")) == 0);
+      assert(symlink("real", d.sub("fish-root/dl")) == 0);
+      xstring script;
+      make_fish_script(d, d.sub("fish-root"), script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      struct stat st;
+      MutCall c = m_mkdir(f, sid, "sl", true);
+      CHECK_CALL("fish mkdir -p over a link to a file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(c.op.items_ok == 0);
+      c = m_mkdir(f, sid, "dangling", true);
+      CHECK_CALL("fish mkdir -p over a dangling link", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(c.op.items_ok == 0 && lstat(d.sub("fish-root/dangling"), &st) == 0 && S_ISLNK(st.st_mode));
+      c = m_mkdir(f, sid, "dl", true);   // the last part: a link, even to a directory, is no directory
+      CHECK_CALL("fish mkdir -p over a link to a directory", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mkdir(f, sid, "dl/sub/deeper", true);   // earlier parts: a link to a directory is fine
+      CHECK_CALL("fish mkdir -p below a link to a directory", c, c.done());
+      CHECK(stat(d.sub("fish-root/real/sub/deeper"), &st) == 0 && S_ISDIR(st.st_mode));
+      c = m_mkdir(f, sid, "sl/sub", true);   // an earlier part that is a link to a file
+      CHECK_CALL("fish mkdir -p below a link to a file", c, c.ran && c.op.state == LFTP_API_FS_FAILED && c.op.items_ok == 0);
+      CHECK(lstat(d.sub("fish-root/file/sub"), &st) != 0);
+      c = m_mkdir(f, sid, "file/sub", true);
+      CHECK_CALL("fish mkdir -p below a file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mkdir(f, sid, "real", true);
+      CHECK_CALL("fish mkdir -p over a directory", c, c.done());
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+   {
+      MockHttpServer srv;
+      srv.tree.AddFile("/pub/a.txt", "a");
+      srv.tree.AddDir("/pub/docs");
+      srv.tree.AddFile("/pub/docs/keep", "k");
+      srv.ListWithoutSlash("/pub/docs");
+      srv.tree.AddFile("/pub/lnk", "listed as a file");
+      srv.AddRedirect("/pub/lnk", 301, "/pub/lnk/");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      MutCall c = m_mkdir(f, sid, "docs", true);   // a collection that the index lists without a slash
+      CHECK_CALL("http mkdir -p over a collection listed without a slash", c, c.done());
+      c = m_mkdir(f, sid, "docs/new/deeper", true);
+      CHECK_CALL("http mkdir -p below it", c, c.done());
+      CHECK(srv.tree.IsDir("/pub/docs/new") && srv.tree.IsDir("/pub/docs/new/deeper") && srv.tree.Has("/pub/docs/keep"));
+      c = m_mkdir(f, sid, "a.txt", true);
+      CHECK_CALL("http mkdir -p over a plain file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mkdir(f, sid, "a.txt/sub", true);
+      CHECK_CALL("http mkdir -p below a plain file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_mkdir(f, sid, "lnk", true);
+      CHECK_CALL("http mkdir -p over a redirect", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(!srv.Saw("MKCOL /pub/a.txt") && !srv.Saw("MKCOL /pub/lnk") && !srv.Saw("MKCOL /pub/docs "));
+      assert(f.sessions.CloseSession(sid, true).ok());
+      f.fs.ReleaseSession(sid, true);
+   }
+}
+
 // A change the server has confirmed while no tick ran is counted when the tick that
 // follows also finds the time limit passed: the service settles the change first.
 static void test_change_counted_before_timeout()
@@ -3367,6 +3612,10 @@ int main(int argc, char **argv)
    RUN(test_fish_no_command_injection);
    RUN(test_http_mutations);
    RUN(test_http_delete_is_not_recursive);
+   RUN(test_http_index_is_a_hint);
+   RUN(test_remote_chmod_refuses_symlinks);
+   RUN(test_remote_ln_keeps_link_text);
+   RUN(test_mkdir_parents_types);
    RUN(test_change_counted_before_timeout);
    return 0;
 }

@@ -71,7 +71,8 @@ struct MockNode {
    unsigned mode;       // permission bits only
    long long mtime;
    bool hidden;         // left out of HTTP index pages
-   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false) { content.set(""); }
+   bool noslash;        // a directory that HTTP index pages list as a plain name, without the "/"
+   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false) { content.set(""); }
    void Path(xstring &out) const
    {
       if(!dir.get() || !dir.get()[0])
@@ -530,7 +531,7 @@ class MockHttpServer {
          xstring esc;
          Escape(k->name.get(), esc);
          xstring line;
-         if(k->IsDir())
+         if(k->IsDir() && !k->noslash)
             line.setf("<a href=\"%s/\">%s/</a>                 01-Jan-2020 00:00      -\n", esc.get(), k->name.get());
          else
             line.setf("<a href=\"%s\">%s</a>                 01-Jan-2020 00:00 %6d\n", esc.get(), k->name.get(),
@@ -707,6 +708,13 @@ class MockHttpServer {
          to.set(url::decode(slash ? slash : "/").get());
          while(to.length() > 1 && to.last_char() == '/')
             to.truncate(to.length() - 1);
+         // WebDAV: without "Overwrite: F" an existing target is deleted first, a collection with all below it
+         if(tree.Find(plain) && tree.Find(to) && !strstr(raw.get(), "\r\nOverwrite: F\r\n")) {
+            if(tree.IsDir(to))
+               RemoveTree(to);
+            else
+               tree.Remove(to);
+         }
          if(!tree.Rename(plain, to))
             Answer(c, 409, "", "text/plain", "", false);
          else
@@ -848,6 +856,14 @@ public:
       MockNode *n = tree.Find(path);
       assert(n != 0);
       n->hidden = true;
+   }
+   // The index pages list this directory as "name", as some servers do (it then answers
+   // a request for "name" with a redirect to "name/").
+   void ListWithoutSlash(const char *path)
+   {
+      MockNode *n = tree.Find(path);
+      assert(n != 0 && n->IsDir());
+      n->noslash = true;
    }
    void RequireAuth(const char *user, const char *pass)
    {

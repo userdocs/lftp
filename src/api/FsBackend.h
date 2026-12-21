@@ -77,6 +77,11 @@ public:
          *by_bytes = false;
       return false;
    }
+   // For the next StartList() with `itself`: the answer comes from the server asking
+   // about the name itself, not from the index of its parent directory, which can list a
+   // directory or a redirect as a plain name (HTTP). The next StartList takes the request
+   // and clears it. Does nothing by default.
+   virtual void SetNameFromServer() {}
    // A regular file from `offset` on. Poll() gives FS_READY once the file is open
    // (and refused or missing otherwise); Read() then delivers its bytes. A local
    // backend opens and checks the file on the first Poll(); a remote one asks

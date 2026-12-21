@@ -82,6 +82,10 @@ public:
    const char *Status();
    bool WasDirectory() const { return was_directory; }
    void DontPrependPath() { prepend_path=false; }
+   /* Do not take the name from the index of its parent directory: ask the server
+    * about the name itself, as for a name the index does not hold (a directory
+    * first, then a file). Only for showdir, and before the first Do(). */
+   void NameFromServer() { if(showdir) tried_file=true; }
 };
 
 #endif /* GETFILEINFO_H */

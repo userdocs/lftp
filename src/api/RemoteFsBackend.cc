@@ -26,7 +26,7 @@
 namespace lftp_api {
 
 RemoteFsBackend::RemoteFsBackend(FileAccess *access)
-   : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false)
+   : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false)
 {
    // Also when the caller forgot: a hostile listing must not open another site.
    fa->RestrictRedirects();
@@ -59,6 +59,9 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    g->DontPrependPath();
    g->Need(need);
    g->UseCache(!refresh);
+   if(name_from_server && itself)
+      g->NameFromServer();
+   name_from_server = false;
    info = g;
    state = LISTING;
    was_dir = false;

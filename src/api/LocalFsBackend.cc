@@ -351,9 +351,47 @@ ApiStatus LocalFsBackend::ChangeMode(int dir_fd, const char *leaf, mode_t mode) 
       return fs_errno_status(errno, "cannot inspect path", "path");
    if(S_ISLNK(sb.st_mode))
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the mode of a symbolic link cannot be changed", "path");
+   int e;
+   if(mode & 06000) {
+      // The caller worked the mode out from an earlier look at the file, and a different file may
+      // be here now. A setuid or setgid bit that the file does not have is never added: the file
+      // is opened once, inspected, and changed by that same descriptor, with no second walk.
+      int sflags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
+#ifdef O_CLOEXEC
+      sflags |= O_CLOEXEC;
+#endif
+      int sfd = openat(dir_fd, leaf, sflags);
+      if(sfd < 0) {
+         e = errno;
+         if(e == ELOOP)
+            return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the mode of a symbolic link cannot be changed", "path", e);
+         return fs_errno_status(e, "cannot change the mode", "path");
+      }
+      struct stat ssb;
+      if(fstat(sfd, &ssb) != 0) {
+         e = errno;
+         close(sfd);
+         return fs_errno_status(e, "cannot change the mode", "path");
+      }
+      if(S_ISLNK(ssb.st_mode)) {
+         close(sfd);
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the mode of a symbolic link cannot be changed", "path");
+      }
+      if(mode & 06000 & ~ssb.st_mode) {
+         close(sfd);
+         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode");
+      }
+      if(fchmod(sfd, mode) != 0) {
+         e = errno;
+         close(sfd);
+         return fs_errno_status(e, "cannot change the mode", "path");
+      }
+      close(sfd);
+      return ApiStatus::Ok();
+   }
    if(fchmodat(dir_fd, leaf, mode, AT_SYMLINK_NOFOLLOW) == 0)
       return ApiStatus::Ok();
-   int e = errno;
+   e = errno;
    if(e != ENOTSUP && e != EOPNOTSUPP && e != EINVAL)
       return fs_errno_status(e, "cannot change the mode", "path");
    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;

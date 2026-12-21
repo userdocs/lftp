@@ -5418,6 +5418,77 @@ static void test_chmod_modes()
    remove_all(base);
 }
 
+// A relative chmod works out the new mode from one look at the file and applies it with a second
+// one. A file swapped in between must not become setuid or setgid: the backend compares the bits it
+// is asked to set with the file it has open, and changes that same file.
+static void test_chmod_special_bits_swap()
+{
+   xstring base, root, p;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(p, root, "f");
+   write_text(p, "f");
+   ApiPolicy policy;
+   assert(policy.ClearAllowedLocalDirs().ok());
+   assert(policy.AddAllowedLocalDir(root).ok());
+   policy.Seal();
+   {
+      LocalFsBackend be(policy, root);
+      FsMutation m;
+      m.kind = FsMutation::CHANGE_MODE;
+      m.path.set(p);
+      ApiStatus err;
+      // the mode was worked out for a file that had the bit; the file in place has not
+      static const mode_t asked[] = { 04755, 02755, 06755, 04000, 02770 };
+      for(size_t i = 0; i < sizeof(asked) / sizeof(asked[0]); i++) {
+         assert(chmod(p, 0644) == 0);
+         m.mode = asked[i];
+         assert(be.StartMutation(m).ok());
+         assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_POLICY_DENIED);
+         assert(path_mode(p) == 0644);
+      }
+      // only the bit that is new is refused: a file that has setuid takes the same mode again
+      assert(chmod(p, 0644) == 0);
+      m.mode = 04755;
+      assert(chmod(p, 02644) == 0);
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(path_mode(p) == 02644);
+      assert(chmod(p, 04755) == 0);
+      m.mode = 04775;
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_READY);
+      assert(path_mode(p) == 04775);
+      m.mode = 0644;   // taking the bits away, and the sticky bit, need no check
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_READY);
+      assert(path_mode(p) == 0644);
+      m.mode = 01755;
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_READY);
+      assert(path_mode(p) == 01755);
+      // a symlink in place of the file is still refused
+      xstring q;
+      join_path(q, root, "lnk");
+      make_link("f", q);
+      assert(chmod(p, 0644) == 0);
+      m.path.set(q);
+      m.mode = 04755;
+      assert(be.StartMutation(m).ok());
+      assert(run_poll(be, &err) == FS_FAILED && err.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(path_mode(p) == 0644);
+   }
+   // through the service: a relative mode on a file that is setuid already
+   {
+      FsFixture f(root);
+      assert(chmod(p, 04755) == 0);
+      expect_done(run_chmod(f.fs, f.sid, "f", "g+w"), 1);
+      assert(path_mode(p) == 04775);
+   }
+   remove_all(base);
+}
+
 // A directory above the target swapped for a symlink to a sentinel after the
 // operation started: the sentinel is not touched (design D3, review focus 1).
 static void test_mutation_swap()
@@ -5848,6 +5919,7 @@ int main(int argc, char **argv)
    test_symlinked_home();
    test_mv_and_ln_targets();
    test_chmod_modes();
+   test_chmod_special_bits_swap();
    test_mutation_swap();
    test_mutation_arguments();
    test_mutation_settles_before_timeout();

@@ -53,6 +53,7 @@ class RemoteFsBackend : public FsBackend {
    ApiStatus last_error;
    Ref<FileSet> result;
    bool was_dir;
+   bool name_from_server;   // see SetNameFromServer()
 
    RemoteFsBackend(const RemoteFsBackend &);
    RemoteFsBackend &operator=(const RemoteFsBackend &);
@@ -71,6 +72,7 @@ public:
    // to the clone's directory. An empty operand is ".".
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need);
+   void SetNameFromServer() { name_from_server = true; }
    ApiStatus StartRead(const char *resolved, long long offset);
    // The change is one FileAccess request in the directory the operation started
    // in. A name that starts with "~" (or is in URL form) goes as "./name". The error
