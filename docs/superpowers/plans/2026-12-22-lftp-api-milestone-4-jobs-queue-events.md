@@ -257,9 +257,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiSchedule.{h,cc}`; change `JobQueueService.{h,cc}`.
 
-- [ ] Tests first, with an injected clock: past and future times; the wall clock set forward and back; repeat count and both stop rules; no overlap; the smallest delay; delete while a run is going on; login and close cancel; policy checked again at each run; a killed run ends the schedule; only the last 10 records are kept; a loop that blocks in `SMTask::Block()` wakes up in time.
-- [ ] Implement `CreateSchedule`, `DeleteSchedule`, `ListSchedules`.
-- [ ] Gates: all. Commit.
+- [x] Tests first, with an injected clock: past and future times; the wall clock set forward and back; repeat count and both stop rules; no overlap; the smallest delay; delete while a run is going on; login and close cancel; policy checked again at each run; a killed run ends the schedule; only the last 10 records are kept; a loop that blocks in `SMTask::Block()` wakes up in time.
+- [x] Implement `CreateSchedule`, `DeleteSchedule`, `ListSchedules`.
+- [x] Gates: all. Commit.
 
 ### Task 6: Setting and session events
 
