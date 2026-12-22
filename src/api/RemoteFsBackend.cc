@@ -75,8 +75,10 @@ RemoteFsBackend::RemoteFsBackend(FileAccess *access)
 {
    // A session opened without the final "/" has a "file" as its directory, and HTTP reads
    // a relative path next to it. From here on that is the directory itself, so that a
-   // check, a request and the Destination of a MOVE cannot differ about it.
+   // check, a request and the Destination of a MOVE cannot differ about it. The path the
+   // session was opened with stays guarded: SessionCwd().
    if(is_http_family(fa->GetProto()) && origin.is_file) {
+      session_cwd.set(origin.path);
       origin.Change(".", false);
       fa->SetCwd(origin);
    }

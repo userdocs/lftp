@@ -117,15 +117,32 @@ void FsMutateOperation::DropPendingWork()
    stage = ST_END;
 }
 
+// "~name" as "/~name": over HTTP both are the entry "~name" at the root, while
+// fs_check_mutation_target() reads the first as a user's home.
+static void root_tilde_name(xstring &path)
+{
+   if(path[0] == '~' && path[1] && path[1] != '/')
+      path.set_substr(0, 0, "/");
+}
+
 // Whether the target may be changed, by the rules of fs_check_mutation_target()
-// (and, on FTP, of fs_check_ftp_alias()). True: the answer cannot be given before
-// the cwd and the home are known (a CONFLICT for that reason, or an acceptance
-// with no home); the caller asks again after a listing has connected. With
-// final_pass nothing is deferred: what the check says now stands.
+// (and, on FTP, of fs_check_ftp_alias()); the session's own directory, where it is
+// another one than the cwd, is guarded by the same rules. True: the answer cannot
+// be given before the cwd and the home are known (a CONFLICT for that reason, or an
+// acceptance with no home); the caller asks again after a listing has connected.
+// With final_pass nothing is deferred: what the check says now stands.
 bool FsMutateOperation::CheckProtect(const char *typed, const char *param, const char *cwd, const char *home,
                                      bool final_pass, ApiStatus *st) const
 {
    *st = fs_check_mutation_target(typed, cwd, home, param);
+   if(st->ok() && Backend()->SessionCwd()) {
+      // `typed` counts from the cwd, so it is compared as an absolute path
+      xstring target, own(Backend()->SessionCwd());
+      PathKey(typed, target);
+      root_tilde_name(target);
+      root_tilde_name(own);
+      *st = fs_check_mutation_target(target, own, home, param);
+   }
    if(!final_pass && (st->code == LFTP_API_ERR_CONFLICT || (st->ok() && !api_has(home))))
       return true;
    if(!st->ok())

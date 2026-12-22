@@ -116,6 +116,9 @@ public:
    virtual void Abort() = 0;
    // Current cwd and home; home is "" while unknown.
    virtual void GetLocation(xstring_c *cwd, xstring_c *home) const = 0;
+   // The directory the session itself has, when GetLocation() gives another one that
+   // relative paths are read from (HTTP); no change may remove or move it either. 0: none.
+   virtual const char *SessionCwd() const { return 0; }
    // Aborts and hands the connection to the caller, who owns it; 0 for backends without one.
    virtual FileAccess *TakeAccess() { return 0; }
 };

@@ -471,6 +471,10 @@ typedef struct lftp_api_fs_cat_params {
    either, the root, "~user", an allowed directory or an ancestor of one is
    refused (INVALID_ARGUMENT), and so is a ".." component. On FTP a path that
    a server may read as another one (a VMS directory specification) is CONFLICT.
+   In a session opened as "http://host/dir", without the final slash, relative
+   paths are read next to "dir", and both directories, "dir" and the one that
+   holds it, are protected. An entry named "~" at the root cannot be addressed
+   over HTTP (INVALID_ARGUMENT).
 
    rm with patterns or recursive, mmv and chmod with recursive first look up
    every path, expand every pattern and walk every tree; only then are the

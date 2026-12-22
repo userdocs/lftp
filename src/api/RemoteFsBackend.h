@@ -49,6 +49,7 @@ class RemoteFsBackend : public FsBackend {
    SMTaskRef<GetFileInfo> info;
    SMTaskRef<IOBufferFileAccess> body;   // the file of a StartRead(); released before `fa`, like `info`
    FileAccess::Path origin;     // the clone's directory when the operation started; on HTTP never a "file"
+   xstring session_cwd;         // see SessionCwd(); null when it is `origin`
    state_t state;
    ApiStatus last_error;
    Ref<FileSet> result;
@@ -90,6 +91,8 @@ public:
    int Read(char *buf, int size, bool *eof);
    void Abort();
    void GetLocation(xstring_c *cwd, xstring_c *home) const;
+   // "/dir" for an HTTP session opened as "http://host/dir" without the final "/".
+   const char *SessionCwd() const { return session_cwd.get(); }
    // Aborts and closes the operation, and hands the connection over.
    FileAccess *TakeAccess();
 };

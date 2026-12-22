@@ -5678,18 +5678,207 @@ static void test_http_file_cwd_meaning()
          m = m_rm(f, sid, "f");
          CHECK_CALL("rm", m, m.done() && !srv.tree.Has("/area/f"));
          CHECK(!is_dir || srv.tree.Has("/area/pub/f"));
-         // the directory that is guarded is the one the operands are read from
+         // guarded are the directory the operands are read from and the session's own
          ScanRun g;
          s_rm(f, sid, g, "/area", false, true);
          CHECK_RUN(g, g.code() == LFTP_API_ERR_INVALID_ARGUMENT && srv.tree.Has("/area/d/deep"));
          if(is_dir && !propfind) {
             s_rm(f, sid, g, "/area/pub", false, true);
-            CHECK_RUN(g, g.st.ok() && g.op.state == LFTP_API_FS_DONE && !srv.tree.Has("/area/pub"));
+            CHECK_RUN(g, g.code() == LFTP_API_ERR_INVALID_ARGUMENT && srv.tree.Has("/area/pub/f"));
          }
          close_session(f, sid);
       }
    }
    assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// The session's own directory (Ruling 49): "http://host/area/pub" reads relative operands
+// in "/area", and neither "/area" nor "/area/pub" may be removed or moved.
+struct HttpOwnDir {
+   const char *open;      // the path of the session's URL
+   char op;               // 'r' rm, 'R' rm -r, 'M' mrm -r, 'm' mrm, 'v' mv, 'V' mmv
+   const char *what;
+};
+
+static const char *const own_dir_files[] = {
+   "/area/pub/f", "/area/pub/d/deep", "/area/other/h", "/area/d/x", "/area/d/y", "/area/doc.txt", "/area/a b%41/f",
+   "/pub/f", "/pub/z", "/~bob/f", "/~bob/sub/f", "/~bob/sub2/f", "/afile"
+};
+static const int own_dir_file_count = static_cast<int>(sizeof(own_dir_files) / sizeof(own_dir_files[0]));
+
+static void own_dir_tree(MockHttpServer &srv, bool propfind)
+{
+   if(propfind)
+      srv.EnablePropfind();
+   for(int i = 0; i < own_dir_file_count; i++)
+      srv.tree.AddFile(own_dir_files[i], own_dir_files[i]);
+   srv.tree.AddDir("/dst");
+}
+
+static int own_dir_files_left(const MockHttpServer &srv)
+{
+   int left = 0;
+   for(int i = 0; i < own_dir_file_count; i++)
+      left += srv.tree.Has(own_dir_files[i]) ? 1 : 0;
+   return left;
+}
+
+static void own_dir_call(RemoteFixture &f, const char *sid, const HttpOwnDir &t, ScanRun &r)
+{
+   MutCall c;
+   switch(t.op) {
+   case 'r': s_rm(f, sid, r, t.what, false, false); return;
+   case 'R': s_rm(f, sid, r, t.what, false, true); return;
+   case 'm': s_rm(f, sid, r, t.what, true, false); return;
+   case 'M': s_rm(f, sid, r, t.what, true, true); return;
+   case 'V': s_mmv(f, sid, r, t.what, "/dst"); return;
+   case 'v': c = m_mv(f, sid, t.what, "/dst/z"); break;
+   default: abort();
+   }
+   r.st = c.st;
+   r.op = c.op;
+   r.errors.set("\n");
+}
+
+static void test_http_own_dir_refused()
+{
+   static const HttpOwnDir calls[] = {
+      { "/area/pub", 'R', "/area/pub" }, { "/area/pub", 'R', "/area/pub/" }, { "/area/pub", 'R', "//area/./pub" },
+      { "/area/pub", 'R', "pub" }, { "/area/pub", 'R', "./pub" }, { "/area/pub", 'R', "pub/" },
+      { "/area/pub", 'r', "pub" },
+      { "/area/pub", 'v', "/area/pub" }, { "/area/pub", 'v', "pub" }, { "/area/pub", 'v', "./pub" },
+      { "/area/pub", 'M', "/area/*" }, { "/area/pub", 'M', "*" }, { "/area/pub", 'M', "./p*" }, { "/area/pub", 'M', "/ar*/pub" },
+      { "/area/pub", 'V', "/area/*" }, { "/area/pub", 'V', "*" }, { "/area/pub", 'R', "/area" },
+      { "/pub", 'M', "/*" }, { "/pub", 'M', "*" }, { "/pub", 'R', "/pub" }, { "/pub", 'R', "pub" }, { "/pub", 'v', "/pub" },
+      { "/pub", 'V', "/p*" },
+      { "/~bob", 'R', "/~bob" }, { "/~bob", 'v', "/~bob" }, { "/~bob", 'R', "./~bob" },
+      { "/~bob/sub", 'R', "sub" }, { "/~bob/sub", 'v', "./sub" }, { "/~bob/sub", 'M', "s*" }, { "/~bob/sub", 'V', "s*" },
+      { "/~/pub", 'R', "pub" }, { "/~/pub", 'R', "~/pub" }, { "/~/pub", 'M', "p*" },
+      { "/area/doc.txt", 'r', "doc.txt" }, { "/area/doc.txt", 'r', "/area/doc.txt" }, { "/area/doc.txt", 'm', "*.txt" },
+      { "/area/doc.txt", 'v', "doc.txt" },
+      { "/area/a%20b%2541", 'R', "/area/a b%41" }, { "/area/a%20b%2541", 'R', "a b%41" }, { "/area/a%20b%2541", 'M', "a*" }
+   };
+   for(int propfind = 0; propfind < 2; propfind++) {
+      assert(ResMgr::Set("http:use-propfind", 0, propfind ? "yes" : "no") == 0);
+      for(size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+         const HttpOwnDir &t = calls[i];
+         MockHttpServer srv;
+         own_dir_tree(srv, propfind != 0);
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid;
+         http_url(srv, "", t.open, url);
+         open_session(f, url, sid);
+         ScanRun r;
+         own_dir_call(f, sid, t, r);
+         (void)fprintf(stderr, "open %s, %c %s, propfind %d: start %d, state %d, code %d \"%s%s\"\n", t.open, t.op, t.what,
+                       propfind, static_cast<int>(r.st.code), static_cast<int>(r.op.state),
+                       static_cast<int>(r.op.error_code), S(r.st.message), S(r.op.error_message));
+         CHECK_RUN(r, r.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+         CHECK(!srv.Saw(" DELETE ") && !srv.Saw(" MOVE "));
+         CHECK(own_dir_files_left(srv) == own_dir_file_count && srv.tree.IsDir("/dst"));
+         // The answer is known without a listing, unless a pattern has to be expanded or the
+         // cwd is "~" ("/~name" and "/~/name"), which is only placed once connected.
+         if(t.op != 'M' && t.op != 'm' && t.op != 'V' && strncmp(t.open, "/~", 2) != 0)
+            CHECK_RUN(r, !r.st.ok() && srv.log.length() == 0);
+         close_session(f, sid);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// The HTML index of the root does not show "/~bob" (a pattern has no match there); a PROPFIND
+// listing does, and then the match is refused.
+static void test_http_own_dir_tilde_patterns()
+{
+   static const HttpOwnDir calls[] = {
+      { "/~bob", 'M', "/*bob" }, { "/~bob", 'M', "*bob" }, { "/~bob", 'M', "/~b*" }, { "/~bob", 'M', "./~b*" },
+      { "/~bob", 'V', "/*bob" }, { "/~bob", 'V', "/~b*" }
+   };
+   for(int propfind = 0; propfind < 2; propfind++) {
+      assert(ResMgr::Set("http:use-propfind", 0, propfind ? "yes" : "no") == 0);
+      for(size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+         MockHttpServer srv;
+         own_dir_tree(srv, propfind != 0);
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid;
+         http_url(srv, "", calls[i].open, url);
+         open_session(f, url, sid);
+         ScanRun r;
+         own_dir_call(f, sid, calls[i], r);
+         (void)fprintf(stderr, "open %s, %c %s, propfind %d\n", calls[i].open, calls[i].op, calls[i].what, propfind);
+         show_run(r);
+         CHECK_RUN(r, r.code() == (propfind ? LFTP_API_ERR_INVALID_ARGUMENT : LFTP_API_ERR_NOT_FOUND));
+         CHECK(!srv.Saw(" DELETE ") && !srv.Saw(" MOVE ") && own_dir_files_left(srv) == own_dir_file_count);
+         close_session(f, sid);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// What stays possible: everything beside the own directory and inside it.
+static void test_http_own_dir_controls()
+{
+   static const struct { HttpOwnDir call; const char *cd; const char *gone; int left; } calls[] = {
+      { { "/area/pub", 'r', "d/x" }, 0, "/area/d/x", own_dir_file_count - 1 },
+      { { "/area/pub", 'R', "/area/other" }, 0, "/area/other", own_dir_file_count - 1 },
+      { { "/area/pub", 'M', "o*" }, 0, "/area/other", own_dir_file_count - 1 },
+      { { "/area/pub", 'v', "other" }, 0, "/area/other", own_dir_file_count - 1 },
+      { { "/area/pub", 'V', "d*" }, 0, "/area/d", own_dir_file_count - 3 },
+      { { "/area/pub", 'M', "pub/d*" }, 0, "/area/pub/d", own_dir_file_count - 1 },
+      { { "/area/pub", 'R', "/pub" }, 0, "/pub", own_dir_file_count - 2 },
+      { { "/pub", 'r', "afile" }, 0, "/afile", own_dir_file_count - 1 },
+      { { "/pub", 'R', "/area/pub" }, 0, "/area/pub", own_dir_file_count - 2 },
+      { { "/~bob", 'r', "afile" }, 0, "/afile", own_dir_file_count - 1 },
+      { { "/~bob", 'M', "/~bob/s*" }, 0, "/~bob/sub", own_dir_file_count - 2 },
+      { { "/~bob", 'V', "a*e" }, 0, "/afile", own_dir_file_count - 1 },
+      { { "/~bob", 'v', "/pub" }, 0, "/pub", own_dir_file_count - 2 },
+      { { "/~bob/sub", 'r', "f" }, 0, "/~bob/f", own_dir_file_count - 1 },
+      { { "/~bob/sub", 'R', "sub2" }, 0, "/~bob/sub2", own_dir_file_count - 1 },
+      { { "/~/pub", 'r', "afile" }, 0, "/afile", own_dir_file_count - 1 },
+      { { "/area/", 'R', "pub" }, 0, "/area/pub", own_dir_file_count - 2 },
+      { { "/area/pub/", 'r', "f" }, 0, "/area/pub/f", own_dir_file_count - 1 },
+      { { "/area/pub", 'R', "pub" }, "/area/", "/area/pub", own_dir_file_count - 2 },
+      { { "/area/pub", 'R', "/area/pub" }, "/area", "/area/pub", own_dir_file_count - 2 }
+   };
+   for(size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+      const HttpOwnDir &t = calls[i].call;
+      MockHttpServer srv;
+      own_dir_tree(srv, false);
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", t.open, url);
+      open_session(f, url, sid);
+      ApiSessionInfo info;
+      if(calls[i].cd)
+         assert(f.sessions.ChangeRemoteDir(sid, calls[i].cd, false, &info).ok());
+      ScanRun r;
+      own_dir_call(f, sid, t, r);
+      (void)fprintf(stderr, "open %s, cd %s, %c %s: start %d, state %d, code %d \"%s%s\"\n", t.open,
+                    calls[i].cd ? calls[i].cd : "-", t.op, t.what, static_cast<int>(r.st.code),
+                    static_cast<int>(r.op.state), static_cast<int>(r.op.error_code), S(r.st.message), S(r.op.error_message));
+      CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_DONE && r.op.items_failed == 0);
+      CHECK(!srv.tree.Has(calls[i].gone) && own_dir_files_left(srv) == calls[i].left);
+      close_session(f, sid);
+   }
+   // opened with the final "/": the directory itself stays guarded, as before
+   static const HttpOwnDir refused[] = { { "/area/pub/", 'R', "/area/pub" }, { "/area/pub/", 'M', "/area/*" }, { "/area/pub/", 'v', "/area/pub" } };
+   for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+      MockHttpServer srv;
+      own_dir_tree(srv, false);
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", refused[i].open, url);
+      open_session(f, url, sid);
+      ScanRun r;
+      own_dir_call(f, sid, refused[i], r);
+      CHECK_RUN(r, r.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK(!srv.Saw(" DELETE ") && !srv.Saw(" MOVE ") && own_dir_files_left(srv) == own_dir_file_count);
+      close_session(f, sid);
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -5762,8 +5951,13 @@ static void test_http_propfind_home_dir()
             CHECK(srv.tree.Has("/pub/f") && srv.tree.Has("/pub/bobonly") && srv.tree.Has("/pub/d/deep"));
          } else {
             s_rm(f, sid, r, "/~bob", false, true);
-            CHECK_RUN(r, r.st.ok() && only_self_entries(r.errors));
-            CHECK(!srv.tree.Has("/~bob/f") && !srv.tree.Has("/~bob/bobonly") && !srv.tree.Has("/~bob/d/deep"));
+            if(c == 3) {   // the session's own directory
+               CHECK_RUN(r, r.code() == LFTP_API_ERR_INVALID_ARGUMENT);
+               CHECK(srv.tree.Has("/~bob/f") && srv.tree.Has("/~bob/bobonly") && srv.tree.Has("/~bob/d/deep"));
+            } else {
+               CHECK_RUN(r, r.st.ok() && only_self_entries(r.errors));
+               CHECK(!srv.tree.Has("/~bob/f") && !srv.tree.Has("/~bob/bobonly") && !srv.tree.Has("/~bob/d/deep"));
+            }
          }
          CHECK(srv.tree.Has("/f") && srv.tree.Has("/rootonly"));
          CHECK(!srv.Saw("DELETE /f ") && !srv.Saw("DELETE / ") && !srv.Saw("MOVE /f "));
@@ -5956,6 +6150,9 @@ int main(int argc, char **argv)
    RUN(test_http_rename_target_tilde_cwd);
    RUN(test_http_rename_target_login);
    RUN(test_http_file_cwd_meaning);
+   RUN(test_http_own_dir_refused);
+   RUN(test_http_own_dir_tilde_patterns);
+   RUN(test_http_own_dir_controls);
    RUN(test_http_propfind_home_dir);
    RUN(test_http_propfind_cd_home_rm);
    return 0;
