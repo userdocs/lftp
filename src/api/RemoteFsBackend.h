@@ -48,7 +48,7 @@ class RemoteFsBackend : public FsBackend {
    FileAccessRefS ref;
    SMTaskRef<GetFileInfo> info;
    SMTaskRef<IOBufferFileAccess> body;   // the file of a StartRead(); released before `fa`, like `info`
-   FileAccess::Path origin;     // the clone's directory when the operation started
+   FileAccess::Path origin;     // the clone's directory when the operation started; on HTTP never a "file"
    state_t state;
    ApiStatus last_error;
    Ref<FileSet> result;
@@ -74,7 +74,8 @@ public:
    // ask before anything is sent.
    ApiStatus CheckAddressable(const char *path, const char *field) const;
    // Nothing is looked up here: the operand goes to the server as typed, relative
-   // to the clone's directory. An empty operand is ".".
+   // to the clone's directory (on HTTP, for a session opened as "http://host/dir" without
+   // the final "/", the one that holds "dir"). An empty operand is ".".
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need);
    void SetNameFromServer() { name_from_server = true; }

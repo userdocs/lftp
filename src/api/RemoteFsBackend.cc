@@ -55,21 +55,16 @@ static bool passes_root_tilde(const char *cwd, const char *path)
    return false;
 }
 
+static bool is_http_family(const char *proto)
+{
+   return !strcmp(proto, "http") || !strcmp(proto, "https") || !strcmp(proto, "hftp");
+}
+
 ApiStatus RemoteFsBackend::CheckAddressable(const char *path, const char *field) const
 {
-   const char *proto = fa->GetProto();
-   if(strcmp(proto, "http") != 0 && strcmp(proto, "https") != 0 && strcmp(proto, "hftp") != 0)
+   if(!is_http_family(fa->GetProto()))
       return ApiStatus::Ok();
-   const char *cwd = api_nz(origin.path.get());
-   bool refused = passes_root_tilde(cwd, path);
-   if(!refused && origin.is_file) {
-      // HTTP reads a relative path next to a directory that it takes for a file
-      // (a session opened without the final "/").
-      xstring parent, leaf;
-      fs_split(cwd, parent, leaf);
-      refused = passes_root_tilde(parent, path);
-   }
-   if(refused)
+   if(passes_root_tilde(api_nz(origin.path.get()), path))
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
                               "an entry named \"~\" at the root cannot be addressed over HTTP", field);
    return ApiStatus::Ok();
@@ -78,6 +73,13 @@ ApiStatus RemoteFsBackend::CheckAddressable(const char *path, const char *field)
 RemoteFsBackend::RemoteFsBackend(FileAccess *access)
    : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false)
 {
+   // A session opened without the final "/" has a "file" as its directory, and HTTP reads
+   // a relative path next to it. From here on that is the directory itself, so that a
+   // check, a request and the Destination of a MOVE cannot differ about it.
+   if(is_http_family(fa->GetProto()) && origin.is_file) {
+      origin.Change(".", false);
+      fa->SetCwd(origin);
+   }
    // Also when the caller forgot: a hostile listing must not open another site.
    fa->RestrictRedirects();
 }

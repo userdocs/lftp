@@ -5408,6 +5408,430 @@ static void test_hftp_tilde_root()
    assert(ResMgr::Set("hftp:use-type", 0, "yes") == 0);
 }
 
+// ---------------------------------------------------------------------------
+// HTTP: the path of a rename target that is checked is the path that is sent
+// ---------------------------------------------------------------------------
+
+// A decoded path of a request, without "/." components and a trailing slash.
+static void http_plain_path(const char *text, size_t len, xstring &out)
+{
+   xstring raw;
+   raw.nset(text, static_cast<int>(len));
+   raw.set(xstring(url::decode(raw).get()));
+   out.set("");
+   for(const char *p = raw.get(); *p; ) {
+      const size_t n = strcspn(p, "/");
+      if(n > 0 && !(n == 1 && p[0] == '.')) {
+         out.append('/');
+         out.append(p, n);
+      }
+      p += n;
+      if(*p)
+         p++;
+   }
+   if(out.length() == 0)
+      out.set("/");
+}
+
+// The last path with the name `leaf` that was asked about before the (one) MOVE, or
+// before the end of the log without one, and the path of the Destination header.
+static void http_move_paths(const MockHttpServer &srv, const char *leaf, xstring &checked, xstring &source,
+                            xstring &destination)
+{
+   checked.set("");
+   source.set("");
+   destination.set("");
+   xstring log(srv.log.get());
+   for(char *line = strtok(log.get_non_const(), "\r\n"); line; line = strtok(0, "\r\n")) {
+      if(!strncmp(line, "Destination: ", 13)) {
+         const char *host = strstr(line, "://");
+         assert(host != 0);
+         const char *path = strchr(host + 3, '/');
+         http_plain_path(path ? path : "/", strlen(path ? path : "/"), destination);
+         return;
+      }
+      const char *sp = line[0] == 'c' ? strchr(line, ' ') : 0;
+      const char *slash = sp ? strchr(sp + 1, ' ') : 0;
+      if(!slash || slash[1] != '/')
+         continue;
+      const size_t len = strcspn(slash + 1, " ");
+      xstring path;
+      http_plain_path(slash + 1, len, path);
+      if(!strncmp(sp + 1, "MOVE ", 5))
+         source.set(path);
+      else if(!strcmp(basename_ptr(path), leaf))
+         checked.set(path);
+   }
+}
+
+// A session's directory, and the one that its relative operands are read from: next to
+// a path without the final "/".
+struct HttpCwd {
+   const char *cwd, *base;
+   bool login;      // LoginSession() after the open: the directory is the home
+};
+static const HttpCwd http_cwds[] = {
+   { "", "", false }, { "/", "", false }, { "/pub", "", false }, { "/pub/", "/pub", false },
+   { "/pub/sub", "/pub", false }, { "/pub/sub/", "/pub/sub", false }
+};
+
+enum { TARGET_ABSENT, TARGET_COLLECTION, TARGET_FILE, TARGET_STATES };
+
+static void http_rename_target(const HttpCwd &where, const char *target, bool pattern, int there, bool propfind)
+{
+   static const char *const dirs[] = { "", "/pub", "/sub", "/pub/sub", "/sub/sub", "/pub/sub/sub" };
+   const int dir_count = static_cast<int>(sizeof(dirs) / sizeof(dirs[0]));
+   MockHttpServer srv;
+   if(propfind)
+      srv.EnablePropfind();
+   xstring want, from, joined;
+   joined.setf("%s/%s", target[0] == '/' ? "" : where.base, target);
+   http_plain_path(joined, joined.length(), want);
+   const char *leaf = basename_ptr(target);
+   for(int i = 0; i < dir_count; i++) {
+      srv.tree.AddDir(dirs[i][0] ? dirs[i] : "/keepdir");
+      xstring path;
+      path.setf("%s/afile", dirs[i]);
+      srv.tree.AddFile(path, dirs[i][0] ? dirs[i] : "root");
+   }
+   from.setf("%s/afile", where.base);
+   if(!srv.tree.Has(from))
+      srv.tree.AddFile(from, where.base);
+   xstring sub;
+   sub.setf("%s/sub", where.base);
+   if(!srv.tree.Has(sub))
+      srv.tree.AddDir(sub);
+   if(pattern)
+      srv.tree.AddDir(want);   // the destination of mmv, which must exist
+   // a collection of the same name in every other directory
+   for(int i = 0; i < dir_count; i++) {
+      xstring path;
+      path.setf("%s/%s", dirs[i], leaf);
+      if(!strcmp(path, want))
+         continue;
+      path.append(pattern ? "/afile/precious" : "/precious");
+      srv.tree.AddFile(path, "precious");
+   }
+   if(pattern)
+      want.append("/afile");
+   if(there == TARGET_COLLECTION) {
+      xstring path;
+      path.setf("%s/precious", want.get());
+      srv.tree.AddFile(path, "precious");
+   } else if(there == TARGET_FILE) {
+      srv.tree.AddFile(want, "old");
+   }
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", where.cwd, url);
+   open_session(f, url, sid);
+   if(where.login)
+      assert(f.sessions.LoginSession(sid, "joe", "pw", false, 0).ok());
+   bool done, conflict;
+   if(pattern) {
+      ScanRun r;
+      s_mmv(f, sid, r, "a*e", target, there == TARGET_FILE);
+      done = run_done(r, 1);
+      conflict = run_failed(r, LFTP_API_ERR_CONFLICT, 0, 1);
+      show_run(r);
+   } else {
+      const MutCall c = m_mv(f, sid, "afile", target, there == TARGET_FILE);
+      done = c.done();
+      conflict = c.failed_with(LFTP_API_ERR_CONFLICT);
+      show_call("mv", c);
+   }
+   xstring checked, source, destination;
+   http_move_paths(srv, pattern ? "afile" : leaf, checked, source, destination);
+   (void)fprintf(stderr, "cwd \"%s\"%s, %s to %s, target state %d, propfind %d: checked %s, MOVE %s, Destination %s, want %s\n",
+                 where.cwd, where.login ? " after a login" : "", pattern ? "mmv" : "mv", target, there,
+                 propfind ? 1 : 0, checked.get(), source.get(), destination.get(), want.get());
+   int kept = 0;
+   for(int i = 0; i < dir_count; i++) {
+      xstring path;
+      path.setf("%s/%s%s", dirs[i], leaf, pattern ? "/afile" : "");
+      if(!strcmp(path, want))
+         continue;
+      path.append("/precious");
+      CHECK(srv.tree.Has(path));   // what was there under another path stays
+      kept++;
+   }
+   CHECK(kept >= dir_count - 1);
+   if(there == TARGET_COLLECTION) {
+      xstring path;
+      path.setf("%s/precious", want.get());
+      CHECK(conflict && !srv.Saw(" MOVE ") && srv.tree.Has(path) && srv.tree.Has(from));
+   } else {
+      CHECK_EQ(checked, want);
+      CHECK_EQ(destination, checked);
+      CHECK_EQ(source, from);
+      CHECK(done);
+      const MockNode *n = srv.tree.Find(want);
+      CHECK(n && !n->IsDir() && !strcmp(n->content.get(), where.base[0] ? where.base : "root") && !srv.tree.Has(from));
+   }
+   close_session(f, sid);
+}
+
+static void http_rename_targets(const HttpCwd &where, bool pattern)
+{
+   static const char *const targets[] = { "x", "./x", "./~bak", "sub/~bak", "/pub/~bak" };
+   for(int propfind = 0; propfind < 2; propfind++) {
+      assert(ResMgr::Set("http:use-propfind", 0, propfind ? "yes" : "no") == 0);
+      for(int t = 0; t < 5; t++) {
+         for(int there = 0; there < TARGET_STATES; there++)
+            http_rename_target(where, targets[t], pattern, there, propfind != 0);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+static void test_http_rename_target_mv()
+{
+   for(size_t c = 0; c < sizeof(http_cwds) / sizeof(http_cwds[0]); c++)
+      http_rename_targets(http_cwds[c], false);
+}
+
+static void test_http_rename_target_mmv()
+{
+   for(size_t c = 0; c < sizeof(http_cwds) / sizeof(http_cwds[0]); c++)
+      http_rename_targets(http_cwds[c], true);
+}
+
+static void test_http_rename_target_tilde_cwd()
+{
+   static const HttpCwd where[] = { { "/~bob", "", false }, { "/~bob/", "/~bob", false }, { "/pub/~bob", "/pub", false } };
+   for(size_t c = 0; c < sizeof(where) / sizeof(where[0]); c++) {
+      http_rename_targets(where[c], false);
+      http_rename_targets(where[c], true);
+   }
+}
+
+static void test_http_rename_target_login()
+{
+   static const HttpCwd where = { "/pub/", "", true };
+   http_rename_targets(where, false);
+   http_rename_targets(where, true);
+}
+
+// What a session opened without the final "/" reads: a relative operand is next to the
+// path, "" and "." are the directory that holds it, and the path itself can be listed.
+static void test_http_file_cwd_meaning()
+{
+   for(int propfind = 0; propfind < 2; propfind++) {
+      assert(ResMgr::Set("http:use-propfind", 0, propfind ? "yes" : "no") == 0);
+      for(int is_dir = 0; is_dir < 2; is_dir++) {
+         MockHttpServer srv;
+         if(propfind)
+            srv.EnablePropfind();
+         srv.tree.AddFile("/area/f", "outer");
+         srv.tree.AddFile("/area/d/deep", "deep");
+         if(is_dir) {
+            srv.tree.AddFile("/area/pub/f", "inner");
+            srv.tree.AddFile("/area/pub/d/wrong", "wrong");
+         } else {
+            srv.tree.AddFile("/area/pub", "a file");
+         }
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid, id, bytes;
+         http_url(srv, "", "/area/pub", url);
+         open_session(f, url, sid);
+         static const char *const same[] = { 0, "", "." };
+         for(int i = 0; i < 3; i++) {
+            const ApiFsOperation done = run_list(f, sid, list_params(same[i], false, true), id);
+            CHECK(done.state == LFTP_API_FS_DONE);
+            CHECK(find_entry(fetch_entries(f, id), "f") && find_entry(fetch_entries(f, id), "d")
+                  && find_entry(fetch_entries(f, id), "pub"));
+         }
+         ApiFsOperation done = run_list(f, sid, list_params("d", false, true), id);
+         CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), "deep"));
+         done = run_list(f, sid, list_params("pub", true, true), id);
+         CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+         CHECK(find_entry(fetch_entries(f, id), "pub") != 0);
+         done = run_list(f, sid, list_params("/area/pub", false, true), id);
+         CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), is_dir ? "f" : "pub"));
+         done = run_find(f, sid, ".", id);
+         CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), "deep"));
+         done = run_find(f, sid, "d", id);
+         CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), "deep"));
+         lftp_api_fs_cat_params_t cp;
+         memset(&cp, 0, sizeof(cp));
+         cp.path = "f";
+         bytes.set("outer");
+         check_cat(f, sid, cp, bytes);
+         cp.path = "d/deep";
+         bytes.set("deep");
+         check_cat(f, sid, cp, bytes);
+         if(!is_dir) {
+            cp.path = "pub";
+            bytes.set("a file");
+            check_cat(f, sid, cp, bytes);
+         }
+         CHECK(f.fs.IdleWorkerCount() == 1);   // the connection was handed back each time
+         // the session itself still has the path it was opened with
+         ApiSessionInfo info;
+         assert(f.sessions.GetSession(sid, &info).ok());
+         (void)fprintf(stderr, "session cwd %s\n", S(info.remote_cwd));
+         CHECK_EQ(S(info.remote_cwd), "/area/pub");
+         MutCall m = m_mkdir(f, sid, "made");
+         CHECK_CALL("mkdir", m, m.done() && srv.tree.IsDir("/area/made"));
+         m = m_rm(f, sid, "f");
+         CHECK_CALL("rm", m, m.done() && !srv.tree.Has("/area/f"));
+         CHECK(!is_dir || srv.tree.Has("/area/pub/f"));
+         // the directory that is guarded is the one the operands are read from
+         ScanRun g;
+         s_rm(f, sid, g, "/area", false, true);
+         CHECK_RUN(g, g.code() == LFTP_API_ERR_INVALID_ARGUMENT && srv.tree.Has("/area/d/deep"));
+         if(is_dir && !propfind) {
+            s_rm(f, sid, g, "/area/pub", false, true);
+            CHECK_RUN(g, g.st.ok() && g.op.state == LFTP_API_FS_DONE && !srv.tree.Has("/area/pub"));
+         }
+         close_session(f, sid);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP with http:use-propfind on: a directory "/~name"
+// ---------------------------------------------------------------------------
+
+static void propfind_home_tree(MockHttpServer &srv)
+{
+   srv.EnablePropfind();
+   srv.tree.AddFile("/f", "root");
+   srv.tree.AddFile("/rootonly", "root");
+   srv.tree.AddFile("/~bob/f", "bob");
+   srv.tree.AddFile("/~bob/bobonly", "bob");
+   srv.tree.AddFile("/~bob/d/deep", "bob");
+   srv.tree.AddDir("/pub");
+}
+
+// True when nothing failed but the entry that core makes of the directory itself: a PROPFIND
+// listing of "/~bob/" holds "~bob" (HttpDirXML.cc compares "~bob" with "/~bob"). It names
+// nothing, so it can only be an item error.
+static bool only_self_entries(const char *errors)
+{
+   xstring rest(errors);
+   for(char *line = strtok(rest.get_non_const(), "\n"); line; line = strtok(0, "\n")) {
+      // 5 (CONFLICT): a directory is left because an entry below it failed
+      if(strncmp(line, "/~bob/~bob ", 11) != 0 && strncmp(line, "/~bob/d/d ", 10) != 0
+         && strcmp(line, "/~bob 5") != 0 && strcmp(line, "/~bob/d 5") != 0) {
+         (void)fprintf(stderr, "unexpected item error: %s\n", line);
+         return false;
+      }
+   }
+   return true;
+}
+
+static void test_http_propfind_home_dir()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   static const char *const cwds[] = { "", "/pub/", "/~bob/", "/~bob" };
+   for(int c = 0; c < 4; c++) {
+      for(int op = 0; op < (c == 2 ? 2 : 5); op++) {   // "/~bob/" as the cwd: changes are refused, its place is not known
+         MockHttpServer srv;
+         propfind_home_tree(srv);
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid, id;
+         http_url(srv, "", cwds[c], url);
+         open_session(f, url, sid);
+         ScanRun r;
+         if(op == 0) {
+            const ApiFsOperation done = run_list(f, sid, list_params("/~bob", false, true), id);
+            xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+            CHECK(done.state == LFTP_API_FS_DONE && find_entry(list, "f") && find_entry(list, "bobonly"));
+            CHECK(!find_entry(list, "rootonly") && !find_entry(list, "pub"));
+         } else if(op == 1) {
+            const ApiFsOperation done = run_find(f, sid, "/~bob", id);
+            xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+            CHECK(done.state == LFTP_API_FS_DONE && done.items_failed <= 2);
+            CHECK(find_entry(list, "bobonly") && find_entry(list, "deep") && !find_entry(list, "rootonly"));
+         } else if(op == 2) {
+            s_rm(f, sid, r, "/~bob/*o*", true, false);
+            CHECK_RUN(r, r.st.ok() && r.op.items_ok == 1 && only_self_entries(r.errors));
+            CHECK(!srv.tree.Has("/~bob/bobonly") && srv.tree.Has("/~bob/f") && srv.tree.Has("/~bob/d/deep"));
+            // with -r the entry "/~bob/~bob" cannot be listed, which ends the operation: never DONE with matches left
+            s_rm(f, sid, r, "/~bob/*", true, true);
+            CHECK_RUN(r, r.st.ok() && (r.op.state == LFTP_API_FS_FAILED
+                                       || (!srv.tree.Has("/~bob/f") && !srv.tree.Has("/~bob/d"))));
+         } else if(op == 3) {
+            s_mmv(f, sid, r, "/~bob/*", "/pub");
+            CHECK_RUN(r, r.st.ok() && r.op.items_ok == 3 && only_self_entries(r.errors));
+            CHECK(srv.tree.Has("/pub/f") && srv.tree.Has("/pub/bobonly") && srv.tree.Has("/pub/d/deep"));
+         } else {
+            s_rm(f, sid, r, "/~bob", false, true);
+            CHECK_RUN(r, r.st.ok() && only_self_entries(r.errors));
+            CHECK(!srv.tree.Has("/~bob/f") && !srv.tree.Has("/~bob/bobonly") && !srv.tree.Has("/~bob/d/deep"));
+         }
+         CHECK(srv.tree.Has("/f") && srv.tree.Has("/rootonly"));
+         CHECK(!srv.Saw("DELETE /f ") && !srv.Saw("DELETE / ") && !srv.Saw("MOVE /f "));
+         close_session(f, sid);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+static int run_access(MockHttpServer &srv, FileAccess *fa)
+{
+   int res = FileAccess::IN_PROGRESS;
+   for(int k = 0; k < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; k++) {
+      srv.Step();
+      SMTask::Schedule();
+      res = fa->Done();
+      usleep(300);
+   }
+   return res;
+}
+
+// What the "cd" and "rm" commands do (cmd_cd: Path::Change and PathVerify; and Chdir), on
+// a session with a password: the file deleted is the one in the directory entered.
+static void test_http_propfind_cd_home_rm()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   static const char *const dirs[] = { "/~bob", "/~bob/", "/~bob/d", "/pub", "~" };
+   static const char *const deleted[] = { "/~bob/f", "/~bob/f", "/~bob/d/f", "/pub/f", "/f" };
+   for(int how = 0; how < 2; how++) {
+      for(int i = 0; i < 5; i++) {
+         MockHttpServer srv;
+         propfind_home_tree(srv);
+         srv.tree.AddFile("/pub/f", "pub");
+         srv.tree.AddFile("/~bob/d/f", "bob");
+         srv.RequireAuth("joe", "sEcret99");
+         xstring port, url;
+         port.setf("%d", srv.Port());
+         SMTaskRef<FileAccess> fa(FileAccess::New("http", "127.0.0.1", port));
+         assert(fa.get() != 0);
+         fa->Login("joe", "sEcret99");
+         url.setf("http://127.0.0.1:%s/pub/", port.get());
+         fa->SetCwd(FileAccess::Path("/pub", false, url));
+         if(how) {
+            fa->Chdir(dirs[i], true);
+         } else {
+            FileAccess::Path to(fa->GetCwd());
+            to.Change(dirs[i], false);
+            fa->PathVerify(to);
+         }
+         CHECK(run_access(srv, fa.get_non_const()) == FileAccess::OK);
+         fa->Close();
+         const char *cwd_url = fa->GetCwd().url.get();
+         (void)fprintf(stderr, "cd %s: path %s, url %s\n", dirs[i], fa->GetCwd().path.get(), cwd_url ? cwd_url : "-");
+         CHECK(!cwd_url || (!strstr(cwd_url, "sEcret99") && !strstr(cwd_url, "joe")));
+         CHECK(!strstr(fa->GetConnectURL().get(), "sEcret99"));
+         fa->Remove("f");
+         CHECK(run_access(srv, fa.get_non_const()) == FileAccess::OK);
+         fa->Close();
+         static const char *const all[] = { "/~bob/f", "/~bob/d/f", "/pub/f", "/f" };
+         for(int k = 0; k < 4; k++)
+            CHECK(srv.tree.Has(all[k]) == (strcmp(all[k], deleted[i]) != 0));
+         CHECK(!srv.Saw("sEcret99"));   // only in the Authorization header, encoded
+         fa->Disconnect();
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -5527,5 +5951,12 @@ int main(int argc, char **argv)
    RUN(test_http_tilde_root_file_cwd);
    RUN(test_http_tilde_allowed);
    RUN(test_hftp_tilde_root);
+   RUN(test_http_rename_target_mv);
+   RUN(test_http_rename_target_mmv);
+   RUN(test_http_rename_target_tilde_cwd);
+   RUN(test_http_rename_target_login);
+   RUN(test_http_file_cwd_meaning);
+   RUN(test_http_propfind_home_dir);
+   RUN(test_http_propfind_cd_home_rm);
    return 0;
 }
