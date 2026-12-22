@@ -273,9 +273,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** change `include/lftp/api.h`, `ApiContext.{h,cc}`, `tests/api-c-abi.cc`.
 
-- [ ] Functions: `lftp_api_job_start`, `_get`, `_list`, `_errors`, `_kill`, `_suspend`, `_resume`, `_release`, and the `_free` functions.
-- [ ] Tests first: null arguments, zeroed outputs, sealing, ownership, an unknown action kind, the C99 build of `api.h`.
-- [ ] Gates: all. Commit.
+- [x] Functions: `lftp_api_job_start`, `_get`, `_list`, `_errors`, `_kill`, `_suspend`, `_resume`, `_release`, and the `_free` functions.
+- [x] Tests first: null arguments, zeroed outputs, sealing, ownership, an unknown action kind, the C99 build of `api.h`.
+- [x] Gates: all. Commit.
 
 ### Task 7B: C ABI — queues, schedules and events
 
