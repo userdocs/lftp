@@ -14,8 +14,13 @@ done
 
 if [ -z "${LFTP_VERIFY_INNER:-}" ]; then
   root=$(cd "$(dirname "$0")/../.." && { pwd -W 2>/dev/null || pwd; })
+  extra=()
+  if [ -f "$root/.git" ]; then   # a linked worktree: its .git names a host path outside the mount
+    gitdir=$(git -C "$root" rev-parse --absolute-git-dir)
+    extra=(-v "$(dirname "$(dirname "$gitdir")"):/maingit:ro" -e "LFTP_VERIFY_GIT_DIR=/maingit/worktrees/$(basename "$gitdir")")
+  fi
   # shellcheck disable=SC2086
-  MSYS_NO_PATHCONV=1 exec docker run --rm --network=none -e LFTP_VERIFY_INNER=1 \
+  MSYS_NO_PATHCONV=1 exec docker run --rm --network=none -e LFTP_VERIFY_INNER=1 "${extra[@]}" \
     -v "$root:/work" -w /work "$IMAGE" bash tools/dev/verify.sh $GATES
 fi
 
@@ -60,7 +65,7 @@ finish() { # gate
 
 run prepare 'mkdir -p "$BUILD/src"
   cd /work
-  git -c safe.directory=/work ls-files -z -co --exclude-standard |
+  git -c safe.directory=/work ${LFTP_VERIFY_GIT_DIR:+--git-dir="$LFTP_VERIFY_GIT_DIR" --work-tree=/work} ls-files -z -co --exclude-standard |
     while IFS= read -r -d "" f; do if [ -e "$f" ]; then printf "%s\0" "$f"; fi; done |
     tar --null -T - -cf - | tar -C "$BUILD/src" -xf -
   cd "$BUILD/src"
