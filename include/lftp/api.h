@@ -879,10 +879,11 @@ void lftp_api_fs_data_free(void *data);
  * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
  * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
  * ended job never changes again. A job is WAITING while there is no room for its
- * operation, while its session is being verified, or while an older file system
- * job still waits, which it does not overtake; a sleep never waits. The start
- * call may return a job that is WAITING, RUNNING or has ended already. A FAILED
- * job says why in error_code and error_message.
+ * operation, or while its session is being verified; a sleep never waits. The
+ * start call does not start a file system job past an older one that waits, but a
+ * later step can: a job whose session is VERIFYING does not hold up the younger
+ * ones of other sessions. The start call may return a job that is WAITING, RUNNING
+ * or has ended already. A FAILED job says why in error_code and error_message.
  *
  * Numbers and times: -1 means unknown or not yet, never 0. created_ms, start_ms
  * and end_ms are milliseconds since the Epoch. items_ok and items_failed count
@@ -938,9 +939,11 @@ void lftp_api_fs_data_free(void *data);
  *
  * Records: an ended job stays until lftp_api_job_release(). When there are more
  * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
- * the oldest go. The newest one stays; if it is too large by itself, its item
- * errors are not kept (the counts are). A job that has not ended is never
- * dropped.
+ * records are dropped until they fit: first those of jobs that were CANCELLED
+ * before they started, which can be one that was cancelled just now, then the
+ * others; in both groups the one that ended first goes first. One record always
+ * stays; a record that is too large by itself is kept without its item errors
+ * (the counts stay). A job that has not ended is never dropped.
  *
  * Limits (per context):
  *
@@ -950,10 +953,12 @@ void lftp_api_fs_data_free(void *data);
  *   running / held operations, shared with  16 / 64     the job is WAITING (also
  *     lftp_api_fs_*: unreleased ones count              resume: see above)
  *   result memory of the context            128 MiB     the job is WAITING
- *   ended job records                       1000        the oldest go
- *   memory of ended records                 16 MiB      the oldest go
+ *   ended job records                       1000        some go, see above
+ *   memory of ended records                 16 MiB      some go, see above
  *   stored item errors of one job           1000        counting goes on
- *   label                                   256 bytes   cut, ends in "..."
+ *   label                                   256 bytes   cut, ends in "..." or, with
+ *                                                       operands not named in it,
+ *                                                       in "... (+N more)"
  *   sleep duration_ms                       0 to 365    INVALID_ARGUMENT
  *                                           days
  *   jobs of one lftp_api_job_list() call    10000       max_count 0: up to 1000
