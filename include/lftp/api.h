@@ -382,8 +382,8 @@ lftp_api_err_t lftp_api_cache_configure(
  * lftp_api_ctx_step(). Poll it with lftp_api_fs_op_get(), read what it found
  * with lftp_api_fs_op_entries() and lftp_api_fs_op_errors(), and drop it with
  * lftp_api_fs_op_release(). lftp_api_fs_op_list() returns every operation the
- * context holds. lftp_api_fs_list() is the only start call so far; the other
- * parameter types below have no C function yet.
+ * context holds. The start calls so far are lftp_api_fs_list(), _find(), _du()
+ * and _glob(); cat and the changes have no C function yet.
  *
  * States: LFTP_API_FS_RUNNING, then exactly one of DONE, FAILED or CANCELLED;
  * an ended operation never changes again. A FAILED one says why in error_code
@@ -702,6 +702,23 @@ typedef struct lftp_api_fs_item_error {
 lftp_api_err_t lftp_api_fs_list(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_list_params_t *params, lftp_api_fs_op_t **out_op);
+/* find: the path itself, then its tree in order of name, depth first. A link is
+ * an entry and is never entered. */
+lftp_api_err_t lftp_api_fs_find(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_find_params_t *params, lftp_api_fs_op_t **out_op);
+/* du: one entry per directory (and per file with all_files), a directory after
+ * what it holds, with the sum of the file sizes (size) and the number of files
+ * (du_files) below it; byte_count is the total. */
+lftp_api_err_t lftp_api_fs_du(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_du_params_t *params, lftp_api_fs_op_t **out_op);
+/* glob: the entries whose path matches params->pattern, component by component.
+ * A pattern that ends in "/" matches directories only. A type that is not one of
+ * lftp_api_fs_glob_type_t is LFTP_API_ERR_INVALID_ARGUMENT. */
+lftp_api_err_t lftp_api_fs_glob(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_glob_params_t *params, lftp_api_fs_op_t **out_op);
 lftp_api_err_t lftp_api_fs_op_get(
    lftp_api_ctx_t *ctx, const char *op_id, lftp_api_fs_op_t **out_op);
 lftp_api_err_t lftp_api_fs_op_list(

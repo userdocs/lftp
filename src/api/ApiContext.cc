@@ -720,6 +720,40 @@ lftp_api_err_t return_array(lftp_api_ctx_t *ctx, lftp_api::ApiStatus st, xarray_
    return ctx->impl.RecordStatus(st);
 }
 
+// Every filesystem start: zero the output, refuse a NULL ctx, output, params or
+// session id (none of which seals), then seal. What the values mean is the
+// service's business.
+lftp_api_err_t begin_start(lftp_api_ctx_t *ctx, const char *session_id, const void *params,
+                           lftp_api_fs_op_t **out_op)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_op, "out_op");
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!params) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "params pointer is null", "params"));
+   }
+   if(!session_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "session id is required", "session_id"));
+   }
+   ctx->impl.Seal();
+   return LFTP_API_OK;
+}
+
+template<typename P>
+lftp_api_err_t start_fs(lftp_api_ctx_t *ctx, const char *session_id, const P *params, lftp_api_fs_op_t **out_op,
+                        lftp_api::ApiStatus (lftp_api::FilesystemService::*start)(const char *, const P &,
+                                                                                  lftp_api::ApiFsOperation *))
+{
+   lftp_api_err_t rc = begin_start(ctx, session_id, params, out_op);
+   if(rc != LFTP_API_OK)
+      return rc;
+   lftp_api::ApiFsOperation op;
+   lftp_api::ApiStatus st = (ctx->impl.Filesystem().*start)(session_id, *params, &op);
+   return return_one(ctx, st, op, out_op);
+}
+
 } // namespace
 
 extern "C" {
@@ -1403,20 +1437,41 @@ lftp_api_err_t lftp_api_fs_list(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_list_params_t *params, lftp_api_fs_op_t **out_op)
 {
-   lftp_api_err_t rc = begin_one(ctx, out_op, "out_op");
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartList);
+}
+
+lftp_api_err_t lftp_api_fs_find(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_find_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartFind);
+}
+
+lftp_api_err_t lftp_api_fs_du(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_du_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartDu);
+}
+
+lftp_api_err_t lftp_api_fs_glob(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_glob_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   lftp_api_err_t rc = begin_start(ctx, session_id, params, out_op);
    if(rc != LFTP_API_OK)
       return rc;
-   if(!params) {
+   // A C caller can put any int into an enum field, and C++ may not even load
+   // one that is out of range: look at the bytes before anything reads it.
+   int type = 0;
+   static_assert(sizeof(params->type) == sizeof(type), "the enum is an int");
+   memcpy(&type, &params->type, sizeof(type));
+   if(type < LFTP_API_FS_GLOB_ANY || type > LFTP_API_FS_GLOB_DIRS) {
       return ctx->impl.RecordStatus(
-         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "params pointer is null", "params"));
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "unknown type", "type"));
    }
-   if(!session_id) {
-      return ctx->impl.RecordStatus(
-         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "session id is required", "session_id"));
-   }
-   ctx->impl.Seal();
    lftp_api::ApiFsOperation op;
-   lftp_api::ApiStatus st = ctx->impl.Filesystem().StartList(session_id, *params, &op);
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().StartGlob(session_id, *params, &op);
    return return_one(ctx, st, op, out_op);
 }
 

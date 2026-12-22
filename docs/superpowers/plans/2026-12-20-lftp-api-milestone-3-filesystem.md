@@ -905,15 +905,15 @@ Four leaks exist today:
      const lftp_api_fs_glob_params_t *params, lftp_api_fs_op_t **out_op);
   ```
 
-- [ ] **Step 1: Write the failing tests:** `test_m3_tree_operations()`: NULL guards as in 9A; `find`, `du` with `exclude_globs`, and `glob` to `DONE` on a sandbox tree, with the entries and the `du` total checked; a NULL or empty `pattern`, and a NULL element in `exclude_globs`, give `INVALID_ARGUMENT`.
+- [x] **Step 1: Write the failing tests:** `test_m3_tree_operations()`: NULL guards as in 9A; `find`, `du` with `exclude_globs`, and `glob` to `DONE` on a sandbox tree, with the entries and the `du` total checked; a NULL or empty `pattern`, and a NULL element in `exclude_globs`, give `INVALID_ARGUMENT`.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_find`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_find`.
 
-- [ ] **Step 3: Implement.**
+- [x] **Step 3: Implement.**
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): expose find, du and glob through the C ABI`
+- [x] **Step 5: Commit** — `feat(api): expose find, du and glob through the C ABI`
 
 ---
 
