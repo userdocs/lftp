@@ -500,10 +500,8 @@ void JobQueueService::Delete(Rec *r)
    }
    if(r->node.listed())
       r->node.remove();
-   if(r->sched_node.listed()) {
-      r->sched_node.remove();
-      r->schedule->kept--;
-   }
+   if(r->sched_node.listed())
+      LeaveSchedule(r);
    r->all_node.remove();
    by_id.remove(xstring::get_tmp(r->info.id));
    delete r;
@@ -514,8 +512,13 @@ void JobQueueService::Trim()
    // first those of the schedules, so that these push out nothing else
    for(int i = 0; i < schedules.count(); i++) {
       ApiSchedule *s = schedules[i].get_non_const();
-      while(s->kept > ApiSchedule::KEPT_RUNS)
-         Delete(s->finished.first_obj());
+      int over = s->kept - ApiSchedule::KEPT_RUNS;
+      xlist_for_each_safe(Rec, s->finished, node, r, next) {
+         if(over-- <= 0)
+            break;
+         LeaveSchedule(r);
+         Delete(r);
+      }
    }
    // the newest one stays, also when it alone is over the memory
    while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes))

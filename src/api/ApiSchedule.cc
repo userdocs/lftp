@@ -173,14 +173,11 @@ ApiStatus JobQueueService::CreateSchedule(const lftp_api_action_t *a, const ApiS
    if(schedules.count() >= limits.schedules) {
       if(ended.get_next() == &ended)
          return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many schedules", "action");
-      Detach(*ended.first_obj());
-      for(int i = 0; i < schedules.count(); i++) {
-         if(schedules[i].get_non_const() == ended.first_obj()) {
-            ended.first_obj()->node.remove();
-            schedules.remove(i);
-            break;
-         }
-      }
+      // the one that ended longest ago gives up its place
+      int at = 0;
+      while(schedules[at].get_non_const() != ended.first_obj())
+         at++;
+      RemoveSchedule(at);
    }
    ApiSchedule *s = new ApiSchedule;
    xstring id;
@@ -200,18 +197,23 @@ ApiStatus JobQueueService::CreateSchedule(const lftp_api_action_t *a, const ApiS
    return ApiStatus::Ok();
 }
 
-void JobQueueService::Detach(ApiSchedule &s)
+void JobQueueService::LeaveSchedule(Rec *r)
 {
-   if(s.run) {
+   r->sched_node.remove();
+   r->schedule->kept--;
+   r->schedule = 0;
+}
+
+void JobQueueService::RemoveSchedule(int at)
+{
+   ApiSchedule &s = *schedules[at].get_non_const();
+   if(s.run)
       s.run->schedule = 0;
-      s.run = 0;
-   }
-   while(s.kept > 0) {
-      Rec *r = s.finished.first_obj();
-      r->sched_node.remove();
-      r->schedule = 0;
-      s.kept--;
-   }
+   xlist_for_each_safe(Rec, s.finished, node, r, next)
+      LeaveSchedule(r);
+   if(s.node.listed())
+      s.node.remove();
+   schedules.remove(at);
 }
 
 ApiStatus JobQueueService::DeleteSchedule(const char *id)
@@ -220,12 +222,8 @@ ApiStatus JobQueueService::DeleteSchedule(const char *id)
    const int at = FindScheduleAt(id, &st);
    if(at < 0)
       return st;
-   ApiSchedule &s = *schedules[at].get_non_const();
-   Rec *run = s.run;
-   Detach(s);
-   if(s.node.listed())
-      s.node.remove();
-   schedules.remove(at);
+   Rec *run = schedules[at]->run;
+   RemoveSchedule(at);
    // a run that has started goes on
    if(run && run->info.state == LFTP_API_JOB_WAITING)
       Cancel(run);

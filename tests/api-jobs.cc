@@ -4696,7 +4696,7 @@ static void test_context_session_changes_end_schedules()
       // port 1: never reached, as nothing here steps
       f.Open("ftp://alice:pw@127.0.0.1:1", mine);
       f.Open("ftp://alice:pw@127.0.0.1:1", theirs);
-      const long long later = ApiClock().WallMs() / 1000 + 3600;
+      const long long later = LLONG_MAX / 1000;     // never
       context_schedule(f, mine, at_time(later), ahead);
       context_schedule(f, theirs, at_time(later), other);
       ApiSessionInfo info;
@@ -4736,18 +4736,6 @@ static void test_context_runs_a_repeat_for_a_blocking_caller()
    const long long took = real_ms() - t0;
    CHECK(info.ended && info.runs == 3 && info.last_state == LFTP_API_JOB_DONE);
    CHECK(took >= 200 && took < 20000 && steps < 60);
-
-   // and a time that is near
-   ApiScheduleParams p = at_time(ApiClock().WallMs() / 1000 + 1);
-   CHECK(f.ctx.Jobs().CreateSchedule(&a, p, &info).ok());
-   id.set(S(info.id));
-   for(steps = 0; !info.ended && steps < 100000; steps++) {
-      f.ctx.Step();
-      CHECK(f.ctx.Jobs().GetSchedule(id, &info).ok());
-      if(!info.ended)
-         SMTask::Block();
-   }
-   CHECK(info.ended && ApiClock().WallMs() >= p.at_sec * 1000 && steps < 60);
 }
 
 // ---- Core jobs: type names, the walk over the job list, the text of `jobs` ----

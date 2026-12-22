@@ -187,8 +187,10 @@ private:
 
    int FindScheduleAt(const char *id, ApiStatus *st) const;     // -1: none
    void GetScheduleInfo(const ApiSchedule &s, ApiScheduleInfo *out) const;
-   // Its records no longer belong to it; needed before it is removed.
-   void Detach(ApiSchedule &s);
+   // Takes a finished record from its schedule's list.
+   void LeaveSchedule(Rec *r);
+   // Deletes the schedule; its records and its run no longer belong to it.
+   void RemoveSchedule(int at);
    void EndSchedule(ApiSchedule &s);
    void RunEnded(ApiSchedule &s, lftp_api_job_state_t state);
    void MakeRuns();
