@@ -116,6 +116,10 @@ public:
    // protocol does it, see Protocol()).
    virtual ApiStatus StartMutation(const FsMutation &m) = 0;
    virtual fs_poll_t Poll(ApiStatus *error) = 0;
+   // True while a request is on its way and no answer has arrived: it goes on by itself,
+   // without Poll() or Read(). False when the answer waits to be taken, and when nothing
+   // moves until the next call here (a local backend does everything inside its calls).
+   virtual bool Busy() const { return false; }
    // After FS_READY of a list: the caller owns the set (0 when there is none).
    // Names are raw, without lftp's "./". *was_directory tells whether the listed
    // path itself is a directory (a symlink is not one when listed as itself).

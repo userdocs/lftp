@@ -89,6 +89,8 @@ public:
    // text is read before the request is closed.
    ApiStatus StartMutation(const FsMutation &m);
    fs_poll_t Poll(ApiStatus *error);
+   // A listing or change without its answer, or a read that core's buffer still has room for.
+   bool Busy() const;
    // Names without lftp's "./" in front of a name that starts with "~".
    FileSet *TakeList(bool *was_directory);
    int Read(char *buf, int size, bool *eof);

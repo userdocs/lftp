@@ -103,6 +103,8 @@ class MockFtpServer {
    int port_number;
    int next_ordinal;
    MockClient clients[MAX_CLIENTS];
+   xstring held_line;      // see hold_verb
+   int held_ordinal;       // the connection that sent it; 0: none
 
    MockFtpServer(const MockFtpServer &);
    MockFtpServer &operator=(const MockFtpServer &);
@@ -161,6 +163,14 @@ class MockFtpServer {
          }
          if(!slot) {
             close(fd);
+            continue;
+         }
+         if(max_clients > 0 && OpenClients() >= max_clients) {
+            static const char full[] = "421 Too many connections\r\n";
+            ssize_t ignored = write(fd, full, sizeof(full) - 1);
+            (void)ignored;
+            close(fd);
+            refused++;
             continue;
          }
          slot->fd = fd;
@@ -254,6 +264,15 @@ class MockFtpServer {
       xstring entry;
       entry.setf("c%d %s\n", c.ordinal, line);
       log.append(entry);
+      if(hold_verb.length() > 0 && !strncasecmp(line, hold_verb.get(), hold_verb.length())) {
+         held_line.set(line);   // answered when Release() is called
+         held_ordinal = c.ordinal;
+         return;
+      }
+      Handle(c, line);
+   }
+   void Handle(MockClient &c, const char *line)
+   {
       if(stall_verb.length() > 0 && !strncasecmp(line, stall_verb.get(), stall_verb.length()))
          return;                // read, and never answered
 
@@ -552,12 +571,18 @@ public:
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
    xstring deny_path;      // LIST of this one directory is refused
    xstring stall_verb;     // a command that starts like this is never answered
+   xstring hold_verb;      // a command that starts like this waits for Release()
+   int max_clients;        // further connections are refused with 421; 0: no limit
+   int refused;            // how many were
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
         stall_data(false), echo_password(false), drop_data(false), no_pwd(false), no_mdtm(false),
         deny_dir_list(false)
    {
+      held_ordinal = 0;
+      max_clients = 0;
+      refused = 0;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);
@@ -577,6 +602,23 @@ public:
          close(listen_fd);
    }
    int Port() const { return port_number; }
+   // Answers the command that hold_verb kept (if its connection is still there)
+   // and stops holding.
+   void Release()
+   {
+      hold_verb.set("");
+      for(int i = 0; i < MAX_CLIENTS; i++) {
+         if(clients[i].fd >= 0 && held_ordinal != 0 && clients[i].ordinal == held_ordinal)
+            Handle(clients[i], held_line.get());
+      }
+      held_ordinal = 0;
+   }
+   // The server loses every connection.
+   void DropAll()
+   {
+      for(int i = 0; i < MAX_CLIENTS; i++)
+         Drop(clients[i]);
+   }
    void Step()
    {
       Accept();

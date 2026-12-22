@@ -6339,6 +6339,671 @@ static void test_http_mmv_redirect()
    close_session(f, sid);
 }
 
+// ---------------------------------------------------------------------------
+// Pause, resume and owned operations
+// ---------------------------------------------------------------------------
+
+static void pump_ms(RemoteFixture &f, long ms)
+{
+   for(const long end = now_ms() + ms; now_ms() < end;)
+      pump(f);
+}
+
+static ApiFsOperation op_of(RemoteFixture &f, const char *id)
+{
+   ApiFsOperation op;
+   CHECK(f.fs.GetOperation(id, &op).ok());
+   return op;
+}
+
+// Pumps until the operation has counted `ok` items and `failed` failures.
+static void wait_counted(RemoteFixture &f, const char *id, long ok, long failed = 0)
+{
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      const ApiFsOperation op = op_of(f, id);
+      if(op.items_ok == ok && op.items_failed == failed)
+         return;
+      pump(f);
+   }
+   fail_wait("the items to be counted");
+}
+
+// Still running and paused, with these counts.
+static void check_paused(RemoteFixture &f, const char *id, long ok, long failed = 0)
+{
+   const ApiFsOperation op = op_of(f, id);
+   if(op.state != LFTP_API_FS_RUNNING || op.items_ok != ok || op.items_failed != failed)
+      (void)fprintf(stderr, "paused: state %d code %d ok %ld failed %ld\n", static_cast<int>(op.state),
+                    static_cast<int>(op.error_code), op.items_ok, op.items_failed);
+   CHECK(op.state == LFTP_API_FS_RUNNING && op.items_ok == ok && op.items_failed == failed);
+   CHECK(f.fs.IsPaused(id));
+}
+
+// Still running, with this many items done.
+static void check_running_ok(RemoteFixture &f, const char *id, long ok)
+{
+   const ApiFsOperation op = op_of(f, id);
+   CHECK(op.state == LFTP_API_FS_RUNNING && op.items_ok == ok && op.items_failed == 0);
+}
+
+// Starts rm of up to four names; `cwd` (0: the session's) is where they are.
+static void start_rm_names(RemoteFixture &f, const char *sid, const char *cwd, const char *names, xstring &id,
+                           long timeout_ms = 0, bool recursive = false)
+{
+   xstring copy(names);
+   const char *paths[4];
+   size_t n = 0;
+   for(char *p = strtok(copy.get_non_const(), " "); p && n < 4; p = strtok(0, " "))
+      paths[n++] = p;
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = n;
+   p.recursive = recursive ? 1 : 0;
+   p.limits.timeout_ms = timeout_ms;
+   FileAccess::Path dir;
+   FsStartOptions opt;
+   if(cwd) {
+      dir.Set(cwd);
+      opt.cwd = &dir;
+   }
+   ApiFsOperation op;
+   const ApiStatus st = f.fs.StartRm(sid, p, &op, &opt);
+   if(!st.ok())
+      (void)fprintf(stderr, "api-fs-remote: StartRm failed: %d %s\n", static_cast<int>(st.code), S(st.message));
+   CHECK(st.ok());
+   id.set(S(op.op_id));
+}
+
+// A paused rm -r deletes nothing more than the change in flight, however many steps
+// run, and goes on after the resume. Paused while it still scans, it deletes nothing.
+static void test_pause_ftp_recursive_rm()
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   RemoteFixture f;
+   xstring sid, id;
+   open_alice(f, srv, sid);
+   start_rm_names(f, sid, 0, "tree", id, 0, true);
+   CHECK(f.fs.PauseOperation(id).ok());
+   pump_n(f, 200);
+   check_paused(f, id, 0);
+   CHECK(srv.Count(" DELE ") == 0 && !ftp_command(srv, "RMD"));
+
+   srv.hold_verb.set("DELE");
+   CHECK(f.fs.ResumeOperation(id).ok() && !f.fs.IsPaused(id));
+   wait_log(f, srv, " DELE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   srv.Release();
+   wait_counted(f, id, 1);
+   pump_n(f, 200);
+   check_paused(f, id, 1);
+   CHECK(srv.Count(" DELE ") == 1 && !ftp_command(srv, "RMD"));
+
+   CHECK(f.fs.ResumeOperation(id).ok());
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 7 && op.items_failed == 0);
+   CHECK(srv.Count(" DELE ") == 5 && srv.Count(" RMD ") == 2);
+   CHECK(!exists_in(srv, "/home/alice/tree") && exists_in(srv, "/home/alice/keep/precious"));
+   close_session(f, sid);
+}
+
+// A failure the server reports during the pause is counted, once.
+static void test_pause_ftp_failed_change()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   xstring sid, id;
+   open_alice(f, srv, sid);
+   srv.hold_verb.set("DELE");
+   start_rm_names(f, sid, 0, "nope b.txt", id);
+   wait_log(f, srv, " DELE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   srv.Release();
+   wait_counted(f, id, 0, 1);
+   pump_n(f, 200);
+   check_paused(f, id, 0, 1);
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   CHECK(f.fs.GetItemErrors(id, errors).ok() && errors.count() == 1);
+   CHECK(srv.Count(" DELE ") == 1 && exists_in(srv, "/home/alice/b.txt"));
+   CHECK(f.fs.ResumeOperation(id).ok());
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_FAILED && op.items_ok == 1 && op.items_failed == 1);
+   CHECK(srv.Count(" DELE ") == 2 && !exists_in(srv, "/home/alice/b.txt"));
+   close_session(f, sid);
+}
+
+// lftp's own retry settings for the life of this object (the tests otherwise give up at
+// the first failure), with a short wait before it connects again.
+struct RetryingCore {
+   RetryingCore()
+   {
+      assert(ResMgr::Set("net:max-retries", 0, "1000") == 0);
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, "1") == 0);
+   }
+   ~RetryingCore()
+   {
+      assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0)) == 0);
+   }
+};
+
+static void two_dirs(MockFtpServer &srv)
+{
+   static const char *const names[] = { "a", "b", "c" };
+   for(int i = 0; i < 3; i++) {
+      xstring path;
+      path.setf("/home/alice/one/%s", names[i]);
+      srv.tree.AddFile(path, "1");
+      path.setf("/home/alice/two/%s", names[i]);
+      srv.tree.AddFile(path, "2");
+   }
+}
+
+// Another session of the same site works while an operation is paused with a change
+// in flight. Where the server allows one connection only it has to wait for that
+// change; else it gets its own. Nothing is lost, sent twice or sent in the other
+// directory.
+static void test_pause_ftp_other_session_in_flight()
+{
+   for(int one = 0; one < 2; one++) {
+      MockFtpServer srv;
+      two_dirs(srv);
+      srv.max_clients = one;
+      RetryingCore retrying;
+      RemoteFixture f;
+      xstring sid, other, ours, theirs;
+      open_alice(f, srv, sid);
+      open_alice(f, srv, other);
+      srv.hold_verb.set("DELE");
+      start_rm_names(f, sid, "/home/alice/one", "a b c", ours);
+      wait_log(f, srv, " DELE a");
+      CHECK(f.fs.PauseOperation(ours).ok());
+      srv.hold_verb.set("");   // only the first one is kept back
+      start_rm_names(f, other, "/home/alice/two", "a", theirs);
+      if(one) {
+         pump_n(f, 200);
+         CHECK(op_of(f, theirs).state == LFTP_API_FS_RUNNING);
+         CHECK(srv.Count(" DELE ") == 1 && srv.accepted == 1 && srv.refused >= 1);
+      } else {
+         CHECK(wait_op(f, theirs).state == LFTP_API_FS_DONE);
+         CHECK(srv.accepted == 2 && !exists_in(srv, "/home/alice/two/a"));
+      }
+      check_paused(f, ours, 0);
+      CHECK(exists_in(srv, "/home/alice/one/a"));
+      srv.Release();
+      wait_counted(f, ours, 1);
+      CHECK(wait_op(f, theirs).state == LFTP_API_FS_DONE);
+      pump_n(f, 100);
+      check_paused(f, ours, 1);
+      CHECK(srv.Count(" DELE ") == 2 && exists_in(srv, "/home/alice/one/b"));
+      CHECK(f.fs.ResumeOperation(ours).ok());
+      const ApiFsOperation op = wait_op(f, ours);
+      CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 3 && op.items_failed == 0);
+      CHECK(srv.Count(" DELE ") == 4);
+      CHECK(!exists_in(srv, "/home/alice/one/a") && !exists_in(srv, "/home/alice/one/b")
+            && !exists_in(srv, "/home/alice/one/c") && !exists_in(srv, "/home/alice/two/a"));
+      CHECK(exists_in(srv, "/home/alice/two/b") && exists_in(srv, "/home/alice/two/c"));
+      close_session(f, sid);
+      close_session(f, other);
+   }
+}
+
+// Paused between two items the connection is idle and another session takes it (core
+// does that with or without a limit). The paused operation gets one again, and both
+// keep to their own directory, also while the other one's change is still in flight.
+static void test_pause_ftp_other_session_between_items()
+{
+   for(int one = 0; one < 2; one++) {
+      MockFtpServer srv;
+      two_dirs(srv);
+      srv.max_clients = one;
+      RetryingCore retrying;
+      RemoteFixture f;
+      xstring sid, other, ours, theirs;
+      open_alice(f, srv, sid);
+      open_alice(f, srv, other);
+      srv.hold_verb.set("DELE");
+      start_rm_names(f, sid, "/home/alice/one", "a b c", ours);
+      wait_log(f, srv, " DELE a");
+      CHECK(f.fs.PauseOperation(ours).ok());
+      srv.Release();
+      wait_counted(f, ours, 1);
+
+      srv.hold_verb.set("DELE b");
+      start_rm_names(f, other, "/home/alice/two", "a b", theirs);
+      // theirs: ours has not sent its second one
+      for(int i = 0; i < PUMP_LIMIT && srv.Count(" DELE ") < 3; i++)
+         pump(f);
+      CHECK(srv.accepted == 1 && srv.refused == 0);   // the connection was taken over
+      check_paused(f, ours, 1);
+      CHECK(exists_in(srv, "/home/alice/one/b") && !exists_in(srv, "/home/alice/two/a"));
+      srv.hold_verb.set("");   // theirs is still kept back; ours is not
+      CHECK(f.fs.ResumeOperation(ours).ok());
+      // With one connection ours has to wait for theirs. Else it connects again, which
+      // core does net:reconnect-interval-base after its connection was taken.
+      if(one) {
+         pump_n(f, 100);
+         check_running_ok(f, ours, 1);
+      } else {
+         wait_counted(f, ours, 3);
+      }
+      srv.Release();
+      CHECK(wait_op(f, theirs).state == LFTP_API_FS_DONE);
+      const ApiFsOperation op = wait_op(f, ours);
+      CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 3 && op.items_failed == 0);
+      CHECK(srv.Count(" DELE ") == 5 && srv.accepted == (one ? 1 : 2));
+      CHECK(!exists_in(srv, "/home/alice/one/a") && !exists_in(srv, "/home/alice/one/b")
+            && !exists_in(srv, "/home/alice/one/c") && !exists_in(srv, "/home/alice/two/a")
+            && !exists_in(srv, "/home/alice/two/b"));
+      CHECK(exists_in(srv, "/home/alice/two/c"));
+      close_session(f, sid);
+      close_session(f, other);
+   }
+}
+
+// The clock runs while a request is in flight and stands while nothing is: a pause
+// longer than the time limit does not end an idle operation, and after the resume
+// it has what was left when the answer came.
+static void test_pause_ftp_clock()
+{
+   static const long limit_ms = 1500, in_flight_ms = 500;
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   xstring sid, id;
+   open_alice(f, srv, sid);
+   CHECK(f.fs.NextDeadlineMs() == -1);
+   srv.hold_verb.set("DELE");
+   const long t0 = now_ms();
+   start_rm_names(f, sid, 0, "a.txt b.txt", id, limit_ms);
+   const long long deadline = f.fs.NextDeadlineMs();
+   CHECK(deadline >= t0 + limit_ms && deadline <= now_ms() + limit_ms);
+   wait_log(f, srv, " DELE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   CHECK(f.fs.NextDeadlineMs() == deadline);   // in flight: it counts
+   pump_ms(f, in_flight_ms);
+   check_paused(f, id, 0);
+   CHECK(f.fs.NextDeadlineMs() == deadline);
+   srv.Release();
+   wait_counted(f, id, 1);
+   pump_ms(f, limit_ms + 200);
+   check_paused(f, id, 1);
+   CHECK(f.fs.NextDeadlineMs() == -1);   // idle: it does not
+
+   srv.stall_verb.set("DELE");
+   const long resumed = now_ms();
+   CHECK(f.fs.ResumeOperation(id).ok());
+   const long long left = f.fs.NextDeadlineMs() - resumed;
+   if(left <= 50 || left > limit_ms - in_flight_ms + 5)
+      (void)fprintf(stderr, "left after the resume: %lld\n", left);
+   CHECK(left > 50 && left <= limit_ms - in_flight_ms + 5);
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.items_ok == 1);
+   CHECK(!f.fs.IsPaused(id) && f.fs.NextDeadlineMs() == -1);
+   close_session(f, sid);
+}
+
+// The connection drops while the change of a paused operation is in flight: core goes
+// on trying, so the time limit still ends it.
+static void test_pause_ftp_dropped_connection()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RetryingCore retrying;
+   RemoteFixture f;
+   xstring sid, id;
+   open_alice(f, srv, sid);
+   srv.stall_verb.set("DELE");
+   start_rm_names(f, sid, 0, "a.txt b.txt", id, 2500);
+   wait_log(f, srv, " DELE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   srv.DropAll();
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(srv.accepted == 2 && srv.Count(" DELE ") == 2);   // sent again, and only that one
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.items_ok == 0);
+   CHECK(!f.fs.IsPaused(id));
+   CHECK(f.fs.ResumeOperation(id).code == LFTP_API_ERR_CONFLICT);
+   CHECK(f.fs.PauseOperation(id).code == LFTP_API_ERR_CONFLICT);
+   close_session(f, sid);
+}
+
+// Close of the session, destruction of the service, cancel by a caller and by the
+// owner (how 0 to 3) of a paused rm -r, with and without a change in flight.
+static void pause_lifecycle_case(int how, bool in_flight)
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   const int pooled = pool_count();
+   RemoteFixture *f = new RemoteFixture;
+   xstring sid, id;
+   open_alice(*f, srv, sid);
+   srv.hold_verb.set("DELE");
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   const char *paths[1] = { "tree" };
+   p.paths = paths;
+   p.path_count = 1;
+   p.recursive = 1;
+   FsStartOptions opt;
+   opt.owned = how == 3 || how == 0;
+   ApiFsOperation op;
+   CHECK(f->fs.StartRm(sid, p, &op, &opt).ok());
+   id.set(S(op.op_id));
+   wait_log(*f, srv, " DELE ");
+   CHECK(f->fs.PauseOperation(id).ok());
+   if(!in_flight) {
+      srv.Release();
+      wait_counted(*f, id, 1);
+   }
+   pump_n(*f, 30);
+   check_paused(*f, id, in_flight ? 0 : 1);
+   if(how == 0) {
+      close_session(*f, sid);
+      CHECK(op_of(*f, id).state == LFTP_API_FS_CANCELLED);
+   } else if(how == 2) {
+      CHECK(f->fs.CancelOperation(id).ok());
+      CHECK(op_of(*f, id).state == LFTP_API_FS_CANCELLED);
+   } else if(how == 3) {
+      CHECK(f->fs.CancelOwnedOperation(id).ok());
+      CHECK(op_of(*f, id).state == LFTP_API_FS_CANCELLED);
+   }
+   if(how != 1) {
+      CHECK(!f->fs.IsPaused(id) && f->fs.ResultBytesInUse() == 0);
+      pump_n(*f, 50);
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      CHECK((how == 3 || how == 0 ? f->fs.ReleaseOwnedOperation(id) : f->fs.ReleaseOperation(id)).ok());
+      if(how != 0)
+         close_session(*f, sid);
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   for(int i = 0; i < 20; i++) {
+      srv.Step();
+      SMTask::Schedule();
+      usleep(300);
+   }
+   CHECK(srv.Count(" DELE ") == 1 && !ftp_command(srv, "RMD"));
+   CHECK(pool_count() == pooled);
+}
+
+static void test_pause_ftp_lifecycle()
+{
+   for(int how = 0; how < 4; how++) {
+      pause_lifecycle_case(how, true);
+      pause_lifecycle_case(how, false);
+   }
+}
+
+// A listing that is answered during the pause is idle, though nobody has taken it;
+// one that the server never sends times out.
+static void test_pause_ftp_listing()
+{
+   for(int stalled = 0; stalled < 2; stalled++) {
+      MockFtpServer srv;
+      ftp_tree(srv);
+      RemoteFixture f;
+      xstring sid, id;
+      open_alice(f, srv, sid);
+      srv.stall_data = stalled != 0;
+      lftp_api_fs_list_params_t p = list_params(0);
+      p.limits.timeout_ms = 800;
+      ApiFsOperation op;
+      CHECK(f.fs.StartList(sid, p, &op).ok());
+      id.set(S(op.op_id));
+      CHECK(f.fs.PauseOperation(id).ok());
+      if(stalled) {
+         op = wait_op(f, id);
+         CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.entry_count == 0);
+      } else {
+         pump_ms(f, 1200);
+         check_paused(f, id, 0);
+         CHECK(f.fs.NextDeadlineMs() == -1 && op_of(f, id).entry_count == 0);
+         CHECK(f.fs.ResumeOperation(id).ok());
+         op = wait_op(f, id);
+         CHECK(op.state == LFTP_API_FS_DONE && op.entry_count == 5);
+      }
+      close_session(f, sid);
+   }
+}
+
+static void big_file(MockFtpServer &srv, xstring &bytes)
+{
+   mock_pattern(bytes, static_cast<size_t>(3) * 1024 * 1024);
+   srv.tree.AddFile("/home/alice/huge.dat")->content.set(bytes);
+}
+
+static lftp_api_fs_cat_params_t huge_cat()
+{
+   lftp_api_fs_cat_params_t p = cat_params("huge.dat", 0, 4LL * 1024 * 1024);
+   p.timeout_ms = 1500;
+   return p;
+}
+
+// A paused cat takes no more than core's buffer holds, and then stands idle. Without
+// any data it is in flight and times out.
+static void test_pause_ftp_cat()
+{
+   for(int stalled = 0; stalled < 2; stalled++) {
+      MockFtpServer srv;
+      xstring bytes, got, sid, id;
+      big_file(srv, bytes);
+      RemoteFixture f;
+      open_alice(f, srv, sid);
+      srv.stall_data = stalled != 0;
+      ApiFsOperation op;
+      CHECK(f.fs.StartCat(sid, huge_cat(), &op).ok());
+      id.set(S(op.op_id));
+      CHECK(f.fs.PauseOperation(id).ok());
+      if(stalled) {
+         op = wait_op(f, id);
+         CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT);
+      } else {
+         pump_ms(f, 2000);
+         check_paused(f, id, 0);
+         CHECK(f.fs.NextDeadlineMs() == -1 && op_of(f, id).byte_count == 0);
+         CHECK(f.fs.ResumeOperation(id).ok());
+         op = wait_op(f, id);
+         CHECK(op.state == LFTP_API_FS_DONE);
+         cat_bytes(f, id, got);
+         CHECK(same_bytes(got, bytes));
+      }
+      close_session(f, sid);
+   }
+}
+
+// A paused cat whose buffer is full holds a suspended connection: cancel and the
+// release of the session end it like any other.
+static void test_pause_ftp_cat_cancelled()
+{
+   for(int close = 0; close < 2; close++) {
+      MockFtpServer srv;
+      xstring bytes, sid, id;
+      big_file(srv, bytes);
+      const int pooled = pool_count();
+      {
+         RemoteFixture f;
+         open_alice(f, srv, sid);
+         ApiFsOperation op;
+         CHECK(f.fs.StartCat(sid, huge_cat(), &op).ok());
+         id.set(S(op.op_id));
+         CHECK(f.fs.PauseOperation(id).ok());
+         for(int i = 0; i < PUMP_LIMIT && f.fs.NextDeadlineMs() != -1; i++)
+            pump(f);
+         check_paused(f, id, 0);
+         if(close)
+            close_session(f, sid);
+         else
+            CHECK(f.fs.CancelOperation(id).ok());
+         CHECK(op_of(f, id).state == LFTP_API_FS_CANCELLED && !f.fs.IsPaused(id));
+         pump_n(f, 50);
+         CHECK(f.fs.IdleWorkerCount() == 0);
+         CHECK(f.fs.ReleaseOperation(id).ok() && f.fs.ResultBytesInUse() == 0);
+         if(!close)
+            close_session(f, sid);
+      }
+      SMTask::CollectGarbage();
+      for(int i = 0; i < 30; i++) {
+         srv.Step();
+         usleep(300);
+      }
+      CHECK(srv.OpenClients() == 0 && pool_count() == pooled);
+   }
+}
+
+// Where the server allows one connection only, another session takes the one of a
+// paused cat in the middle of the transfer. The cat goes on where it was.
+static void test_pause_ftp_cat_taken_over()
+{
+   MockFtpServer srv;
+   xstring bytes, got, sid, other, id, theirs;
+   big_file(srv, bytes);
+   two_dirs(srv);
+   srv.max_clients = 1;
+   RetryingCore retrying;
+   {
+      RemoteFixture f;
+      open_alice(f, srv, sid);
+      open_alice(f, srv, other);
+      ApiFsOperation op;
+      CHECK(f.fs.StartCat(sid, huge_cat(), &op).ok());
+      id.set(S(op.op_id));
+      for(int i = 0; i < PUMP_LIMIT && op_of(f, id).byte_count == 0; i++)
+         pump(f);
+      const long long held = op_of(f, id).byte_count;
+      CHECK(held > 0 && held < static_cast<long long>(bytes.length()));
+      CHECK(f.fs.PauseOperation(id).ok());
+      pump_n(f, 100);
+      start_rm_names(f, other, "/home/alice/two", "a", theirs);
+      CHECK(wait_op(f, theirs).state == LFTP_API_FS_DONE);
+      CHECK(!exists_in(srv, "/home/alice/two/a") && exists_in(srv, "/home/alice/one/a"));
+      CHECK(f.fs.ResumeOperation(id).ok());
+      CHECK(wait_op(f, id).state == LFTP_API_FS_DONE);
+      cat_bytes(f, id, got);
+      CHECK(same_bytes(got, bytes));
+      CHECK(srv.Saw("REST ") && srv.Count(" RETR ") == 2);
+      close_session(f, sid);
+      close_session(f, other);
+   }
+}
+
+// HTTP has no mkdir -p of its own: the parts are made one by one, and a pause falls
+// between any two of them.
+static void test_pause_http_mkdir_parents()
+{
+   MockHttpServer srv;
+   srv.tree.AddDir("/pub/sub");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid, id;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   const char *paths[1] = { "x/y/z" };
+   ApiFsOperation op;
+   CHECK(f.fs.StartMkdir(sid, paths_params(paths, 1, true), &op).ok());
+   id.set(S(op.op_id));
+   static const char *const made[] = { "/pub/x", "/pub/x/y", "/pub/x/y/z" };
+   for(int i = 0; i < 3; i++) {
+      for(int n = 0; n < PUMP_LIMIT && srv.Count("MKCOL ") <= i; n++)
+         pump(f);
+      CHECK(f.fs.PauseOperation(id).ok());
+      pump_n(f, 100);
+      check_paused(f, id, i == 2 ? 1 : 0);
+      CHECK(srv.Count("MKCOL ") == i + 1 && srv.tree.IsDir(made[i]));
+      CHECK(f.fs.ResumeOperation(id).ok());
+   }
+   op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 1 && srv.Count("MKCOL ") == 3);
+
+   // a MKCOL that is refused: the look at what is there waits for the resume too
+   paths[0] = "sub";
+   CHECK(f.fs.StartMkdir(sid, paths_params(paths, 1, false), &op).ok());
+   id.set(S(op.op_id));
+   for(int n = 0; n < PUMP_LIMIT && srv.Count("MKCOL ") <= 3; n++)
+      pump(f);
+   CHECK(f.fs.PauseOperation(id).ok());
+   const size_t asked = srv.log.length();
+   pump_n(f, 100);
+   check_paused(f, id, 0);
+   CHECK(srv.log.length() == asked);
+   CHECK(f.fs.ResumeOperation(id).ok());
+   op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_CONFLICT && op.items_failed == 1);
+   close_session(f, sid);
+}
+
+// SFTP and FISH (how: 0 and 1): the change in flight is taken, the next one waits.
+static void test_pause_sftp_rm()
+{
+   Dirs d;
+   set_sftp_program("tree", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "sftp", sid);
+   start_rm_names(f, sid, 0, "clean", id, 0, true);
+   wait_sftp_log(f, d.sub("sftp.log"), "REMOVE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   pump_n(f, 200);
+   check_paused(f, id, 1);
+   CHECK(count_lines(d.sub("sftp.log"), "REMOVE ") == 1);
+   CHECK(f.fs.NextDeadlineMs() == -1);
+   CHECK(f.fs.ResumeOperation(id).ok());
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 4 && op.items_failed == 0);
+   close_session(f, sid);
+}
+
+static void test_pause_sftp_stalled()
+{
+   Dirs d;
+   set_sftp_program("stallremove", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "sftp", sid);
+   start_rm_names(f, sid, 0, "clean", id, 2000, true);
+   wait_sftp_log(f, d.sub("sftp.log"), "REMOVE ");
+   CHECK(f.fs.PauseOperation(id).ok());
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.items_ok == 0);
+   CHECK(count_lines(d.sub("sftp.log"), "REMOVE ") == 1);
+   close_session(f, sid);
+}
+
+static void test_pause_fish_rm()
+{
+   Dirs d;
+   fish_change_tree(d);
+   xstring script, marker, rm_body, rm_path;
+   marker.set(d.sub("rm-ran"));
+   make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nexec /bin/ls \"$@\"\n", script);
+   // a slow rm: its marker says that the change is in flight
+   rm_body.setf("#!/bin/sh\n: > '%s'\nsleep 0.3\nexec /bin/rm \"$@\"\n", marker.get());
+   rm_path.set(d.sub("fake-bin/rm"));
+   write_file(rm_path, rm_body);
+   assert(chmod(rm_path, 0700) == 0);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   start_rm_names(f, sid, 0, "x1 tree/a", id);
+   for(int i = 0; i < PUMP_LIMIT && access(marker, F_OK) != 0; i++)
+      pump(f);
+   CHECK(f.fs.PauseOperation(id).ok());
+   CHECK(f.fs.NextDeadlineMs() != -1);
+   wait_counted(f, id, 1);
+   pump_n(f, 100);
+   check_paused(f, id, 1);
+   CHECK(f.fs.NextDeadlineMs() == -1);
+   struct stat st;
+   CHECK(lstat(d.sub("fish-root/x1"), &st) != 0 && lstat(d.sub("fish-root/tree/a"), &st) == 0);
+   CHECK(f.fs.ResumeOperation(id).ok());
+   const ApiFsOperation op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 2);
+   CHECK(lstat(d.sub("fish-root/tree/a"), &st) != 0);
+   close_session(f, sid);
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -8727,5 +9392,20 @@ int main(int argc, char **argv)
    RUN(test_given_cwd_verifying);
    RUN(test_validate_only_matches_start);
    RUN(test_validate_only_makes_nothing);
+   RUN(test_pause_ftp_recursive_rm);
+   RUN(test_pause_ftp_failed_change);
+   RUN(test_pause_ftp_other_session_in_flight);
+   RUN(test_pause_ftp_other_session_between_items);
+   RUN(test_pause_ftp_clock);
+   RUN(test_pause_ftp_dropped_connection);
+   RUN(test_pause_ftp_lifecycle);
+   RUN(test_pause_ftp_listing);
+   RUN(test_pause_ftp_cat);
+   RUN(test_pause_ftp_cat_cancelled);
+   RUN(test_pause_ftp_cat_taken_over);
+   RUN(test_pause_http_mkdir_parents);
+   RUN(test_pause_sftp_rm);
+   RUN(test_pause_sftp_stalled);
+   RUN(test_pause_fish_rm);
    return 0;
 }

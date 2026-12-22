@@ -93,7 +93,7 @@ static long long item_error_bytes(const ApiFsItemError &e)
 FsOperation::FsOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
                          const FsLimits &lim, long long *ctx_bytes, long long ctx_cap)
    : backend(be), limits(lim), result_bytes(0), held_bytes(0), context_bytes(ctx_bytes), context_cap(ctx_cap),
-     deadline_ms(fs_monotonic_ms() + lim.timeout_ms)
+     deadline_ms(fs_monotonic_ms() + lim.timeout_ms), owned(false), paused(false), left_ms(-1)
 {
    rec.op_id.set(op_id);
    rec.session_id.set(session_id);
@@ -227,9 +227,38 @@ void FsOperation::Cancel()
    rec.state = LFTP_API_FS_CANCELLED;
 }
 
+void FsOperation::Pause(long long now_ms)
+{
+   paused = true;
+   UpdateClock(now_ms);
+}
+
+void FsOperation::Resume(long long now_ms)
+{
+   paused = false;
+   if(left_ms >= 0)
+      deadline_ms = now_ms + left_ms;
+   left_ms = -1;
+}
+
+void FsOperation::UpdateClock(long long now_ms)
+{
+   if(!IsPaused())
+      return;
+   if(Backend()->Busy()) {
+      if(left_ms >= 0) {
+         deadline_ms = now_ms + left_ms;
+         left_ms = -1;
+      }
+   } else if(left_ms < 0 && now_ms < deadline_ms) {
+      // one whose time is up already is left for CheckTimeout() to end
+      left_ms = deadline_ms - now_ms;
+   }
+}
+
 bool FsOperation::CheckTimeout(long long now_ms)
 {
-   if(!IsRunning() || now_ms < deadline_ms)
+   if(!IsRunning() || left_ms >= 0 || now_ms < deadline_ms)
       return false;
    Close();
    worker.unset();

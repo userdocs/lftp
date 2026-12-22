@@ -7629,6 +7629,345 @@ static void test_given_cwd_rules()
    assert(fs_check_ftp_alias("/H/B", "/a", "/h", "paths", "~/b").code == LFTP_API_ERR_CONFLICT);
 }
 
+// ---------------------------------------------------------------------------
+// Pause, resume and owned operations
+// ---------------------------------------------------------------------------
+
+static void sleep_ms(long ms)
+{
+   struct timespec d;
+   d.tv_sec = ms / 1000;
+   d.tv_nsec = (ms % 1000) * 1000000L;
+   nanosleep(&d, 0);
+}
+
+static void steps(FilesystemService &fs, int n)
+{
+   for(int i = 0; i < n; i++)
+      fs_step(fs);
+}
+
+static int count_names(const xstring &dir)
+{
+   DIR *d = opendir(dir);
+   assert(d != 0);
+   int n = 0;
+   while(const struct dirent *e = readdir(d)) {
+      if(strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0)
+         n++;
+   }
+   closedir(d);
+   return n;
+}
+
+static ApiFsOperation record(FilesystemService &fs, const char *id)
+{
+   ApiFsOperation op;
+   assert(fs.GetOperation(id, &op).ok());
+   return op;
+}
+
+static void start_local_list(FsFixture &f, xstring &id, long timeout_ms = 0)
+{
+   lftp_api_fs_list_params_t p = list_params(0);
+   p.limits.timeout_ms = timeout_ms;
+   ApiFsOperation op;
+   assert(f.fs.StartList(f.sid, p, &op).ok());
+   id.set(S(op.op_id));
+}
+
+static void test_pause_states()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 3, "f");
+   {
+      FsFixture f(root);
+      assert(f.fs.PauseOperation(0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.PauseOperation("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ResumeOperation("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.CancelOwnedOperation("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.ReleaseOwnedOperation("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.PauseOperation("f99").code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.ResumeOperation("f99").code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.CancelOwnedOperation("f99").code == LFTP_API_ERR_NOT_FOUND);
+      assert(f.fs.ReleaseOwnedOperation("f99").code == LFTP_API_ERR_NOT_FOUND);
+      assert(!f.fs.IsPaused(0) && !f.fs.IsPaused("") && !f.fs.IsPaused("f99"));
+
+      xstring id;
+      start_local_list(f, id);
+      assert(!f.fs.IsPaused(id));
+      assert(f.fs.ResumeOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.PauseOperation(id).ok() && f.fs.IsPaused(id));
+      assert(f.fs.PauseOperation(id).code == LFTP_API_ERR_CONFLICT);
+      steps(f.fs, 20);
+      assert(record(f.fs, id).state == LFTP_API_FS_RUNNING && record(f.fs, id).entry_count == 0);
+      // paused is still running: no release
+      assert(f.fs.ReleaseOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ResumeOperation(id).ok() && !f.fs.IsPaused(id));
+      assert(f.fs.ResumeOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(wait_op(f.fs, id).state == LFTP_API_FS_DONE);
+      // an ended one is neither
+      assert(f.fs.PauseOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ResumeOperation(id).code == LFTP_API_ERR_CONFLICT);
+
+      // cancelled while paused: CANCELLED inside the call, and not paused any more
+      start_local_list(f, id);
+      assert(f.fs.PauseOperation(id).ok());
+      assert(f.fs.CancelOperation(id).ok());
+      assert(record(f.fs, id).state == LFTP_API_FS_CANCELLED && !f.fs.IsPaused(id));
+      assert(f.fs.ResumeOperation(id).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ReleaseOperation(id).ok());
+
+      // and by the release of the session, when that cancels
+      start_local_list(f, id);
+      assert(f.fs.PauseOperation(id).ok());
+      f.fs.ReleaseSession(f.sid, false);
+      assert(f.fs.IsPaused(id));
+      f.fs.ReleaseSession(f.sid, true);
+      assert(record(f.fs, id).state == LFTP_API_FS_CANCELLED);
+      // destroyed with a paused one in it
+      start_local_list(f, id);
+      assert(f.fs.PauseOperation(id).ok());
+   }
+   remove_all(base);
+}
+
+// A paused rm -r of a local tree removes nothing more, however many steps run.
+static void test_pause_local_rm()
+{
+   xstring base, root, tree;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(tree, root, "tree");
+   make_dir(tree);
+   add_files(tree, 200, "f");
+   {
+      FsFixture f(root);
+      const char *paths[1] = { "tree" };
+      lftp_api_fs_rm_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.paths = paths;
+      p.path_count = 1;
+      p.recursive = 1;
+      ApiFsOperation op;
+      assert(f.fs.StartRm(f.sid, p, &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      for(int i = 0; i < 1000 && record(f.fs, id).items_ok == 0; i++)
+         fs_step(f.fs);
+      const long done = record(f.fs, id).items_ok;
+      assert(done > 0 && done < 201);
+      assert(f.fs.PauseOperation(id).ok());
+      assert(f.fs.NextDeadlineMs() == -1);   // nothing is in flight
+      const int left = count_names(tree);
+      steps(f.fs, 200);
+      assert(count_names(tree) == left && record(f.fs, id).items_ok == done);
+      assert(record(f.fs, id).state == LFTP_API_FS_RUNNING);
+      assert(f.fs.ResumeOperation(id).ok());
+      assert(f.fs.NextDeadlineMs() != -1);
+      op = wait_op(f.fs, id);
+      assert(op.state == LFTP_API_FS_DONE && op.items_ok == 201 && op.items_failed == 0);
+      assert(count_names(root) == 0);
+   }
+   remove_all(base);
+}
+
+// Nothing runs by itself on a local file system: the clock of a paused operation
+// stands, and after the resume it has the time it had left.
+static void test_pause_local_clock()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 3, "f");
+   {
+      FsFixture f(root);
+      assert(f.fs.NextDeadlineMs() == -1);
+      xstring id, other;
+      const long long t0 = fs_monotonic_ms();
+      start_local_list(f, id, 1000);
+      const long long deadline = f.fs.NextDeadlineMs();
+      assert(deadline >= t0 + 1000 && deadline <= fs_monotonic_ms() + 1000);
+      start_local_list(f, other, 500);
+      assert(f.fs.NextDeadlineMs() < deadline);   // the nearest one
+      assert(f.fs.CancelOperation(other).ok());
+      assert(f.fs.NextDeadlineMs() == deadline);
+      sleep_ms(300);
+      assert(f.fs.PauseOperation(id).ok());
+      assert(f.fs.NextDeadlineMs() == -1);
+      sleep_ms(900);   // past the time limit
+      steps(f.fs, 3);
+      assert(record(f.fs, id).state == LFTP_API_FS_RUNNING);
+      const long long resumed = fs_monotonic_ms();
+      assert(f.fs.ResumeOperation(id).ok());
+      const long long left = f.fs.NextDeadlineMs() - resumed;
+      assert(left > 0 && left <= 705);
+      assert(wait_op(f.fs, id).state == LFTP_API_FS_DONE);
+      assert(f.fs.NextDeadlineMs() == -1);
+
+      // an operation whose time is up when it is paused is not kept for ever
+      start_local_list(f, other, 1);
+      sleep_ms(5);
+      assert(f.fs.PauseOperation(other).ok());
+      steps(f.fs, 1);
+      const ApiFsOperation op = record(f.fs, other);
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && !f.fs.IsPaused(other));
+   }
+   remove_all(base);
+}
+
+static void test_pause_limits()
+{
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   add_files(root, 3, "f");
+   {
+      FsFixture f(root);
+      xstring paused[16], running[16], extra;
+      ApiFsOperation op;
+      for(int i = 0; i < 16; i++) {
+         start_local_list(f, paused[i]);
+         assert(f.fs.PauseOperation(paused[i]).ok());
+      }
+      // the paused ones do not count among the running ones
+      for(int i = 0; i < 16; i++)
+         start_local_list(f, running[i]);
+      assert(f.fs.StartList(f.sid, list_params(0), &op).code == LFTP_API_ERR_RATE_LIMITED);
+      const ApiStatus st = f.fs.ResumeOperation(paused[0]);
+      assert(st.code == LFTP_API_ERR_RATE_LIMITED);
+      assert(f.fs.IsPaused(paused[0]) && record(f.fs, paused[0]).state == LFTP_API_FS_RUNNING);
+      // pausing one makes room for another
+      assert(f.fs.PauseOperation(running[0]).ok());
+      assert(f.fs.ResumeOperation(paused[0]).ok());
+      assert(f.fs.ResumeOperation(running[0]).code == LFTP_API_ERR_RATE_LIMITED);
+      assert(wait_op(f.fs, paused[0]).state == LFTP_API_FS_DONE);
+      assert(f.fs.ResumeOperation(running[0]).ok());
+      for(int i = 0; i < 16; i++)
+         assert(wait_op(f.fs, running[i]).state == LFTP_API_FS_DONE);
+      // the paused ones are still held: 64 in all
+      int held = held_operations(f);
+      assert(held == 32);
+      for(; held < 64; held++) {
+         start_local_list(f, extra);
+         assert(f.fs.PauseOperation(extra).ok());
+      }
+      assert(f.fs.StartList(f.sid, list_params(0), &op).code == LFTP_API_ERR_RATE_LIMITED);
+      assert(f.fs.ResumeOperation(paused[1]).ok());
+      assert(wait_op(f.fs, paused[1]).state == LFTP_API_FS_DONE);
+   }
+   remove_all(base);
+}
+
+// The operation `started` names belongs to a job: callers may read it, not end or
+// drop it. Then the owner does both.
+static void check_owned(FsFixture &f, const ApiStatus &st, const ApiFsOperation &started)
+{
+   assert(st.ok());
+   const char *id = S(started.op_id);
+   xarray_p<ApiFsEntry> &entries = entry_scratch();
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   for(int ended = 0; ended < 2; ended++) {
+      const ApiStatus cancel = f.fs.CancelOperation(id);
+      const ApiStatus release = f.fs.ReleaseOperation(id);
+      assert(cancel.code == LFTP_API_ERR_CONFLICT && release.code == LFTP_API_ERR_CONFLICT);
+      assert(!strcmp(S(cancel.field), "op_id") && !strcmp(S(cancel.message), "operation belongs to a job"));
+      assert(!strcmp(S(release.field), "op_id") && !strcmp(S(release.message), "operation belongs to a job"));
+      assert(f.fs.GetEntries(id, 0, 0, entries).ok() && f.fs.GetItemErrors(id, errors).ok());
+      if(!ended) {
+         assert(record(f.fs, id).state == LFTP_API_FS_RUNNING);
+         assert(f.fs.ReleaseOwnedOperation(id).code == LFTP_API_ERR_CONFLICT);   // running
+         assert(f.fs.PauseOperation(id).ok() && f.fs.ResumeOperation(id).ok());
+         assert(f.fs.CancelOwnedOperation(id).ok());
+         assert(record(f.fs, id).state == LFTP_API_FS_CANCELLED);
+         assert(f.fs.CancelOwnedOperation(id).code == LFTP_API_ERR_CONFLICT);
+      }
+   }
+   assert(f.fs.ReleaseOwnedOperation(id).ok());
+   ApiFsOperation gone;
+   assert(f.fs.GetOperation(id, &gone).code == LFTP_API_ERR_NOT_FOUND);
+}
+
+static void test_owned_operations()
+{
+   xstring base, root, file, dir;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(file, root, "a");
+   make_file(file);
+   join_path(dir, root, "d");
+   make_dir(dir);
+   {
+      FsFixture f(root);
+      FsStartOptions opt;
+      opt.owned = true;
+      ApiFsOperation op;
+      const char *fresh[1] = { "new" };
+      const char *a[1] = { "a" };
+      const char *d[1] = { "d" };
+      check_owned(f, f.fs.StartMkdir(f.sid, paths_params(fresh, 1), &op, &opt), op);
+      check_owned(f, f.fs.StartRmdir(f.sid, paths_params(d, 1), &op, &opt), op);
+      lftp_api_fs_rm_params_t rm;
+      memset(&rm, 0, sizeof(rm));
+      rm.paths = a;
+      rm.path_count = 1;
+      check_owned(f, f.fs.StartRm(f.sid, rm, &op, &opt), op);
+      rm.recursive = 1;
+      rm.paths = d;
+      check_owned(f, f.fs.StartRm(f.sid, rm, &op, &opt), op);
+      check_owned(f, f.fs.StartChmod(f.sid, chmod_params(a, 1, "600"), &op, &opt), op);
+      lftp_api_fs_mv_params_t mv;
+      memset(&mv, 0, sizeof(mv));
+      mv.from = "a";
+      mv.to = "b";
+      check_owned(f, f.fs.StartMv(f.sid, mv, &op, &opt), op);
+      lftp_api_fs_mmv_params_t mmv;
+      memset(&mmv, 0, sizeof(mmv));
+      const char *pattern[1] = { "a*" };
+      mmv.patterns = pattern;
+      mmv.pattern_count = 1;
+      mmv.dest_dir = "d";
+      check_owned(f, f.fs.StartMmv(f.sid, mmv, &op, &opt), op);
+      check_owned(f, f.fs.StartLn(f.sid, ln_params("a", "l", true), &op, &opt), op);
+      // all were cancelled before a step: nothing was done
+      assert(count_names(root) == 2 && count_names(dir) == 0);
+
+      // validate-only makes nothing to own
+      opt.validate_only = true;
+      assert(f.fs.StartMkdir(f.sid, paths_params(fresh, 1), &op, &opt).ok() && held_operations(f) == 0);
+      opt.validate_only = false;
+
+      // the owner's functions are for owned operations only
+      assert(f.fs.StartMkdir(f.sid, paths_params(fresh, 1), &op).ok());
+      xstring plain;
+      plain.set(S(op.op_id));
+      assert(f.fs.CancelOwnedOperation(plain).code == LFTP_API_ERR_CONFLICT);
+      assert(record(f.fs, plain).state == LFTP_API_FS_RUNNING);
+      assert(wait_op(f.fs, plain).state == LFTP_API_FS_DONE);
+      assert(f.fs.ReleaseOwnedOperation(plain).code == LFTP_API_ERR_CONFLICT);
+      assert(f.fs.ReleaseOperation(plain).ok());
+
+      // the release of the session reaches them too, paused or not
+      assert(f.fs.StartRm(f.sid, rm, &op, &opt).ok());
+      xstring running, paused;
+      running.set(S(op.op_id));
+      assert(f.fs.StartRm(f.sid, rm, &op, &opt).ok());
+      paused.set(S(op.op_id));
+      assert(f.fs.PauseOperation(paused).ok());
+      f.fs.ReleaseSession(f.sid, true);
+      assert(record(f.fs, running).state == LFTP_API_FS_CANCELLED);
+      assert(record(f.fs, paused).state == LFTP_API_FS_CANCELLED);
+   }
+   remove_all(base);
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -7729,5 +8068,10 @@ int main(int argc, char **argv)
    RUN(test_given_cwd_backend);
    RUN(test_given_cwd_local_swapped_session);
    RUN(test_validate_only_local);
+   RUN(test_pause_states);
+   RUN(test_pause_local_rm);
+   RUN(test_pause_local_clock);
+   RUN(test_pause_limits);
+   RUN(test_owned_operations);
    return 0;
 }

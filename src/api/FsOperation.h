@@ -67,6 +67,8 @@ class FsOperation {
    long long *context_bytes;       // charged to the context
    long long context_cap;
    long long deadline_ms;
+   bool owned, paused;
+   long long left_ms;              // paused and idle: what was left when the clock stopped; -1: it runs
 
    void Close();
 
@@ -118,10 +120,24 @@ public:
 
    // Called before the timeout is checked: takes a result that has already
    // arrived, so that a timeout in the same step cannot lose a confirmed change.
-   // Never ends the operation. Only called while RUNNING.
+   // Never ends the operation and never starts a request: it is called while the
+   // operation is paused too. Only called while RUNNING.
    virtual void Settle() {}
-   // One bounded step. Only called while RUNNING.
+   // One bounded step. Only called while RUNNING and not paused.
    virtual void Tick() = 0;
+
+   // A job's operation: see FsStartOptions::owned.
+   void SetOwned(bool is_owned) { owned = is_owned; }
+   bool IsOwned() const { return owned; }
+   // A paused operation stays RUNNING and is not ticked. Its clock runs while the
+   // backend is busy and stands while it is not.
+   void Pause(long long now_ms);
+   void Resume(long long now_ms);
+   bool IsPaused() const { return paused && IsRunning(); }
+   // For a paused operation, after Settle(): stops or starts the clock.
+   void UpdateClock(long long now_ms);
+   // When CheckTimeout() will end the operation; -1: ended, or the clock stands.
+   long long Deadline() const { return IsRunning() && left_ms < 0 ? deadline_ms : -1; }
 
    bool IsRunning() const { return rec.state == LFTP_API_FS_RUNNING; }
    const ApiFsOperation &Info() const { return rec; }
@@ -136,7 +152,7 @@ public:
 
    // RUNNING to CANCELLED. The backend is aborted and dropped; results stay.
    void Cancel();
-   // RUNNING to FAILED with TIMEOUT when the deadline has passed.
+   // RUNNING to FAILED with TIMEOUT when the deadline has passed and the clock runs.
    bool CheckTimeout(long long now_ms);
    // The connection of a finished operation, for the service to keep as the
    // session's idle worker; the caller owns it (reference count 0). 0 when none.

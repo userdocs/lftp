@@ -80,7 +80,11 @@ struct FsStartOptions {
    // canonical form any more (now reached through a link) is POLICY_DENIED, field "cwd".
    const FileAccess::Path *cwd;
    bool validate_only;            // every check of a start, but nothing is started
-   FsStartOptions() : cwd(0), validate_only(false) {}
+   // The operation belongs to a job: CancelOperation() and ReleaseOperation() refuse it
+   // with CONFLICT, and only the owner's functions end and drop it. ReleaseSession()
+   // reaches it like any other.
+   bool owned;
+   FsStartOptions() : cwd(0), validate_only(false), owned(false) {}
 };
 
 // Filesystem operations. Every Start* call checks its arguments and returns an
@@ -110,7 +114,13 @@ class FilesystemService {
    FilesystemService &operator=(const FilesystemService &);
 
    FsOperation *FindOp(const char *op_id) const;
+   // The operations that run and are not paused.
    int RunningCount() const;
+   // FindOp(), with the reason in *st when the id is empty or unknown (then 0).
+   FsOperation *LookUp(const char *op_id, ApiStatus *st) const;
+   // Cancel and release, for a caller (owner false) or the owner; each only for its own.
+   ApiStatus CancelAs(const char *op_id, bool owner);
+   ApiStatus ReleaseAs(const char *op_id, bool owner);
    void StoreWorker(const char *session_id, FileAccess *fa);
    void DropWorker(const char *session_id);
    // The steps every start shares. The operand of a local session is checked
@@ -203,9 +213,30 @@ public:
    // max_count 0: up to 1000. At most 10 000 per call. An offset past the end gives an empty array.
    ApiStatus GetEntries(const char *op_id, long offset, long max_count, xarray_p<ApiFsEntry> &out) const;
    ApiStatus GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out) const;
+   // An owned operation: CONFLICT, here and in ReleaseOperation().
    ApiStatus CancelOperation(const char *op_id);
    // RUNNING: CONFLICT. Gives the result memory back.
    ApiStatus ReleaseOperation(const char *op_id);
+
+   // For the owner (the job service) only; no C function calls these four.
+   //
+   // A paused operation stays RUNNING: nothing new is started for it, but a request
+   // on its way goes on, and a change the server confirms is still counted. Its time
+   // limit runs while such a request is unanswered and stands otherwise. It does not
+   // count among the running operations, but it is still held. Cancel and
+   // ReleaseSession() work on it as on a running one.
+   // Not running, or paused already: CONFLICT.
+   ApiStatus PauseOperation(const char *op_id);
+   // Not paused: CONFLICT. RATE_LIMITED, and still paused, while there are as many
+   // running operations as there may be.
+   ApiStatus ResumeOperation(const char *op_id);
+   // As CancelOperation() and ReleaseOperation(), for an owned operation; one that is
+   // not owned: CONFLICT.
+   ApiStatus CancelOwnedOperation(const char *op_id);
+   ApiStatus ReleaseOwnedOperation(const char *op_id);
+   bool IsPaused(const char *op_id) const;
+   // The next time (fs_monotonic_ms()) at which a running operation times out; -1: none.
+   long long NextDeadlineMs() const;
    // Drops the idle worker; with cancel_running also cancels the session's operations.
    // Closing a session or logging it in again does not reach the operations or the
    // worker of this service: the owner of the session calls this afterwards, with

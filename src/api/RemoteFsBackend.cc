@@ -25,6 +25,9 @@
 
 namespace lftp_api {
 
+// What a read holds at most before the connection is suspended.
+static const int read_buffer_bytes = 65536;
+
 // True when `path`, read from the directory `cwd`, names or passes through an entry
 // "~" at the root. A leading "~" is the home, which is the root over HTTP.
 static bool passes_root_tilde(const char *cwd, const char *path)
@@ -219,7 +222,7 @@ ApiStatus RemoteFsBackend::StartRead(const char *resolved, long long offset)
    fs_join("", leaf, name);
    fa->Open(name, FileAccess::RETRIEVE, offset);
    IOBufferFileAccess *b = new IOBufferFileAccess(ref);
-   b->SetMaxBuffered(65536);
+   b->SetMaxBuffered(read_buffer_bytes);
    body = b;
    state = READING;
    return ApiStatus::Ok();
@@ -363,6 +366,21 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
       result = new FileSet;
    state = READY;
    return FS_READY;
+}
+
+bool RemoteFsBackend::Busy() const
+{
+   switch(state) {
+   case LISTING:
+      return !info.get_non_const()->Done() && !info.get_non_const()->Error();
+   case CHANGING:
+      return fa.get_non_const()->Done() == FileAccess::IN_PROGRESS;
+   case READING:
+      // A full buffer stays full until somebody reads it.
+      return body.get() && !body->Error() && !body->Eof() && body->Size() < read_buffer_bytes;
+   default:
+      return false;
+   }
 }
 
 FileSet *RemoteFsBackend::TakeList(bool *was_directory)

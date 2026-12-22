@@ -140,7 +140,7 @@ int FilesystemService::RunningCount() const
 {
    int n = 0;
    for(int i = 0; i < ops.count(); i++) {
-      if(ops[i]->IsRunning())
+      if(ops[i]->IsRunning() && !ops[i]->IsPaused())
          n++;
    }
    return n;
@@ -178,7 +178,8 @@ void FilesystemService::TickOperations()
       if(!op->IsRunning())
          continue;
       op->Settle();
-      if(!op->CheckTimeout(now))
+      op->UpdateClock(now);   // a paused one only
+      if(!op->CheckTimeout(now) && !op->IsPaused())
          op->Tick();
       if(!op->IsRunning()) {
          FileAccess *w = op->TakeWorker();
@@ -789,6 +790,7 @@ ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char
       delete op;
       return st;
    }
+   op->SetOwned(opt && opt->owned);
    next_id++;
    ops.append(op);
    if(out)
@@ -987,6 +989,7 @@ ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char 
       delete op;
       return ApiStatus::Ok();
    }
+   op->SetOwned(opt && opt->owned);
    next_id++;
    ops.append(op);
    if(out)
@@ -1119,6 +1122,7 @@ ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_m
       delete op;
       return st;
    }
+   op->SetOwned(opt && opt->owned);
    next_id++;
    ops.append(op);
    if(out)
@@ -1225,6 +1229,7 @@ ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_l
       delete op;
       return st;
    }
+   op->SetOwned(opt && opt->owned);
    next_id++;
    ops.append(op);
    if(out)
@@ -1323,32 +1328,118 @@ ApiStatus FilesystemService::GetItemErrors(const char *op_id, xarray_p<ApiFsItem
    return ApiStatus::Ok();
 }
 
-ApiStatus FilesystemService::CancelOperation(const char *op_id)
+FsOperation *FilesystemService::LookUp(const char *op_id, ApiStatus *st) const
 {
-   if(!api_has(op_id))
-      return api_bad_arg("operation id is required", "op_id");
    FsOperation *op = FindOp(op_id);
+   if(!api_has(op_id))
+      *st = api_bad_arg("operation id is required", "op_id");
+   else if(!op)
+      *st = ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such operation", "op_id");
+   return op;
+}
+
+static ApiStatus wrong_owner(bool owner)
+{
+   return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+                           owner ? "operation does not belong to a job" : "operation belongs to a job", "op_id");
+}
+
+ApiStatus FilesystemService::CancelAs(const char *op_id, bool owner)
+{
+   ApiStatus st;
+   FsOperation *op = LookUp(op_id, &st);
    if(!op)
-      return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such operation", "op_id");
+      return st;
+   if(op->IsOwned() != owner)
+      return wrong_owner(owner);
    if(!op->IsRunning())
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation has already ended", "op_id");
    op->Cancel();
    return ApiStatus::Ok();
 }
 
+ApiStatus FilesystemService::ReleaseAs(const char *op_id, bool owner)
+{
+   ApiStatus st;
+   FsOperation *op = LookUp(op_id, &st);
+   if(!op)
+      return st;
+   if(op->IsOwned() != owner)
+      return wrong_owner(owner);
+   if(op->IsRunning())
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation is still running: cancel it first", "op_id");
+   for(int i = 0; i < ops.count(); i++) {
+      if(ops[i].get() == op) {
+         ops.remove(i);
+         break;
+      }
+   }
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::CancelOperation(const char *op_id)
+{
+   return CancelAs(op_id, false);
+}
+
+ApiStatus FilesystemService::CancelOwnedOperation(const char *op_id)
+{
+   return CancelAs(op_id, true);
+}
+
 ApiStatus FilesystemService::ReleaseOperation(const char *op_id)
 {
-   if(!api_has(op_id))
-      return api_bad_arg("operation id is required", "op_id");
+   return ReleaseAs(op_id, false);
+}
+
+ApiStatus FilesystemService::ReleaseOwnedOperation(const char *op_id)
+{
+   return ReleaseAs(op_id, true);
+}
+
+ApiStatus FilesystemService::PauseOperation(const char *op_id)
+{
+   ApiStatus st;
+   FsOperation *op = LookUp(op_id, &st);
+   if(!op)
+      return st;
+   if(!op->IsRunning())
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation has already ended", "op_id");
+   if(op->IsPaused())
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation is paused already", "op_id");
+   op->Pause(fs_monotonic_ms());
+   return ApiStatus::Ok();
+}
+
+ApiStatus FilesystemService::ResumeOperation(const char *op_id)
+{
+   ApiStatus st;
+   FsOperation *op = LookUp(op_id, &st);
+   if(!op)
+      return st;
+   if(!op->IsPaused())
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation is not paused", "op_id");
+   if(RunningCount() >= max_running_ops)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many running operations", "op_id");
+   op->Resume(fs_monotonic_ms());
+   return ApiStatus::Ok();
+}
+
+bool FilesystemService::IsPaused(const char *op_id) const
+{
+   const FsOperation *op = FindOp(op_id);
+   return op && op->IsPaused();
+}
+
+long long FilesystemService::NextDeadlineMs() const
+{
+   long long next = -1;
    for(int i = 0; i < ops.count(); i++) {
-      if(strcmp(ops[i]->Id(), op_id) != 0)
-         continue;
-      if(ops[i]->IsRunning())
-         return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "operation is still running: cancel it first", "op_id");
-      ops.remove(i);
-      return ApiStatus::Ok();
+      const long long at = ops[i]->Deadline();
+      if(at >= 0 && (next < 0 || at < next))
+         next = at;
    }
-   return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such operation", "op_id");
+   return next;
 }
 
 void FilesystemService::ReleaseSession(const char *session_id, bool cancel_running)

@@ -313,7 +313,7 @@ bool FsMutateOperation::PollRun()
    return true;
 }
 
-// Takes a change that has ended; starts nothing.
+// Takes a change that has ended; starts nothing (a paused operation relies on that).
 void FsMutateOperation::Settle()
 {
    if(!IsRunning() || !run_started)
