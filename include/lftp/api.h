@@ -875,12 +875,11 @@ void lftp_api_fs_data_free(void *data);
  * once where it can. lftp_api_queue_add() accepts one to run when its turn
  * comes (see "Queues" below). Such an item of a queue is a job too, with the
  * same record and the same job calls. A job advances only inside
- * lftp_api_ctx_step().
- * Poll it with lftp_api_job_get(), read what failed with lftp_api_job_errors()
- * and drop its record with lftp_api_job_release(). The ids are "job-<n>", never
- * used again in a context. What is said below of starting is about directly
- * started jobs: an item of a queue, a sleep too, is WAITING until its queue
- * starts it.
+ * lftp_api_ctx_step(). Poll it with lftp_api_job_get(), read what failed with
+ * lftp_api_job_errors() and drop its record with lftp_api_job_release(). The
+ * ids are "job-<n>", never used again in a context. What is said below of
+ * starting is about directly started jobs: an item of a queue, a sleep too, is
+ * WAITING until its queue starts it.
  *
  * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
  * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
