@@ -382,8 +382,7 @@ lftp_api_err_t lftp_api_cache_configure(
  * lftp_api_ctx_step(). Poll it with lftp_api_fs_op_get(), read what it found
  * with lftp_api_fs_op_entries() and lftp_api_fs_op_errors(), and drop it with
  * lftp_api_fs_op_release(). lftp_api_fs_op_list() returns every operation the
- * context holds. The start calls so far are lftp_api_fs_list(), _find(), _du()
- * and _glob(); cat and the changes have no C function yet.
+ * context holds. lftp_api_fs_op_read() reads the bytes that a cat holds.
  *
  * States: LFTP_API_FS_RUNNING, then exactly one of DONE, FAILED or CANCELLED;
  * an ended operation never changes again. A FAILED one says why in error_code
@@ -406,6 +405,13 @@ lftp_api_err_t lftp_api_cache_configure(
  * of a redirect with passwords shown as "***". A read that could not look at
  * some entries still ends DONE, with items_failed and one item error for each.
  *
+ * The path of an entry is formed from the operand as it was written. Unless that
+ * was absolute or began with "~", it is relative to the directory the session had
+ * when the operation started: after lftp_api_session_cd() (or a login) the same
+ * text names another file, which matters for rm, mv and the other changes. Make
+ * the changes before the session's directory does, or give the read an absolute
+ * path, so that the paths it returns are absolute too.
+ *
  * Limits (0 selects the default; a negative value or one above the maximum is
  * LFTP_API_ERR_INVALID_ARGUMENT, but a cat max_bytes above its maximum is
  * LFTP_API_ERR_PAYLOAD_TOO_LARGE). "Changes that scan" are rm with patterns or
@@ -417,12 +423,15 @@ lftp_api_err_t lftp_api_cache_configure(
  *                                                     PAYLOAD_TOO_LARGE, nothing changed
  *   depth_cap (recursion)        64        256        reads: DONE, TRUNC_DEPTH;
  *                                                     changes that scan: as above
- *   max_result_bytes (result     16 MiB    64 MiB     reads: DONE, TRUNC_MEMORY;
- *     memory of one operation)                        changes that scan: as above
+ *   max_result_bytes (result     16 MiB    64 MiB     reads: DONE, TRUNC_MEMORY (cat:
+ *     memory of one operation)                        see its row); changes that
+ *                                                     scan: as above
  *   result memory of one         128 MiB   fixed      as the operation limit; a new
  *     context                                         start: RATE_LIMITED
  *   cat bytes (max_bytes)        1 MiB     16 MiB     FAILED, PAYLOAD_TOO_LARGE; with
- *                                                     allow_truncate: DONE, TRUNC_BYTES
+ *                                                     allow_truncate: DONE, TRUNC_BYTES.
+ *                                                     A cat that a memory limit stops
+ *                                                     ends alike, with TRUNC_MEMORY
  *   operands per call            -         1000       INVALID_ARGUMENT
  *   bytes per operand            -         4096       INVALID_ARGUMENT
  *   stored item errors           1000      fixed      counting goes on; only the first
@@ -433,8 +442,10 @@ lftp_api_err_t lftp_api_cache_configure(
  *
  * Ownership: as described for sessions above. Every returned struct or array
  * belongs to the caller and goes to the matching *_free function, which
- * accepts NULL. It is a copy that stays valid after lftp_api_fs_op_release(),
- * the closing of the session and lftp_api_ctx_destroy(). Text is never NULL.
+ * accepts NULL (the bytes of lftp_api_fs_op_read() go to
+ * lftp_api_fs_data_free()). It is a copy that stays valid after
+ * lftp_api_fs_op_release(), the closing of the session and
+ * lftp_api_ctx_destroy(). Text is never NULL.
  * Out parameters are mandatory and set to 0 on entry. Parameter strings are
  * copied during the call. lftp_api_fs_op_free() frees a returned record;
  * lftp_api_fs_op_release() drops the operation and its results in the context.
@@ -442,7 +453,8 @@ lftp_api_err_t lftp_api_cache_configure(
  * Sealing: a start call seals the policy, also when it is then refused (an
  * unknown session, a bad path). A call refused for a NULL ctx, params,
  * session_id or out parameter does not seal. lftp_api_fs_op_get, _list,
- * _entries, _errors, _cancel and _release never seal.
+ * _entries, _errors, _read, _cancel and _release never seal, nor does
+ * lftp_api_fs_data_free().
  *
  * Sessions: an operation works on its own copy of the session, with the site,
  * login and working directory the session had when it started.
@@ -450,7 +462,9 @@ lftp_api_err_t lftp_api_cache_configure(
  *   - lftp_api_session_cd() and changes to slots do not reach operations.
  *   - lftp_api_session_login(), _anon() and _close() (pooled or not) make the
  *     session's running operations CANCELLED and drop the idle connection
- *     kept for its next operation: nothing goes on under the old identity.
+ *     kept for its next operation: nothing goes on under the old identity. A
+ *     login or anonymous login with verify does this when the call is accepted,
+ *     also when the server refuses the login later.
  *   - lftp_api_session_disconnect_idle() drops that idle connection only (of
  *     every session with all_sessions). Running operations continue, and one
  *     that ends later may leave a connection again.
@@ -555,10 +569,13 @@ typedef struct lftp_api_fs_glob_params {
    with offset and length while it runs or after it is DONE. A file longer than
    max_bytes is PAYLOAD_TOO_LARGE and none of its bytes can be read; with
    allow_truncate the first max_bytes bytes are kept and TRUNC_BYTES is set. A
-   FAILED operation holds no data, except after a timeout (TIMEOUT or a cancel keep
-   the bytes read so far, still counted until the operation is dropped). Only the file itself is read:
-   a symbolic link is followed on file: sessions only inside the allowed
-   directories, and a remote redirect is never followed (REMOTE_PROTOCOL). */
+   cat that the result memory of the operation (16 MiB) or of the context stops
+   ends the same way: PAYLOAD_TOO_LARGE, or with allow_truncate DONE with
+   TRUNC_MEMORY. A FAILED operation holds no data, except one that timed out.
+   That one and a CANCELLED one keep the bytes read so far, which stay counted
+   until lftp_api_fs_op_release(). Only the file itself is read: a symbolic link
+   is followed on file: sessions only inside the allowed directories, and a
+   remote redirect is never followed (REMOTE_PROTOCOL). */
 typedef struct lftp_api_fs_cat_params {
    const char *path;
    long long offset;        /* first byte, >= 0; past the end: DONE with no bytes */
@@ -576,7 +593,9 @@ typedef struct lftp_api_fs_cat_params {
    a server may read as another one (a VMS directory specification) is CONFLICT.
    In a session opened as "http://host/dir", without the final slash, relative
    paths are read next to "dir", and both directories, "dir" and the one that
-   holds it, are protected. An entry named "~" at the root cannot be addressed
+   holds it, are protected; after lftp_api_session_cd(), or once a verified open
+   has found "dir" to be a directory (a PROPFIND answer, http:use-propfind), they
+   are read inside it. An entry named "~" at the root cannot be addressed
    over HTTP (INVALID_ARGUMENT).
 
    rm with patterns or recursive, mmv and chmod with recursive first look up
@@ -673,7 +692,9 @@ typedef struct lftp_api_fs_op {
 
 typedef struct lftp_api_fs_entry {
    const char *name;              /* as received */
-   const char *path;              /* usable as an operand; "" when operable is 0 */
+   const char *path;              /* usable as an operand while the session's directory is
+                                     the one it had at the start (see above); "" when
+                                     operable is 0 */
    int operable;
    lftp_api_fs_type_t type;
    int depth;                     /* 0: the start path or a direct child of a listed directory */
@@ -719,6 +740,48 @@ lftp_api_err_t lftp_api_fs_du(
 lftp_api_err_t lftp_api_fs_glob(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_glob_params_t *params, lftp_api_fs_op_t **out_op);
+/* cat: reads one regular file into the operation. */
+lftp_api_err_t lftp_api_fs_cat(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_cat_params_t *params, lftp_api_fs_op_t **out_op);
+/* Copies bytes that a cat holds, from offset, at most max_bytes of them (0: all),
+ * also while it is RUNNING. On success *out_data is never NULL; it holds
+ * *out_size bytes, which may include NULs, and one NUL after them, and belongs to
+ * the caller (lftp_api_fs_data_free). An offset past what is held gives 0 bytes.
+ * Both outputs are 0 after a refusal: a negative offset or max_bytes, or an
+ * operation that is not a cat (INVALID_ARGUMENT), or an unknown id (NOT_FOUND). */
+lftp_api_err_t lftp_api_fs_op_read(
+   lftp_api_ctx_t *ctx, const char *op_id, long long offset, long long max_bytes,
+   void **out_data, size_t *out_size);
+/* The changes: see "Mutations" above. rmdir, ln and chmod are refused at the
+ * start on HTTP (REMOTE_PROTOCOL); a DELETE of a directory takes its tree. */
+lftp_api_err_t lftp_api_fs_mkdir(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_paths_params_t *params, lftp_api_fs_op_t **out_op);
+lftp_api_err_t lftp_api_fs_rmdir(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_paths_params_t *params, lftp_api_fs_op_t **out_op);
+/* A directory is removed only with recursive. */
+lftp_api_err_t lftp_api_fs_rm(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_rm_params_t *params, lftp_api_fs_op_t **out_op);
+/* An existing target is CONFLICT; with overwrite a file, and nothing else, is
+ * replaced. */
+lftp_api_err_t lftp_api_fs_mv(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_mv_params_t *params, lftp_api_fs_op_t **out_op);
+lftp_api_err_t lftp_api_fs_mmv(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_mmv_params_t *params, lftp_api_fs_op_t **out_op);
+/* A symbolic link's target is text; on a file: session it must be relative
+ * without ".." or an absolute path inside the allowed directories. */
+lftp_api_err_t lftp_api_fs_ln(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_ln_params_t *params, lftp_api_fs_op_t **out_op);
+/* On a file: session the setuid and setgid bits are never added (POLICY_DENIED). */
+lftp_api_err_t lftp_api_fs_chmod(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_chmod_params_t *params, lftp_api_fs_op_t **out_op);
 lftp_api_err_t lftp_api_fs_op_get(
    lftp_api_ctx_t *ctx, const char *op_id, lftp_api_fs_op_t **out_op);
 lftp_api_err_t lftp_api_fs_op_list(
@@ -736,6 +799,7 @@ void lftp_api_fs_op_free(lftp_api_fs_op_t *op);
 void lftp_api_fs_op_array_free(lftp_api_fs_op_t *items, size_t count);
 void lftp_api_fs_entry_array_free(lftp_api_fs_entry_t *items, size_t count);
 void lftp_api_fs_item_error_array_free(lftp_api_fs_item_error_t *items, size_t count);
+void lftp_api_fs_data_free(void *data);
 
 #ifdef __cplusplus
 }

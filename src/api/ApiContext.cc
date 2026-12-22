@@ -1475,6 +1475,62 @@ lftp_api_err_t lftp_api_fs_glob(
    return return_one(ctx, st, op, out_op);
 }
 
+lftp_api_err_t lftp_api_fs_cat(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_cat_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartCat);
+}
+
+lftp_api_err_t lftp_api_fs_mkdir(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_paths_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartMkdir);
+}
+
+lftp_api_err_t lftp_api_fs_rmdir(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_paths_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartRmdir);
+}
+
+lftp_api_err_t lftp_api_fs_rm(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_rm_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartRm);
+}
+
+lftp_api_err_t lftp_api_fs_mv(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_mv_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartMv);
+}
+
+lftp_api_err_t lftp_api_fs_mmv(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_mmv_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartMmv);
+}
+
+lftp_api_err_t lftp_api_fs_ln(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_ln_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartLn);
+}
+
+lftp_api_err_t lftp_api_fs_chmod(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_chmod_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   return start_fs(ctx, session_id, params, out_op, &lftp_api::FilesystemService::StartChmod);
+}
+
 lftp_api_err_t lftp_api_fs_op_get(
    lftp_api_ctx_t *ctx, const char *op_id, lftp_api_fs_op_t **out_op)
 {
@@ -1533,6 +1589,39 @@ lftp_api_err_t lftp_api_fs_op_release(lftp_api_ctx_t *ctx, const char *op_id)
    if(!ctx)
       return LFTP_API_ERR_INVALID_ARGUMENT;
    return ctx->impl.RecordStatus(ctx->impl.Filesystem().ReleaseOperation(op_id));
+}
+
+// Reading and freeing data do not seal. The bytes are a copy of their own, with a
+// NUL after them, also when there are none.
+lftp_api_err_t lftp_api_fs_op_read(
+   lftp_api_ctx_t *ctx, const char *op_id, long long offset, long long max_bytes,
+   void **out_data, size_t *out_size)
+{
+   if(out_data)
+      *out_data = 0;
+   if(out_size)
+      *out_size = 0;
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!out_data || !out_size)
+      return reject_null_out(ctx, !out_data ? "out_data" : "out_size");
+   xstring data;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().ReadOperationData(op_id, offset, max_bytes, &data);
+   if(st.ok()) {
+      const size_t size = data.length();
+      char *copy = static_cast<char *>(xmalloc(size + 1));
+      if(size > 0)
+         memcpy(copy, data.get(), size);
+      copy[size] = '\0';
+      *out_data = copy;
+      *out_size = size;
+   }
+   return ctx->impl.RecordStatus(st);
+}
+
+void lftp_api_fs_data_free(void *data)
+{
+   xfree(data);
 }
 
 void lftp_api_fs_op_free(lftp_api_fs_op_t *op)

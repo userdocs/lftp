@@ -5836,6 +5836,39 @@ static void test_http_file_cwd_meaning()
    assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
 }
 
+// What api.h says of a session opened as "http://host/dir": a verified open that finds
+// "dir" to be a directory (a PROPFIND answer), or a cd, makes relative operands be read
+// inside it.
+static void test_http_file_cwd_becomes_dir()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/area/g", "outer");
+   srv.tree.AddFile("/area/pub/g", "inner");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid, bytes;
+   http_url(srv, "", "/area/pub", url);
+   lftp_api_fs_cat_params_t cp;
+   memset(&cp, 0, sizeof(cp));
+   cp.path = "g";
+
+   open_session(f, url, sid);   // not verified: next to "pub"
+   bytes.set("outer");
+   check_cat(f, sid, cp, bytes);
+   ApiSessionInfo info;
+   assert(f.sessions.ChangeRemoteDir(sid, "/area/pub", false, &info).ok());
+   bytes.set("inner");
+   check_cat(f, sid, cp, bytes);
+   close_session(f, sid);
+
+   open_verified(f, url, sid);
+   check_cat(f, sid, cp, bytes);
+   close_session(f, sid);
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
 // The session's own directory (Ruling 49): "http://host/area/pub" reads relative operands
 // in "/area", and neither "/area" nor "/area/pub" may be removed or moved.
 struct HttpOwnDir {
@@ -6296,6 +6329,7 @@ int main(int argc, char **argv)
    RUN(test_http_rename_target_tilde_cwd);
    RUN(test_http_rename_target_login);
    RUN(test_http_file_cwd_meaning);
+   RUN(test_http_file_cwd_becomes_dir);
    RUN(test_http_own_dir_refused);
    RUN(test_http_own_dir_tilde_patterns);
    RUN(test_http_own_dir_controls);

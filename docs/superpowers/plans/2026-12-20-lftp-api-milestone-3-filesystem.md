@@ -951,19 +951,19 @@ Four leaks exist today:
   ```
   `*out_data` belongs to the caller (`lftp_api_fs_data_free`), is never NULL on success, and has a NUL byte after `*out_size` bytes.
 
-- [ ] **Step 1: Write the failing tests in `tests/api-c-abi.cc`**
+- [x] **Step 1: Write the failing tests in `tests/api-c-abi.cc`**
 
   - `test_m3_mutation_null_guards()`: as in Task 9; a NULL `paths` with `path_count > 0`, a NULL element, and `path_count` 0 or 1001 give `INVALID_ARGUMENT`.
   - `test_m3_cat_and_mutations()`: `mkdir` with parents, `ln`, `chmod`, `cat` with NUL bytes, `mv`, `mmv`, `rm` with patterns, recursive `rm`, `rmdir`, each checked on disk.
   - `test_m3_zeroed_params_are_harmless()`: a zeroed params struct for every mutation gives `INVALID_ARGUMENT` and changes nothing.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_cat`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_cat`.
 
-- [ ] **Step 3: Implement, and add the README example.**
+- [x] **Step 3: Implement, and add the README example.**
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all seven gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all seven gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): expose cat and filesystem mutations through the C ABI`
+- [x] **Step 5: Commit** — `feat(api): expose cat and filesystem mutations through the C ABI`
 
 - [ ] **Step 6: Milestone review.** Fix Critical and Important findings in fresh fix rounds, then set Milestone 3 to complete in `STATUS.md` and add the carry-forwards below.
 
