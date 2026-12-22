@@ -7798,15 +7798,20 @@ static void test_pause_local_clock()
       assert(f.fs.CancelOperation(other).ok());
       assert(f.fs.NextDeadlineMs() == deadline);
       sleep_ms(300);
+      const long long before_pause = fs_monotonic_ms();
       assert(f.fs.PauseOperation(id).ok());
+      const long long after_pause = fs_monotonic_ms();
       assert(f.fs.NextDeadlineMs() == -1);
       sleep_ms(900);   // past the time limit
       steps(f.fs, 3);
       assert(record(f.fs, id).state == LFTP_API_FS_RUNNING);
-      const long long resumed = fs_monotonic_ms();
+      const long long before_resume = fs_monotonic_ms();
       assert(f.fs.ResumeOperation(id).ok());
-      const long long left = f.fs.NextDeadlineMs() - resumed;
-      assert(left > 0 && left <= 705);
+      const long long after_resume = fs_monotonic_ms();
+      // what was left at the pause, whatever the scheduler did between the calls
+      const long long resumed_deadline = f.fs.NextDeadlineMs();
+      assert(resumed_deadline - after_resume <= deadline - before_pause);
+      assert(resumed_deadline - before_resume >= deadline - after_pause);
       assert(wait_op(f.fs, id).state == LFTP_API_FS_DONE);
       assert(f.fs.NextDeadlineMs() == -1);
 

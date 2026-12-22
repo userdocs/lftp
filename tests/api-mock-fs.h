@@ -457,6 +457,7 @@ class MockHttpServer {
    RefArray<Failure> failures;
    xstring_c auth_user, auth_pass;
    xstring_c hold_path;
+   xstring_c hold_method;
    bool propfind_on;
    bool propfind_garbage;
 
@@ -838,6 +839,14 @@ class MockHttpServer {
                return;
             }
          }
+         if(hold_method.get() && !strncmp(raw.get(), hold_method.get(), strlen(hold_method.get()))) {
+            xstring entry;
+            entry.setf("c%d %s\n", c.ordinal, raw.get());
+            log.append(entry);
+            c.held = true;
+            c.held_answer.set(raw.get());
+            return;
+         }
          Request(c, raw);
       }
    }
@@ -941,9 +950,13 @@ public:
    }
    // A HEAD request for this exact path is read but not answered until Release().
    void HoldHead(const char *path) { hold_path.set(path); }
+   // A request that starts like this is read but neither carried out nor answered
+   // until Release().
+   void HoldMethod(const char *start) { hold_method.set(start); }
    void Release()
    {
       hold_path.set(0);
+      hold_method.set(0);
       for(int i = 0; i < MAX_CLIENTS; i++) {
          if(clients[i].fd >= 0 && clients[i].held) {
             xstring raw;
@@ -1128,6 +1141,7 @@ class Server {
    bool deny_locked;      // mode "denied": everything at or below /home/test/locked is PERMISSION_DENIED
    bool stall_opendir;    // mode "stall": OPENDIR is read and never answered
    bool stall_remove;     // mode "stallremove": REMOVE is read and never answered
+   xstring release_path;  // mode "holdremove": REMOVE waits until this file exists
 
    void Log(const char *what, const char *arg)
    {
@@ -1330,7 +1344,7 @@ class Server {
          stall_opendir = true;
       if(!strcmp(mode, "stallremove"))
          stall_remove = true;
-      if(!strcmp(mode, "tree") || !strcmp(mode, "stallremove")) {
+      if(!strcmp(mode, "tree") || !strcmp(mode, "stallremove") || !strcmp(mode, "holdremove")) {
          // trees to change: links to directories, a name that cannot be sent, a move
          tree.AddFile("/home/test/tree/f1", "1");
          tree.AddFile("/home/test/tree/.hid", "h");
@@ -1363,8 +1377,11 @@ public:
    {
       home.set("/home/test");
       BuildTree(mode);
-      if(log_path && *log_path)
+      if(log_path && *log_path) {
          logf = fopen(log_path, "a");
+         if(!strcmp(mode, "holdremove"))
+            release_path.setf("%s.release", log_path);
+      }
    }
    ~Server()
    {
@@ -1512,6 +1529,10 @@ public:
          MockNode *n = tree.Find(p);
          if(type == FXP_REMOVE && stall_remove)
             break;                  // the change is never confirmed
+         // this process serves nothing else meanwhile; bounded so that it cannot outlive a failed test
+         for(int i = 0; type == FXP_REMOVE && release_path.length() > 0 && i < 30000
+             && access(release_path, F_OK) != 0; i++)
+            usleep(1000);
          if(!n || (type == FXP_REMOVE) == n->IsDir())
             Status(id, NO_SUCH_FILE, "No such file");
          else if(n->IsDir() && tree.Children(p, kids) > 0)
@@ -1589,7 +1610,8 @@ public:
 // closes the connection. `mode` is "plain", "tilde" (directories named "~"), "hostile" (names that are data, among them
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
 // `locked` that refuses everything), "tree" (trees to remove and move, links to directories),
-// "stallremove" (the same, and REMOVE is never answered), "hidden" (the plain tree and a link `hl` to a.txt that
+// "stallremove" (the same, and REMOVE is never answered), "holdremove" (the same, and REMOVE waits until the file
+// "<log file>.release" exists), "hidden" (the plain tree and a link `hl` to a.txt that
 // a listing leaves out), "special" (the plain tree with FIFOs, sockets and devices), "stall" (OPENDIR is never answered) or "data" (the
 // plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
 // optionally followed by

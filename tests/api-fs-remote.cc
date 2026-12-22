@@ -35,6 +35,7 @@
 #include "api/ApiText.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
+#include "api/FsOperation.h"
 #include "api/SessionSlotService.h"
 #include "FileAccess.h"
 #include "GetFileInfo.h"
@@ -6523,6 +6524,8 @@ static void test_pause_ftp_other_session_in_flight()
       srv.hold_verb.set("");   // only the first one is kept back
       start_rm_names(f, other, "/home/alice/two", "a", theirs);
       if(one) {
+         for(int i = 0; i < PUMP_LIMIT && srv.refused == 0; i++)
+            pump(f);
          pump_n(f, 200);
          CHECK(op_of(f, theirs).state == LFTP_API_FS_RUNNING);
          CHECK(srv.Count(" DELE ") == 1 && srv.accepted == 1 && srv.refused >= 1);
@@ -6603,6 +6606,45 @@ static void test_pause_ftp_other_session_between_items()
    }
 }
 
+// The server closes the idle connection of a paused rm between two items, and the
+// client has seen that or not at the resume. It connects again and sends each of the
+// others once, in the directory of the operation.
+static void test_pause_ftp_idle_connection_closed()
+{
+   for(int seen = 0; seen < 2; seen++) {
+      MockFtpServer srv;
+      two_dirs(srv);
+      // what a DELE sent in the session's directory would hit
+      srv.tree.AddFile("/home/alice/b", "home");
+      srv.tree.AddFile("/home/alice/c", "home");
+      RetryingCore retrying;
+      RemoteFixture f;
+      xstring sid, id;
+      open_alice(f, srv, sid);
+      srv.hold_verb.set("DELE");
+      start_rm_names(f, sid, "/home/alice/one", "a b c", id);
+      wait_log(f, srv, " DELE a");
+      CHECK(f.fs.PauseOperation(id).ok());
+      srv.Release();
+      wait_counted(f, id, 1);
+      srv.DropAll();
+      if(seen)
+         pump_n(f, 200);
+      check_paused(f, id, 1);
+      CHECK(srv.accepted == 1 && srv.Count(" DELE ") == 1);
+      CHECK(f.fs.ResumeOperation(id).ok());
+      const ApiFsOperation op = wait_op(f, id);
+      CHECK(op.state == LFTP_API_FS_DONE && op.items_ok == 3 && op.items_failed == 0);
+      CHECK(srv.accepted == 2 && srv.Count(" DELE ") == 3);
+      CHECK(srv.Count(" DELE a") == 1 && srv.Count(" DELE b") == 1 && srv.Count(" DELE c") == 1);
+      CHECK(!exists_in(srv, "/home/alice/one/a") && !exists_in(srv, "/home/alice/one/b")
+            && !exists_in(srv, "/home/alice/one/c"));
+      CHECK(exists_in(srv, "/home/alice/b") && exists_in(srv, "/home/alice/c")
+            && exists_in(srv, "/home/alice/two/b") && exists_in(srv, "/home/alice/two/c"));
+      close_session(f, sid);
+   }
+}
+
 // The clock runs while a request is in flight and stands while nothing is: a pause
 // longer than the time limit does not end an idle operation, and after the resume
 // it has what was left when the answer came.
@@ -6626,19 +6668,23 @@ static void test_pause_ftp_clock()
    pump_ms(f, in_flight_ms);
    check_paused(f, id, 0);
    CHECK(f.fs.NextDeadlineMs() == deadline);
+   // the answer comes, and the operation is seen to be idle, between these two
+   const long long before_idle = fs_monotonic_ms();
    srv.Release();
    wait_counted(f, id, 1);
+   const long long after_idle = fs_monotonic_ms();
    pump_ms(f, limit_ms + 200);
    check_paused(f, id, 1);
    CHECK(f.fs.NextDeadlineMs() == -1);   // idle: it does not
 
    srv.stall_verb.set("DELE");
-   const long resumed = now_ms();
+   const long long before_resume = fs_monotonic_ms();
    CHECK(f.fs.ResumeOperation(id).ok());
-   const long long left = f.fs.NextDeadlineMs() - resumed;
-   if(left <= 50 || left > limit_ms - in_flight_ms + 5)
-      (void)fprintf(stderr, "left after the resume: %lld\n", left);
-   CHECK(left > 50 && left <= limit_ms - in_flight_ms + 5);
+   const long long after_resume = fs_monotonic_ms();
+   // what was left when it became idle, whatever the scheduler did between the calls
+   const long long resumed_deadline = f.fs.NextDeadlineMs();
+   CHECK(resumed_deadline - after_resume <= deadline - before_idle);
+   CHECK(resumed_deadline - before_resume >= deadline - after_idle);
    const ApiFsOperation op = wait_op(f, id);
    CHECK(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_TIMEOUT && op.items_ok == 1);
    CHECK(!f.fs.IsPaused(id) && f.fs.NextDeadlineMs() == -1);
@@ -6867,14 +6913,23 @@ static void test_pause_ftp_cat_taken_over()
       open_alice(f, srv, sid);
       open_alice(f, srv, other);
       ApiFsOperation op;
-      CHECK(f.fs.StartCat(sid, huge_cat(), &op).ok());
+      lftp_api_fs_cat_params_t p = huge_cat();
+      p.timeout_ms = 60000;   // the time limit is not the subject here
+      CHECK(f.fs.StartCat(sid, p, &op).ok());
       id.set(S(op.op_id));
       for(int i = 0; i < PUMP_LIMIT && op_of(f, id).byte_count == 0; i++)
          pump(f);
       const long long held = op_of(f, id).byte_count;
       CHECK(held > 0 && held < static_cast<long long>(bytes.length()));
       CHECK(f.fs.PauseOperation(id).ok());
+      const long long in_use = f.fs.ResultBytesInUse();
+      CHECK(in_use > 0);
+      // the buffer fills, and the connection is suspended
+      for(int i = 0; i < PUMP_LIMIT && f.fs.NextDeadlineMs() != -1; i++)
+         pump(f);
       pump_n(f, 100);
+      check_paused(f, id, 0);
+      CHECK(f.fs.ResultBytesInUse() == in_use);
       start_rm_names(f, other, "/home/alice/two", "a", theirs);
       CHECK(wait_op(f, theirs).state == LFTP_API_FS_DONE);
       CHECK(!exists_in(srv, "/home/alice/two/a") && exists_in(srv, "/home/alice/one/a"));
@@ -6901,6 +6956,7 @@ static void test_pause_http_mkdir_parents()
    open_session(f, url, sid);
    const char *paths[1] = { "x/y/z" };
    ApiFsOperation op;
+   srv.HoldMethod("MKCOL ");   // each answer waits until the operation is paused
    CHECK(f.fs.StartMkdir(sid, paths_params(paths, 1, true), &op).ok());
    id.set(S(op.op_id));
    static const char *const made[] = { "/pub/x", "/pub/x/y", "/pub/x/y/z" };
@@ -6908,9 +6964,11 @@ static void test_pause_http_mkdir_parents()
       for(int n = 0; n < PUMP_LIMIT && srv.Count("MKCOL ") <= i; n++)
          pump(f);
       CHECK(f.fs.PauseOperation(id).ok());
+      srv.Release();
       pump_n(f, 100);
       check_paused(f, id, i == 2 ? 1 : 0);
       CHECK(srv.Count("MKCOL ") == i + 1 && srv.tree.IsDir(made[i]));
+      srv.HoldMethod("MKCOL ");
       CHECK(f.fs.ResumeOperation(id).ok());
    }
    op = wait_op(f, id);
@@ -6924,6 +6982,7 @@ static void test_pause_http_mkdir_parents()
       pump(f);
    CHECK(f.fs.PauseOperation(id).ok());
    const size_t asked = srv.log.length();
+   srv.Release();
    pump_n(f, 100);
    check_paused(f, id, 0);
    CHECK(srv.log.length() == asked);
@@ -6937,13 +6996,19 @@ static void test_pause_http_mkdir_parents()
 static void test_pause_sftp_rm()
 {
    Dirs d;
-   set_sftp_program("tree", d.sub("sftp.log"));
+   set_sftp_program("holdremove", d.sub("sftp.log"));
    RemoteFixture f;
-   xstring sid, id;
+   xstring sid, id, release;
    open_mock_verified(f, "sftp", sid);
    start_rm_names(f, sid, 0, "clean", id, 0, true);
    wait_sftp_log(f, d.sub("sftp.log"), "REMOVE ");
    CHECK(f.fs.PauseOperation(id).ok());
+   pump_n(f, 50);
+   check_paused(f, id, 0);
+   CHECK(f.fs.NextDeadlineMs() != -1);
+   release.set(d.sub("sftp.log.release"));
+   write_file(release, "");
+   wait_counted(f, id, 1);
    pump_n(f, 200);
    check_paused(f, id, 1);
    CHECK(count_lines(d.sub("sftp.log"), "REMOVE ") == 1);
@@ -6974,11 +7039,14 @@ static void test_pause_fish_rm()
 {
    Dirs d;
    fish_change_tree(d);
-   xstring script, marker, rm_body, rm_path;
+   xstring script, marker, release, rm_body, rm_path;
    marker.set(d.sub("rm-ran"));
+   release.set(d.sub("rm-release"));
    make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nexec /bin/ls \"$@\"\n", script);
-   // a slow rm: its marker says that the change is in flight
-   rm_body.setf("#!/bin/sh\n: > '%s'\nsleep 0.3\nexec /bin/rm \"$@\"\n", marker.get());
+   // an rm that waits for the test: its marker says that the change is in flight. The
+   // wait is bounded so that the shell cannot outlive a failed test.
+   rm_body.setf("#!/bin/sh\n: > '%s'\nn=0\nwhile [ ! -e '%s' ] && [ $n -lt 1500 ]; do sleep 0.02; n=$((n+1)); done\n"
+                "exec /bin/rm \"$@\"\n", marker.get(), release.get());
    rm_path.set(d.sub("fake-bin/rm"));
    write_file(rm_path, rm_body);
    assert(chmod(rm_path, 0700) == 0);
@@ -6989,8 +7057,12 @@ static void test_pause_fish_rm()
    start_rm_names(f, sid, 0, "x1 tree/a", id);
    for(int i = 0; i < PUMP_LIMIT && access(marker, F_OK) != 0; i++)
       pump(f);
+   CHECK(access(marker, F_OK) == 0);
    CHECK(f.fs.PauseOperation(id).ok());
+   pump_n(f, 50);
+   check_paused(f, id, 0);
    CHECK(f.fs.NextDeadlineMs() != -1);
+   write_file(release, "");
    wait_counted(f, id, 1);
    pump_n(f, 100);
    check_paused(f, id, 1);
@@ -9396,6 +9468,7 @@ int main(int argc, char **argv)
    RUN(test_pause_ftp_failed_change);
    RUN(test_pause_ftp_other_session_in_flight);
    RUN(test_pause_ftp_other_session_between_items);
+   RUN(test_pause_ftp_idle_connection_closed);
    RUN(test_pause_ftp_clock);
    RUN(test_pause_ftp_dropped_connection);
    RUN(test_pause_ftp_lifecycle);
