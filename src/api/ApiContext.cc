@@ -293,6 +293,45 @@ void clear_c(lftp_api_fs_item_error_t *item)
    free_text(item->message);
 }
 
+void fill_c(const ApiJobInfo &src, lftp_api_job_t *dst)
+{
+   dst->job_id = dup_text(src.id);
+   dst->parent_id = dup_text(src.parent_id);
+   dst->type = dup_text(src.type);
+   dst->label = dup_text(src.label);
+   dst->session_id = dup_text(src.session_id);
+   dst->queue_id = dup_text(src.queue_id);
+   dst->schedule_id = dup_text(src.schedule_id);
+   dst->op_id = dup_text(src.op_id);
+   dst->kind = src.kind;
+   dst->state = src.state;
+   dst->error_code = src.error_code;
+   dst->error_message = dup_text(src.error_message);
+   dst->created_ms = src.created_ms;
+   dst->start_ms = src.start_ms;
+   dst->end_ms = src.end_ms;
+   dst->items_ok = src.items_ok;
+   dst->items_failed = src.items_failed;
+   dst->bytes_done = src.bytes_done;
+   dst->bytes_total = src.bytes_total;
+   dst->rate_bps = src.rate_bps;
+   dst->eta_sec = src.eta_sec;
+   dst->core = src.core ? 1 : 0;
+}
+
+void clear_c(lftp_api_job_t *item)
+{
+   free_text(item->job_id);
+   free_text(item->parent_id);
+   free_text(item->type);
+   free_text(item->label);
+   free_text(item->session_id);
+   free_text(item->queue_id);
+   free_text(item->schedule_id);
+   free_text(item->op_id);
+   free_text(item->error_message);
+}
+
 // Shared marshalling of one object or one array into a caller-owned C copy.
 template<typename C, typename Cpp>
 void export_one(const Cpp &src, C **out)
@@ -727,6 +766,30 @@ ApiStatus ApiContext::ConfigureCache(int enable_tri, long max_bytes, const char 
    return bookmarks_cache.ConfigureCache(enable_tri, max_bytes, expire, expire_negative, cache_empty_tri);
 }
 
+ApiStatus ApiContext::StartJob(const lftp_api_action_t *action, ApiJobInfo *out)
+{
+   API_SEAL_FIRST();
+   return jobs.StartJob(action, out);
+}
+
+ApiStatus ApiContext::KillJob(const char *job_id)
+{
+   API_SEAL_FIRST();
+   return jobs.KillJob(job_id);
+}
+
+ApiStatus ApiContext::SuspendJob(const char *job_id)
+{
+   API_SEAL_FIRST();
+   return jobs.SuspendJob(job_id);
+}
+
+ApiStatus ApiContext::ResumeJob(const char *job_id)
+{
+   API_SEAL_FIRST();
+   return jobs.ResumeJob(job_id);
+}
+
 #undef API_SEAL_FIRST
 
 } // namespace lftp_api
@@ -838,6 +901,19 @@ lftp_api_err_t start_fs(lftp_api_ctx_t *ctx, const char *session_id, const P *pa
    lftp_api::ApiFsOperation op;
    lftp_api::ApiStatus st = (ctx->impl.Filesystem().*start)(session_id, *params, &op, 0);
    return return_one(ctx, st, op, out_op);
+}
+
+// Kill, suspend and resume: a NULL ctx or job id is refused without sealing.
+lftp_api_err_t control_job(lftp_api_ctx_t *ctx, const char *job_id,
+                           lftp_api::ApiStatus (lftp_api::ApiContext::*control)(const char *))
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!job_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "job id is required", "job_id"));
+   }
+   return ctx->impl.RecordStatus((ctx->impl.*control)(job_id));
 }
 
 } // namespace
@@ -1726,6 +1802,89 @@ void lftp_api_fs_entry_array_free(lftp_api_fs_entry_t *items, size_t count)
 }
 
 void lftp_api_fs_item_error_array_free(lftp_api_fs_item_error_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+// Jobs. Start, kill, suspend and resume seal; reading and release do not.
+lftp_api_err_t lftp_api_job_start(
+   lftp_api_ctx_t *ctx, const lftp_api_action_t *action, lftp_api_job_t **out_job)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_job, "out_job");
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!action) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "action is required", "action"));
+   }
+   lftp_api::ApiJobInfo job;
+   lftp_api::ApiStatus st = ctx->impl.StartJob(action, &job);
+   return return_one(ctx, st, job, out_job);
+}
+
+lftp_api_err_t lftp_api_job_get(
+   lftp_api_ctx_t *ctx, const char *job_id, lftp_api_job_t **out_job)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_job, "out_job");
+   if(rc != LFTP_API_OK)
+      return rc;
+   lftp_api::ApiJobInfo job;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().GetJob(job_id, &job);
+   return return_one(ctx, st, job, out_job);
+}
+
+lftp_api_err_t lftp_api_job_list(
+   lftp_api_ctx_t *ctx, long offset, long max_count,
+   lftp_api_job_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiJobInfo> items;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().ListJobs(offset, max_count, items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_job_errors(
+   lftp_api_ctx_t *ctx, const char *job_id,
+   lftp_api_fs_item_error_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiFsItemError> items;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().GetJobErrors(job_id, items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_job_kill(lftp_api_ctx_t *ctx, const char *job_id)
+{
+   return control_job(ctx, job_id, &lftp_api::ApiContext::KillJob);
+}
+
+lftp_api_err_t lftp_api_job_suspend(lftp_api_ctx_t *ctx, const char *job_id)
+{
+   return control_job(ctx, job_id, &lftp_api::ApiContext::SuspendJob);
+}
+
+lftp_api_err_t lftp_api_job_resume(lftp_api_ctx_t *ctx, const char *job_id)
+{
+   return control_job(ctx, job_id, &lftp_api::ApiContext::ResumeJob);
+}
+
+lftp_api_err_t lftp_api_job_release(lftp_api_ctx_t *ctx, const char *job_id)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.Jobs().ReleaseJob(job_id));
+}
+
+void lftp_api_job_free(lftp_api_job_t *job)
+{
+   lftp_api::free_one(job);
+}
+
+void lftp_api_job_array_free(lftp_api_job_t *items, size_t count)
 {
    lftp_api::free_array(items, count);
 }

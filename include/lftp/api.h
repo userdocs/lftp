@@ -393,7 +393,8 @@ lftp_api_err_t lftp_api_cache_configure(
  * FAILED with LFTP_API_ERR_TIMEOUT; lftp_api_ctx_step() checks the time.
  * Cancel and timeout keep the entries and item errors received so far.
  * Cancelling an ended operation and releasing a running one are
- * LFTP_API_ERR_CONFLICT.
+ * LFTP_API_ERR_CONFLICT, and so are both on the operation of a job (see "Jobs"
+ * below).
  *
  * Results: entries may be read while the operation runs: their number grows,
  * and an entry can still be completed until the operation has ended. offset
@@ -865,6 +866,199 @@ void lftp_api_fs_op_array_free(lftp_api_fs_op_t *items, size_t count);
 void lftp_api_fs_entry_array_free(lftp_api_fs_entry_t *items, size_t count);
 void lftp_api_fs_item_error_array_free(lftp_api_fs_item_error_t *items, size_t count);
 void lftp_api_fs_data_free(void *data);
+
+/*
+ * Jobs.
+ *
+ * A job is an action (see "Actions" above) that was accepted to run now.
+ * lftp_api_job_start() checks it and starts it at once where it can; after that
+ * it advances only inside lftp_api_ctx_step(). Poll it with lftp_api_job_get(),
+ * read what failed with lftp_api_job_errors() and drop its record with
+ * lftp_api_job_release(). The ids are "job-<n>", never used again in a context.
+ *
+ * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
+ * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
+ * ended job never changes again. A job is WAITING while there is no room for its
+ * operation, while its session is being verified, or while an older file system
+ * job still waits, which it does not overtake; a sleep never waits. The start
+ * call may return a job that is WAITING, RUNNING or has ended already. A FAILED
+ * job says why in error_code and error_message.
+ *
+ * Numbers and times: -1 means unknown or not yet, never 0. created_ms, start_ms
+ * and end_ms are milliseconds since the Epoch. items_ok and items_failed count
+ * confirmed work of a file system job from its start on (-1 for a sleep).
+ * bytes_done, bytes_total, rate_bps and eta_sec are -1 for every action of this
+ * version.
+ *
+ * Session and directory: a file system job works with the site and login of its
+ * session and acts in the directory that the session had when the action was
+ * accepted. A later lftp_api_session_cd() does not move it; the directory that
+ * the session has when the job starts is protected as well. A session that is
+ * VERIFYING accepts no action (CONFLICT), and a waiting job waits until the
+ * verification has ended. lftp_api_session_login(), _anon() and _close() make
+ * the session's jobs that have not ended CANCELLED, waiting and suspended ones
+ * too, at the same point at which they cancel its operations (see "Sessions"
+ * above). A sleep belongs to no session.
+ *
+ * Operations: op_id names the operation of a file system job while the job is
+ * RUNNING or SUSPENDED. lftp_api_fs_op_get(), _list(), _entries() and _errors()
+ * read it; lftp_api_fs_op_cancel() and _release() on it are CONFLICT, as the
+ * job ends and drops it. Once the job has ended, op_id names nothing
+ * (NOT_FOUND); the item errors stay with the job (lftp_api_job_errors()).
+ * lftp_api_job_errors() and lftp_api_fs_op_errors() show the paths of a job's
+ * operation with the session's password masked; the latter gives those of other
+ * operations as they are. The action's timeout_ms (in limits, or of its own for
+ * mv and ln) runs from the start of the job, not while it waits.
+ *
+ * Kill: lftp_api_job_kill() takes effect inside the call and leaves the job
+ * CANCELLED with error_code LFTP_API_OK. A request already sent may still be
+ * applied by the server.
+ *
+ * Suspend (RUNNING jobs only) takes effect between requests: nothing new is
+ * sent, but a request on its way goes on, and what the server confirms is
+ * counted. The time limit runs while such a request is unanswered and stands
+ * otherwise, so a suspended job can still end (FAILED, TIMEOUT). Its connection
+ * is not kept open: the server, or net:idle (3 minutes by default), may close
+ * it, and the next request after a resume connects again. A suspended job whose
+ * connection another session of the same site has taken may wait up to
+ * net:reconnect-interval-base (15 s by default; longer after further failed
+ * attempts) after a resume, and that wait counts against timeout_ms. The
+ * operation of a suspended job is not among the 16 running ones but still among
+ * the 64 held; lftp_api_job_resume() is RATE_LIMITED, and the job stays
+ * SUSPENDED, while 16 others run. A suspended sleep keeps the time that it has
+ * left.
+ *
+ * Refusals: NOT_FOUND for an unknown job or session id. CONFLICT for kill,
+ * suspend or resume of a job that has ended (also in a way that no step has seen
+ * yet: the call then records the end), for suspend of a job that is not RUNNING,
+ * resume of one that is not SUSPENDED and release of one that has not ended.
+ * RATE_LIMITED from a start when too many jobs have not ended, and from a resume
+ * as above. A start that finds no room for the operation is not refused: the job
+ * is WAITING.
+ *
+ * Records: an ended job stays until lftp_api_job_release(). When there are more
+ * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
+ * the oldest go. The newest one stays; if it is too large by itself, its item
+ * errors are not kept (the counts are). A job that has not ended is never
+ * dropped.
+ *
+ * Limits (per context):
+ *
+ *   limit                                   value       when reached
+ *   jobs that have not ended                256         start: RATE_LIMITED
+ *   parameters of jobs that have not ended  16 MiB      start: PAYLOAD_TOO_LARGE
+ *   running / held operations, shared with  16 / 64     the job is WAITING (also
+ *     lftp_api_fs_*: unreleased ones count              resume: see above)
+ *   result memory of the context            128 MiB     the job is WAITING
+ *   ended job records                       1000        the oldest go
+ *   memory of ended records                 16 MiB      the oldest go
+ *   stored item errors of one job           1000        counting goes on
+ *   label                                   256 bytes   cut, ends in "..."
+ *   sleep duration_ms                       0 to 365    INVALID_ARGUMENT
+ *                                           days
+ *   jobs of one lftp_api_job_list() call    10000       max_count 0: up to 1000
+ *
+ * Operands and the fields of limits are bounded as for the filesystem
+ * operations.
+ *
+ * Sealing: lftp_api_job_start(), _kill(), _suspend() and _resume() seal the
+ * policy, also when they are then refused. A call refused for a NULL ctx,
+ * action, job_id or out parameter does not seal. lftp_api_job_get(), _list(),
+ * _errors(), _release() and the free functions never seal. The policy is checked
+ * when an action is accepted and again when the job starts.
+ *
+ * Ownership: as for the filesystem operations. The action and everything it
+ * points to are copied during the call. A returned record is a copy that stays
+ * valid after lftp_api_job_release() and lftp_api_ctx_destroy(); free it with
+ * lftp_api_job_free() or lftp_api_job_array_free(), and item errors with
+ * lftp_api_fs_item_error_array_free(). Text is never NULL. Out parameters are
+ * mandatory and set to 0 on entry. An empty list is LFTP_API_OK with
+ * *out_items NULL and *out_count 0. lftp_api_ctx_destroy() aborts every job.
+ *
+ * Jobs of the command line (core is 1): in a process that also runs lftp's
+ * command line, its jobs are listed after the API's own, read only: kill,
+ * suspend, resume and release of one are POLICY_DENIED. Their id is "core-<n>"
+ * and can come back for another job; a job without a number has an empty id, and
+ * a parent without one gives an empty parent_id. Known are only the type (which
+ * is also the label), these ids, the state and, for a job that moves data,
+ * bytes_done and rate_bps; kind is 0, the command line is not shown and there
+ * are no item errors. A FAILED one has error_code LFTP_API_ERR_INTERNAL and its
+ * exit code in error_message. They are in the core's own order, which can change
+ * between two calls: read them all in one call for a consistent view. A failed
+ * torrent, and a shell command ended by a signal, have exit code 0 and are
+ * listed as DONE. A finished "cmd" or "queue" shows as RUNNING until core
+ * removes it; then its id is NOT_FOUND.
+ *
+ * Waiting for a job: no call blocks. Step the context and look at the job:
+ *
+ *   lftp_api_job_t *job = NULL;
+ *   lftp_api_err_t err = lftp_api_job_start(ctx, &action, &job);
+ *   while(err == LFTP_API_OK && job->state < LFTP_API_JOB_DONE) {
+ *      lftp_api_job_t *next = NULL;
+ *      lftp_api_ctx_step(ctx);
+ *      poll(NULL, 0, 10);
+ *      err = lftp_api_job_get(ctx, job->job_id, &next);
+ *      lftp_api_job_free(job);
+ *      job = next;
+ *   }
+ *   lftp_api_job_free(job);
+ *
+ * A caller that sleeps in a poll() of its own is not woken by lftp: it steps on
+ * a timer while anything is unfinished, as above. lftp_api_ctx_step() plans a
+ * wake-up only for a C++ caller that sleeps in lftp's SMTask::Block(). Such a
+ * caller steps once more, before it sleeps, after any call that starts, resumes
+ * or changes something; with several contexts in one process only the wake-up
+ * planned by the one stepped last is kept.
+ */
+typedef struct lftp_api_job {
+   const char *job_id;
+   const char *parent_id;         /* of a command line job; else "" */
+   const char *type;              /* "fs.mkdir" ... "fs.chmod", "sleep"; of a command
+                                     line job, its kind ("get", "mirror", ...) */
+   const char *label;             /* for people, never parsed; passwords masked */
+   const char *session_id;        /* "" for a sleep and a command line job */
+   const char *queue_id;          /* "" unless it came from a queue */
+   const char *schedule_id;       /* "" unless it came from a schedule */
+   const char *op_id;             /* of a file system job, from its start on; else "" */
+   lftp_api_action_kind_t kind;   /* 0 for a command line job */
+   lftp_api_job_state_t state;
+   lftp_api_err_t error_code;     /* LFTP_API_OK unless FAILED */
+   const char *error_message;     /* redacted; "" unless FAILED */
+   long long created_ms;
+   long long start_ms;
+   long long end_ms;
+   long long items_ok;
+   long long items_failed;
+   long long bytes_done;
+   long long bytes_total;
+   long long rate_bps;            /* bytes per second */
+   long long eta_sec;
+   int core;                      /* 1: a job of the command line, read only */
+} lftp_api_job_t;
+
+/* Accepts the action as a job; see "Actions" and "Jobs" above. */
+lftp_api_err_t lftp_api_job_start(
+   lftp_api_ctx_t *ctx, const lftp_api_action_t *action, lftp_api_job_t **out_job);
+lftp_api_err_t lftp_api_job_get(
+   lftp_api_ctx_t *ctx, const char *job_id, lftp_api_job_t **out_job);
+/* The API's jobs in order of creation, then those of the command line. offset
+ * and max_count page through them: max_count 0 means up to 1000, one call
+ * returns at most 10000, and an offset past the end gives an empty array. */
+lftp_api_err_t lftp_api_job_list(
+   lftp_api_ctx_t *ctx, long offset, long max_count,
+   lftp_api_job_t **out_items, size_t *out_count);
+/* The item errors so far, also of a job that has not ended. */
+lftp_api_err_t lftp_api_job_errors(
+   lftp_api_ctx_t *ctx, const char *job_id,
+   lftp_api_fs_item_error_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_job_kill(lftp_api_ctx_t *ctx, const char *job_id);
+lftp_api_err_t lftp_api_job_suspend(lftp_api_ctx_t *ctx, const char *job_id);
+lftp_api_err_t lftp_api_job_resume(lftp_api_ctx_t *ctx, const char *job_id);
+/* Drops the record of an ended job. */
+lftp_api_err_t lftp_api_job_release(lftp_api_ctx_t *ctx, const char *job_id);
+
+void lftp_api_job_free(lftp_api_job_t *job);
+void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
 
 #ifdef __cplusplus
 }

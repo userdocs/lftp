@@ -2820,6 +2820,488 @@ static void test_m3_destroy_with_every_kind_running()
    lftp_api_ctx_destroy(observer);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 4: jobs
+// ---------------------------------------------------------------------------
+
+static lftp_api_action_t sleep_action(long long ms)
+{
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_SLEEP;
+   a.params.sleep.duration_ms = ms;
+   return a;
+}
+
+static lftp_api_action_t mkdir_action(const char *sid, const char *const *paths, size_t count)
+{
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_MKDIR;
+   a.session_id = sid;
+   a.params.paths.paths = paths;
+   a.params.paths.path_count = count;
+   return a;
+}
+
+static const char *const one_dir[] = { "d" };
+
+// Text fields are never NULL.
+static void check_job_text(const lftp_api_job_t *j)
+{
+   assert(j->job_id != 0 && j->parent_id != 0 && j->type != 0 && j->label != 0);
+   assert(j->session_id != 0 && j->queue_id != 0 && j->schedule_id != 0 && j->op_id != 0);
+   assert(j->error_message != 0);
+}
+
+// Starts a job; the caller frees the record.
+static lftp_api_job_t *start_job(lftp_api_ctx_t *ctx, const lftp_api_action_t &a)
+{
+   lftp_api_job_t *job = 0;
+   assert(lftp_api_job_start(ctx, &a, &job) == LFTP_API_OK);
+   assert(job != 0);
+   check_job_text(job);
+   return job;
+}
+
+static lftp_api_job_t *get_job(lftp_api_ctx_t *ctx, const char *id)
+{
+   lftp_api_job_t *job = 0;
+   assert(lftp_api_job_get(ctx, id, &job) == LFTP_API_OK);
+   assert(job != 0);
+   check_job_text(job);
+   return job;
+}
+
+static lftp_api_job_state_t job_state(lftp_api_ctx_t *ctx, const char *id)
+{
+   lftp_api_job_t *job = get_job(ctx, id);
+   const lftp_api_job_state_t state = job->state;
+   lftp_api_job_free(job);
+   return state;
+}
+
+// Steps until the job has ended; the caller frees the result.
+static lftp_api_job_t *wait_job(lftp_api_ctx_t *ctx, const char *id)
+{
+   for(int i = 0; i < 4000; i++) {
+      lftp_api_job_t *job = get_job(ctx, id);
+      if(job->state >= LFTP_API_JOB_DONE)
+         return job;
+      lftp_api_job_free(job);
+      (void)lftp_api_ctx_step(ctx);
+      usleep(1000);
+   }
+   assert(!"the job did not end");
+   return 0;
+}
+
+// Starts a job that is expected in `state`; its id is copied to `id`.
+static void start_job_id(lftp_api_ctx_t *ctx, const lftp_api_action_t &a, lftp_api_job_state_t state,
+                         char *id, size_t size)
+{
+   lftp_api_job_t *job = start_job(ctx, a);
+   assert(job->state == state);
+   copy_text(id, size, job->job_id);
+   lftp_api_job_free(job);
+}
+
+static void test_m4_job_null_guards_and_free_helpers()
+{
+   const lftp_api_action_t a = sleep_action(0);
+   static lftp_api_job_t dummy_job;
+   static lftp_api_fs_item_error_t dummy_error;
+   lftp_api_job_t *job = &dummy_job;
+   lftp_api_fs_item_error_t *errors = &dummy_error;
+   size_t count = 7;
+
+   // NULL ctx: refused, and every output is still zeroed
+   assert(lftp_api_job_start(0, &a, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   job = &dummy_job;
+   assert(lftp_api_job_get(0, "job-1", &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   job = &dummy_job;
+   assert(lftp_api_job_list(0, 0, 0, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_job_errors(0, "job-1", &errors, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0 && count == 0);
+   assert(lftp_api_job_kill(0, "job-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_job_suspend(0, "job-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_job_resume(0, "job-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_job_release(0, "job-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+
+   // NULL arguments and outputs: refused before the policy is sealed
+   job = &dummy_job;
+   assert(lftp_api_job_start(ctx, 0, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(lftp_api_job_start(ctx, &a, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(lftp_api_job_kill(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(lftp_api_job_suspend(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_job_resume(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_job_release(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(!is_sealed(ctx));
+
+   job = &dummy_job;
+   assert(lftp_api_job_get(ctx, 0, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   assert(lftp_api_job_get(ctx, "job-1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   count = 7;
+   assert(lftp_api_job_errors(ctx, 0, &errors, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_job_list(ctx, 0, 0, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   job = &dummy_job;
+   assert(lftp_api_job_list(ctx, 0, 0, &job, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   count = 7;
+   assert(lftp_api_job_errors(ctx, "job-1", 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   errors = &dummy_error;
+   assert(lftp_api_job_errors(ctx, "job-1", &errors, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0);
+
+   // reads and release: refused ones zero their outputs, none seals
+   const char *const unknown[] = { "job-999", "core-999", "" };
+   const lftp_api_err_t why[] = { LFTP_API_ERR_NOT_FOUND, LFTP_API_ERR_NOT_FOUND, LFTP_API_ERR_INVALID_ARGUMENT };
+   for(int i = 0; i < 3; i++) {
+      job = &dummy_job;
+      assert(lftp_api_job_get(ctx, unknown[i], &job) == why[i]);
+      assert(job == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+      errors = &dummy_error;
+      count = 7;
+      assert(lftp_api_job_errors(ctx, unknown[i], &errors, &count) == why[i]);
+      assert(errors == 0 && count == 0);
+      assert(lftp_api_job_release(ctx, unknown[i]) == why[i]);
+   }
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_job_list(ctx, -1, 0, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_job_list(ctx, 0, -1, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_job_list(ctx, 0, 0, &job, &count) == LFTP_API_OK);
+   assert(job == 0 && count == 0);   // an empty list is NULL and 0
+   assert(!is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   lftp_api_job_free(0);
+   lftp_api_job_array_free(0, 0);
+   lftp_api_job_array_free(0, 5);
+}
+
+// Kill, suspend and resume seal, also when they are then refused.
+static void test_m4_job_controls_seal()
+{
+   lftp_api_err_t (*const controls[])(lftp_api_ctx_t *, const char *) = {
+      lftp_api_job_kill, lftp_api_job_suspend, lftp_api_job_resume
+   };
+   for(size_t i = 0; i < sizeof(controls) / sizeof(controls[0]); i++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      assert(!is_sealed(ctx));
+      assert(controls[i](ctx, "job-999") == LFTP_API_ERR_NOT_FOUND);
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+      assert(is_sealed(ctx));
+      lftp_api_ctx_destroy(ctx);
+
+      ctx = lftp_api_ctx_create();
+      assert(controls[i](ctx, "") == LFTP_API_ERR_INVALID_ARGUMENT);   // empty is not NULL
+      assert(is_sealed(ctx));
+      lftp_api_ctx_destroy(ctx);
+   }
+}
+
+// A start that reaches the service seals, whether it is accepted or refused.
+static void test_m4_job_start_refusals()
+{
+   static lftp_api_job_t dummy;
+   // 0 (a zeroed struct), the next number, a large and a negative one
+   const int kinds[] = { 0, LFTP_API_ACTION_SLEEP + 1, 1000, -1 };
+   for(size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      lftp_api_action_t a;
+      memset(&a, 0, sizeof(a));
+      static_assert(sizeof(a.kind) == sizeof(kinds[i]), "the enum is an int");
+      memcpy(&a.kind, &kinds[i], sizeof(a.kind));   // C++ may not hold it as an enum value
+      lftp_api_job_t *job = &dummy;
+      assert(lftp_api_job_start(ctx, &a, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(job == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+      assert(is_sealed(ctx));
+      lftp_api_ctx_destroy(ctx);
+   }
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   lftp_api_job_t *job = &dummy;
+   lftp_api_action_t a = mkdir_action("s999", one_dir, 1);
+   assert(lftp_api_job_start(ctx, &a, &job) == LFTP_API_ERR_NOT_FOUND);
+   assert(job == 0 && is_sealed(ctx));
+   a = sleep_action(-1);
+   job = &dummy;
+   assert(lftp_api_job_start(ctx, &a, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   size_t count = 7;
+   assert(lftp_api_job_list(ctx, 0, 0, &job, &count) == LFTP_API_OK);
+   assert(job == 0 && count == 0);   // a refusal makes no job
+   lftp_api_ctx_destroy(ctx);
+
+   ctx = lftp_api_ctx_create();
+   job = start_job(ctx, sleep_action(0));
+   assert(is_sealed(ctx) && job->state == LFTP_API_JOB_DONE);
+   lftp_api_job_free(job);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// A whole life in C: start, step until done, errors, release; records and paging.
+static void test_m4_sleep_job_life()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_job_t *started = start_job(ctx, sleep_action(30));
+   assert(started->state == LFTP_API_JOB_RUNNING);
+   assert(!strncmp(started->job_id, "job-", 4));
+   assert(!strcmp(started->type, "sleep") && !strcmp(started->label, "sleep 30ms"));
+   assert(!strcmp(started->parent_id, "") && !strcmp(started->session_id, ""));
+   assert(!strcmp(started->queue_id, "") && !strcmp(started->schedule_id, "") && !strcmp(started->op_id, ""));
+   assert(started->kind == LFTP_API_ACTION_SLEEP && started->core == 0);
+   assert(started->error_code == LFTP_API_OK && !strcmp(started->error_message, ""));
+   assert(started->created_ms > 0 && started->start_ms >= started->created_ms && started->end_ms == -1);
+   assert(started->items_ok == -1 && started->items_failed == -1);
+   assert(started->bytes_done == -1 && started->bytes_total == -1);
+   assert(started->rate_bps == -1 && started->eta_sec == -1);
+   char id[64];
+   copy_text(id, sizeof(id), started->job_id);
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_ERR_CONFLICT);
+
+   lftp_api_job_t *done = wait_job(ctx, id);
+   assert(done->state == LFTP_API_JOB_DONE && done->error_code == LFTP_API_OK);
+   assert(done->end_ms >= done->start_ms && done->start_ms == started->start_ms);
+   static lftp_api_fs_item_error_t dummy_error;
+   lftp_api_fs_item_error_t *errors = &dummy_error;
+   size_t count = 7;
+   assert(lftp_api_job_errors(ctx, id, &errors, &count) == LFTP_API_OK);
+   assert(errors == 0 && count == 0);
+   assert(lftp_api_job_kill(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_suspend(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_resume(ctx, id) == LFTP_API_ERR_CONFLICT);
+
+   char second[64], third[64];
+   start_job_id(ctx, sleep_action(3600000), LFTP_API_JOB_RUNNING, second, sizeof(second));
+   start_job_id(ctx, sleep_action(0), LFTP_API_JOB_DONE, third, sizeof(third));
+   assert(strcmp(id, second) != 0 && strcmp(second, third) != 0);
+   lftp_api_job_t *jobs = 0;
+   assert(lftp_api_job_list(ctx, 0, 0, &jobs, &count) == LFTP_API_OK);
+   assert(count == 3 && !strcmp(jobs[0].job_id, id) && !strcmp(jobs[1].job_id, second)
+          && !strcmp(jobs[2].job_id, third));
+   for(size_t i = 0; i < count; i++)
+      check_job_text(&jobs[i]);
+   lftp_api_job_t *page = 0;
+   size_t page_count = 0;
+   assert(lftp_api_job_list(ctx, 1, 1, &page, &page_count) == LFTP_API_OK);
+   assert(page_count == 1 && !strcmp(page[0].job_id, second));
+   lftp_api_job_array_free(page, page_count);
+   page_count = 7;
+   assert(lftp_api_job_list(ctx, 3, 0, &page, &page_count) == LFTP_API_OK);
+   assert(page == 0 && page_count == 0);
+
+   // release drops the record of the context, not what was read from it
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_OK);
+   assert(lftp_api_job_get(ctx, id, &page) == LFTP_API_ERR_NOT_FOUND && page == 0);
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_ERR_NOT_FOUND);
+   assert(!strcmp(done->job_id, id) && !strcmp(done->label, "sleep 30ms"));
+   lftp_api_ctx_destroy(ctx);
+   assert(!strcmp(started->type, "sleep") && !strcmp(jobs[1].label, "sleep 3600s"));
+   lftp_api_job_free(started);
+   lftp_api_job_free(done);
+   lftp_api_job_array_free(jobs, count);
+}
+
+static void test_m4_job_kill_suspend_resume()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char id[64];
+   start_job_id(ctx, sleep_action(3600000), LFTP_API_JOB_RUNNING, id, sizeof(id));
+   assert(lftp_api_job_resume(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_suspend(ctx, id) == LFTP_API_OK);
+   assert(!strcmp(lftp_api_last_error_message(ctx), ""));
+   assert(job_state(ctx, id) == LFTP_API_JOB_SUSPENDED);
+   assert(lftp_api_job_suspend(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_resume(ctx, id) == LFTP_API_OK);
+   assert(job_state(ctx, id) == LFTP_API_JOB_RUNNING);
+   assert(lftp_api_job_suspend(ctx, id) == LFTP_API_OK);
+   assert(lftp_api_job_kill(ctx, id) == LFTP_API_OK);   // a suspended one too
+   lftp_api_job_t *job = get_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_CANCELLED && job->error_code == LFTP_API_OK && job->end_ms >= 0);
+   lftp_api_job_free(job);
+   assert(lftp_api_job_kill(ctx, id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// The operation of a job is the job's; 16 of them run at once.
+static void test_m4_fs_job_owns_its_operation()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_settings_set(ctx, "net:max-retries", 0, "1") == LFTP_API_OK);
+   char sid[64];
+   // nothing listens on port 1; the password is in an operand, so it may show in no label
+   open_url(ctx, "ftp://u:S3ntinel@127.0.0.1:1/", sid, sizeof(sid));
+   static const char *const secret_dir[] = { "x-S3ntinel" };
+   lftp_api_job_t *job = start_job(ctx, mkdir_action(sid, secret_dir, 1));
+   assert(job->state == LFTP_API_JOB_RUNNING && job->kind == LFTP_API_ACTION_FS_MKDIR);
+   assert(!strcmp(job->type, "fs.mkdir") && !strcmp(job->session_id, sid));
+   assert(contains(job->label, "mkdir") && contains(job->label, "***") && !contains(job->label, "S3ntinel"));
+   assert(job->items_ok == 0 && job->items_failed == 0 && job->op_id[0] != '\0');
+   char id[64], op_id[64];
+   copy_text(id, sizeof(id), job->job_id);
+   copy_text(op_id, sizeof(op_id), job->op_id);
+   lftp_api_job_free(job);
+
+   assert(lftp_api_fs_op_cancel(ctx, op_id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_ERR_CONFLICT);
+   assert(fs_state(ctx, op_id) == LFTP_API_FS_RUNNING);
+   assert(job_state(ctx, id) == LFTP_API_JOB_RUNNING);
+
+   // a suspended job holds no place among the 16; resume needs one, and a new job waits for one
+   assert(lftp_api_job_suspend(ctx, id) == LFTP_API_OK);
+   char list_id[16][64];
+   for(int i = 0; i < 16; i++)
+      start_list(ctx, sid, 0, list_id[i], sizeof(list_id[i]));
+   assert(lftp_api_job_resume(ctx, id) == LFTP_API_ERR_RATE_LIMITED);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(job_state(ctx, id) == LFTP_API_JOB_SUSPENDED);
+   char waiting[64];
+   start_job_id(ctx, mkdir_action(sid, one_dir, 1), LFTP_API_JOB_WAITING, waiting, sizeof(waiting));
+   job = get_job(ctx, waiting);
+   assert(job->start_ms == -1 && job->end_ms == -1 && !strcmp(job->op_id, ""));
+   assert(job->items_ok == -1 && job->items_failed == -1);
+   lftp_api_job_free(job);
+   assert(lftp_api_job_suspend(ctx, waiting) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_resume(ctx, waiting) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_job_kill(ctx, waiting) == LFTP_API_OK);
+   assert(job_state(ctx, waiting) == LFTP_API_JOB_CANCELLED);
+   assert(lftp_api_fs_op_cancel(ctx, list_id[0]) == LFTP_API_OK);
+   assert(lftp_api_job_resume(ctx, id) == LFTP_API_OK);
+
+   // kill takes effect at once, and drops the operation
+   assert(lftp_api_job_kill(ctx, id) == LFTP_API_OK);
+   assert(job_state(ctx, id) == LFTP_API_JOB_CANCELLED);
+   lftp_api_fs_op_t *op = 0;
+   assert(lftp_api_fs_op_get(ctx, op_id, &op) == LFTP_API_ERR_NOT_FOUND && op == 0);
+   assert(lftp_api_settings_unset(ctx, "net:max-retries", 0) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// Changes on a file: session: one that works and one with item errors. The errors
+// outlive the job and the context.
+static void test_m4_fs_job_results()
+{
+   char root[256], made[300];
+   make_sandbox(root, sizeof(root));
+   join_path(made, sizeof(made), root, "d");
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   char sid[64], id[64];
+   open_file_session(ctx, root, sid, sizeof(sid));
+
+   lftp_api_job_t *job = start_job(ctx, mkdir_action(sid, one_dir, 1));
+   copy_text(id, sizeof(id), job->job_id);
+   lftp_api_job_free(job);
+   job = wait_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_DONE && job->items_ok == 1 && job->items_failed == 0);
+   lftp_api_job_free(job);
+   struct stat sb;
+   assert(stat(made, &sb) == 0 && S_ISDIR(sb.st_mode));
+
+   job = start_job(ctx, mkdir_action(sid, one_dir, 1));   // it exists now
+   copy_text(id, sizeof(id), job->job_id);
+   lftp_api_job_free(job);
+   job = wait_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_FAILED && job->error_code != LFTP_API_OK);
+   assert(job->error_message[0] != '\0' && job->items_ok == 0 && job->items_failed == 1);
+   lftp_api_fs_item_error_t *errors = 0;
+   size_t count = 0;
+   assert(lftp_api_job_errors(ctx, id, &errors, &count) == LFTP_API_OK);
+   assert(count == 1 && errors[0].code == job->error_code);
+   assert(!strcmp(errors[0].path, "d") && errors[0].message[0] != '\0');
+   assert(lftp_api_job_release(ctx, id) == LFTP_API_OK);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   assert(!strcmp(errors[0].path, "d") && errors[0].message[0] != '\0' && job->error_message[0] != '\0');
+   lftp_api_fs_item_error_array_free(errors, count);
+   lftp_api_job_free(job);
+   assert(rmdir(made) == 0 && rmdir(root) == 0);
+}
+
+// Login, anonymous login and close cancel the session's jobs, and no others.
+static void test_m4_session_calls_cancel_jobs()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char a[64], b[64], sleeper[64], job_a[64], job_b[64];
+   open_url(ctx, ftp_url, a, sizeof(a));
+   open_url(ctx, ftp_url, b, sizeof(b));
+   start_job_id(ctx, sleep_action(3600000), LFTP_API_JOB_RUNNING, sleeper, sizeof(sleeper));
+   start_job_id(ctx, mkdir_action(b, one_dir, 1), LFTP_API_JOB_RUNNING, job_b, sizeof(job_b));
+
+   start_job_id(ctx, mkdir_action(a, one_dir, 1), LFTP_API_JOB_RUNNING, job_a, sizeof(job_a));
+   lftp_api_session_info_t *info = 0;
+   assert(lftp_api_session_login(ctx, a, "v", "pw2", 0, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   assert(job_state(ctx, job_a) == LFTP_API_JOB_CANCELLED);
+
+   start_job_id(ctx, mkdir_action(a, one_dir, 1), LFTP_API_JOB_RUNNING, job_a, sizeof(job_a));
+   assert(lftp_api_session_anon(ctx, a, 0, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   assert(job_state(ctx, job_a) == LFTP_API_JOB_CANCELLED);
+
+   start_job_id(ctx, mkdir_action(a, one_dir, 1), LFTP_API_JOB_RUNNING, job_a, sizeof(job_a));
+   assert(lftp_api_session_close(ctx, a, 1) == LFTP_API_OK);
+   assert(job_state(ctx, job_a) == LFTP_API_JOB_CANCELLED);
+   assert(job_state(ctx, job_b) == LFTP_API_JOB_RUNNING);
+   assert(job_state(ctx, sleeper) == LFTP_API_JOB_RUNNING);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// Destroying a context with running, suspended, waiting and ended jobs.
+static void test_m4_destroy_with_jobs()
+{
+   lftp_api_ctx_t *observer = lftp_api_ctx_create();
+   assert(observer != 0);
+   (void)lftp_api_ctx_step(observer);
+   const int before = task_count(observer);
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char sid[64], id[64], held[64], list_id[64];
+   open_url(ctx, ftp_url, sid, sizeof(sid));
+   start_job_id(ctx, sleep_action(0), LFTP_API_JOB_DONE, id, sizeof(id));
+   start_job_id(ctx, mkdir_action(sid, one_dir, 1), LFTP_API_JOB_RUNNING, held, sizeof(held));
+   assert(lftp_api_job_suspend(ctx, held) == LFTP_API_OK);
+   for(int i = 0; i < 16; i++)
+      start_list(ctx, sid, 0, list_id, sizeof(list_id));
+   start_job_id(ctx, mkdir_action(sid, one_dir, 1), LFTP_API_JOB_WAITING, id, sizeof(id));
+   (void)lftp_api_ctx_step(ctx);   // the connections are under way
+   assert(task_count(observer) > before);
+   lftp_api_ctx_destroy(ctx);
+   assert(task_count(observer) == before);
+   (void)lftp_api_ctx_step(observer);
+   lftp_api_ctx_destroy(observer);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -2855,5 +3337,14 @@ int main(int argc, char **argv)
    test_m3_entry_path_follows_cd();
    test_m3_verified_login_cancels_at_once();
    test_m3_destroy_with_every_kind_running();
+   test_m4_job_null_guards_and_free_helpers();
+   test_m4_job_controls_seal();
+   test_m4_job_start_refusals();
+   test_m4_sleep_job_life();
+   test_m4_job_kill_suspend_resume();
+   test_m4_fs_job_owns_its_operation();
+   test_m4_fs_job_results();
+   test_m4_session_calls_cancel_jobs();
+   test_m4_destroy_with_jobs();
    return 0;
 }
