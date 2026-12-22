@@ -166,13 +166,13 @@ Every `liblftp-api` operation returns a deterministic error code that maps 1-to-
     - `queue.updated`
     - `setting.changed`
     - `session.connected`, `session.disconnected`
-    - `log.entry` (bounded ring buffer of structured `ProtoLog` / transfer log events, redacting credentials/passwords!)
+    - `log.entry` (Milestone 7; bounded ring buffer of structured `ProtoLog` / transfer log events, redacting credentials/passwords!)
 
 #### Replacing String-Based `QueueFeeder` Execution for API Jobs
 - Existing `QueueFeeder` ([src/QueueFeeder.h](../../src/QueueFeeder.h)) stores raw `xstring_c cmd` strings in RAM for the lifetime of the `lftp` process and feeds them into `CmdExec`.
-- **Integrity & Parity Design:** Extend `QueueFeeder` (backward-compatibly so CLI `queue` continues working identically!) to support **typed in-memory `QueueAction` entries** (a polymorphic C++ action object holding validated typed parameters and a `Job* CreateJob(CmdExec*)` factory, plus a human-readable summary label for `jobs`/`queue` display) alongside legacy CLI text entries.
-- Matching `lftp`'s native `QueueFeeder`, queues live in memory for the lifetime of the running `lftp` / `lftp --api` daemon process (no on-disk queue serialization or stored session secrets at rest).
-- Any item enqueued via `liblftp-api` creates a typed `QueueAction`—**never** invoking `parsecmd` or shell expansion when the queue pops and starts the job.
+- **Integrity Design (changed by the user on 2026-12-22):** API queues are separate from `QueueFeeder`. An `ApiQueue` in `src/api/` holds **typed in-memory actions** (validated parameters plus a human-readable label that is never parsed) and starts them itself. `QueueFeeder` and `CmdExec` stay unchanged, because a `QueueFeeder` only works inside a `CmdExec`, which parses text and feeds the `cmd:at-queue-finish` hook to the parser. API queues therefore do not show in the CLI's `jobs`/`queue` output until a display hook is added.
+- Like `lftp`'s native `QueueFeeder`, API queues live in memory for the lifetime of the running `lftp` / `lftp --api` daemon process (no on-disk queue serialization or stored session secrets at rest).
+- Any item enqueued via `liblftp-api` creates a typed action—**never** invoking `parsecmd` or shell expansion when the queue pops and starts the job.
 
 ---
 
@@ -223,7 +223,7 @@ Every command in [src/commands.cc](../../src/commands.cc) and [src/lftp.cc](../.
 | **4. Remote & Local Filesystem** | `cls`, `recls`, `ls`, `rels`, `find`, `du`, `glob`, `cat`, `mkdir`, `rm`, `rmdir`, `mrm`, `mv`, `mmv`, `ln`, `chmod` | `GetFileInfo`, `FileSet`, `FileInfo`, `FindJob`, `FindJobDu`, `FileGlob`, `CatJob`, `mkdirJob`, `rmJob`, `mvJob`, `mmvJob`, `ChmodJob` | `GET /sessions/{id}/fs/list`, `POST /sessions/{id}/fs/find`, `POST /sessions/{id}/fs/du`, `POST /sessions/{id}/fs/glob`, `GET /sessions/{id}/fs/content` (bounded/streamed `cat`), `POST /sessions/{id}/fs/{mkdir,rm,mv,mmv,ln,chmod}` |
 | **5. Transfers & Mirror Sync** | `get`, `get1`, `put`, `mget`, `mput`, `pget`, `mirror` | `CopyJob`, `GetJob`, `mgetJob`, `pgetJob`, `MirrorJob`, `FileCopy`, `PatternSet`, `Range` | `POST /transfers` (`mode`: `get`, `put`, `mget`, `mput`, `pget`), `POST /mirrors` (supports `dry_run` diff preview & full `MirrorJob` flags/filters) |
 | **6. BitTorrent & DHT** | `torrent` (start, create, info, peers, trackers, pieces, DHT) | `Torrent`, `TorrentBuild`, `TorrentTracker`, `DHT`, `BeNode` | `POST|GET /torrents`, `POST /torrents/build`, `GET|PATCH|DELETE /torrents/{job_id}`, `GET /torrents/{job_id}/{peers,trackers,pieces,files}` |
-| **7. Jobs, Queue & Scheduling** | `jobs`, `kill`, `wait`, `fg`/`bg`/`suspend`, `queue`, `at`, `repeat`, `sleep` | `Job`, `QueueFeeder` (typed `QueueAction`), `SleepJob` | `GET /jobs`, `GET|DELETE /jobs/{job_id}`, `POST /jobs/{job_id}/{suspend,resume}`, `GET|POST /queues/{queue_id}/items`, `PATCH|DELETE /queues/{queue_id}/items/{item_id}`, `POST /queues/{queue_id}/{start,freeze}`, `POST|GET|DELETE /schedules` |
+| **7. Jobs, Queue & Scheduling** | `jobs`, `kill`, `wait`, `fg`/`bg`/`suspend`, `queue`, `at`, `repeat`, `sleep` | `Job`, `ApiQueue` (typed actions) | `GET /jobs`, `GET|DELETE /jobs/{job_id}`, `POST /jobs/{job_id}/{suspend,resume}`, `GET|POST /queues/{queue_id}/items`, `PATCH|DELETE /queues/{queue_id}/items/{item_id}`, `POST /queues/{queue_id}/{start,freeze}`, `POST|GET|DELETE /schedules` |
 | **8. Bookmarks, Aliases & Cache** | `bookmark`, `alias`, `cache`, `local` | `Bookmark`, `Alias`, `LsCache` | `GET|POST /bookmarks`, `GET|PUT|DELETE /bookmarks/{name}`, `GET|PUT|DELETE /aliases/{name}`, `GET /cache`, `POST /cache/{flush,config}` |
 | **9. Real-Time Events (SSE)** | Live status replacement for TTY `StatusLine` / `jobs -v` / `attach` | `ApiEventBus`, `ApiSseStreamTask` | `POST /events/ticket`, `GET /events` (`text/event-stream`) |
 | **10. Privileged Host Tier** | `!` (`shell`), `edit`, `source`, `module`, interactive `attach` | `SysCmdJob`, `module_load` (Tier-3 startup-gated only; returns `403` in standard mode) | `POST /privileged/{shell,source,module}` (omitted/403 unless `--api-allow-host-exec` set at startup) |
@@ -278,7 +278,7 @@ To avoid sweeping diffs, implementation is partitioned into **8 small, self-cont
   - Implement `FilesystemService` extracting typed `FileInfo` records directly from `GetFileInfo` / `FileSet`, `FindJob`, `FindJobDu`, `FileGlob`, bounded/streamed `CatJob`, and `mkdir`/`rm`/`mrm`/`mv`/`mmv`/`ln`/`chmod` jobs.
   - Unit tests verifying structured metadata, symlink/path-confinement enforcement, and byte-cap safety on `cat`.
 - **Milestone 4 — Jobs, Typed Queue Engine, Scheduling & `ApiEventBus`:**
-  - Extend `QueueFeeder` backward-compatibly with typed `QueueAction` items (zero string parsing).
+  - Implement `ApiQueue` with typed actions, separate from `QueueFeeder` (zero string parsing).
   - Implement `JobQueueService` (`jobs` tree telemetry, `kill`, `suspend`/`resume`, `wait`, `queue` CRUD/reorder/freeze, `at`/`repeat`/`sleep`) and `ApiEventBus` progress/state notifications.
 - **Milestone 5 — Transfers & Recursive Mirror Sync (`get`, `put`, `mget`, `mput`, `pget`, `mirror`):**
   - Implement `TransferSyncService` driving `CopyJob`, `mgetJob`, `pgetJob` (including chunk progress & `--priority-ends`), and `MirrorJob` (flags, `PatternSet` filters, dry-run diff mode, structured `MirrorJob::Statistics` extraction, blocking `--on-change` under Tier 1).
@@ -287,6 +287,7 @@ To avoid sweeping diffs, implementation is partitioned into **8 small, self-cont
 - **Milestone 7 — Hardened HTTP/1.1 + JSON + SSE Daemon Transport (`cmd-api` / `--api`) & Postman Suite:**
   - Vendor/detect `llhttp` and `yyjson` (bounded `yyjson_alc_pool_init` arenas, strict RFC 8259).
   - Implement `ApiListenerTask` (`AF_UNIX` `0600` default + `IOBufferSSL` TLS server mode), `ApiConnTask` (Bearer auth, `Host` & `Origin`/CORS guards, rate/size limits), REST `/api/v1/*` routes, `ApiSseStreamTask` (`/api/v1/events` + single-use tickets), and `docs/api/openapi.yaml` + `postman/` automated contract test suite in CI.
+  - Add the `log.entry` event with a redaction filter that fails closed (moved here from Milestone 4).
 - **Milestone 8 — Opt-In Privileged Host Tier, Fuzzing Targets & Documentation Polish:**
   - Implement startup-only `--api-allow-host-exec` Tier-3 endpoints (`SysCmdJob`, `source`, `module`), `libFuzzer` harnesses for `JsonCodec`/`ApiRouter`/`ApiPolicy`, manpage/docs updates, and final end-to-end Postman + SonarQube audit.
 

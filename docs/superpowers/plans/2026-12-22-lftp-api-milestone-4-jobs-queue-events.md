@@ -1,6 +1,6 @@
 # Native `lftp` API — Milestone 4 (Jobs, Typed Queues, Scheduling & Events) Implementation Plan
 
-> **DRAFT. Do not implement yet.** The questions in "Decisions for the User" are open, and the plan has had no review. Task steps are at brief level; exact test code is written per task.
+> **DRAFT, under review. Do not implement yet.** The user has made the three decisions below; the reviewed plan still needs their approval. Task steps are at brief level; exact test code is written per task.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -12,11 +12,11 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md` (sections 5.1, 5.2, 5.3 rows 7 and 9, 7 Milestone 4)
 
-## Decisions for the User
+## Decisions Made by the User (2026-12-22)
 
-1. **Leave `QueueFeeder` alone?** The spec (5.1) says to extend `QueueFeeder` with typed `QueueAction` items. This draft proposes a separate `ApiQueue` in `src/api/` instead, because of what D1 lists. It is a departure from the spec, so it needs a yes. If the answer is no, only Task 4 and D1 change.
-2. **May API clients see and kill jobs that the lftp command line started?** This only matters when both run in one process (Milestone 7, `api start`). This draft: they are listed with their type, state and progress, without their command line, and cannot be changed (`POLICY_DENIED`).
-3. **Is the `log.entry` event wanted in this milestone?** It carries the greatest risk of leaking a password (D6). Task 6B can move to Milestone 7 without affecting the rest.
+1. **API queues are separate.** `ApiQueue` in `src/api/` holds typed actions; `QueueFeeder` and `CmdExec` are not changed (D1). The spec (5.1) is changed to match.
+2. **Core jobs are read-only for API clients.** Jobs that the command line started in the same process are listed with type, state and progress, without their command line. Changing one is `POLICY_DENIED`.
+3. **`log.entry` moves to Milestone 7.** It has the greatest risk of leaking a password, and nothing here needs it.
 
 ---
 
@@ -51,7 +51,7 @@ One test program, `api-jobs`, is added in Task 1, which also changes the totals 
 
 ### D1. The queue does not run through `CmdExec`
 
-**Proposed: `ApiQueue` in `src/api/` holds and starts typed actions itself. `QueueFeeder` and `CmdExec` are not changed.** (User decision 1.)
+**Decision: `ApiQueue` in `src/api/` holds and starts typed actions itself. `QueueFeeder` and `CmdExec` are not changed.**
 
 What reading the core showed:
 
@@ -60,7 +60,7 @@ What reading the core showed:
 - `CmdExec` calls `chdir()` for its local directory (`src/CmdExec.cc:93-112`), which would change the meaning of relative paths for the whole process.
 - `QueueFeeder` matches items by command text and by position. Two clients that edit a queue at the same time could delete the wrong item.
 
-Cost if this is wrong: API queues do not show in the command line's `jobs` and `queue` output until a small display hook is added.
+Cost: API queues do not show in the command line's `jobs` and `queue` output until a small display hook is added.
 
 ### D2. Actions
 
@@ -95,7 +95,7 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 - States: `WAITING` (in a queue), `RUNNING`, `SUSPENDED`, then exactly one of `DONE`, `FAILED`, `CANCELLED`. A final state never changes.
 - A record holds: id, kind, label, session id, queue or schedule id, state, error, start and end time, `items_ok`, `items_failed`, `bytes_done`, `bytes_total`, `rate_bps`, `eta_sec`, and the operation id for file system actions. Unknown numbers are -1, never 0.
 - Finished records stay until released. When the record limit is reached, the oldest finished ones go first; a waiting or running job is never dropped.
-- Core jobs of the same process (`Job::all_jobs`) are listed as `core-<jobno>`, read-only (user decision 2).
+- Core jobs of the same process (`Job::all_jobs`) are listed as `core-<jobno>`, read-only.
 
 ### D5. Kill, suspend, resume, wait
 
@@ -118,12 +118,8 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 | `queue.updated` | `ApiQueue` | none |
 | `setting.changed` | a `ResClient` whose `Reconfig(name)` stores the name; the value is not in the event | none |
 | `session.connected`, `session.disconnected` | the ticker compares `FileAccess::IsConnected()` of each session | none |
-| `log.entry` | an observer in `Log` | one hook |
 
-**`log.entry` fails closed.** Core masks `PASS` (`src/ftpclass.cc:3406`), but HTTP writes its request headers to the log as they are sent (`src/Http.cc:329`), and by reading `ACCT` is not masked either. So:
-- lines that a protocol sends are reduced to their first word unless they match a list of harmless commands;
-- everything else goes through `api_redact_error_text` with the passwords of all open sessions;
-- lines are cut at 1024 bytes, and control characters are escaped.
+`log.entry` is not part of this milestone. Notes for Milestone 7: core masks `PASS` (`src/ftpclass.cc:3406`), but HTTP writes its request headers to the log as they are sent (`src/Http.cc:329`), and by reading `ACCT` is not masked either. The filter must fail closed: lines that a protocol sends are reduced to their first word unless they match a list of harmless commands.
 
 ### D7. Schedules
 
@@ -167,7 +163,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 | `src/api/ApiQueue.{h,cc}` | One queue: order, freeze, parallel count |
 | `src/api/ApiSchedule.{h,cc}` | `at` and `repeat`, clock interface |
 | `src/api/JobQueueService.{h,cc}` | Job records, queues, schedules, tick, core job listing |
-| `src/api/ApiObservers.{h,cc}` | Setting, session and log sources for events |
+| `src/api/ApiObservers.{h,cc}` | Setting and session sources for events |
 | `tests/api-jobs.cc` | All service tests of this milestone |
 | `tests/api-c-abi.cc` | C ABI tests |
 
@@ -220,22 +216,13 @@ The limits on running operations and result memory from Milestone 3 still apply.
 - [ ] Implement `CreateSchedule`, `DeleteSchedule`, `ListSchedules`.
 - [ ] Gates: all. Commit.
 
-### Task 6A: Setting and session events
+### Task 6: Setting and session events
 
 **Files:** create `ApiObservers.{h,cc}`.
 
 - [ ] Tests first: a change through the API and through `ResMgr::Set`; a secret setting shows its name only; `Reconfig` with a null name; connect and disconnect on the FTP and HTTP mocks; nothing runs while events are off.
 - [ ] Implement the two observers.
 - [ ] Gates: all. Commit.
-
-### Task 6B: `log.entry` (user decision 3)
-
-**Files:** change `src/log.{h,cc}` (one observer hook), `ApiObservers.{h,cc}`.
-
-- [ ] Tests first: a sentinel password through FTP (`PASS`, `ACCT`, proxy login), HTTP (`Authorization`, `Proxy-Authorization`, `Cookie`), SFTP and FISH at every debug level: it is in no event, in no encoding that the API can recognise (plain, percent-encoded, base64 of `user:password`).
-- [ ] Tests first: a log call from inside the observer does not recurse; `debug` output of the command line is byte for byte the same.
-- [ ] Implement the hook and the filter.
-- [ ] Gates: all. Review with opus/high (redaction). Commit.
 
 ### Task 7A: C ABI — jobs and actions
 
@@ -263,7 +250,6 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 ## To Check Before Approval
 
-- [ ] D6: how `ACCT` and the HTTP `Authorization` header look in the log at each debug level. The statement above comes from reading, not from a run.
 - [ ] D3: whether a directory can be set on a clone without a request to the server on every protocol, most of all HTTP, where Milestone 3 found special rules for a session opened without the final `/`.
 - [ ] D5: how long each protocol keeps a paused connection before its own timeout ends it.
 - [ ] The spec's `lftp_api_poll_fds()` (5.1) is still in no plan. Without it a caller must step on a timer, which matters more once schedules and events exist.
