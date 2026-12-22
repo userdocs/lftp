@@ -3753,6 +3753,68 @@ static void test_observers()
    test_ssh_level();
 }
 
+// ---------------------------------------------------------------------------
+// Setting events through the context
+// ---------------------------------------------------------------------------
+
+static void test_context_setting_events()
+{
+   ApiContext a;
+   ApiContext *b = new ApiContext;
+   unsigned long long ca = 0, cb = 0;
+
+   // both arguments are checked before either changes anything
+   CHECK(a.EnableEvents(0, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(a.EnableEvents(API_EVENT_ALL + 1, 1000).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(a.EnableEvents(API_EVENT_ALL, 249).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(a.EnableEvents(API_EVENT_ALL, 10001).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(a.EnableEvents(API_EVENT_ALL, -1).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(!a.Events().Wants(API_EVENT_SETTING_CHANGED));
+   CHECK(a.EnableEvents(API_EVENT_ALL, 0).ok() && b->EnableEvents(API_EVENT_ALL, 250).ok());
+
+   // settings are per process: every context sees a change
+   CHECK(a.SetSetting("net:limit-rate", 0, "1000").ok());
+   expect_observed(a.Events(), ca, "set:net:limit-rate;");
+   expect_observed(b->Events(), cb, "set:net:limit-rate;");
+
+   ApiSettingMutation items[2];
+   items[0].name.set("net:limit-rate");
+   items[0].value.set("2000");
+   items[1].name.set("net:limit-max");
+   items[1].value.set("3000");
+   CHECK(a.ApplySettingsBatch(items, 2).ok());
+   expect_observed(a.Events(), ca, "set:net:limit-rate;set:net:limit-max;");
+   // the second value is refused: the first change and its taking back are both reported
+   items[0].value.set("2500");
+   items[1].value.set("no number");
+   CHECK(a.ApplySettingsBatch(items, 2).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   expect_observed(a.Events(), ca, "set:net:limit-rate;set:net:limit-rate;");
+   CHECK(a.UnsetSetting("net:limit-rate", 0).ok() && a.UnsetSetting("net:limit-max", 0).ok());
+   expect_observed(a.Events(), ca, "set:net:limit-rate;set:net:limit-max;");
+
+   // a secret: the name and nothing else (expect_observed() checks that the rest is empty)
+   CHECK(a.SetSetting("http:cookie", "sentinel-host", "sid=sentinel-value").ok());
+   expect_observed(a.Events(), ca, "set:http:cookie;");
+   CHECK(ResMgr::Set("http:cookie", "sentinel-host", static_cast<const char *>(0)) == 0);
+   expect_observed(a.Events(), ca, "set:http:cookie;");
+
+   CHECK(ResMgr::Set("net:limit-rate", 0, "4000") == 0);
+   ResClient::ReconfigAll(0);
+   expect_observed(a.Events(), ca, "set:net:limit-rate;set:;");
+
+   delete b;
+   CHECK(ResMgr::Set("net:limit-rate", 0, "5000") == 0);
+   expect_observed(a.Events(), ca, "set:net:limit-rate;");
+
+   // a later context sees the changes from its own switch on
+   ApiContext c;
+   CHECK(c.EnableEvents(API_EVENT_SETTING_CHANGED, 10000).ok() && c.Events().LastSeq() == 0);
+   a.DisableEvents();
+   const unsigned long long last = a.Events().LastSeq();
+   CHECK(ResMgr::Set("net:limit-rate", 0, static_cast<const char *>(0)) == 0);
+   CHECK(a.Events().LastSeq() == last && c.Events().LastSeq() == 1);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-jobs";
@@ -3812,5 +3874,6 @@ int main(int argc, char **argv)
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
    test_observers();
+   test_context_setting_events();
    return 0;
 }

@@ -143,6 +143,8 @@ public:
    const char *AlsoProtected() const { return also_protected.get(); }
    // Aborts and hands the connection to the caller, who owns it; 0 for backends without one.
    virtual FileAccess *TakeAccess() { return 0; }
+   // The object that has the connection, for a reader of its state; 0 for backends without one.
+   virtual const FileAccess *Access() const { return 0; }
 };
 
 } // namespace lftp_api

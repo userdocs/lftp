@@ -100,6 +100,7 @@ public:
    const char *SessionCwd() const { return session_cwd.get(); }
    // Aborts and closes the operation, and hands the connection over.
    FileAccess *TakeAccess();
+   const FileAccess *Access() const { return fa.get(); }
 };
 
 } // namespace lftp_api

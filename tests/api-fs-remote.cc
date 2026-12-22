@@ -9294,6 +9294,398 @@ static void test_validate_only_makes_nothing()
    close_session(f, sid);
 }
 
+// ---------------------------------------------------------------------------
+// session.connected and session.disconnected through the context
+// ---------------------------------------------------------------------------
+
+static const unsigned SESSION_EVENTS = API_EVENT_SESSION_CONNECTED | API_EVENT_SESSION_DISCONNECTED;
+
+static xarray_p<ApiEvent> &event_scratch()
+{
+   static xarray_p<ApiEvent> list;   // see entry_scratch()
+   list.truncate();
+   return list;
+}
+
+// A context that records, stepped with its servers. The session events read are
+// gathered as "+id;" (connected) and "-id;" (disconnected).
+struct Watch {
+   ApiContext ctx;
+   Servers servers;
+   unsigned long long cursor;
+   xstring got;
+
+   Watch() : cursor(0)
+   {
+      got.set("");
+      CHECK(ctx.EnableEvents(API_EVENT_ALL, 0).ok());
+   }
+   void Step()
+   {
+      servers.Step();
+      (void)ctx.Step();
+      servers.Step();
+      xarray_p<ApiEvent> &ev = event_scratch();
+      unsigned long long next = 0, lost = 0;
+      CHECK(ctx.Events().Read(cursor, SESSION_EVENTS, 0, ev, &next, &lost).ok() && lost == 0);
+      cursor = next;
+      for(int i = 0; i < ev.count(); i++)
+         got.appendf("%c%s;", ev[i]->type == API_EVENT_SESSION_CONNECTED ? '+' : '-', S(ev[i]->subject_id));
+      usleep(300);
+   }
+   void Pump(int n)
+   {
+      for(int i = 0; i < n; i++)
+         Step();
+   }
+   // Steps until exactly `want` has been read since the last call that took it.
+   void Until(const char *want, int line = __builtin_LINE())
+   {
+      for(int i = 0; i < PUMP_LIMIT && strcmp(got, want) != 0 && !strncmp(got, want, got.length()); i++)
+         Step();
+      Is(want, line);
+   }
+   void Is(const char *want, int line = __builtin_LINE())
+   {
+      if(strcmp(got, want) != 0) {
+         (void)fprintf(stderr, "line %d: events \"%s\", expected \"%s\"\n", line, got.get(), want);
+         show_logs();
+         abort();
+      }
+      got.set("");
+   }
+   // One event, and nothing after it.
+   void Expect(char sign, const char *sid, int line = __builtin_LINE())
+   {
+      xstring want;
+      want.setf("%c%s;", sign, sid);
+      Until(want, line);
+      Pump(100);
+      Is("", line);
+   }
+   void Quiet(int line = __builtin_LINE())
+   {
+      Pump(100);
+      Is("", line);
+   }
+   void Open(const char *url, xstring &sid, bool verify)
+   {
+      ApiSessionOpenParams p;
+      p.url_or_host.set(url);
+      p.verify = verify;
+      ApiSessionInfo info;
+      CHECK(ctx.OpenSession(p, &info).ok());
+      sid.set(S(info.session_id));
+   }
+   lftp_api_session_state_t Verified(const char *sid)
+   {
+      ApiSessionInfo info;
+      for(int i = 0; i < PUMP_LIMIT; i++) {
+         CHECK(ctx.Sessions().GetSession(sid, &info).ok());
+         if(info.state != LFTP_API_SESSION_VERIFYING)
+            return info.state;
+         Step();
+      }
+      fail_wait("verification to end");
+      return info.state;
+   }
+   bool OwnConnection(const char *sid)
+   {
+      ApiSessionInfo info;
+      CHECK(ctx.Sessions().GetSession(sid, &info).ok());
+      return info.is_connected;
+   }
+   void StartList(const char *sid, xstring &id)
+   {
+      ApiFsOperation op;
+      CHECK(ctx.Filesystem().StartList(sid, list_params(0, false, true), &op).ok());
+      id.set(S(op.op_id));
+   }
+   lftp_api_fs_op_state_t Wait(const char *id)
+   {
+      ApiFsOperation op;
+      for(int i = 0; i < PUMP_LIMIT; i++) {
+         CHECK(ctx.Filesystem().GetOperation(id, &op).ok());
+         if(op.state != LFTP_API_FS_RUNNING) {
+            CHECK(ctx.Filesystem().ReleaseOperation(id).ok());
+            return op.state;
+         }
+         Step();
+      }
+      fail_wait("operation to end");
+      return op.state;
+   }
+   void List(const char *sid)
+   {
+      xstring id;
+      StartList(sid, id);
+      CHECK(Wait(id) == LFTP_API_FS_DONE);
+   }
+   void StartCat(const char *sid, const char *path, xstring &id)
+   {
+      lftp_api_fs_cat_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.path = path;
+      ApiFsOperation op;
+      CHECK(ctx.Filesystem().StartCat(sid, p, &op).ok());
+      id.set(S(op.op_id));
+   }
+   // Until the server has read one more command that holds `needle`.
+   void Reach(const MockFtpServer &srv, const char *needle, int before)
+   {
+      for(int i = 0; i < PUMP_LIMIT && srv.Count(needle) == before; i++)
+         Step();
+      CHECK(srv.Count(needle) > before);
+   }
+};
+
+static void test_events_ftp_session()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   Watch w;
+   w.servers.ftp = &srv;
+   xstring url, sid, one, two;
+   ftp_url(srv, "alice", "goodpass", url);
+   w.Open(url, sid, true);
+   w.Expect('+', sid);
+   CHECK(w.Verified(sid) == LFTP_API_SESSION_READY && w.OwnConnection(sid));
+
+   // a listing takes over the session's connection, ends and leaves it with a worker
+   w.List(sid);
+   w.Quiet();
+   CHECK(srv.accepted == 1 && w.ctx.Filesystem().IdleWorkerCount() == 1 && !w.OwnConnection(sid));
+
+   // an operation holds the only connection, then is paused, then has another at its side
+   int lists = srv.Count("LIST");
+   srv.hold_verb.set("LIST");
+   w.StartList(sid, one);
+   w.Reach(srv, "LIST", lists);
+   w.Quiet();
+   CHECK(srv.accepted == 1);
+   CHECK(w.ctx.Filesystem().PauseOperation(one).ok());
+   w.Quiet();
+   CHECK(w.ctx.Filesystem().ResumeOperation(one).ok());
+   srv.hold_verb.set("");
+   w.StartList(sid, two);
+   CHECK(w.Wait(two) == LFTP_API_FS_DONE);
+   CHECK(srv.accepted == 2);
+   w.Quiet();
+   srv.Release();
+   CHECK(w.Wait(one) == LFTP_API_FS_DONE);
+   w.Quiet();
+
+   // the server drops every connection, and the next listing connects again
+   srv.DropAll();
+   w.Expect('-', sid);
+   w.List(sid);
+   w.Expect('+', sid);
+
+   CHECK(w.ctx.DisconnectIdleSession(sid, false).ok());
+   w.Expect('-', sid);
+   w.List(sid);
+   w.Expect('+', sid);
+
+   // a cancel closes the connection of its operation
+   lists = srv.Count("LIST");
+   srv.hold_verb.set("LIST");
+   w.StartList(sid, one);
+   w.Reach(srv, "LIST", lists);
+   w.Quiet();
+   CHECK(w.ctx.Filesystem().CancelOperation(one).ok());
+   w.Expect('-', sid);
+   srv.hold_verb.set("");
+   w.List(sid);
+   w.Expect('+', sid);
+
+   // a login that is refused: the old connection goes, and no new one counts
+   ApiSessionInfo info;
+   CHECK(w.ctx.LoginSession(sid, "alice", "wrong", true, &info).ok());
+   CHECK(w.Verified(sid) == LFTP_API_SESSION_ERROR);
+   w.Expect('-', sid);
+   CHECK(w.ctx.LoginSession(sid, "alice", "goodpass", true, &info).ok());
+   CHECK(w.Verified(sid) == LFTP_API_SESSION_READY);
+   w.Expect('+', sid);
+
+   CHECK(w.ctx.CloseSession(sid, true).ok());
+   w.Expect('-', sid);
+}
+
+static void test_events_failed_login()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   Watch w;
+   w.servers.ftp = &srv;
+   xstring url, sid, other, id;
+   ftp_url(srv, "alice", "wrongpass", url);
+   w.Open(url, sid, true);
+   CHECK(w.Verified(sid) == LFTP_API_SESSION_ERROR);
+   w.Quiet();
+   // nor does an operation with that password
+   w.Open(url, other, false);
+   w.StartList(other, id);
+   CHECK(w.Wait(id) == LFTP_API_FS_FAILED);
+   w.Quiet();
+   CHECK(w.ctx.CloseSession(sid, true).ok() && w.ctx.CloseSession(other, true).ok());
+   w.Quiet();
+}
+
+// Sessions of one site and login share what core shares: the events follow the
+// connection to the session that holds it.
+static void test_events_shared_connection()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   Watch w;
+   w.servers.ftp = &srv;
+   xstring url, one, two, want;
+   ftp_url(srv, "alice", "goodpass", url);
+   w.Open(url, one, true);
+   w.Expect('+', one);
+   w.Open(url, two, false);
+   w.Quiet();
+   w.List(two);
+   want.setf("-%s;+%s;", one.get(), two.get());
+   w.Until(want);
+   w.Quiet();
+   CHECK(srv.accepted == 1);
+   CHECK(w.ctx.CloseSession(one, true).ok());
+   w.Quiet();
+   CHECK(w.ctx.CloseSession(two, true).ok());
+   w.Expect('-', two);
+}
+
+static void test_events_idle_disconnect()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   // read at the login; with QUIT the connection waits for the server
+   CHECK(ResMgr::Set("net:idle", 0, "0.3") == 0 && ResMgr::Set("ftp:use-quit", 0, "no") == 0);
+   {
+      Watch w;
+      w.servers.ftp = &srv;
+      xstring url, sid, want;
+      ftp_url(srv, "alice", "goodpass", url);
+      w.Open(url, sid, true);
+      want.setf("+%s;-%s;", sid.get(), sid.get());
+      w.Until(want);
+      w.Quiet();
+      CHECK(srv.OpenClients() == 0);
+   }
+   CHECK(ResMgr::Set("net:idle", 0, static_cast<const char *>(0)) == 0);
+   CHECK(ResMgr::Set("ftp:use-quit", 0, static_cast<const char *>(0)) == 0);
+}
+
+static void test_events_switched_on_and_adopted()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   Watch w;
+   w.servers.ftp = &srv;
+   w.ctx.DisableEvents();
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   w.Open(url, sid, true);
+   CHECK(w.Verified(sid) == LFTP_API_SESSION_READY);
+   w.Pump(50);
+   // off: nothing was compared
+   CHECK(w.ctx.SessionWatch().Looks() == 0 && w.ctx.Events().LastSeq() == 0);
+   CHECK(w.ctx.EnableEvents(API_EVENT_JOB_CREATED | API_EVENT_SETTING_CHANGED, 0).ok());
+   w.Quiet();
+   CHECK(w.ctx.SessionWatch().Looks() == 0);
+
+   // the mask begins to include the types: the level is reported
+   CHECK(w.ctx.EnableEvents(API_EVENT_SESSION_DISCONNECTED, 0).ok());
+   w.Quiet();
+   CHECK(w.ctx.SessionWatch().Looks() > 0);
+   CHECK(w.ctx.EnableEvents(SESSION_EVENTS, 0).ok());
+   w.Expect('+', sid);
+   // off and on again between two steps: once more
+   w.ctx.DisableEvents();
+   CHECK(w.ctx.EnableEvents(SESSION_EVENTS, 0).ok());
+   w.Expect('+', sid);
+
+   // into the cache while connected, and out of it again
+   CHECK(w.ctx.CloseSession(sid, false).ok());
+   w.Expect('-', sid);
+   xarray_p<ApiCachedSessionEntry> cached;
+   CHECK(w.ctx.Sessions().ListCachedSessions(cached).ok());
+   char port[16];
+   (void)snprintf(port, sizeof(port), "%d", srv.Port());
+   int index = -1;
+   for(int i = 0; i < cached.count(); i++) {
+      if(!strcmp(S(cached[i]->port), port))
+         index = cached[i]->pool_index;
+   }
+   CHECK(index >= 0);
+   ApiSessionInfo info;
+   CHECK(w.ctx.AdoptCachedSession(index, &info).ok());
+   w.Expect('+', S(info.session_id));
+   CHECK(w.ctx.CloseSession(info.session_id, true).ok());
+   w.Expect('-', S(info.session_id));
+   FileAccess::cache->Flush();
+}
+
+static void test_events_http_session()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "hello");
+   Watch w;
+   w.servers.http = &srv;
+   xstring url, sid, id;
+   http_url(srv, "", "/pub/", url);
+   w.Open(url, sid, false);
+   w.Quiet();                  // nothing has connected yet
+   // a request that the server holds: the socket stays open
+   srv.HoldMethod("GET ");
+   w.StartCat(sid, "a.txt", id);
+   w.Expect('+', sid);
+   // the server drops it
+   srv.DropAll();
+   w.Expect('-', sid);
+   CHECK(w.Wait(id) == LFTP_API_FS_FAILED);    // one try only (net:max-retries)
+   w.Quiet();
+   w.StartCat(sid, "a.txt", id);
+   w.Expect('+', sid);
+   CHECK(w.ctx.CloseSession(sid, true).ok());
+   w.Expect('-', sid);
+   FileAccess::cache->Flush();
+}
+
+// SFTP, and a file: session beside it, which has no events.
+static void test_events_sftp_session()
+{
+   Dirs d;
+   write_file(d.sub("silent.sh"), "#!/bin/sh\nexec cat >/dev/null\n");
+   CHECK(chmod(d.sub("silent.sh"), 0700) == 0);
+   CHECK(ResMgr::Set("sftp:connect-program", 0, d.sub("silent.sh")) == 0);
+   Watch w;
+   CHECK(w.ctx.AddAllowedLocalDir(d.root).ok());
+   xstring url, local, silent, sid;
+   url.setf("file://%s", d.root.get());
+   w.Open(url, local, false);
+   w.List(local);
+
+   // the program runs and the other side says nothing: a connection in the making
+   w.Open("sftp://test:pw@mockevents1", silent, true);
+   w.Pump(300);
+   CHECK(w.OwnConnection(silent));
+   w.Is("");
+   CHECK(w.ctx.CloseSession(silent, true).ok());
+   w.Quiet();
+
+   set_sftp_program("plain", d.sub("sftp.log"));
+   w.Open("sftp://test:pw@mockevents2", sid, true);
+   w.Expect('+', sid);
+   w.List(sid);
+   w.Quiet();
+   CHECK(w.ctx.CloseSession(sid, true).ok());
+   w.Expect('-', sid);
+   CHECK(w.ctx.CloseSession(local, true).ok());
+   w.Quiet();
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -9480,5 +9872,12 @@ int main(int argc, char **argv)
    RUN(test_pause_sftp_rm);
    RUN(test_pause_sftp_stalled);
    RUN(test_pause_fish_rm);
+   RUN(test_events_ftp_session);
+   RUN(test_events_failed_login);
+   RUN(test_events_shared_connection);
+   RUN(test_events_idle_disconnect);
+   RUN(test_events_switched_on_and_adopted);
+   RUN(test_events_http_session);
+   RUN(test_events_sftp_session);
    return 0;
 }

@@ -171,6 +171,8 @@ public:
    // its session is closed.
    int SessionCount() const { return sessions.count(); }
    const char *SessionIdAt(int i) const { return sessions[i]->id; }
+   // The session's own FileAccess, for a reader of its state; valid as the id is.
+   const FileAccess *SessionAccessAt(int i) const { return sessions[i]->fa.get(); }
    // user and password are literal text (never URL-decoded); a user needs an explicit
    // password ("" is fine), so ~/.netrc and other sessions' passwords are never consulted.
    // verify=true reconnects and logs in non-blockingly: the call returns state VERIFYING.

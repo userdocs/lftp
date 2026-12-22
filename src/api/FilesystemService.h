@@ -256,6 +256,13 @@ public:
    int IdleWorkerCount() const { return workers.count(); }
    // Result memory that the operations of this context hold now.
    long long ResultBytesInUse() const { return context_bytes; }
+   // The objects besides a session's own that hold its connections: the idle
+   // workers and those of the operations, running or paused. For a reader of their
+   // state, until the next call or step. i is below AccessCount(); *session_id says
+   // whose it is, which need not exist any more. 0 for an operation without one
+   // (ended, or local).
+   int AccessCount() const { return workers.count() + ops.count(); }
+   const FileAccess *AccessAt(int i, const char **session_id) const;
 };
 
 } // namespace lftp_api

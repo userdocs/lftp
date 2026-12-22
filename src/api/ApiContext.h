@@ -22,6 +22,7 @@
 
 #include "lftp/api.h"
 #include "api/ApiEventBus.h"
+#include "api/ApiObservers.h"
 #include "api/ApiPolicy.h"
 #include "api/ApiStatus.h"
 #include "api/BookmarkAliasCacheService.h"
@@ -36,6 +37,8 @@ class ApiContext {
    // Members are destroyed from the last to the first: each may use those above it.
    ApiPolicy policy;
    ApiEventBus events;                          // before every service that publishes to it
+   ApiSettingObserver setting_watch;            // before the services: their setting changes count
+   ApiSessionObserver session_watch;
    SettingsService settings;
    BookmarkAliasCacheService bookmarks_cache;   // before sessions: SessionSlotService refers to it
    SessionSlotService sessions;
@@ -49,6 +52,9 @@ class ApiContext {
 
    // For a caller that sleeps in SMTask::Block() between steps.
    void PlanWakeUp() const;
+   // Gives session_watch the level of every object that acts for a session: its
+   // own FileAccess, its idle worker and those of its operations.
+   void LookAtSessions();
 
 public:
    ApiContext();
@@ -67,6 +73,14 @@ public:
    // Nor does starting a job.
    JobQueueService &Jobs() { return jobs; }
    ApiEventBus &Events() { return events; }
+   const ApiSessionObserver &SessionWatch() const { return session_watch; }
+
+   // Recording is switched here, not through Events(): the next step after a
+   // switch on reports every session that is connected then. `mask` and
+   // `progress_ms` (250 to 10 000; 0: 500) are both checked before either of
+   // them changes anything.
+   ApiStatus EnableEvents(unsigned mask, long progress_ms);
+   void DisableEvents();
 
    const ApiStatus &LastStatus() const { return last_status; }
    const char *LastErrorMessage() const;

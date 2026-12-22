@@ -1469,6 +1469,17 @@ int FilesystemService::StepWaitMs() const
    return wait;
 }
 
+const FileAccess *FilesystemService::AccessAt(int i, const char **session_id) const
+{
+   if(i < workers.count()) {
+      *session_id = workers[i]->session_id;
+      return workers[i]->fa.get();
+   }
+   const FsOperation *op = ops[i - workers.count()].get();
+   *session_id = op->SessionId();
+   return op->Access();
+}
+
 void FilesystemService::ReleaseSession(const char *session_id, bool cancel_running)
 {
    if(!api_has(session_id))

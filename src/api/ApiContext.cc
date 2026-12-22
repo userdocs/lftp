@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <string.h>
 #include "api/ApiContext.h"
+#include "api/ApiText.h"
 #include "api/FsOperation.h"
 #include "FileAccess.h"
 #include "Job.h"
@@ -347,6 +348,8 @@ void free_array(C *items, size_t count)
 ApiContext::ApiContext()
    : policy(),
      events(),
+     setting_watch(events),
+     session_watch(events),
      settings(policy),
      bookmarks_cache(policy),
      sessions(policy, bookmarks_cache),
@@ -419,9 +422,46 @@ int ApiContext::Step()
    // Right after TickOperations(), with no call in between: item errors are masked
    // with the password that their session has when the job takes them.
    jobs.Tick();
+   LookAtSessions();   // after everything that moves a connection from one object to another
    SMTask::CollectGarbage();
    PlanWakeUp();      // last: Schedule() empties what Block() waits for
    return SMTask::TaskCount();
+}
+
+ApiStatus ApiContext::EnableEvents(unsigned mask, long progress_ms)
+{
+   const long ms = progress_ms ? progress_ms : 500;
+   if(ms < 250 || ms > 10000)
+      return api_bad_arg("the progress interval is not 0 or 250 to 10000 ms", "progress_ms");
+   ApiStatus st = events.Enable(mask);   // changes nothing when it refuses the mask
+   if(!st.ok())
+      return st;
+   return jobs.SetProgressInterval(ms);
+}
+
+void ApiContext::DisableEvents()
+{
+   events.Disable();
+   // the observer cannot see a disable that is undone before its next look
+   session_watch.Restart();
+}
+
+void ApiContext::LookAtSessions()
+{
+   if(!session_watch.Begin())
+      return;
+   for(int i = 0; i < sessions.SessionCount(); i++) {
+      const char *id = sessions.SessionIdAt(i);
+      session_watch.See(id, api_connection_level(sessions.SessionAccessAt(i)));
+      // only for sessions that exist: a closed one is gone, whatever still runs for it
+      for(int j = 0; j < filesystem.AccessCount(); j++) {
+         const char *owner = 0;
+         const FileAccess *fa = filesystem.AccessAt(j, &owner);
+         if(fa && !strcmp(owner, id))
+            session_watch.See(id, api_connection_level(fa));
+      }
+   }
+   session_watch.End();
 }
 
 void ApiContext::PlanWakeUp() const

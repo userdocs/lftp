@@ -145,6 +145,8 @@ public:
    const ApiFsOperation &Info() const { return rec; }
    const char *Id() const { return rec.op_id.get(); }
    const char *SessionId() const { return rec.session_id.get(); }
+   // The object that has the connection of a running operation; 0 when it has ended or is local.
+   const FileAccess *Access() const { return backend.get() ? backend.get()->Access() : 0; }
    int EntryCount() const { return entries.count(); }
    // Memory held for work in progress (not results): 0 when the operation has ended.
    long long HeldBytes() const { return held_bytes; }
