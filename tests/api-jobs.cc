@@ -2491,6 +2491,62 @@ static void test_item_errors_of_a_jobs_operation_are_masked()
    CHECK(!strcmp(S(errors[0]->path), "z-goodpass"));
 }
 
+// A job takes only the errors it does not have yet, so that none is masked twice.
+// Without the session its password cannot be looked for: the path is hidden.
+static void test_item_errors_from_an_index_and_without_the_session()
+{
+   JobFx f;
+   const char *paths[] = { "missing-1", "missing-2" };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 2;
+   FsStartOptions opt;
+   opt.owned = true;
+   ApiFsOperation op;
+   CHECK(f.fs.StartRm(f.sid, p, &op, &opt).ok());
+   xstring op_id;
+   op_id.set(S(op.op_id));
+   for(int i = 0; i < 10000 && op.state == LFTP_API_FS_RUNNING; i++) {
+      f.Step();
+      CHECK(f.fs.GetOperation(op_id, &op).ok());
+   }
+   xarray_p<ApiFsItemError> &errors = job_errors();
+   CHECK(f.fs.GetItemErrors(op_id, errors).ok() && errors.count() == 2);
+   CHECK(!strcmp(S(errors[0]->path), "missing-1"));
+   CHECK(f.fs.GetItemErrors(op_id, errors, 1).ok() && errors.count() == 1);
+   CHECK(!strcmp(S(errors[0]->path), "missing-2"));
+   CHECK(f.fs.GetItemErrors(op_id, errors, 2).ok() && errors.count() == 0);
+   CHECK(f.fs.GetItemErrors(op_id, errors, 5).ok() && errors.count() == 0);
+   expect_error(f.fs.GetItemErrors(op_id, errors, -1), LFTP_API_ERR_INVALID_ARGUMENT, "first");
+   CHECK(f.sessions.CloseSession(f.sid, true).ok());
+   CHECK(f.fs.GetItemErrors(op_id, errors).ok() && errors.count() == 2);
+   for(int i = 0; i < errors.count(); i++)
+      CHECK(!strcmp(S(errors[i]->path), "***") && *S(errors[i]->message));
+}
+
+static void test_a_job_behind_a_verifying_one_starts_at_the_next_tick()
+{
+   MockFtpServer srv;
+   add_remote_files(srv);
+   srv.tree.AddDir("/home/alice/dir");
+   srv.tree.AddFile("/home/alice/dir/x", "2");
+   JobFx f;
+   f.server = &srv;
+   xstring sid, first, second, ops[16];
+   open_job_ftp(f, sid);
+   f.Fill(ops);
+   f.Rm("x", 0, first, sid);
+   ApiSessionInfo info;
+   CHECK(f.sessions.ChangeRemoteDir(sid, "dir", true, &info).ok() && info.state == LFTP_API_SESSION_VERIFYING);
+   CHECK(f.fs.CancelOperation(ops[0]).ok());
+   f.Rm("f1", second);        // behind the older one
+   CHECK(f.State(first) == LFTP_API_JOB_WAITING && f.State(second) == LFTP_API_JOB_WAITING);
+   f.jobs.Tick();
+   CHECK(f.State(first) == LFTP_API_JOB_WAITING && f.State(second) == LFTP_API_JOB_RUNNING);
+   CHECK(f.Wait(first).state == LFTP_API_JOB_DONE && f.Wait(second).state == LFTP_API_JOB_DONE);
+}
+
 // ---- jobs in an ApiContext ---------------------------------------------------
 
 struct ContextFx {
@@ -3869,6 +3925,8 @@ int main(int argc, char **argv)
    test_destroyed_with_jobs_in_every_state();
    test_records_and_events_hold_no_password();
    test_item_errors_of_a_jobs_operation_are_masked();
+   test_item_errors_from_an_index_and_without_the_session();
+   test_a_job_behind_a_verifying_one_starts_at_the_next_tick();
    test_context_session_changes_cancel_jobs();
    test_a_verifying_login_cancels_jobs();
    test_context_destroyed_with_jobs();

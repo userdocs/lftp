@@ -388,9 +388,11 @@ void JobQueueService::TakeErrors(Rec *r)
    // static: clang-analyzer reports a false VirtualCall when a populated local
    // xarray_p is destroyed
    static xarray_p<ApiFsItemError> found;
-   if(!fs.GetItemErrors(r->info.op_id, found).ok())
+   // only the new ones: each masking costs, and the operation may have stopped
+   // storing them while its count of failures goes on
+   if(!fs.GetItemErrors(r->info.op_id, found, r->errors.count()).ok())
       return;
-   for(int i = r->errors.count(); i < found.count(); i++) {
+   for(int i = 0; i < found.count(); i++) {
       ApiFsItemError *e = new ApiFsItemError;
       copy_error(*found[i], *e);
       r->errors.append(e);

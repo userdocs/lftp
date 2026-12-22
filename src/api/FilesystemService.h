@@ -214,7 +214,8 @@ public:
    ApiStatus GetEntries(const char *op_id, long offset, long max_count, xarray_p<ApiFsEntry> &out) const;
    // The paths are the operands and names as they are, for the caller who gave them.
    // Those of an owned operation are masked for its session, as a job's record is.
-   ApiStatus GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out) const;
+   // Errors before index `first` are left out, and not masked either.
+   ApiStatus GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out, int first = 0) const;
    // An owned operation: CONFLICT, here and in ReleaseOperation().
    ApiStatus CancelOperation(const char *op_id);
    // RUNNING: CONFLICT. Gives the result memory back.

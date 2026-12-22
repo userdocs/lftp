@@ -1319,15 +1319,17 @@ ApiStatus FilesystemService::GetEntries(const char *op_id, long offset, long max
    return ApiStatus::Ok();
 }
 
-ApiStatus FilesystemService::GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out) const
+ApiStatus FilesystemService::GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out, int first) const
 {
    out.truncate();
    if(!api_has(op_id))
       return api_bad_arg("operation id is required", "op_id");
+   if(first < 0)
+      return api_bad_arg("first is negative", "first");
    FsOperation *op = FindOp(op_id);
    if(!op)
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such operation", "op_id");
-   for(int i = 0; i < op->ItemErrorCount(); i++) {
+   for(int i = first; i < op->ItemErrorCount(); i++) {
       const ApiFsItemError *src = op->ItemErrorAt(i);
       ApiFsItemError *copy = new ApiFsItemError;
       if(!op->IsOwned())
