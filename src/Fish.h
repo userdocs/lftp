@@ -106,6 +106,8 @@ class Fish : public SSH_Access
    void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
    void MakeListMarker();
    int ListDataSize(const char *b,int len,bool *full) const;
+   // A listing that is whole only when its own end marker has arrived.
+   bool MarkedListing() const { return mark_list_end && (mode==LONG_LIST || mode==LIST); }
 
    bool	 eof;
    bool	 encode_file;

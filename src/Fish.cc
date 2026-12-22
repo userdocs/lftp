@@ -683,7 +683,9 @@ int Fish::HandleReplies()
 	 if(eol) {
 	    xstring &e=xstring::get_tmp(err,eol-err);
 	    LogError(0,"%s",e.get());
-	    SetError(NO_FILE,e);
+	    // NO_FILE would say that there is nothing to list; a marked listing is
+	    // still unfinished here, and ssh may be reporting a lost connection.
+	    SetError(MarkedListing()?FATAL:NO_FILE,e);
 	    if(pty_recv_buf)
 	       pty_recv_buf->Skip(eol-err+1);
 	    return MOVED;
@@ -712,8 +714,9 @@ int Fish::HandleReplies()
       {
 	 LogError(0,_("Peer closed connection"));
 	 // Solaris' shell exists when is given with wrong directory
+	 // The "cd" before a marked listing was not answered to its end: see above.
 	 if(!RespQueueIsEmpty() && RespQueue[0]==EXPECT_CWD && message)
-	    SetError(NO_FILE,message);
+	    SetError(MarkedListing()?FATAL:NO_FILE,message);
 	 Disconnect();
 	 m=MOVED;
       }

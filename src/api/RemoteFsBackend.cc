@@ -69,6 +69,28 @@ static bool entry_is_ambiguous(const FileInfo &fi)
    return fi.TypeIs(FileInfo::DIRECTORY) && name[0] == ' ';
 }
 
+// A link whose target starts with a newline is printed with nothing after " -> ", and is
+// read as a link without a target whose name holds the arrow. The entry that has the name
+// before the arrow is then as likely a forged line as the real one.
+static void mark_split_links(FileSet &set)
+{
+   for(int i = 0; i < set.count(); i++) {
+      FileInfo *fi = set[i];
+      const char *name = fi->name;
+      if(!name || !fi->TypeIs(FileInfo::SYMLINK) || fi->Has(FileInfo::SYMLINK_DEF))
+         continue;
+      // The name can hold arrows of its own: every part before one is doubted.
+      for(const char *arrow = strstr(name, " -> "); arrow; arrow = strstr(arrow + 1, " -> ")) {
+         fi->ambiguous = true;
+         xstring before;
+         before.nset(name, static_cast<int>(arrow - name));
+         FileInfo *other = set.FindByName(before);
+         if(other)
+            other->ambiguous = true;
+      }
+   }
+}
+
 // lftp puts "./" before a name that starts with "~". Changing the name in place
 // would break the order of the set, so the set is rebuilt from copies.
 static FileInfo *plain_copy(const FileInfo &fi)
@@ -361,6 +383,8 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
          out->Add(copy);
       }
    }
+   if(distrust)
+      mark_split_links(*out);
    for(int i = 0; i < out->count(); i++) {
       FileInfo *fi = (*out)[i];
       if(fi->special && !fi->Has(FileInfo::TYPE))

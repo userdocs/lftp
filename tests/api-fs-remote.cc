@@ -4684,6 +4684,19 @@ static void test_fish_end_marker()
    }
 }
 
+// Rewrites the script of make_fish_script_with_ls: the shell's parent says nothing about
+// its end (a real ssh does not print "Killed"), and only `says`, where it is not empty,
+// reaches the terminal then, as ssh reports a lost connection.
+static void quiet_fish_script(const Dirs &d, const char *says, const char *script)
+{
+   xstring body, last("");
+   if(says[0])
+      last.setf("echo '%s' >&7\nsleep 0.2\n", says);
+   body.setf("#!/bin/sh\necho FISH:\ncd '%s/fish-root' || exit 1\nPATH='%s/fake-bin':\"$PATH\"\nexport PATH\n"
+             "exec 7>&2 2>/dev/null\n(exec /bin/sh)\n%s", d.root.get(), d.root.get(), last.get());
+   write_file(script, body);
+}
+
 // The connection ends in the middle of a listing: what came before is not a listing,
 // also when a second try would go on where the first one stopped.
 static void test_fish_cut_listing_is_an_error()
@@ -4699,6 +4712,7 @@ static void test_fish_cut_listing_is_an_error()
    ls_body.setf("#!/bin/sh\ncase \"$PWD\" in */sub) if [ ! -f '%s' ]; then : > '%s'; /bin/ls \"$@\" | head -4; "
                 "sleep 1; kill -9 $PPID; exit; fi;; esac\nexec /bin/ls \"$@\"\n", mark.get(), mark.get());
    make_fish_script_with_ls(d, d.sub("fish-root"), ls_body, script);
+   quiet_fish_script(d, "", script);
    set_fish_program(script);
    (void)ResMgr::Set("net:max-retries", 0, "5");
    (void)ResMgr::Set("net:reconnect-interval-base", 0, "1");
@@ -4731,6 +4745,144 @@ static void test_fish_cut_listing_is_an_error()
    }
    (void)ResMgr::Set("net:max-retries", 0, "1");
    (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
+}
+
+static const char *const terminal_says = "Connection to mock closed by remote host.";
+
+// The connection ends each time `sub` is listed, with and without a word on the terminal,
+// before and after a part of the listing: an error, never "nothing there".
+static void test_fish_dropped_listing()
+{
+   static const char *const says[] = { terminal_says, "" };
+   static const char *const before[] = { "", "/bin/ls \"$@\" | head -5; sleep 0.3;" };
+   static const char *const ops[] = { "list", "glob", "find", "mrm" };
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, "1");
+   for(int s = 0; s < 2; s++) for(int when = 0; when < 2; when++) for(int op = 0; op < 4; op++) {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
+      xstring path;
+      for(int i = 0; i < 6; i++) {
+         path.setf("%s/fish-root/sub/f%d.tmp", d.root.get(), i);
+         write_file(path, "x");
+      }
+      xstring ls_body, script;
+      ls_body.setf("#!/bin/sh\ncase \"$PWD\" in */sub) %s kill -9 $PPID; exit;; esac\nexec /bin/ls \"$@\"\n",
+                   before[when]);
+      make_fish_script_with_ls(d, d.sub("fish-root"), ls_body, script);
+      quiet_fish_script(d, says[s], script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      ScanRun r;
+      if(op == 0)
+         r.op = run_list(f, sid, list_params("sub"), id);
+      else if(op == 1)
+         r.op = run_glob(f, sid, "sub/*.tmp", id);
+      else if(op == 2)
+         r.op = run_find(f, sid, "sub", id);
+      else
+         s_rm(f, sid, r, "sub/*.tmp", true, false);
+      int left = 0;
+      struct stat st;
+      for(int i = 0; i < 6; i++) {
+         path.setf("%s/fish-root/sub/f%d.tmp", d.root.get(), i);
+         if(lstat(path, &st) == 0)
+            left++;
+      }
+      const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.error_code == LFTP_API_ERR_REMOTE_PROTOCOL
+                      && left == 6;
+      if(!ok) {
+         (void)fprintf(stderr, "drop %d, after data %d, %s: state %d code %d entries %ld left %d\n", s, when, ops[op],
+                       static_cast<int>(r.op.state), static_cast<int>(r.op.error_code), r.op.entry_count, left);
+         show_run(r);
+      }
+      CHECK(ok);
+      close_session(f, sid);
+   }
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
+}
+
+// A directory that is not there is still not there: its "cd" is answered.
+static void test_fish_missing_directory()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.tmp"), "a");
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   ApiFsOperation done = run_glob(f, sid, "nope/*.tmp", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 0 && done.items_failed == 0);
+   done = run_glob(f, sid, "nope", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 0 && done.items_failed == 0);
+   done = run_list(f, sid, list_params("nope"), id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   done = run_find(f, sid, "nope", id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   ScanRun r;
+   s_rm(f, sid, r, "nope/*.tmp", true, false);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   close_session(f, sid);
+}
+
+// The error that a listing of the session's directory ends with.
+static int listing_error(RemoteFixture &f, FileAccess *fa)
+{
+   fa->Open("", FileAccess::LONG_LIST);
+   Buffer got;
+   int res = FileAccess::DO_AGAIN;
+   for(int i = 0; i < PUMP_LIMIT && (res > 0 || res == FileAccess::DO_AGAIN); i++) {
+      pump(f);
+      res = fa->Read(&got, 4096);
+      if(res > 0)
+         got.SpaceAdd(res);
+   }
+   fa->Close();
+   return res;
+}
+
+// What the session itself reports, with the end marker and, as the command line, without:
+// the terminal says something while the listing is read; the shell answers the "cd" before
+// the listing with a line and ends.
+static void test_fish_dropped_listing_error_codes()
+{
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   for(int marked = 0; marked < 2; marked++) {
+      const int expected = marked ? FileAccess::FATAL : FileAccess::NO_FILE;
+      for(int at_cd = 0; at_cd < 2; at_cd++) {
+         Dirs d;
+         assert(mkdir(d.sub("fish-root"), 0700) == 0);
+         assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
+         xstring script;
+         if(at_cd) {
+            make_fish_script_piped(d, d.sub("fish-root"),
+                                   "sed -u '/^cd .*sub; echo/s/.*/echo gone; kill -9 $PPID; exit/' | /bin/sh", script);
+         } else {
+            make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nkill -9 $PPID\n", script);
+            quiet_fish_script(d, terminal_says, script);
+         }
+         set_fish_program(script);
+         RemoteFixture f;
+         SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockdroppedhost"));
+         CHECK(fa.get() != 0);
+         if(marked)
+            fa->MarkListEnd();
+         if(at_cd)
+            fa->Chdir("sub", false);
+         const int res = listing_error(f, fa.get_non_const());
+         if(res != expected)
+            (void)fprintf(stderr, "marked %d, at cd %d: %d\n", marked, at_cd, res);
+         CHECK(res == expected);
+      }
+   }
+   (void)ResMgr::Set("net:max-retries", 0, "1");
 }
 
 // What stays as it was: a link typed by the client is followed by reads and on the way
@@ -5491,6 +5643,46 @@ static void test_ftp_forged_listing_line()
    // a single chmod of a link that a forged line shows as a file
    MockFtpServer srv;
    ftp_trap_tree(srv, "link", "../precious/keep.txt", "a\n-rwxr-xr-x 2 u g 40 Jan  1  2020 link");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   MutCall c = m_chmod(f, sid, "victim/link", "777");
+   CHECK_CALL("ftp chmod of a forged file line", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(!srv.Saw("CHMOD"));
+   close_session(f, sid);
+}
+
+// A link whose target starts with a newline is printed with nothing after the arrow, and is
+// read as a link named "link -> ". The line forged for "link" then has no second one of its
+// name, and must not be believed.
+static void test_ftp_newline_target_link()
+{
+   for(int op = 0; op < TRAP_OPS; op++) {
+      MockFtpServer srv;
+      ftp_trap_tree(srv, "link", "\n/../../precious", "a\ndrwxr-xr-x 2 u g 40 Jan  1  2020 link");
+      srv.tree.AddDir("/home/alice/victim/\n");   // so that the link leads there
+      RemoteFixture f;
+      xstring sid;
+      open_alice(f, srv, sid);
+      ScanRun r;
+      run_trap(f, sid, r, op);
+      const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
+                      && has_error(r, "victim/link", LFTP_API_ERR_REMOTE_PROTOCOL) && !srv.Saw("keep.txt")
+                      && exists_in(srv, "/home/alice/precious/keep.txt")
+                      // the odd line itself is not believed either
+                      && (op != TRAP_RM || has_error(r, "victim/link -> ", LFTP_API_ERR_REMOTE_PROTOCOL));
+      if(!ok) {
+         (void)fprintf(stderr, "newline target, operation %d, sentinel %s\n", op,
+                       exists_in(srv, "/home/alice/precious/keep.txt") && !srv.Saw("keep.txt") ? "untouched" : "CHANGED");
+         show_run(r);
+      }
+      CHECK(ok);
+      close_session(f, sid);
+   }
+   // a single chmod of such a link, shown as a file by the forged line
+   MockFtpServer srv;
+   ftp_trap_tree(srv, "link", "\n/../../precious/keep.txt", "a\n-rwxr-xr-x 2 u g 40 Jan  1  2020 link");
+   srv.tree.AddDir("/home/alice/victim/\n");
    RemoteFixture f;
    xstring sid;
    open_alice(f, srv, sid);
@@ -7452,6 +7644,9 @@ int main(int argc, char **argv)
    RUN(test_fish_chmod_never_follows);
    RUN(test_fish_end_marker);
    RUN(test_fish_cut_listing_is_an_error);
+   RUN(test_fish_dropped_listing);
+   RUN(test_fish_missing_directory);
+   RUN(test_fish_dropped_listing_error_codes);
    RUN(test_fish_guard_controls);
    RUN(test_fish_marked_listing_waits);
    RUN(test_listed_duplicates_are_marked);
@@ -7465,6 +7660,7 @@ int main(int argc, char **argv)
    RUN(test_fish_forged_target_line);
    RUN(test_fish_forged_special_line);
    RUN(test_ftp_forged_listing_line);
+   RUN(test_ftp_newline_target_link);
    RUN(test_http_recursive);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);
