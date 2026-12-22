@@ -278,6 +278,11 @@ class MockFtpServer {
 
       const char *arg = strchr(line, ' ');
       arg = arg ? arg + 1 : "";
+      if(reject_pass && !c.logged_in && strncasecmp(line, "USER ", 5) && strncasecmp(line, "PASS ", 5)
+         && strncasecmp(line, "QUIT", 4)) {
+         Reply(c, "530 Please login with USER and PASS");
+         return;
+      }
       if(!strncasecmp(line, "USER ", 5)) {
          c.user.set(arg);
          c.logged_in = false;
@@ -307,7 +312,7 @@ class MockFtpServer {
             xstring msg;
             msg.setf("530 Login incorrect: see%%20ftp://bob:hunter2@h/x and [%s]", pw.get());
             Reply(c, msg);
-         } else if(mock_credentials_ok(user, arg)) {
+         } else if(!reject_pass && mock_credentials_ok(user, arg)) {
             c.logged_in = true;
             c.cwd.set(mock_home(user));
             Reply(c, "230 logged in");
@@ -499,6 +504,8 @@ class MockFtpServer {
          return;
       }
       for(;;) {
+         if(hold_in_order && held_ordinal == c.ordinal)
+            return;          // the lines after the held one wait with it
          // lftp sends a CR in a name as CR NUL: look for the end of the line
          // past any NUL (a line that holds one is cut at it when it is used)
          const char *start = c.in.get();
@@ -572,6 +579,8 @@ public:
    xstring deny_path;      // LIST of this one directory is refused
    xstring stall_verb;     // a command that starts like this is never answered
    xstring hold_verb;      // a command that starts like this waits for Release()
+   bool reject_pass;       // no password is accepted any more
+   bool hold_in_order;     // with hold_verb: nothing later on that connection is answered first
    int max_clients;        // further connections are refused with 421; 0: no limit
    int refused;            // how many were
 
@@ -581,6 +590,8 @@ public:
         deny_dir_list(false)
    {
       held_ordinal = 0;
+      hold_in_order = false;
+      reject_pass = false;
       max_clients = 0;
       refused = 0;
       log.set("");

@@ -980,6 +980,12 @@ public:
             Flush(clients[i]);
       }
    }
+   // The server loses every connection.
+   void DropAll()
+   {
+      for(int i = 0; i < MAX_CLIENTS; i++)
+         Drop(clients[i]);
+   }
    int OpenClients() const
    {
       int n = 0;

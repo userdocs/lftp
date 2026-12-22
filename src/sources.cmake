@@ -48,6 +48,8 @@ set(liblftp_api_la_SOURCES
   api/ApiAction.cc
   api/ApiEventBus.h
   api/ApiEventBus.cc
+  api/ApiObservers.h
+  api/ApiObservers.cc
   api/ApiClock.h
   api/JobQueueService.h
   api/JobQueueService.cc

@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,6 +33,7 @@
 #include "api/ApiClock.h"
 #include "api/ApiContext.h"
 #include "api/ApiEventBus.h"
+#include "api/ApiObservers.h"
 #include "api/ApiPolicy.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
@@ -3212,10 +3214,551 @@ static void test_core_jobs()
    test_core_jobs_are_listed_read_only();
 }
 
+// ---------------------------------------------------------------------------
+// ApiObservers: setting events, the level of a connection, session events
+// ---------------------------------------------------------------------------
+
+static const char *const no_value = 0;       // ResMgr::Set() with it unsets
+
+// "type:subject" for each event after `cursor`, which moves on.
+static void expect_observed(const ApiEventBus &bus, unsigned long long &cursor, const char *expected)
+{
+   ReadResult r(bus, cursor);
+   CHECK(r.code == LFTP_API_OK);
+   cursor = r.next;
+   xstring got;
+   got.set("");
+   for(int i = 0; i < r.ev.count(); i++) {
+      const ApiEvent &e = *r.ev[i];
+      const char *type = e.type == API_EVENT_SETTING_CHANGED ? "set"
+                         : e.type == API_EVENT_SESSION_CONNECTED ? "up"
+                         : e.type == API_EVENT_SESSION_DISCONNECTED ? "down" : "?";
+      got.appendf("%s:%s;", type, S(e.subject_id));
+      CHECK(!*S(e.text) && e.bytes_done == -1 && e.items_done == -1);
+   }
+   if(strcmp(got.get(), expected) != 0) {
+      (void)fprintf(stderr, "events \"%s\", expected \"%s\"\n", got.get(), expected);
+      CHECK(!"unexpected events");
+   }
+}
+
+static void test_setting_observer()
+{
+   ApiEventBus bus, other;
+   unsigned long long cursor = 0, other_cursor = 0;
+   ApiSettingObserver watch(bus);
+
+   CHECK(ResMgr::Set("net:limit-rate", 0, "1000") == 0);       // off: nothing
+   CHECK(bus.LastSeq() == 0);
+   CHECK(bus.Enable(API_EVENT_ALL & ~API_EVENT_SETTING_CHANGED).ok());
+   CHECK(ResMgr::Set("net:limit-rate", 0, "2000") == 0);
+   CHECK(bus.LastSeq() == 0);
+   CHECK(bus.Enable(API_EVENT_ALL).ok());
+
+   CHECK(ResMgr::Set("net:limit-rate", 0, "3000") == 0);
+   CHECK(ResMgr::Set("net:limit-rate", "example.org", "4000") == 0);
+   CHECK(ResMgr::Set("net:limit-r", 0, no_value) == 0);               // an abbreviation, and an unset
+   expect_observed(bus, cursor, "set:net:limit-rate;set:net:limit-rate;set:net:limit-rate;");
+   CHECK(ResMgr::Set("net:limit-rate", 0, no_value) == 0);            // nothing to unset: no change
+   CHECK(ResMgr::Set("net:limit-rate", 0, "not a number") != 0);
+   expect_observed(bus, cursor, "");
+
+   // a secret: the name only, never the value or the closure
+   CHECK(ResMgr::Set("http:cookie", "sentinel-host", "sid=sentinel-value") == 0);
+   ReadResult r(bus, cursor);
+   CHECK(r.ev.count() == 1 && r.ev[0]->type == API_EVENT_SETTING_CHANGED);
+   CHECK(r.ev[0]->subject_id.eq("http:cookie") && !*S(r.ev[0]->text));
+   expect_observed(bus, cursor, "set:http:cookie;");
+   CHECK(ResMgr::Set("http:cookie", "sentinel-host", no_value) == 0);
+   expect_observed(bus, cursor, "set:http:cookie;");
+
+   // "anything may have changed", and a name that is no setting
+   ResClient::ReconfigAll(0);
+   ResClient::ReconfigAll("");
+   ResClient::ReconfigAll("sentinel:not-a-setting");
+   ResClient::ReconfigAll("net:limit-r");                      // only full names are known
+   expect_observed(bus, cursor, "set:;set:;set:;set:;");
+
+   // one observer per context: each gets its own events
+   {
+      CHECK(other.Enable(API_EVENT_SETTING_CHANGED).ok());
+      ApiSettingObserver second(other);
+      CHECK(ResMgr::Set("net:limit-rate", 0, "5000") == 0);
+      expect_observed(bus, cursor, "set:net:limit-rate;");
+      expect_observed(other, other_cursor, "set:net:limit-rate;");
+   }
+   CHECK(ResMgr::Set("net:limit-rate", 0, no_value) == 0);
+   expect_observed(bus, cursor, "set:net:limit-rate;");
+   expect_observed(other, other_cursor, "");
+}
+
+struct Seen {
+   const char *id;
+   ApiConnLevel level;
+};
+
+static void look(ApiSessionObserver &o, const Seen *seen, int n)
+{
+   CHECK(o.Begin());
+   for(int i = 0; i < n; i++)
+      o.See(seen[i].id, seen[i].level);
+   o.End();
+}
+
+static void test_session_observer()
+{
+   ApiEventBus bus;
+   unsigned long long cursor = 0;
+   ApiSessionObserver o(bus);
+   const Seen up1[] = { { "s1", API_CONN_LOGGED_IN }, { "s2", API_CONN_NONE } };
+   const Seen none1[] = { { "s1", API_CONN_NONE }, { "s2", API_CONN_NONE } };
+   const Seen unsure[] = { { "s1", API_CONN_UNSURE }, { "s2", API_CONN_UNSURE } };
+
+   // off: nothing is compared
+   CHECK(!o.Begin());
+   o.See("s1", API_CONN_LOGGED_IN);
+   o.End();
+   CHECK(o.Looks() == 0 && o.Tracked() == 0 && bus.LastSeq() == 0);
+   CHECK(bus.Enable(API_EVENT_ALL & ~(API_EVENT_SESSION_CONNECTED | API_EVENT_SESSION_DISCONNECTED)).ok());
+   CHECK(!o.Begin());
+   o.End();
+   CHECK(o.Looks() == 0);
+
+   // switched on: the connected sessions are reported once
+   CHECK(bus.Enable(API_EVENT_ALL).ok());
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "");
+   CHECK(o.Looks() == 2);
+
+   // inside one step the connection may move between objects, in any order
+   const Seen over[] = { { "s1", API_CONN_NONE }, { "s1", API_CONN_LOGGED_IN }, { "s1", API_CONN_UNSURE } };
+   look(o, over, 3);
+   const Seen over2[] = { { "s1", API_CONN_LOGGED_IN }, { "s1", API_CONN_NONE } };
+   look(o, over2, 2);
+   expect_observed(bus, cursor, "");
+
+   // unsure keeps what was: it neither connects nor disconnects
+   look(o, unsure, 2);
+   expect_observed(bus, cursor, "");
+   look(o, none1, 2);
+   expect_observed(bus, cursor, "down:s1;");
+   look(o, unsure, 2);
+   look(o, none1, 2);
+   expect_observed(bus, cursor, "");
+
+   // a session that is gone, and one that appears connected
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+   const Seen adopted[] = { { "s3", API_CONN_LOGGED_IN } };
+   look(o, adopted, 1);
+   expect_observed(bus, cursor, "down:s1;up:s3;");
+   CHECK(o.Tracked() == 1);
+   look(o, 0, 0);
+   expect_observed(bus, cursor, "down:s3;");
+   CHECK(o.Tracked() == 0);
+
+   // switched off and on again: the level is told again
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+   CHECK(bus.Enable(API_EVENT_JOB_CREATED).ok());
+   CHECK(!o.Begin() && o.Tracked() == 0);
+   CHECK(bus.Enable(API_EVENT_ALL).ok());
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+   // the same when no step saw it off: the caller says so
+   bus.Disable();
+   CHECK(bus.Enable(API_EVENT_ALL).ok());
+   o.Restart();
+   cursor = bus.LastSeq();
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+
+   // the mask begins to include "connected"
+   o.Restart();
+   CHECK(bus.Enable(API_EVENT_SESSION_DISCONNECTED).ok());
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "");
+   CHECK(bus.Enable(API_EVENT_SESSION_DISCONNECTED | API_EVENT_SESSION_CONNECTED).ok());
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");
+   CHECK(bus.Enable(API_EVENT_SESSION_CONNECTED).ok());
+   look(o, none1, 2);
+   look(o, up1, 2);
+   expect_observed(bus, cursor, "up:s1;");                     // the "down" was not wanted
+   CHECK(bus.Enable(API_EVENT_SESSION_DISCONNECTED).ok());
+   look(o, up1, 2);
+   look(o, none1, 2);
+   expect_observed(bus, cursor, "down:s1;");
+}
+
+// One FileAccess against the mocks; the level is looked at after every step.
+struct ConnFx {
+   MockFtpServer *ftp;
+   MockHttpServer *http;
+   SMTaskRef<FileAccess> fa;
+   bool was_in;                // LOGGED_IN has been seen since the last Forget()
+   bool was_none;              // NONE has
+
+   ConnFx(const char *proto, const char *host, int port, const char *user, const char *pass,
+          MockFtpServer *f = 0, MockHttpServer *h = 0)
+      : ftp(f), http(h), was_in(false), was_none(false)
+   {
+      fa = FileAccess::New(proto);
+      CHECK(fa != 0);
+      char number[16];
+      (void)snprintf(number, sizeof(number), "%d", port);
+      fa->Connect(host, port > 0 ? number : 0);
+      fa->Login(user, pass);
+   }
+   ApiConnLevel Level() const { return api_connection_level(fa.get()); }
+   void Forget() { was_in = was_none = false; }
+   void Step()
+   {
+      if(ftp)
+         ftp->Step();
+      if(http)
+         http->Step();
+      SMTask::Schedule();
+      const ApiConnLevel level = Level();
+      was_in |= level == API_CONN_LOGGED_IN;
+      was_none |= level == API_CONN_NONE;
+      SMTask::CollectGarbage();
+      usleep(300);
+   }
+   void Pump(int n)
+   {
+      for(int i = 0; i < n; i++)
+         Step();
+   }
+   void Until(ApiConnLevel want, int line = __builtin_LINE())
+   {
+      for(int i = 0; i < 20000; i++) {
+         if(Level() == want)
+            return;
+         Step();
+      }
+      (void)fprintf(stderr, "line %d: level %d, wanted %d, status \"%s\"\n", line, static_cast<int>(Level()),
+                    static_cast<int>(want), fa->CurrentStatus());
+      CHECK(!"the level was not reached");
+   }
+   // Changes the directory and returns the result; the connection is kept.
+   int Run(const char *path)
+   {
+      fa->Chdir(path);
+      fa->DontSleep();          // no delay before a reconnection
+      int res = FA::IN_PROGRESS;
+      for(int i = 0; i < 20000 && res == FA::IN_PROGRESS; i++) {
+         Step();
+         res = fa->Done();
+      }
+      CHECK(res != FA::IN_PROGRESS);
+      fa->Close();
+      return res;
+   }
+};
+
+static void write_text(const char *path, const char *text)
+{
+   FILE *f = fopen(path, "w");
+   CHECK(f != 0 && fputs(text, f) >= 0 && fclose(f) == 0);
+}
+
+// A port of the loopback that nothing listens on.
+static int closed_port()
+{
+   int port = 0;
+   int fd = mock_listen(&port);
+   CHECK(fd >= 0 && close(fd) == 0);
+   return port;
+}
+
+// Logged in and idle, then closed by net:idle, which is read at the login.
+static void check_idle_disconnect(const char *proto, const char *host, int port, const char *path,
+                                  MockHttpServer *http = 0)
+{
+   CHECK(ResMgr::Set("net:idle", 0, "0") == 0);
+   {
+      ConnFx c(proto, host, port, "test", "pw", 0, http);
+      CHECK(c.Run(path) == FA::OK);
+      CHECK(c.Level() == API_CONN_LOGGED_IN);
+      c.Until(API_CONN_NONE);
+   }
+   CHECK(ResMgr::Set("net:idle", 0, no_value) == 0);
+}
+
+static void test_ftp_level(const char *sync_mode)
+{
+   CHECK(ResMgr::Set("ftp:sync-mode", 0, sync_mode) == 0);
+   {
+      MockFtpServer srv;
+      srv.tree.AddFile("/home/alice/f", "data", 0644);
+      srv.hold_verb.set("PASS");
+      srv.hold_in_order = true;                        // as a server, with pipelined commands
+      ConnFx c("ftp", "127.0.0.1", srv.Port(), "alice", "goodpass", &srv);
+      CHECK(c.Level() == API_CONN_NONE);
+      c.fa->Chdir("/home");
+      for(int i = 0; i < 20000 && !srv.Saw("PASS "); i++)
+         c.Step();
+      c.Pump(50);
+      CHECK(srv.Saw("PASS ") && c.fa->IsConnected() && !c.was_in);   // the password is not yet accepted
+      srv.Release();
+      for(int i = 0; i < 20000 && c.fa->Done() == FA::IN_PROGRESS; i++)
+         c.Step();
+      CHECK(c.fa->Done() == FA::OK);
+      c.fa->Close();
+      c.Until(API_CONN_LOGGED_IN);
+
+      // a transfer on the same connection never looks like a disconnect
+      c.Forget();
+      srv.stall_data = true;
+      c.fa->Open("/home/alice/f", FA::RETRIEVE);
+      for(int i = 0; i < 20000 && !srv.Saw("RETR "); i++)
+         c.Step();
+      c.Until(API_CONN_LOGGED_IN);
+      c.Pump(50);
+      CHECK(c.Level() == API_CONN_LOGGED_IN && !c.was_none);
+      c.fa->Close();
+      srv.stall_data = false;
+
+      // the server drops the connection
+      srv.DropAll();
+      c.Until(API_CONN_NONE);
+
+   }
+   {
+      // an idle disconnect (the setting is read when the object logs in)
+      MockFtpServer srv;
+      CHECK(ResMgr::Set("net:idle", 0, "0") == 0);
+      // with QUIT, an idle time of 0 never gets as far as sending it
+      CHECK(ResMgr::Set("ftp:use-quit", 0, "no") == 0);
+      ConnFx c("ftp", "127.0.0.1", srv.Port(), "alice", "goodpass", &srv);
+      CHECK(c.Run("/home") == FA::OK);
+      CHECK(c.Level() == API_CONN_LOGGED_IN);
+      c.Until(API_CONN_NONE);
+      c.Pump(50);
+      CHECK(ResMgr::Set("net:idle", 0, no_value) == 0);
+      CHECK(ResMgr::Set("ftp:use-quit", 0, no_value) == 0);
+      CHECK(srv.OpenClients() == 0 && c.Level() == API_CONN_NONE);
+   }
+   {
+      // a wrong password never counts, not even on the connection that stays open
+      MockFtpServer srv;
+      ConnFx c("ftp", "127.0.0.1", srv.Port(), "alice", "wrongpass", &srv);
+      CHECK(c.Run("/home") == FA::LOGIN_FAILED);
+      c.Pump(300);
+      CHECK(!c.was_in && c.Level() != API_CONN_LOGGED_IN);
+      c.fa->Open("", FA::CONNECT_VERIFY);
+      c.Pump(100);
+      c.fa->Close();
+      c.Pump(100);
+      CHECK(!c.was_in);
+   }
+   {
+      // the password stops working, with the home already known
+      MockFtpServer srv;
+      ConnFx c("ftp", "127.0.0.1", srv.Port(), "alice", "goodpass", &srv);
+      CHECK(c.Run("/home") == FA::OK);
+      srv.DropAll();
+      c.Until(API_CONN_NONE);
+      srv.reject_pass = true;
+      c.Forget();
+      CHECK(c.Run("/srv") == FA::LOGIN_FAILED);
+      c.Pump(100);
+      CHECK(!c.was_in && c.Level() != API_CONN_LOGGED_IN);
+
+      // a command right behind PASS, with no directory change between them
+      ConnFx d("ftp", "127.0.0.1", srv.Port(), "alice", "goodpass", &srv);
+      d.fa->Open("/srv/x", FA::REMOVE);
+      d.fa->DontSleep();
+      for(int i = 0; i < 2000 && d.fa->Done() == FA::IN_PROGRESS; i++)
+         d.Step();
+      CHECK(d.fa->Done() == FA::LOGIN_FAILED && d.Level() == API_CONN_NONE);
+      d.fa->Close();
+      d.Pump(100);
+      CHECK(!d.was_in && d.Level() != API_CONN_LOGGED_IN);
+   }
+   {
+      // connections in the making
+      MockFtpServer srv;
+      srv.stall_verb.set("USER");
+      ConnFx c("ftp", "127.0.0.1", srv.Port(), "alice", "goodpass", &srv);
+      c.fa->Chdir("/home");
+      for(int i = 0; i < 20000 && !srv.Saw("USER "); i++)
+         c.Step();
+      c.Pump(50);
+      CHECK(c.fa->IsConnected() && c.Level() == API_CONN_NONE && !c.was_in);
+
+      int port = 0;
+      int silent = mock_listen(&port);                        // accepts, and never greets
+      ConnFx g("ftp", "127.0.0.1", port, "alice", "goodpass");
+      g.fa->Chdir("/home");
+      g.Pump(200);
+      CHECK(g.fa->IsConnected() && g.Level() == API_CONN_NONE && !g.was_in);
+      g.fa->Close();
+      CHECK(close(silent) == 0);
+
+      ConnFx r("ftp", "127.0.0.1", closed_port(), "alice", "goodpass");
+      r.fa->Chdir("/home");
+      r.Pump(100);
+      CHECK(!r.was_in && r.Level() == API_CONN_NONE);
+      r.fa->Close();
+   }
+   CHECK(ResMgr::Set("ftp:sync-mode", 0, no_value) == 0);
+}
+
+static void test_http_level()
+{
+   static const char *const protos[] = { "http", "hftp" };
+   for(int p = 0; p < 2; p++) {
+      MockHttpServer srv;
+      srv.tree.AddDir("/d");
+      // hftp is FTP through an HTTP proxy
+      ConnFx c(protos[p], "127.0.0.1", srv.Port(), 0, 0, 0, &srv);
+      if(p == 1) {
+         xstring proxy;
+         proxy.setf("http://127.0.0.1:%d", srv.Port());
+         CHECK(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+      }
+      CHECK(c.Level() == API_CONN_NONE);
+      c.fa->Chdir("/d");
+      c.Until(API_CONN_LOGGED_IN);                            // a socket that is open
+      c.fa->Close();
+      c.Pump(50);
+      srv.DropAll();
+      c.Until(API_CONN_NONE);
+      c.fa->Chdir("/d");
+      c.fa->DontSleep();
+      c.Until(API_CONN_LOGGED_IN);
+      c.fa->Close();
+      check_idle_disconnect(protos[p], "127.0.0.1", srv.Port(), "/d", &srv);
+      if(p == 1)
+         CHECK(ResMgr::Set("hftp:proxy", 0, no_value) == 0);
+   }
+   ConnFx r("http", "127.0.0.1", closed_port(), 0, 0);
+   r.fa->Chdir("/d");
+   r.Pump(100);
+   CHECK(!r.was_in && r.Level() == API_CONN_NONE);
+   r.fa->Close();
+}
+
+// SFTP and FISH run a program in place of ssh.
+static void test_ssh_level()
+{
+   char self[4096];
+   const ssize_t len = readlink("/proc/self/exe", self, sizeof(self) - 1);
+   CHECK(len > 0);
+   self[len] = 0;
+   char dir[] = "/tmp/lftp-api-conn-XXXXXX";
+   CHECK(mkdtemp(dir) != 0);
+   xstring silent, shell, refusing, mortal, pid_file, body;
+   join_path(silent, dir, "silent.sh");
+   join_path(shell, dir, "shell.sh");
+   write_text(silent, "#!/bin/sh\nexec cat >/dev/null\n");
+   body.setf("#!/bin/sh\necho FISH:\ncd '%s' || exit 1\nexec /bin/sh\n", dir);
+   write_text(shell, body);
+   // asks twice, as ssh does after a wrong password
+   join_path(refusing, dir, "refusing.sh");
+   write_text(refusing, "#!/bin/sh\nprintf 'Password: ' >&2\nread x </dev/tty\nprintf 'Password: ' >&2\n"
+                        "exec cat >/dev/null\n");
+   // leaves its process id behind and becomes the server
+   join_path(pid_file, dir, "pid");
+   join_path(mortal, dir, "mortal.sh");
+   body.setf("#!/bin/sh\necho $$ >'%s'\nif test \"$1\" = fish; then exec '%s'; fi\nexec '%s' --mock-sftp plain\n",
+             pid_file.get(), shell.get(), self);
+   write_text(mortal, body);
+   CHECK(chmod(silent, 0700) == 0 && chmod(shell, 0700) == 0);
+   CHECK(chmod(refusing, 0700) == 0 && chmod(mortal, 0700) == 0);
+
+   static const char *const protos[] = { "sftp", "fish" };
+   for(int p = 0; p < 2; p++) {
+      xstring var, prog;
+      var.setf("%s:connect-program", protos[p]);
+      // a connection in the making: the program runs, the other side says nothing
+      CHECK(ResMgr::Set(var, 0, silent) == 0);
+      {
+         ConnFx c(protos[p], "mock-silent", 0, "test", "pw");
+         c.fa->Chdir(".");
+         for(int i = 0; i < 20000 && c.fa->IsConnected() < 2; i++)
+            c.Step();
+         c.Pump(100);
+         CHECK(c.fa->IsConnected() == 2 && c.Level() == API_CONN_NONE && !c.was_in);
+         c.fa->Close();
+         CHECK(c.Level() == API_CONN_NONE);
+      }
+      if(p == 0)
+         prog.setf("'%s' --mock-sftp 'plain'", self);
+      else
+         prog.set(shell);
+      CHECK(ResMgr::Set(var, 0, prog) == 0);
+      {
+         ConnFx c(protos[p], "mock-host", 0, "test", "pw");
+         CHECK(c.Level() == API_CONN_NONE);
+         c.fa->Chdir(".");
+         c.Until(API_CONN_LOGGED_IN);
+         c.Forget();
+         for(int i = 0; i < 20000 && c.fa->Done() == FA::IN_PROGRESS; i++)
+            c.Step();
+         CHECK(c.fa->Done() == FA::OK);
+         c.fa->Close();
+         c.Pump(50);
+         CHECK(c.Level() == API_CONN_LOGGED_IN && !c.was_none);
+         c.fa->Disconnect();
+         CHECK(c.Level() == API_CONN_NONE);
+         c.fa->Chdir(".");
+         c.fa->DontSleep();
+         c.Until(API_CONN_LOGGED_IN);
+         c.fa->Close();
+      }
+      check_idle_disconnect(protos[p], "mock-host", 0, ".");
+      CHECK(ResMgr::Set(var, 0, refusing) == 0);
+      {
+         ConnFx c(protos[p], "mock-host", 0, "test", "wrong");
+         CHECK(c.Run(".") == FA::LOGIN_FAILED);
+         c.Pump(50);
+         CHECK(!c.was_in && c.Level() == API_CONN_NONE);
+      }
+      prog.setf("'%s' %s", mortal.get(), protos[p]);
+      CHECK(ResMgr::Set(var, 0, prog) == 0);
+      {
+         ConnFx c(protos[p], "mock-host", 0, "test", "pw");
+         (void)c.Run(".");                                  // any answer of the server
+         CHECK(c.Level() == API_CONN_LOGGED_IN);
+         FILE *f = fopen(pid_file, "r");
+         char line[32];
+         CHECK(f != 0 && fgets(line, sizeof(line), f) != 0 && fclose(f) == 0);
+         const pid_t pid = static_cast<pid_t>(strtol(line, 0, 10));
+         CHECK(pid > 1);
+         CHECK(kill(pid, SIGKILL) == 0);
+         c.Until(API_CONN_NONE);
+      }
+      CHECK(ResMgr::Set(var, 0, no_value) == 0);
+   }
+   remove_all(dir);
+}
+
+static void test_observers()
+{
+   test_setting_observer();
+   test_session_observer();
+   CHECK(api_connection_level(0) == API_CONN_NONE);
+   {
+      SMTaskRef<FileAccess> local(FileAccess::New("file"));
+      CHECK(local != 0 && api_connection_level(local.get()) == API_CONN_NONE);
+   }
+   test_ftp_level("on");
+   test_ftp_level("off");
+   test_http_level();
+   test_ssh_level();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-jobs";
    program_name = argc > 0 ? argv[0] : fallback_prog;
+   if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
+      return mock_sftp_main(argv[2]);              // test_observers() runs this program as ssh
    FileAccess::ClassInit();
    // Never touch ~/.local/share/lftp/bookmarks from unit tests.
    CHECK(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
@@ -3268,5 +3811,6 @@ int main(int argc, char **argv)
    test_a_verifying_login_cancels_jobs();
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
+   test_observers();
    return 0;
 }
