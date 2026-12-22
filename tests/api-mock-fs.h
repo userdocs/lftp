@@ -561,6 +561,10 @@ class MockHttpServer {
       xstring esc, href;
       Escape(path, esc);
       href.set(esc.get());
+      // For an href that starts with "/~" core copies from a null pointer (HttpDirXML.cc,
+      // a sanitizer error); written "/./~" the entry is listed under the same name.
+      if(href.begins_with("/~"))
+         href.set_substr(0, 1, "/./");
       if(n->IsDir() && href.last_char() != '/')
          href.append('/');
       xml.appendf("<D:response><D:href>%s</D:href><D:propstat><D:prop>", href.get());
@@ -643,8 +647,10 @@ class MockHttpServer {
       const char *sp2 = strchr(sp1 + 1, ' ');
       target.nset(sp1 + 1, static_cast<int>((sp2 ? sp2 : request_line.get() + request_line.length()) - (sp1 + 1)));
       // Through a proxy the target is an absolute URL: only its path matters here.
-      if(!strncmp(target.get(), "http://", 7)) {
-         const char *slash = strchr(target.get() + 7, '/');
+      // "ftp://" is what hftp (FTP through an HTTP proxy) asks for.
+      const int scheme_len = !strncmp(target.get(), "http://", 7) ? 7 : !strncmp(target.get(), "ftp://", 6) ? 6 : 0;
+      if(scheme_len) {
+         const char *slash = strchr(target.get() + scheme_len, '/');
          xstring cut;
          cut.set(slash ? slash : "/");
          target.set(cut.get());

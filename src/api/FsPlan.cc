@@ -653,6 +653,18 @@ bool FsMutateOperation::StageScanMatch()
       return true;
    }
    const FsScanNode &m = *match_dirs[match_at++];
+   // A match that no request can name is an item error of its own; a walk that
+   // cannot start would end the operation, and the other matches are processed.
+   const ApiStatus named = Backend()->CheckAddressable(m.resolved, field);
+   if(!named.ok()) {
+      Failed(m, named);
+      tick_items++;
+      if(plan_cut) {
+         Stop(plan_too_large());
+         return false;
+      }
+      return true;
+   }
    StartWalk(false);
    in_matches = true;
    ApiStatus st = walk->StartDirectory(m);

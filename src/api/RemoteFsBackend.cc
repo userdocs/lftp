@@ -25,6 +25,56 @@
 
 namespace lftp_api {
 
+// True when `path`, read from the directory `cwd`, names or passes through an entry
+// "~" at the root. A leading "~" is the home, which is the root over HTTP.
+static bool passes_root_tilde(const char *cwd, const char *path)
+{
+   xstring full;
+   if(path[0] == '/' || path[0] == '~')
+      full.set(path);
+   else
+      full.vset(cwd, "/", path, NULL);
+   const char *p = full.get();
+   if(p[0] == '~' && (p[1] == '/' || p[1] == 0))
+      p++;
+   int depth = 0;
+   while(*p) {
+      const size_t n = strcspn(p, "/");
+      if(n == 2 && p[0] == '.' && p[1] == '.') {
+         if(depth > 0)
+            depth--;
+      } else if(n > 0 && !(n == 1 && p[0] == '.')) {
+         if(depth == 0 && n == 1 && p[0] == '~')
+            return true;
+         depth++;
+      }
+      p += n;
+      if(*p)
+         p++;
+   }
+   return false;
+}
+
+ApiStatus RemoteFsBackend::CheckAddressable(const char *path, const char *field) const
+{
+   const char *proto = fa->GetProto();
+   if(strcmp(proto, "http") != 0 && strcmp(proto, "https") != 0 && strcmp(proto, "hftp") != 0)
+      return ApiStatus::Ok();
+   const char *cwd = api_nz(origin.path.get());
+   bool refused = passes_root_tilde(cwd, path);
+   if(!refused && origin.is_file) {
+      // HTTP reads a relative path next to a directory that it takes for a file
+      // (a session opened without the final "/").
+      xstring parent, leaf;
+      fs_split(cwd, parent, leaf);
+      refused = passes_root_tilde(parent, path);
+   }
+   if(refused)
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+                              "an entry named \"~\" at the root cannot be addressed over HTTP", field);
+   return ApiStatus::Ok();
+}
+
 RemoteFsBackend::RemoteFsBackend(FileAccess *access)
    : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false)
 {
@@ -54,6 +104,12 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    info.unset();
    result.unset();
    fa->Close();
+   const ApiStatus allowed = CheckAddressable(resolved, "path");
+   if(!allowed.ok()) {
+      name_from_server = false;
+      state = IDLE;
+      return allowed;
+   }
    fa->SetCwd(origin);
    GetFileInfo *g = new GetFileInfo(ref, resolved, itself);
    g->DontPrependPath();
@@ -77,6 +133,9 @@ ApiStatus RemoteFsBackend::StartRead(const char *resolved, long long offset)
    state = IDLE;
    if(offset < 0)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "offset is negative", "offset");
+   const ApiStatus allowed = CheckAddressable(resolved, "path");
+   if(!allowed.ok())
+      return allowed;
    xstring parent, leaf;
    fs_split(resolved, parent, leaf);
    if(!fs_name_is_operable(leaf, false))
@@ -106,6 +165,11 @@ ApiStatus RemoteFsBackend::StartMutation(const FsMutation &m)
    state = IDLE;
    if(!api_has(m.path))
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "path is empty", "path");
+   ApiStatus allowed = CheckAddressable(m.path, "path");
+   if(allowed.ok() && m.kind == FsMutation::RENAME && api_has(m.path2))
+      allowed = CheckAddressable(m.path2, "to");
+   if(!allowed.ok())
+      return allowed;
    fa->SetCwd(origin);
    switch(m.kind) {
    case FsMutation::MAKE_DIR:

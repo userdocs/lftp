@@ -68,6 +68,11 @@ public:
 
    bool IsLocal() const { return false; }
    const char *Protocol() const { return fa->GetProto(); }
+   // HTTP, HTTPS and HFTP: core sends a path that starts with "/~" without it
+   // (Http::DirFile), so "/~" would be the root and "/~/x" would be "/x". A path
+   // that leads there is INVALID_ARGUMENT; StartList, StartRead and StartMutation
+   // ask before anything is sent.
+   ApiStatus CheckAddressable(const char *path, const char *field) const;
    // Nothing is looked up here: the operand goes to the server as typed, relative
    // to the clone's directory. An empty operand is ".".
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);

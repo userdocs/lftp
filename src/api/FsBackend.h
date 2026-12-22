@@ -53,6 +53,12 @@ public:
    virtual const char *Protocol() const { return "file"; }
    // follow_leaf: reads that may act on a symlink's target. No network access.
    virtual ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved) = 0;
+   // Not Ok for a resolved path that no request of this backend can name; the Start
+   // calls refuse it with the same status. Ok by default.
+   virtual ApiStatus CheckAddressable(const char * /*resolved*/, const char * /*field*/) const
+   {
+      return ApiStatus::Ok();
+   }
    // need: FileInfo bits the caller cannot do without; the backend may ask the server for each missing one
    virtual ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need) = 0;
    // Bounds what the next StartList of a directory reads (0: no limit); the next

@@ -5001,6 +5001,413 @@ static void test_http_absolute_tilde_operands()
    close_session(f, sid);
 }
 
+// ---------------------------------------------------------------------------
+// HTTP: an entry named "~" at the root
+// ---------------------------------------------------------------------------
+
+// Core's Http::DirFile takes a leading "/~" for the home, which is the root: it sends
+// "/~" as "/" and "/~/x" as "/x". The API refuses every operand that resolves to such a path.
+static const char *const TILDE_ROOT_MESSAGE = "an entry named \"~\" at the root cannot be addressed over HTTP";
+
+static void tilde_root_tree(MockHttpServer &srv, bool tilde_is_dir)
+{
+   srv.tree.AddFile("/keep", "keep");
+   srv.tree.AddFile("/pub/x", "x");
+   srv.tree.AddFile("/pub/~", "below pub");
+   srv.tree.AddFile("/~bob/f", "bob");
+   if(tilde_is_dir)
+      srv.tree.AddFile("/~/inner", "inner");
+   else
+      srv.tree.AddFile("/~", "literal");
+}
+
+static bool tilde_root_intact(const MockHttpServer &srv, bool tilde_is_dir)
+{
+   return srv.tree.Has("/keep") && srv.tree.Has("/pub/x") && srv.tree.Has("/pub/~") && srv.tree.Has("/~bob/f")
+          && srv.tree.Has(tilde_is_dir ? "/~/inner" : "/~");
+}
+
+// True when the server was asked to change anything.
+static bool http_changed(const MockHttpServer &srv)
+{
+   const char *log = srv.log.get();
+   return log && (strstr(log, " DELETE ") || strstr(log, " MOVE ") || strstr(log, " MKCOL ") || strstr(log, " PUT "));
+}
+
+enum tilde_op_t {
+   T_RM, T_RM_R, T_MRM, T_MRM_R, T_MV_FROM, T_MV_TO, T_MMV_FROM, T_MMV_TO, T_MKDIR, T_MKDIR_P, T_CAT, T_LIST,
+   T_ITSELF, T_FIND, T_OPS
+};
+static const char *const tilde_op_names[T_OPS] = {
+   "rm", "rm -r", "mrm", "mrm -r", "mv from", "mv to", "mmv source", "mmv dest", "mkdir", "mkdir -p", "cat",
+   "list", "list itself", "find"
+};
+
+// One operation on the operand: the code it ends with, the refusal's or the first item error's.
+static lftp_api_err_t tilde_call(RemoteFixture &f, const char *sid, tilde_op_t op, const char *operand, xstring &message)
+{
+   MutCall c;
+   ScanRun r;
+   message.set("");
+   xstring below;
+   below.setf("%s/sub", operand);
+   switch(op) {
+   case T_RM: c = m_rm(f, sid, operand); break;
+   case T_MV_FROM: c = m_mv(f, sid, operand, "/moved"); break;
+   case T_MV_TO: c = m_mv(f, sid, "/keep", operand, true); break;
+   case T_MKDIR: c = m_mkdir(f, sid, operand); break;
+   case T_MKDIR_P: c = m_mkdir(f, sid, below, true); break;
+   case T_RM_R: s_rm(f, sid, r, operand, false, true); break;
+   case T_MRM: s_rm(f, sid, r, operand, true, false); break;
+   case T_MRM_R: s_rm(f, sid, r, operand, true, true); break;
+   case T_MMV_FROM: s_mmv(f, sid, r, operand, "/pub"); break;
+   case T_MMV_TO: s_mmv(f, sid, r, "/keep", operand); break;
+   default: {
+      ApiFsOperation started;
+      ApiStatus st;
+      if(op == T_CAT) {
+         lftp_api_fs_cat_params_t p;
+         memset(&p, 0, sizeof(p));
+         p.path = operand;
+         st = f.fs.StartCat(sid, p, &started);
+      } else if(op == T_FIND) {
+         lftp_api_fs_find_params_t p;
+         memset(&p, 0, sizeof(p));
+         p.path = operand;
+         st = f.fs.StartFind(sid, p, &started);
+      } else {
+         st = f.fs.StartList(sid, list_params(operand, op == T_ITSELF, true), &started);
+      }
+      if(!st.ok()) {
+         message.set(S(st.message));
+         return st.code;
+      }
+      xstring id(S(started.op_id));
+      const ApiFsOperation done = wait_op(f, id);
+      message.set(S(done.error_message));
+      assert(f.fs.ReleaseOperation(id).ok());
+      return done.error_code;
+   }
+   }
+   if(op == T_RM || op == T_MV_FROM || op == T_MV_TO || op == T_MKDIR || op == T_MKDIR_P) {
+      message.set(S(c.ran ? c.op.error_message : c.st.message));
+      return c.code();
+   }
+   message.set(S(r.st.ok() ? r.op.error_message : r.st.message));
+   return r.code();
+}
+
+// Each operand, with each of the operations, is refused and nothing on the server changes.
+// A fresh server each time: a shortened path destroys the tree.
+static void tilde_root_refused(const char *cwd, const char *const *operands, const tilde_op_t *ops, int op_count)
+{
+   for(int dir = 0; dir < 2; dir++) {
+      for(int o = 0; operands[o]; o++) {
+         for(int i = 0; i < op_count; i++) {
+            MockHttpServer srv;
+            tilde_root_tree(srv, dir != 0);
+            RemoteFixture f;
+            f.servers.http = &srv;
+            xstring url, sid, message;
+            http_url(srv, "", cwd, url);
+            open_session(f, url, sid);
+            const lftp_api_err_t code = tilde_call(f, sid, ops[i], operands[o], message);
+            const bool ok = code == LFTP_API_ERR_INVALID_ARGUMENT && !http_changed(srv)
+                            && tilde_root_intact(srv, dir != 0);
+            if(!ok)
+               (void)fprintf(stderr, "cwd \"%s\", \"~\" %s, %s %s: code %d \"%s\"\n", cwd,
+                             dir ? "directory" : "file", tilde_op_names[ops[i]], operands[o], static_cast<int>(code),
+                             message.get());
+            CHECK(ok);
+            close_session(f, sid);
+         }
+      }
+   }
+}
+
+// The operands that name the root's "~" from each kind of session directory: the root,
+// a directory below it and the default one (the home, which is the root).
+static void tilde_root_refused_all(const tilde_op_t *ops, int op_count)
+{
+   static const char *const root[] = { "/~", "//./~/", "~/~", "/pub/../~", "./~", "pub/../~", 0 };
+   static const char *const below[] = { "/~", "../~", "~/~", 0 };
+   static const char *const home[] = { "/~", "./~", "~/~", "pub/../~", 0 };
+   tilde_root_refused("/", root, ops, op_count);
+   tilde_root_refused("/pub/", below, ops, op_count);
+   tilde_root_refused("", home, ops, op_count);
+}
+
+#define TILDE_ROOT_TEST(name, ...) \
+   static void name() \
+   { \
+      static const tilde_op_t ops[] = { __VA_ARGS__ }; \
+      tilde_root_refused_all(ops, static_cast<int>(sizeof(ops) / sizeof(ops[0]))); \
+   }
+
+TILDE_ROOT_TEST(test_http_tilde_root_rm, T_RM, T_RM_R, T_MRM, T_MRM_R)
+TILDE_ROOT_TEST(test_http_tilde_root_mv, T_MV_FROM, T_MV_TO, T_MMV_FROM, T_MMV_TO)
+TILDE_ROOT_TEST(test_http_tilde_root_mkdir, T_MKDIR, T_MKDIR_P)
+TILDE_ROOT_TEST(test_http_tilde_root_read, T_CAT, T_LIST, T_ITSELF, T_FIND)
+
+// The refusal names its reason, and nothing at all is sent for a path below "/~".
+static void test_http_tilde_root_message()
+{
+   MockHttpServer srv;
+   tilde_root_tree(srv, true);
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid, message;
+   http_url(srv, "", "/", url);
+   open_session(f, url, sid);
+   static const tilde_op_t ops[] = { T_CAT, T_LIST, T_ITSELF, T_FIND, T_MKDIR };
+   for(int i = 0; i < static_cast<int>(sizeof(ops) / sizeof(ops[0])); i++) {
+      const lftp_api_err_t code = tilde_call(f, sid, ops[i], "/~/inner", message);
+      CHECK(code == LFTP_API_ERR_INVALID_ARGUMENT && !strcmp(message, TILDE_ROOT_MESSAGE));
+      CHECK(srv.log.length() == 0);
+   }
+   close_session(f, sid);
+}
+
+// A walk or a pattern that finds "~" at the root: an item error, its siblings are processed.
+// PROPFIND lists such a name; lftp's parser of an HTML index leaves every "~" name out.
+// A PROPFIND listing of the root also has the root itself under an empty name (core), which
+// is an item error of its own; "~bob" is left out here, as core lists the root for it.
+static void test_http_tilde_root_walk()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   for(int pass = 0; pass < 2; pass++) {
+      const char *cwd = pass ? "" : "/";
+      for(int dir = 0; dir < 2; dir++) {
+         MockHttpServer srv;
+         srv.EnablePropfind();
+         tilde_root_tree(srv, dir != 0);
+         srv.tree.Remove("/~bob/f");
+         srv.tree.Remove("/~bob");
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid, id;
+         http_url(srv, "", cwd, url);
+         open_session(f, url, sid);
+         if(dir) {
+            const ApiFsOperation found = run_find(f, sid, "/", id);
+            xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+            CHECK(find_entry(list, "keep") && find_entry(list, "x") && find_entry(list, "~"));
+            CHECK(!find_entry(list, "inner"));
+            xarray_p<ApiFsItemError> &errors = error_scratch();
+            assert(f.fs.GetItemErrors(id, errors).ok());
+            int refused = 0;
+            for(int i = 0; i < errors.count(); i++) {
+               if(!strcmp(S(errors[i]->path), "/~")) {
+                  CHECK(errors[i]->code == LFTP_API_ERR_INVALID_ARGUMENT
+                        && !strcmp(S(errors[i]->message), TILDE_ROOT_MESSAGE));
+                  refused++;
+               }
+            }
+            CHECK(refused == 1 && found.items_failed == errors.count() && errors.count() <= 2);
+         }
+         ScanRun r;
+         s_rm(f, sid, r, "/*", true, true);
+         CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed <= 2);
+         CHECK_RUN(r, has_error(r, "/~", LFTP_API_ERR_INVALID_ARGUMENT));
+         CHECK(srv.tree.Has(dir ? "/~/inner" : "/~"));
+         CHECK(!srv.tree.Has("/keep") && !srv.tree.Has("/pub"));
+         CHECK(!srv.Saw("DELETE / ") && !srv.Saw("DELETE /~ ") && !srv.Saw("DELETE /~/"));
+         close_session(f, sid);
+      }
+   }
+   // without recursion, the names of the backend's own form ("./~"), and mmv
+   for(int which = 0; which < 3; which++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      tilde_root_tree(srv, false);
+      srv.tree.Remove("/~bob/f");
+      srv.tree.Remove("/~bob");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      http_url(srv, "", "/", url);
+      open_session(f, url, sid);
+      ScanRun r;
+      if(which == 2)
+         s_mmv(f, sid, r, "/*", "/pub");
+      else
+         s_rm(f, sid, r, which ? "*" : "/*", true, false);
+      CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_ok >= 1);
+      CHECK(has_error(r, which == 1 ? "./~" : "/~", LFTP_API_ERR_INVALID_ARGUMENT));
+      CHECK(srv.tree.Has("/~") && srv.tree.Has("/pub/x") && !srv.Saw("DELETE / ") && !srv.Saw("MOVE / ")
+            && !srv.Saw("MOVE /~ "));
+      CHECK(which == 2 ? srv.tree.Has("/pub/keep") : !srv.tree.Has("/keep"));
+      close_session(f, sid);
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+   // the HTML index: whatever it lists, "~" stays and the root is not deleted
+   for(int dir = 0; dir < 2; dir++) {
+      MockHttpServer srv;
+      tilde_root_tree(srv, dir != 0);
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/", url);
+      open_session(f, url, sid);
+      const ApiFsOperation listed = run_list(f, sid, list_params("/", false, true), id);
+      CHECK(listed.state == LFTP_API_FS_DONE);
+      (void)fprintf(stderr, "^html index, \"~\" %s: %s\n", dir ? "directory" : "file",
+                    find_entry(fetch_entries(f, id), "~") ? "listed" : "not listed");
+      ScanRun r;
+      s_rm(f, sid, r, "/*", true, true);
+      CHECK(r.st.ok() && !srv.tree.Has("/keep") && srv.tree.Has(dir ? "/~/inner" : "/~"));
+      CHECK(!srv.Saw("DELETE / ") && !srv.Saw("DELETE /~ ") && !srv.Saw("DELETE /~/"));
+      close_session(f, sid);
+   }
+}
+
+// A rename target that mmv composes: the "~" of a directory, moved into the root.
+static void test_http_tilde_root_mmv_target()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);   // it lists the "~"
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/x", "x");
+   srv.tree.AddFile("/pub/~", "below pub");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   ScanRun r;
+   s_mmv(f, sid, r, "/pub/*", "/");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 1, 1));
+   CHECK(srv.tree.Has("/x") && srv.tree.Has("/pub/~") && !srv.tree.Has("/~") && !srv.Saw("MOVE /pub/~ "));
+   close_session(f, sid);
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// A session opened without the final "/" has a "file" as its directory: a relative
+// operand is read next to it, so "./~" from "/pub" is the root's "~".
+static void test_http_tilde_root_file_cwd()
+{
+   static const char *const operands[] = { "./~", "~/~", 0 };
+   static const tilde_op_t ops[] = { T_RM, T_RM_R, T_MRM_R, T_MV_FROM, T_MKDIR, T_CAT };
+   tilde_root_refused("/pub", operands, ops, static_cast<int>(sizeof(ops) / sizeof(ops[0])));
+}
+
+// What keeps working: the home (the root), "~bob" at the root and "~" below a directory.
+static void test_http_tilde_allowed()
+{
+   static const char *const cwds[] = { "/", "/pub/", "", "/~/pub/" };
+   for(int c = 0; c < 4; c++) {
+      MockHttpServer srv;
+      tilde_root_tree(srv, true);
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id, message;
+      http_url(srv, "", cwds[c], url);
+      open_session(f, url, sid);
+      // the session's own directory, and the home as a start of a listing
+      static const char *const starts[] = { 0, ".", "~", "~/pub", "/~bob", "/pub" };
+      for(int i = 0; i < 6; i++) {
+         const ApiFsOperation done = run_list(f, sid, list_params(starts[i], false, true), id);
+         if(done.state != LFTP_API_FS_DONE)
+            (void)fprintf(stderr, "cwd \"%s\", list %s: %d \"%s\"\n", cwds[c], starts[i] ? starts[i] : "(none)",
+                          static_cast<int>(done.error_code), S(done.error_message));
+         CHECK(done.state == LFTP_API_FS_DONE);
+      }
+      const ApiFsOperation found = run_find(f, sid, "~/pub", id);
+      CHECK(found.state == LFTP_API_FS_DONE && found.items_failed == 0);
+      xstring bytes;
+      lftp_api_fs_cat_params_t cp;
+      memset(&cp, 0, sizeof(cp));
+      static const char *const files[] = { "~/keep", "/~bob/f", "/pub/~", "~/pub/~" };
+      static const char *const content[] = { "keep", "bob", "below pub", "below pub" };
+      for(int i = 0; i < 4; i++) {
+         cp.path = files[i];
+         bytes.set(content[i]);
+         check_cat(f, sid, cp, bytes);
+      }
+      // rm and mrm take "~/x"; mkdir, mv and mmv refuse every "~" operand by their own rule
+      MutCall m = m_rm(f, sid, "~/keep");
+      CHECK_CALL("rm ~/keep", m, m.done());
+      ScanRun r;
+      s_rm(f, sid, r, "~/~bob/f*", true, false);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(!srv.tree.Has("/keep") && !srv.tree.Has("/~bob/f"));
+      srv.tree.AddFile("/~bob/f", "bob");
+      m = m_mkdir(f, sid, "/~bob/made/deep", true);
+      CHECK_CALL("mkdir -p below ~bob", m, m.done());
+      m = m_mkdir(f, sid, "/pub/sub/~", true);
+      CHECK_CALL("mkdir -p ~ below a directory", m, m.done());
+      CHECK(srv.tree.IsDir("/pub/sub/~"));
+      m = m_mv(f, sid, "/pub/~", "/pub/moved");
+      CHECK_CALL("mv /pub/~", m, m.done());
+      m = m_mv(f, sid, "/pub/moved", "/pub/~");
+      CHECK_CALL("mv onto /pub/~", m, m.done());
+      m = m_rm(f, sid, "/~bob/f");
+      CHECK_CALL("rm /~bob/f", m, m.done());
+      m = m_rm(f, sid, "/pub/~");
+      CHECK_CALL("rm /pub/~", m, m.done());
+      CHECK(srv.tree.Has("/~/inner") && !srv.tree.Has("/pub/~") && !srv.tree.Has("/~bob/f"));
+      close_session(f, sid);
+   }
+}
+
+// FTP through an HTTP proxy: the home is "~", the proxy's login directory.
+static void test_hftp_tilde_root()
+{
+   assert(ResMgr::Set("hftp:use-type", 0, "no") == 0);
+   static const char *const root[] = { "/~", "~/~", "./~", "/~/inner", "pub/../~", 0 };
+   static const tilde_op_t ops[] = { T_RM, T_RM_R, T_MRM_R, T_MV_FROM, T_MV_TO, T_MKDIR, T_LIST, T_CAT, T_FIND };
+   for(int dir = 0; dir < 3; dir++) {   // 2: the allowed calls
+      for(int o = 0; root[o]; o++) {
+         for(int i = 0; i < static_cast<int>(sizeof(ops) / sizeof(ops[0])); i++) {
+            if(dir == 2 && (o || i))
+               continue;
+            MockHttpServer srv;
+            tilde_root_tree(srv, dir == 1);
+            RemoteFixture f;
+            f.servers.http = &srv;
+            xstring proxy, sid, id, message;
+            http_url(srv, "", "", proxy);
+            assert(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+            open_session(f, "hftp://127.0.0.1", sid);
+            if(dir == 2) {
+               ApiFsOperation done = run_list(f, sid, list_params(0, false, true), id);
+               CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 2);   // the proxy parser leaves out "~bob" and "~"
+               CHECK(find_entry(fetch_entries(f, id), "keep") && find_entry(fetch_entries(f, id), "pub"));
+               done = run_list(f, sid, list_params("~/pub", false, true), id);
+               CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), "x"));
+               CHECK(srv.Saw("GET ftp://127.0.0.1/pub/ "));
+               MutCall m = m_mkdir(f, sid, "pub/~");
+               CHECK_CALL("hftp mkdir over the file", m, m.failed_with(LFTP_API_ERR_CONFLICT));
+               // rm does not take "~/x" here (where "~" is, is not known): reading does
+               lftp_api_fs_cat_params_t cp;
+               memset(&cp, 0, sizeof(cp));
+               xstring bytes;
+               cp.path = "~/~bob/f";
+               bytes.set("bob");
+               check_cat(f, sid, cp, bytes);
+               cp.path = "pub/~";
+               bytes.set("below pub");
+               check_cat(f, sid, cp, bytes);
+               m = m_rm(f, sid, "pub/~");
+               CHECK_CALL("hftp rm pub/~", m, m.done());
+               CHECK(!srv.tree.Has("/pub/~") && srv.tree.Has("/~"));
+            } else {
+               const lftp_api_err_t code = tilde_call(f, sid, ops[i], root[o], message);
+               const bool ok = code == LFTP_API_ERR_INVALID_ARGUMENT && !http_changed(srv)
+                               && tilde_root_intact(srv, dir != 0);
+               if(!ok)
+                  (void)fprintf(stderr, "hftp, \"~\" %s, %s %s: code %d \"%s\"\n", dir ? "directory" : "file",
+                                tilde_op_names[ops[i]], root[o], static_cast<int>(code), message.get());
+               CHECK(ok);
+            }
+            close_session(f, sid);
+         }
+      }
+   }
+   assert(ResMgr::Set("hftp:proxy", 0, "") == 0);
+   assert(ResMgr::Set("hftp:use-type", 0, "yes") == 0);
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -5110,5 +5517,15 @@ int main(int argc, char **argv)
    RUN(test_sftp_absolute_tilde_operands);
    RUN(test_fish_absolute_tilde_operands);
    RUN(test_http_absolute_tilde_operands);
+   RUN(test_http_tilde_root_rm);
+   RUN(test_http_tilde_root_mv);
+   RUN(test_http_tilde_root_mkdir);
+   RUN(test_http_tilde_root_read);
+   RUN(test_http_tilde_root_message);
+   RUN(test_http_tilde_root_walk);
+   RUN(test_http_tilde_root_mmv_target);
+   RUN(test_http_tilde_root_file_cwd);
+   RUN(test_http_tilde_allowed);
+   RUN(test_hftp_tilde_root);
    return 0;
 }
