@@ -348,6 +348,54 @@ void clear_c(lftp_api_queue_t *item)
    free_text(item->name);
 }
 
+void fill_c(const ApiScheduleInfo &src, lftp_api_schedule_t *dst)
+{
+   dst->schedule_id = dup_text(src.id);
+   dst->type = dup_text(src.type);
+   dst->label = dup_text(src.label);
+   dst->session_id = dup_text(src.session_id);
+   dst->params.repeat = src.params.repeat ? 1 : 0;
+   dst->params.at_sec = src.params.at_sec;
+   dst->params.delay_ms = src.params.delay_ms;
+   dst->params.max_count = src.params.max_count;
+   dst->params.stop = static_cast<lftp_api_repeat_stop_t>(src.params.stop);
+   dst->runs = src.runs;
+   dst->last_job_id = dup_text(src.last_job_id);
+   dst->last_state = src.last_state;
+   dst->next_run_ms = src.next_run_ms;
+   dst->ended = src.ended ? 1 : 0;
+}
+
+void clear_c(lftp_api_schedule_t *item)
+{
+   free_text(item->schedule_id);
+   free_text(item->type);
+   free_text(item->label);
+   free_text(item->session_id);
+   free_text(item->last_job_id);
+}
+
+void fill_c(const ApiEvent &src, lftp_api_event_t *dst)
+{
+   dst->seq = src.seq;
+   dst->type = static_cast<lftp_api_event_type_t>(src.type);
+   dst->time_ms = src.time_ms;
+   dst->subject_id = dup_text(src.subject_id);
+   dst->text = dup_text(src.text);
+   dst->bytes_done = src.bytes_done;
+   dst->bytes_total = src.bytes_total;
+   dst->rate_bps = src.rate_bps;
+   dst->eta_sec = src.eta_sec;
+   dst->items_done = src.items_done;
+   dst->items_total = src.items_total;
+}
+
+void clear_c(lftp_api_event_t *item)
+{
+   free_text(item->subject_id);
+   free_text(item->text);
+}
+
 // Shared marshalling of one object or one array into a caller-owned C copy.
 template<typename C, typename Cpp>
 void export_one(const Cpp &src, C **out)
@@ -855,6 +903,19 @@ ApiStatus ApiContext::SetParallel(const char *queue_id, int n)
    return jobs.SetParallel(queue_id, n);
 }
 
+ApiStatus ApiContext::CreateSchedule(const lftp_api_action_t *action, const ApiScheduleParams &params,
+                                     ApiScheduleInfo *out)
+{
+   API_SEAL_FIRST();
+   return jobs.CreateSchedule(action, params, out);
+}
+
+ApiStatus ApiContext::DeleteSchedule(const char *schedule_id)
+{
+   API_SEAL_FIRST();
+   return jobs.DeleteSchedule(schedule_id);
+}
+
 #undef API_SEAL_FIRST
 
 } // namespace lftp_api
@@ -992,6 +1053,24 @@ lftp_api_err_t control_queue(lftp_api_ctx_t *ctx, const char *queue_id,
 {
    return control_by_id(ctx, queue_id, control, "queue id is required", "queue_id");
 }
+
+// The public values are those of the services.
+#define SAME_VALUE(c_name, cpp_name) \
+   static_assert(static_cast<int>(c_name) == static_cast<int>(lftp_api::cpp_name), "public value of " #cpp_name)
+SAME_VALUE(LFTP_API_REPEAT_ALWAYS, API_REPEAT_ALWAYS);
+SAME_VALUE(LFTP_API_REPEAT_UNTIL_OK, API_REPEAT_UNTIL_OK);
+SAME_VALUE(LFTP_API_REPEAT_WHILE_OK, API_REPEAT_WHILE_OK);
+SAME_VALUE(LFTP_API_EVENT_JOB_CREATED, API_EVENT_JOB_CREATED);
+SAME_VALUE(LFTP_API_EVENT_JOB_STATE_CHANGED, API_EVENT_JOB_STATE_CHANGED);
+SAME_VALUE(LFTP_API_EVENT_JOB_PROGRESS, API_EVENT_JOB_PROGRESS);
+SAME_VALUE(LFTP_API_EVENT_JOB_COMPLETED, API_EVENT_JOB_COMPLETED);
+SAME_VALUE(LFTP_API_EVENT_JOB_FAILED, API_EVENT_JOB_FAILED);
+SAME_VALUE(LFTP_API_EVENT_QUEUE_UPDATED, API_EVENT_QUEUE_UPDATED);
+SAME_VALUE(LFTP_API_EVENT_SETTING_CHANGED, API_EVENT_SETTING_CHANGED);
+SAME_VALUE(LFTP_API_EVENT_SESSION_CONNECTED, API_EVENT_SESSION_CONNECTED);
+SAME_VALUE(LFTP_API_EVENT_SESSION_DISCONNECTED, API_EVENT_SESSION_DISCONNECTED);
+SAME_VALUE(LFTP_API_EVENT_ALL, API_EVENT_ALL);
+#undef SAME_VALUE
 
 } // namespace
 
@@ -2072,6 +2151,104 @@ void lftp_api_queue_free(lftp_api_queue_t *queue)
 void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count)
 {
    lftp_api::free_array(items, count);
+}
+
+// Schedules. Create and delete seal, after the NULL checks; the list does not.
+lftp_api_err_t lftp_api_schedule_create(
+   lftp_api_ctx_t *ctx, const lftp_api_action_t *action, const lftp_api_schedule_params_t *params,
+   lftp_api_schedule_t **out_schedule)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_schedule, "out_schedule");
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!action) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "action is required", "action"));
+   }
+   if(!params) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "params pointer is null", "params"));
+   }
+   lftp_api::ApiScheduleParams p;
+   p.repeat = params->repeat != 0;
+   p.at_sec = params->at_sec;
+   p.delay_ms = params->delay_ms;
+   p.max_count = params->max_count;
+   // copied as bytes: a C caller can put any int there, and the service refuses
+   // it before anything reads it as the enum
+   static_assert(sizeof(p.stop) == sizeof(params->stop), "both enums are an int");
+   memcpy(&p.stop, &params->stop, sizeof(p.stop));
+   lftp_api::ApiScheduleInfo schedule;
+   lftp_api::ApiStatus st = ctx->impl.CreateSchedule(action, p, &schedule);
+   return return_one(ctx, st, schedule, out_schedule);
+}
+
+lftp_api_err_t lftp_api_schedule_delete(lftp_api_ctx_t *ctx, const char *schedule_id)
+{
+   return control_by_id(ctx, schedule_id, &lftp_api::ApiContext::DeleteSchedule,
+                        "schedule id is required", "schedule_id");
+}
+
+lftp_api_err_t lftp_api_schedule_list(
+   lftp_api_ctx_t *ctx, lftp_api_schedule_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiScheduleInfo> items;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().ListSchedules(items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+void lftp_api_schedule_free(lftp_api_schedule_t *schedule)
+{
+   lftp_api::free_one(schedule);
+}
+
+void lftp_api_schedule_array_free(lftp_api_schedule_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+// Events. Nothing here seals.
+lftp_api_err_t lftp_api_events_enable(lftp_api_ctx_t *ctx, unsigned mask, long progress_interval_ms)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.EnableEvents(mask, progress_interval_ms));
+}
+
+lftp_api_err_t lftp_api_events_disable(lftp_api_ctx_t *ctx)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   ctx->impl.DisableEvents();
+   return ctx->impl.RecordStatus(lftp_api::ApiStatus::Ok());
+}
+
+lftp_api_err_t lftp_api_events_read(
+   lftp_api_ctx_t *ctx, unsigned long long after_seq, unsigned mask, long max_count,
+   lftp_api_event_t **out_events, size_t *out_count,
+   unsigned long long *out_next_seq, unsigned long long *out_lost)
+{
+   if(out_next_seq)
+      *out_next_seq = 0;
+   if(out_lost)
+      *out_lost = 0;
+   lftp_api_err_t rc = begin_list(ctx, out_events, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!out_next_seq || !out_lost)
+      return reject_null_out(ctx, !out_next_seq ? "out_next_seq" : "out_lost");
+   xarray_p<lftp_api::ApiEvent> events;
+   lftp_api::ApiStatus st = ctx->impl.Events().Read(after_seq, mask, max_count, events,
+                                                    out_next_seq, out_lost);
+   return return_array(ctx, st, events, out_events, out_count);
+}
+
+void lftp_api_event_array_free(lftp_api_event_t *events, size_t count)
+{
+   lftp_api::free_array(events, count);
 }
 
 } // extern "C"

@@ -29,6 +29,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include "lftp/api.h"
 
@@ -3725,6 +3726,601 @@ static void test_m4_queue_fs_items()
    lftp_api_ctx_destroy(observer);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 4: schedules
+// ---------------------------------------------------------------------------
+
+static lftp_api_schedule_params_t at_once()
+{
+   lftp_api_schedule_params_t p;
+   memset(&p, 0, sizeof(p));   // a zeroed struct is one run at once
+   return p;
+}
+
+static lftp_api_schedule_params_t repeat_params(long long delay_ms, long max_count,
+                                                lftp_api_repeat_stop_t stop)
+{
+   lftp_api_schedule_params_t p = at_once();
+   p.repeat = 1;
+   p.delay_ms = delay_ms;
+   p.max_count = max_count;
+   p.stop = stop;
+   return p;
+}
+
+// Text fields are never NULL.
+static void check_schedule_text(const lftp_api_schedule_t *s)
+{
+   assert(s->schedule_id != 0 && s->type != 0 && s->label != 0);
+   assert(s->session_id != 0 && s->last_job_id != 0);
+}
+
+// Creates a schedule; the caller frees it.
+static lftp_api_schedule_t *create_schedule(lftp_api_ctx_t *ctx, const lftp_api_action_t &a,
+                                            const lftp_api_schedule_params_t &p)
+{
+   lftp_api_schedule_t *s = 0;
+   assert(lftp_api_schedule_create(ctx, &a, &p, &s) == LFTP_API_OK);
+   assert(s != 0);
+   check_schedule_text(s);
+   return s;
+}
+
+static void create_schedule_id(lftp_api_ctx_t *ctx, const lftp_api_action_t &a,
+                               const lftp_api_schedule_params_t &p, char *id, size_t size)
+{
+   lftp_api_schedule_t *s = create_schedule(ctx, a, p);
+   copy_text(id, size, s->schedule_id);
+   lftp_api_schedule_free(s);
+}
+
+// What changes in a schedule, read through the list.
+struct schedule_state {
+   long runs;
+   int last_state, ended;
+   long long next_run_ms;
+   char last_job_id[64];
+};
+
+static void read_schedule(lftp_api_ctx_t *ctx, const char *id, schedule_state *out)
+{
+   lftp_api_schedule_t *items = 0;
+   size_t count = 0;
+   assert(lftp_api_schedule_list(ctx, &items, &count) == LFTP_API_OK);
+   size_t i = 0;
+   while(i < count && strcmp(items[i].schedule_id, id) != 0)
+      i++;
+   assert(i < count);
+   check_schedule_text(&items[i]);
+   out->runs = items[i].runs;
+   out->last_state = items[i].last_state;
+   out->ended = items[i].ended;
+   out->next_run_ms = items[i].next_run_ms;
+   copy_text(out->last_job_id, sizeof(out->last_job_id), items[i].last_job_id);
+   lftp_api_schedule_array_free(items, count);
+}
+
+// Steps until the schedule has ended.
+static void wait_schedule(lftp_api_ctx_t *ctx, const char *id, schedule_state *out)
+{
+   for(int i = 0; i < 4000; i++) {
+      read_schedule(ctx, id, out);
+      if(out->ended)
+         return;
+      (void)lftp_api_ctx_step(ctx);
+      usleep(1000);
+   }
+   assert(!"the schedule did not end");
+}
+
+static void check_no_schedule(lftp_api_ctx_t *ctx)
+{
+   static lftp_api_schedule_t dummy;
+   lftp_api_schedule_t *items = &dummy;
+   size_t count = 7;
+   assert(lftp_api_schedule_list(ctx, &items, &count) == LFTP_API_OK);
+   assert(items == 0 && count == 0);   // an empty list is NULL and 0
+}
+
+static void test_m4_schedule_null_guards_and_free_helpers()
+{
+   const lftp_api_action_t a = sleep_action(0);
+   const lftp_api_schedule_params_t p = at_once();
+   static lftp_api_schedule_t dummy;
+   lftp_api_schedule_t *s = &dummy;
+   size_t count = 7;
+
+   // NULL ctx: refused, and every output is still zeroed
+   assert(lftp_api_schedule_create(0, &a, &p, &s) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(s == 0);
+   s = &dummy;
+   assert(lftp_api_schedule_list(0, &s, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(s == 0 && count == 0);
+   assert(lftp_api_schedule_delete(0, "sched-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   // NULL arguments and outputs: refused before the policy is sealed
+#define REFUSED_NULL(call) do { assert((call) == LFTP_API_ERR_INVALID_ARGUMENT); \
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0); assert(!is_sealed(ctx)); } while(0)
+   s = &dummy;
+   REFUSED_NULL(lftp_api_schedule_create(ctx, 0, &p, &s));
+   assert(s == 0);
+   s = &dummy;
+   REFUSED_NULL(lftp_api_schedule_create(ctx, &a, 0, &s));
+   assert(s == 0);
+   REFUSED_NULL(lftp_api_schedule_create(ctx, &a, &p, 0));
+   REFUSED_NULL(lftp_api_schedule_delete(ctx, 0));
+   count = 7;
+   REFUSED_NULL(lftp_api_schedule_list(ctx, 0, &count));
+   assert(count == 0);
+   s = &dummy;
+   REFUSED_NULL(lftp_api_schedule_list(ctx, &s, 0));
+   assert(s == 0);
+#undef REFUSED_NULL
+   check_no_schedule(ctx);
+   assert(!strcmp(lftp_api_last_error_message(ctx), "") && !is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   lftp_api_schedule_free(0);
+   lftp_api_schedule_array_free(0, 0);
+   lftp_api_schedule_array_free(0, 5);
+}
+
+// Create and delete seal, also when they are then refused.
+static void test_m4_schedule_calls_seal()
+{
+   const char *const ids[] = { "sched-999", "" };
+   const lftp_api_err_t why[] = { LFTP_API_ERR_NOT_FOUND, LFTP_API_ERR_INVALID_ARGUMENT };
+   for(int i = 0; i < 2; i++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      assert(!is_sealed(ctx));
+      assert(lftp_api_schedule_delete(ctx, ids[i]) == why[i]);
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0 && is_sealed(ctx));
+      lftp_api_ctx_destroy(ctx);
+   }
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   const lftp_api_schedule_params_t p = at_once();
+   lftp_api_schedule_t *s = 0;
+   assert(lftp_api_schedule_create(ctx, &a, &p, &s) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(s == 0 && is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   ctx = lftp_api_ctx_create();
+   lftp_api_schedule_free(create_schedule(ctx, sleep_action(0), p));
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+}
+
+// What is refused: the output is zeroed and nothing is made.
+static void test_m4_schedule_refusals()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   static lftp_api_schedule_t dummy;
+   const lftp_api_action_t a = sleep_action(0);
+
+   lftp_api_schedule_params_t bad[9];
+   for(int i = 0; i < 9; i++)
+      bad[i] = i < 4 ? at_once() : repeat_params(1000, 0, LFTP_API_REPEAT_ALWAYS);
+   bad[0].at_sec = -1;
+   bad[1].delay_ms = 1000;               // the three fields of "repeat" in "at"
+   bad[2].max_count = 1;
+   bad[3].stop = LFTP_API_REPEAT_UNTIL_OK;
+   bad[4].delay_ms = 99;
+   bad[5].delay_ms = 0;
+   bad[6].delay_ms = 365LL * 24 * 60 * 60 * 1000 + 1;
+   bad[7].max_count = -1;
+   bad[8].at_sec = -1;
+   for(int i = 0; i < 9; i++) {
+      lftp_api_schedule_t *s = &dummy;
+      assert(lftp_api_schedule_create(ctx, &a, &bad[i], &s) == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(s == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   }
+   // a stop rule that is none, set as a C caller can
+   const int stops[] = { 3, -1, 1000 };
+   for(int i = 0; i < 3; i++) {
+      for(int repeat = 0; repeat < 2; repeat++) {
+         lftp_api_schedule_params_t p = repeat ? repeat_params(1000, 0, LFTP_API_REPEAT_ALWAYS) : at_once();
+         static_assert(sizeof(p.stop) == sizeof(stops[i]), "the enum is an int");
+         memcpy(&p.stop, &stops[i], sizeof(p.stop));
+         lftp_api_schedule_t *s = &dummy;
+         assert(lftp_api_schedule_create(ctx, &a, &p, &s) == LFTP_API_ERR_INVALID_ARGUMENT);
+         assert(s == 0);
+      }
+   }
+   // the action is refused as by lftp_api_job_start()
+   const lftp_api_schedule_params_t p = at_once();
+   lftp_api_action_t refused = sleep_action(-1);
+   lftp_api_schedule_t *s = &dummy;
+   assert(lftp_api_schedule_create(ctx, &refused, &p, &s) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(s == 0);
+   refused = mkdir_action("s999", one_dir, 1);
+   s = &dummy;
+   assert(lftp_api_schedule_create(ctx, &refused, &p, &s) == LFTP_API_ERR_NOT_FOUND);
+   assert(s == 0);
+   check_no_schedule(ctx);
+
+   // any "repeat" but 0 is "repeat"
+   lftp_api_schedule_params_t many = repeat_params(1000, 0, LFTP_API_REPEAT_ALWAYS);
+   many.repeat = 7;
+   s = create_schedule(ctx, a, many);
+   assert(s->params.repeat == 1 && s->params.delay_ms == 1000);
+   lftp_api_schedule_free(s);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// A whole life in C: create, step, the runs, delete.
+static void test_m4_schedule_life()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_schedule_t *once = create_schedule(ctx, sleep_action(0), at_once());
+   assert(!strncmp(once->schedule_id, "sched-", 6));
+   assert(!strcmp(once->type, "sleep") && !strcmp(once->label, "sleep 0s"));
+   assert(!strcmp(once->session_id, "") && !strcmp(once->last_job_id, ""));
+   assert(once->params.repeat == 0 && once->params.at_sec == 0 && once->params.delay_ms == 0);
+   assert(once->params.max_count == 0 && once->params.stop == LFTP_API_REPEAT_ALWAYS);
+   assert(once->runs == 0 && once->last_state == -1 && once->ended == 0 && once->next_run_ms == 0);
+   lftp_api_job_t *jobs = 0;
+   size_t count = 7;
+   assert(lftp_api_job_list(ctx, 0, 0, &jobs, &count) == LFTP_API_OK);
+   assert(jobs == 0 && count == 0);   // only a step makes a run
+
+   schedule_state state;
+   wait_schedule(ctx, once->schedule_id, &state);
+   assert(state.runs == 1 && state.last_state == LFTP_API_JOB_DONE && state.next_run_ms == -1);
+   lftp_api_job_t *run = get_job(ctx, state.last_job_id);
+   assert(!strcmp(run->schedule_id, once->schedule_id) && !strcmp(run->queue_id, ""));
+   assert(run->state == LFTP_API_JOB_DONE);
+   lftp_api_job_free(run);
+
+   // the stop rules: a sleep is always DONE
+   char twice[64], until_ok[64], while_ok[64];
+   create_schedule_id(ctx, sleep_action(0), repeat_params(100, 2, LFTP_API_REPEAT_ALWAYS),
+                      twice, sizeof(twice));
+   create_schedule_id(ctx, sleep_action(0), repeat_params(100, 0, LFTP_API_REPEAT_UNTIL_OK),
+                      until_ok, sizeof(until_ok));
+   create_schedule_id(ctx, sleep_action(0), repeat_params(3600000, 0, LFTP_API_REPEAT_WHILE_OK),
+                      while_ok, sizeof(while_ok));
+   (void)lftp_api_ctx_step(ctx);
+   read_schedule(ctx, twice, &state);
+   assert(state.runs == 1 && state.ended == 0 && state.next_run_ms > 0);
+   read_schedule(ctx, until_ok, &state);
+   assert(state.runs == 1 && state.ended == 1);
+   read_schedule(ctx, while_ok, &state);
+   assert(state.runs == 1 && state.ended == 0 && state.next_run_ms > 0);
+   wait_schedule(ctx, twice, &state);
+   assert(state.runs == 2 && state.last_state == LFTP_API_JOB_DONE);
+
+   // a time to come: nothing runs, and every parameter comes back in its place
+   const long long at = static_cast<long long>(time(0)) + 3600;
+   lftp_api_schedule_params_t p = at_once();
+   p.at_sec = at;
+   lftp_api_schedule_t *later = create_schedule(ctx, sleep_action(5), p);
+   assert(later->params.at_sec == at && later->next_run_ms == at * 1000);
+   p = repeat_params(5000, 7, LFTP_API_REPEAT_WHILE_OK);
+   p.at_sec = at + 60;
+   lftp_api_schedule_t *timed = create_schedule(ctx, sleep_action(5), p);
+   assert(timed->params.repeat == 1 && timed->params.at_sec == at + 60 && timed->params.delay_ms == 5000);
+   assert(timed->params.max_count == 7 && timed->params.stop == LFTP_API_REPEAT_WHILE_OK);
+   assert(timed->next_run_ms == (at + 60) * 1000);
+   (void)lftp_api_ctx_step(ctx);
+   read_schedule(ctx, later->schedule_id, &state);
+   assert(state.runs == 0 && state.last_state == -1);
+
+   // all of them, in order of creation
+   lftp_api_schedule_t *items = 0;
+   assert(lftp_api_schedule_list(ctx, &items, &count) == LFTP_API_OK);
+   assert(count == 6 && !strcmp(items[0].schedule_id, once->schedule_id));
+   assert(!strcmp(items[1].schedule_id, twice) && !strcmp(items[5].schedule_id, timed->schedule_id));
+   assert(!strcmp(items[5].label, "sleep 5ms") && items[5].params.max_count == 7);
+
+   // delete: a run that goes on keeps the id
+   char busy[64];
+   create_schedule_id(ctx, sleep_action(3600000), at_once(), busy, sizeof(busy));
+   (void)lftp_api_ctx_step(ctx);
+   read_schedule(ctx, busy, &state);
+   assert(state.runs == 1 && state.last_state == LFTP_API_JOB_RUNNING && state.next_run_ms == -1);
+   assert(lftp_api_schedule_delete(ctx, busy) == LFTP_API_OK);
+   assert(!strcmp(lftp_api_last_error_message(ctx), ""));
+   assert(lftp_api_schedule_delete(ctx, busy) == LFTP_API_ERR_NOT_FOUND);
+   run = get_job(ctx, state.last_job_id);
+   assert(run->state == LFTP_API_JOB_RUNNING && !strcmp(run->schedule_id, busy));
+   lftp_api_job_free(run);
+   assert(lftp_api_job_kill(ctx, state.last_job_id) == LFTP_API_OK);
+
+   // a killed run ends its schedule
+   char killed[64];
+   create_schedule_id(ctx, sleep_action(3600000), repeat_params(100, 0, LFTP_API_REPEAT_ALWAYS),
+                      killed, sizeof(killed));
+   (void)lftp_api_ctx_step(ctx);
+   read_schedule(ctx, killed, &state);
+   assert(lftp_api_job_kill(ctx, state.last_job_id) == LFTP_API_OK);
+   read_schedule(ctx, killed, &state);
+   assert(state.ended == 1 && state.last_state == LFTP_API_JOB_CANCELLED);
+
+   // a kill that comes after the end of a run stops nothing: only a delete does
+   char goes_on[64];
+   create_schedule_id(ctx, sleep_action(10), repeat_params(3600000, 0, LFTP_API_REPEAT_ALWAYS),
+                      goes_on, sizeof(goes_on));
+   (void)lftp_api_ctx_step(ctx);
+   read_schedule(ctx, goes_on, &state);
+   usleep(20000);
+   assert(lftp_api_job_kill(ctx, state.last_job_id) == LFTP_API_ERR_CONFLICT);
+   read_schedule(ctx, goes_on, &state);
+   assert(state.ended == 0 && state.last_state == LFTP_API_JOB_DONE && state.next_run_ms > 0);
+   assert(lftp_api_schedule_delete(ctx, goes_on) == LFTP_API_OK);
+
+   // copies stay valid without the context, which may hold a run that goes on
+   create_schedule_id(ctx, sleep_action(3600000), at_once(), busy, sizeof(busy));
+   (void)lftp_api_ctx_step(ctx);
+   lftp_api_ctx_destroy(ctx);
+   assert(!strcmp(once->label, "sleep 0s") && !strcmp(items[5].type, "sleep"));
+   lftp_api_schedule_free(once);
+   lftp_api_schedule_free(later);
+   lftp_api_schedule_free(timed);
+   lftp_api_schedule_array_free(items, 6);
+}
+
+// A schedule of a session: its label hides the password, and closing the session
+// ends it.
+static void test_m4_schedule_of_a_session()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char sid[64];
+   open_url(ctx, "ftp://u:S3ntinel@127.0.0.1:1/", sid, sizeof(sid));
+   static const char *const secret_dir[] = { "x-S3ntinel" };
+   lftp_api_schedule_t *s = create_schedule(ctx, mkdir_action(sid, secret_dir, 1),
+                                            repeat_params(1000, 0, LFTP_API_REPEAT_ALWAYS));
+   assert(!strcmp(s->type, "fs.mkdir") && !strcmp(s->session_id, sid));
+   assert(contains(s->label, "mkdir") && contains(s->label, "***") && !contains(s->label, "S3ntinel"));
+   (void)lftp_api_ctx_step(ctx);
+   schedule_state state;
+   read_schedule(ctx, s->schedule_id, &state);
+   assert(state.runs == 1 && state.last_state == LFTP_API_JOB_RUNNING);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   read_schedule(ctx, s->schedule_id, &state);
+   assert(state.ended == 1 && state.last_state == LFTP_API_JOB_CANCELLED);
+   lftp_api_schedule_free(s);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 4: events
+// ---------------------------------------------------------------------------
+
+struct event_read {
+   lftp_api_event_t *events;
+   size_t count;
+   unsigned long long next, lost;
+};
+
+static event_read read_events(lftp_api_ctx_t *ctx, unsigned long long after, unsigned mask, long max_count)
+{
+   event_read r;
+   r.events = 0;
+   r.count = 7;
+   r.next = r.lost = 7;
+   assert(lftp_api_events_read(ctx, after, mask, max_count, &r.events, &r.count, &r.next, &r.lost)
+          == LFTP_API_OK);
+   assert((r.count > 0) == (r.events != 0));
+   for(size_t i = 0; i < r.count; i++)
+      assert(r.events[i].subject_id != 0 && r.events[i].text != 0);
+   return r;
+}
+
+static void free_events(event_read &r)
+{
+   lftp_api_event_array_free(r.events, r.count);
+}
+
+static void check_event(const lftp_api_event_t &e, lftp_api_event_type_t type, const char *subject,
+                        const char *text)
+{
+   assert(e.type == type && !strcmp(e.subject_id, subject) && !strcmp(e.text, text));
+}
+
+// A read that is refused: every output is zeroed.
+static void check_bad_read(lftp_api_ctx_t *ctx, unsigned long long after, unsigned mask, long max_count)
+{
+   static lftp_api_event_t dummy;
+   lftp_api_event_t *events = &dummy;
+   size_t count = 7;
+   unsigned long long next = 7, lost = 7;
+   assert(lftp_api_events_read(ctx, after, mask, max_count, &events, &count, &next, &lost)
+          == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(events == 0 && count == 0 && next == 0 && lost == 0);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+}
+
+static void test_m4_event_null_guards_and_free_helpers()
+{
+   static lftp_api_event_t dummy;
+   lftp_api_event_t *events = &dummy;
+   size_t count = 7;
+   unsigned long long next = 7, lost = 7;
+
+   assert(lftp_api_events_enable(0, LFTP_API_EVENT_ALL, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_events_disable(0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_events_read(0, 0, LFTP_API_EVENT_ALL, 0, &events, &count, &next, &lost)
+          == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(events == 0 && count == 0 && next == 0 && lost == 0);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   // each output NULL in turn: refused, and the others are zeroed
+   for(int i = 0; i < 4; i++) {
+      events = &dummy;
+      count = 7;
+      next = lost = 7;
+      assert(lftp_api_events_read(ctx, 0, LFTP_API_EVENT_ALL, 0, i == 0 ? 0 : &events, i == 1 ? 0 : &count,
+                                  i == 2 ? 0 : &next, i == 3 ? 0 : &lost) == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(i == 0 || events == 0);
+      assert(i == 1 || count == 0);
+      assert(i == 2 || next == 0);
+      assert(i == 3 || lost == 0);
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   }
+   // none of the three seals
+   event_read r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 0 && r.next == 0 && r.lost == 0);
+   assert(!strcmp(lftp_api_last_error_message(ctx), ""));
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, 0) == LFTP_API_OK);
+   assert(lftp_api_events_disable(ctx) == LFTP_API_OK);
+   assert(!is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   lftp_api_event_array_free(0, 0);
+   lftp_api_event_array_free(0, 5);
+}
+
+static void test_m4_event_refusals()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   const unsigned masks[] = { 0, LFTP_API_EVENT_ALL + 1, LFTP_API_EVENT_JOB_CREATED | (1u << 20), ~0u };
+   const long intervals[] = { -1, 1, 249, 10001 };
+   for(int i = 0; i < 4; i++) {
+      assert(lftp_api_events_enable(ctx, masks[i], 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+      assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, intervals[i]) == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   char qid[64];
+   create_queue(ctx, 0, 0, 1, qid, sizeof(qid));
+   event_read r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 0 && r.next == 0);   // a refusal records nothing
+
+   // a refused enable changes neither argument: the mask stays
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_JOB_CREATED, 250) == LFTP_API_OK);
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_QUEUE_UPDATED, 249) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_events_enable(ctx, 0, 10000) == LFTP_API_ERR_INVALID_ARGUMENT);
+   char id[64];
+   add_item(ctx, qid, sleep_action(0), -1, id, sizeof(id));
+   r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 1 && r.next == 1);
+   check_event(r.events[0], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s");
+   free_events(r);
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, 10000) == LFTP_API_OK);
+
+   check_bad_read(ctx, 0, 0, 0);
+   check_bad_read(ctx, 0, LFTP_API_EVENT_ALL + 1, 0);
+   check_bad_read(ctx, 0, LFTP_API_EVENT_ALL, -1);
+   check_bad_read(ctx, 0, LFTP_API_EVENT_ALL, 10001);
+   check_bad_read(ctx, 2, LFTP_API_EVENT_ALL, 0);
+   check_bad_read(ctx, ~0ull, LFTP_API_EVENT_ALL, 0);
+   r = read_events(ctx, 1, LFTP_API_EVENT_ALL, 10000);
+   assert(r.count == 0 && r.next == 1 && r.lost == 0);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// A whole life in C: record, read with a cursor, disable, record again.
+static void test_m4_event_life()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, 0) == LFTP_API_OK);
+   char qid[64], id[64];
+   create_queue(ctx, "q", 1, 1, qid, sizeof(qid));
+   assert(lftp_api_settings_set(ctx, "net:timeout", 0, "77") == LFTP_API_OK);
+   add_item(ctx, qid, sleep_action(0), -1, id, sizeof(id));
+
+   event_read all = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(all.count == 4 && all.next == 4 && all.lost == 0);
+   check_event(all.events[0], LFTP_API_EVENT_QUEUE_UPDATED, qid, "created");
+   check_event(all.events[1], LFTP_API_EVENT_SETTING_CHANGED, "net:timeout", "");
+   check_event(all.events[2], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s");
+   check_event(all.events[3], LFTP_API_EVENT_QUEUE_UPDATED, qid, "item_added");
+   for(size_t i = 0; i < all.count; i++) {
+      const lftp_api_event_t &e = all.events[i];
+      assert(e.seq == i + 1 && e.time_ms > 0);
+      assert(e.bytes_done == -1 && e.bytes_total == -1 && e.rate_bps == -1 && e.eta_sec == -1);
+      assert(e.items_done == -1);
+   }
+   assert(all.events[0].items_total == 0 && all.events[3].items_total == 1);
+   assert(all.events[1].items_total == -1 && all.events[2].items_total == -1);
+
+   // a full answer stops the cursor at its last event
+   event_read r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 1);
+   assert(r.count == 1 && r.next == 1);
+   free_events(r);
+   // the types left out are passed over
+   r = read_events(ctx, 0, LFTP_API_EVENT_QUEUE_UPDATED, 0);
+   assert(r.count == 2 && r.next == 4 && r.events[1].seq == 4);
+   free_events(r);
+
+   // run the item and follow it with the cursor
+   assert(lftp_api_queue_start(ctx, qid) == LFTP_API_OK);
+   lftp_api_job_t *job = wait_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_DONE);
+   lftp_api_job_free(job);
+   r = read_events(ctx, all.next, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 5 && r.next == 9 && r.lost == 0);
+   check_event(r.events[0], LFTP_API_EVENT_QUEUE_UPDATED, qid, "started");
+   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running");
+   check_event(r.events[2], LFTP_API_EVENT_QUEUE_UPDATED, qid, "item_removed");
+   check_event(r.events[3], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "done");
+   check_event(r.events[4], LFTP_API_EVENT_JOB_COMPLETED, id, "");
+   free_events(r);
+
+   // disable drops what is stored; the numbers go on
+   assert(lftp_api_events_disable(ctx) == LFTP_API_OK);
+   r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 0 && r.next == 9 && r.lost == 9);
+   r = read_events(ctx, 7, LFTP_API_EVENT_QUEUE_UPDATED, 0);
+   assert(r.count == 0 && r.next == 9 && r.lost == 2);   // of every type
+   r = read_events(ctx, 9, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 0 && r.next == 9 && r.lost == 0);
+   assert(lftp_api_queue_freeze(ctx, qid) == LFTP_API_OK);   // not recorded
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_QUEUE_UPDATED, 500) == LFTP_API_OK);
+   assert(lftp_api_queue_delete(ctx, qid) == LFTP_API_OK);
+   r = read_events(ctx, 9, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 1 && r.next == 10 && r.events[0].seq == 10);
+   check_event(r.events[0], LFTP_API_EVENT_QUEUE_UPDATED, qid, "deleted");
+
+   assert(lftp_api_settings_unset(ctx, "net:timeout", 0) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   // copies stay valid without the context
+   assert(!strcmp(all.events[1].subject_id, "net:timeout") && !strcmp(r.events[0].text, "deleted"));
+   free_events(all);
+   free_events(r);
+}
+
+// A job that fails: its events carry the error and the count of items.
+static void test_m4_event_failed_job()
+{
+   char root[256], made[300];
+   make_sandbox(root, sizeof(root));
+   join_path(made, sizeof(made), root, "d");
+   assert(mkdir(made, 0700) == 0);
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   char sid[64], id[64];
+   open_file_session(ctx, root, sid, sizeof(sid));
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_JOB_STATE_CHANGED | LFTP_API_EVENT_JOB_FAILED, 0)
+          == LFTP_API_OK);
+   lftp_api_job_t *job = start_job(ctx, mkdir_action(sid, one_dir, 1));   // it exists
+   copy_text(id, sizeof(id), job->job_id);
+   lftp_api_job_free(job);
+   job = wait_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_FAILED);
+   event_read r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
+   assert(r.count == 3 && r.lost == 0);
+   check_event(r.events[0], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running");
+   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "failed");
+   check_event(r.events[2], LFTP_API_EVENT_JOB_FAILED, id, job->error_message);
+   assert(r.events[2].items_done == 1 && r.events[2].items_total == -1);
+   free_events(r);
+   lftp_api_job_free(job);
+   lftp_api_ctx_destroy(ctx);
+   assert(rmdir(made) == 0 && rmdir(root) == 0);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -3774,5 +4370,14 @@ int main(int argc, char **argv)
    test_m4_queue_refusals();
    test_m4_queue_life();
    test_m4_queue_fs_items();
+   test_m4_schedule_null_guards_and_free_helpers();
+   test_m4_schedule_calls_seal();
+   test_m4_schedule_refusals();
+   test_m4_schedule_life();
+   test_m4_schedule_of_a_session();
+   test_m4_event_null_guards_and_free_helpers();
+   test_m4_event_refusals();
+   test_m4_event_life();
+   test_m4_event_failed_job();
    return 0;
 }

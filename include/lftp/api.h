@@ -873,22 +873,27 @@ void lftp_api_fs_data_free(void *data);
  * A job is an action (see "Actions" above) that was accepted, with its record.
  * lftp_api_job_start() accepts one to run now: it checks it and starts it at
  * once where it can. lftp_api_queue_add() accepts one to run when its turn
- * comes (see "Queues" below). Such an item of a queue is a job too, with the
- * same record and the same job calls. A job advances only inside
- * lftp_api_ctx_step(). Poll it with lftp_api_job_get(), read what failed with
- * lftp_api_job_errors() and drop its record with lftp_api_job_release(). The
- * ids are "job-<n>", never used again in a context. What is said below of
- * starting is about directly started jobs: an item of a queue, a sleep too, is
- * WAITING until its queue starts it.
+ * comes (see "Queues" below), and lftp_api_schedule_create() one from which a
+ * job is made for each run (see "Schedules" below). Such an item of a queue or
+ * run of a schedule is a job too, with the same record and the same job calls.
+ * A job advances only inside lftp_api_ctx_step(). Poll it with
+ * lftp_api_job_get() or follow its events (see "Events" below), read what
+ * failed with lftp_api_job_errors() and drop its record with
+ * lftp_api_job_release(). The ids are "job-<n>", never used again in a context.
+ * What is said below of starting is about directly started jobs: an item of a
+ * queue, a sleep too, is WAITING until its queue starts it; a run of a schedule
+ * is made when it is due, with the schedule's id in schedule_id, and then
+ * starts like a directly started job.
  *
  * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
  * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
  * ended job never changes again. A job is WAITING while there is no room for its
- * operation, or while its session is being verified; a sleep never waits. The
- * start call does not start a file system job past an older one that waits, but a
- * later step can: a job whose session is VERIFYING does not hold up the younger
- * ones of other sessions. The start call may return a job that is WAITING, RUNNING
- * or has ended already. A FAILED job says why in error_code and error_message.
+ * operation, or while its session is being verified; a directly started sleep
+ * never waits. The start call does not start a file system job past an older one
+ * that waits, but a later step can: a job whose session is VERIFYING does not
+ * hold up the younger ones of other sessions. The start call may return a job
+ * that is WAITING, RUNNING or has ended already. A FAILED job says why in
+ * error_code and error_message.
  *
  * Numbers and times: -1 means unknown or not yet, never 0. created_ms, start_ms
  * and end_ms are milliseconds since the Epoch. items_ok and items_failed count
@@ -898,13 +903,14 @@ void lftp_api_fs_data_free(void *data);
  *
  * Session and directory: a file system job works with the site and login of its
  * session and acts in the directory that the session had when the action was
- * accepted. A later lftp_api_session_cd() does not move it; the directory that
- * the session has when the job starts is protected as well. A session that is
- * VERIFYING accepts no action (CONFLICT), and a waiting job waits until the
- * verification has ended. lftp_api_session_login(), _anon() and _close() make
+ * accepted (for a run: when its schedule was created). A later
+ * lftp_api_session_cd() does not move it; the directory that the session has
+ * when the job starts is protected as well. A session that is VERIFYING accepts
+ * no action (CONFLICT), and a waiting job waits until the verification has
+ * ended. lftp_api_session_login(), _anon() and _close() make
  * the session's jobs that have not ended CANCELLED, waiting and suspended ones
  * too, at the same point at which they cancel its operations (see "Sessions"
- * above). A sleep belongs to no session.
+ * above), and end its schedules. A sleep belongs to no session.
  *
  * Operations: op_id names the operation of a file system job while the job is
  * RUNNING or SUSPENDED. lftp_api_fs_op_get(), _list(), _entries() and _errors()
@@ -940,8 +946,8 @@ void lftp_api_fs_data_free(void *data);
  * yet: the call then records the end), for suspend of a job that is not RUNNING,
  * resume of one that is not SUSPENDED and release of one that has not ended.
  * RATE_LIMITED from a start when too many jobs have not ended (waiting items of
- * queues are not counted), and from a resume as above. A start that finds no
- * room for the operation is not refused: the job is WAITING.
+ * queues are not counted, runs of schedules are), and from a resume as above. A
+ * start that finds no room for the operation is not refused: the job is WAITING.
  *
  * Records: an ended job stays until lftp_api_job_release(). When there are more
  * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
@@ -949,14 +955,17 @@ void lftp_api_fs_data_free(void *data);
  * before they started, which can be one that was cancelled just now, then the
  * others; in both groups the one that ended first goes first. One record always
  * stays; a record that is too large by itself is kept without its item errors
- * (the counts stay). A job that has not ended is never dropped.
+ * (the counts stay). A job that has not ended is never dropped. Of the finished
+ * runs of one schedule only the newest 10 stay.
  *
  * Limits (per context):
  *
  *   limit                                   value       when reached
  *   jobs that have not ended, not counting  256         start: RATE_LIMITED,
- *     waiting items of queues                             queues wait
- *   parameters of jobs that have not ended  16 MiB      start: PAYLOAD_TOO_LARGE
+ *     waiting items of queues                             queues and schedules
+ *                                                         wait
+ *   parameters of jobs and schedules that   16 MiB      start: PAYLOAD_TOO_LARGE
+ *     have not ended
  *   running / held operations, shared with  16 / 64     the job is WAITING (also
  *     lftp_api_fs_*: unreleased ones count              resume: see above)
  *   result memory of the context            128 MiB     the job is WAITING
@@ -985,7 +994,8 @@ void lftp_api_fs_data_free(void *data);
  * lftp_api_job_free() or lftp_api_job_array_free(), and item errors with
  * lftp_api_fs_item_error_array_free(). Text is never NULL. Out parameters are
  * mandatory and set to 0 on entry. An empty list is LFTP_API_OK with
- * *out_items NULL and *out_count 0. lftp_api_ctx_destroy() aborts every job.
+ * *out_items NULL and *out_count 0. lftp_api_ctx_destroy() aborts every job
+ * and drops every schedule.
  *
  * Jobs of the command line (core is 1): in a process that also runs lftp's
  * command line, its jobs are listed after the API's own, read only: kill,
@@ -1019,8 +1029,8 @@ void lftp_api_fs_data_free(void *data);
  * a timer while anything is unfinished, as above. lftp_api_ctx_step() plans a
  * wake-up only for a C++ caller that sleeps in lftp's SMTask::Block(). Such a
  * caller steps once more, before it sleeps, after any call that starts, resumes
- * or changes something; with several contexts in one process only the wake-up
- * planned by the one stepped last is kept.
+ * or changes something (the creation of a schedule too); with several contexts
+ * in one process only the wake-up planned by the one stepped last is kept.
  */
 typedef struct lftp_api_job {
    const char *job_id;
@@ -1126,12 +1136,12 @@ void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
  *   limit                                   value       when reached
  *   queues                                  64          create: RATE_LIMITED
  *   waiting items over all queues           10000       add: RATE_LIMITED
- *   parameters of jobs that have not        16 MiB      add, start:
- *     ended, waiting items included                       PAYLOAD_TOO_LARGE
+ *   parameters of jobs and schedules that   16 MiB      add, start:
+ *     have not ended, waiting items included              PAYLOAD_TOO_LARGE
  *   running or suspended jobs of one queue  1 to 16     INVALID_ARGUMENT;
  *     ("parallel")                                        create takes 0 as 1
  *   running and suspended jobs, and         256         queues wait, sleeps too
- *     directly started waiting ones
+ *     waiting ones that are in no queue
  *   name                                    256 bytes,  INVALID_ARGUMENT
  *                                           no control
  *                                           characters
@@ -1185,6 +1195,293 @@ lftp_api_err_t lftp_api_queue_set_parallel(lftp_api_ctx_t *ctx, const char *queu
 
 void lftp_api_queue_free(lftp_api_queue_t *queue);
 void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
+
+/*
+ * Schedules.
+ *
+ * A schedule keeps an action and makes a job from it for each of its runs: once
+ * ("at") or again and again ("repeat"). lftp_api_schedule_create() takes the
+ * action, checks it as lftp_api_job_start() does and returns the schedule; it
+ * makes no job yet. Only lftp_api_ctx_step() makes runs, so a caller goes on
+ * stepping while a schedule has not ended. A run is a job (see "Jobs" above)
+ * with the schedule's id in schedule_id and "" in queue_id. These schedules
+ * belong to the context. Their ids are "sched-<n>", never used again in a
+ * context.
+ *
+ * Parameters. A zeroed struct is one run at once.
+ *
+ *   field      repeat 0 ("at")              repeat not 0
+ *   at_sec     the time of the run in       the time of the first run;
+ *              seconds since the Epoch;     0: at once
+ *              0 or a past time: at once
+ *   delay_ms   must be 0                    100 ms to 365 days, from the end of
+ *                                           a run to the next
+ *   max_count  must be 0                    the most runs; 0: no limit
+ *   stop       must be ..._ALWAYS           ..._ALWAYS: no result ends it,
+ *                                           ..._UNTIL_OK: ends after a run that
+ *                                           is DONE, ..._WHILE_OK: ends after a
+ *                                           run that FAILED
+ *
+ * at_sec follows the wall clock and delay_ms a monotonic one, so a change of
+ * the clock makes no burst of runs.
+ *
+ * Runs: they never overlap. Each is made anew from the action, so what is
+ * checked when a job starts is checked for every run. Session and directory are
+ * those of the creation, as under "Jobs". A run that has to wait is one run;
+ * the next one follows after it has ended. A run that is refused (by the
+ * policy, or for its directory) is FAILED and fails alone: its record says why
+ * and the schedule goes on as "stop" says. With LFTP_API_REPEAT_ALWAYS it is
+ * made again, delay_ms (at least 100 ms) after each failure, until max_count or
+ * a delete; many such schedules can overwrite the event ring within seconds.
+ *
+ * End: a schedule ends after its one run; a "repeat" after max_count runs, by
+ * "stop", or when a run is CANCELLED, as by lftp_api_job_kill().
+ * lftp_api_session_login(), _anon() and _close() end the session's schedules.
+ * Only lftp_api_schedule_delete() stops a schedule reliably: a kill of a run
+ * whose operation is already over is CONFLICT, the run keeps its result and a
+ * "repeat" goes on. An ended schedule makes no more jobs and stays listed, with
+ * "ended" 1, until it is deleted or its place is needed. A delete makes a
+ * WAITING run CANCELLED; a RUNNING or SUSPENDED one goes on and keeps the id in
+ * schedule_id, which then names no schedule. The records of its runs stay.
+ *
+ * What lftp_api_schedule_list() returns: "runs" counts the jobs made so far.
+ * last_job_id is the job of the last run, "" before the first; its record may
+ * be gone. last_state is the lftp_api_job_state_t of that job, also while it
+ * has not ended; -1 before the first run. next_run_ms is the time of the next
+ * run in milliseconds since the Epoch; for a run that goes by at_sec it is
+ * at_sec * 1000, also when that is past. It is -1 while a run has not ended,
+ * after the end, and while a run is due but there are too many jobs.
+ *
+ * Refusals: NOT_FOUND for an unknown schedule or session id. INVALID_ARGUMENT
+ * for a value outside the table and for an empty id. Otherwise
+ * lftp_api_schedule_create() is refused as lftp_api_job_start() is, a session
+ * that is VERIFYING included (CONFLICT), and by the limits below.
+ *
+ * Limits (per context):
+ *
+ *   limit                                   value       when reached
+ *   schedules, ended ones included          256         the one that ended
+ *                                                       longest ago goes; with
+ *                                                       none ended, create:
+ *                                                       RATE_LIMITED
+ *   parameters of jobs and schedules that   16 MiB      create:
+ *     have not ended                                      PAYLOAD_TOO_LARGE
+ *   jobs that have not ended (see "Jobs")   256         a due schedule makes
+ *                                                       its job when there is
+ *                                                       room
+ *   finished records of one schedule        10          older ones are dropped
+ *
+ * Sealing: lftp_api_schedule_create() and _delete() seal the policy, also when
+ * they are then refused. A call refused for a NULL ctx, action, params,
+ * schedule_id or out parameter does not seal. lftp_api_schedule_list() and the
+ * free functions never seal.
+ *
+ * Ownership: as under "Jobs". The action and the parameters are copied during
+ * the call. Free a schedule with lftp_api_schedule_free() and a list with
+ * lftp_api_schedule_array_free(). Out parameters are mandatory and set to 0 on
+ * entry; an empty list is LFTP_API_OK with NULL and 0.
+ */
+typedef enum lftp_api_repeat_stop {
+   LFTP_API_REPEAT_ALWAYS = 0,
+   LFTP_API_REPEAT_UNTIL_OK = 1,
+   LFTP_API_REPEAT_WHILE_OK = 2
+} lftp_api_repeat_stop_t;
+
+typedef struct lftp_api_schedule_params {
+   int repeat;                    /* 0: "at"; else "repeat" */
+   long long at_sec;              /* seconds since the Epoch; 0: at once */
+   long long delay_ms;            /* "repeat" only, as are the two below */
+   long max_count;
+   lftp_api_repeat_stop_t stop;
+} lftp_api_schedule_params_t;
+
+typedef struct lftp_api_schedule {
+   const char *schedule_id;
+   const char *type;              /* that of its jobs: "fs.mkdir", "sleep", ... */
+   const char *label;             /* for people, never parsed; passwords masked */
+   const char *session_id;        /* "" for a sleep */
+   lftp_api_schedule_params_t params;
+   long runs;
+   const char *last_job_id;
+   int last_state;                /* lftp_api_job_state_t; -1: no run yet */
+   long long next_run_ms;
+   int ended;
+} lftp_api_schedule_t;
+
+lftp_api_err_t lftp_api_schedule_create(
+   lftp_api_ctx_t *ctx, const lftp_api_action_t *action, const lftp_api_schedule_params_t *params,
+   lftp_api_schedule_t **out_schedule);
+lftp_api_err_t lftp_api_schedule_delete(lftp_api_ctx_t *ctx, const char *schedule_id);
+/* All schedules, in order of creation. */
+lftp_api_err_t lftp_api_schedule_list(
+   lftp_api_ctx_t *ctx, lftp_api_schedule_t **out_items, size_t *out_count);
+
+void lftp_api_schedule_free(lftp_api_schedule_t *schedule);
+void lftp_api_schedule_array_free(lftp_api_schedule_t *items, size_t count);
+
+/*
+ * Events.
+ *
+ * The context records what happens in a ring that the caller reads with a
+ * cursor; nothing calls back. Nothing is recorded until
+ * lftp_api_events_enable() names the types. That mask belongs to the context:
+ * several readers of one context enable the union of what they need, and each
+ * filters with the mask of lftp_api_events_read(). A new enable replaces the
+ * mask and the progress interval (both or, when one is refused, neither);
+ * stored events stay.
+ *
+ *   LFTP_API_EVENT_       subject_id    text                     numbers
+ *   JOB_CREATED           job id        the label                the job's
+ *   JOB_STATE_CHANGED     job id        "running", "suspended",  the job's
+ *                                       "done", "failed",
+ *                                       "cancelled"
+ *   JOB_PROGRESS          job id        ""                       the job's
+ *   JOB_COMPLETED         job id        ""                       the job's
+ *   JOB_FAILED            job id        the error message        the job's
+ *   QUEUE_UPDATED         queue id      "created", "deleted",    items_total:
+ *                                       "item_added",            the waiting
+ *                                       "item_removed",          items
+ *                                       "item_moved", "frozen",
+ *                                       "started", "parallel"
+ *   SETTING_CHANGED       setting name  ""
+ *   SESSION_CONNECTED     session id    ""
+ *   SESSION_DISCONNECTED  session id    ""
+ *
+ * A number is -1 where the table names none and where it is unknown. A job's
+ * numbers are bytes_done, bytes_total, rate_bps, eta_sec and items_done, which
+ * is items_ok + items_failed of a file system job. time_ms is in milliseconds
+ * since the Epoch. Text holds no password.
+ *
+ * Jobs: a new job gives job.created, and each later change of its state gives
+ * job.state_changed; DONE adds job.completed and FAILED adds job.failed after
+ * it, CANCELLED nothing more. Schedules have no events of their own: their
+ * runs are jobs. Jobs of the command line have none.
+ *
+ * Progress: running and suspended jobs are sampled every progress_interval_ms,
+ * and job.progress is recorded only when a number changed. The ring keeps one
+ * per job: a newer one replaces it, under a new sequence number. The last
+ * numbers of a job come with its state events.
+ *
+ * Queues: "item_removed" says that an item no longer waits (it started, was
+ * cancelled or was refused). "item_moved" is given for both queues. Deleting a
+ * queue gives "deleted" and no "item_removed" for its items.
+ *
+ * Settings: the name only, without a closure; read the value with
+ * lftp_api_settings_get(). Settings belong to the process, so changes by other
+ * contexts, by the command line and by lftp itself (some on a server's say-so,
+ * as http:cookie) are events too. A batch that fails also reports the changes
+ * that it takes back. The ring keeps only the last setting.changed of a
+ * setting.
+ *
+ * Sessions: a session counts as connected while its own connection, its idle
+ * one or that of one of its running operations is connected and logged in.
+ * Only lftp_api_ctx_step() looks: a short connection can be missed. A session
+ * that is connected when session events are switched on gives session.connected
+ * at the next step; an FTP session that then waits for an answer gives it only
+ * once its connection is seen idle or moving data, or not at all.
+ * Sessions of the same site and login share connections, so an operation of one
+ * session can take the idle connection of another: "disconnected" for one, then
+ * "connected" for the other. An HTTP or HTTPS session, and an HFTP one without
+ * a user name, follows its socket, which the server and lftp close often: pairs
+ * of events around each request are normal. For https "connected" can come
+ * before the TLS handshake has ended. With a user name an HFTP session logs in
+ * at the proxy and may never be reported as connected. A file: session is never
+ * connected.
+ *
+ * Reading: sequence numbers start at 1, grow and are never used again in a
+ * context; they have gaps where a newer progress or setting event replaced an
+ * older one. lftp_api_events_read() returns copies of the stored events after
+ * after_seq (0: from the start) whose type is in mask, oldest first.
+ * *out_next_seq is the cursor for the next call: the number of the last event
+ * returned when max_count cut the answer, else the last number recorded. So it
+ * also passes over the types that "mask" leaves out, and a later read with a
+ * wider mask from that cursor does not see them. *out_lost counts the events
+ * after after_seq, of every type, that the ring has dropped for its limits or
+ * because events were disabled; replaced ones are not counted. In rare cases
+ * (very many replaced events between the dropped ones) it is an upper bound.
+ * When it is not 0, read the state again with lftp_api_job_list() and the other
+ * reads.
+ *
+ * lftp_api_events_disable() stops recording and drops the stored events.
+ * Reading stays allowed: it returns no events, and *out_lost counts the dropped
+ * ones after the cursor. The numbers go on after the next enable.
+ *
+ * Arguments: "mask" is LFTP_API_EVENT_* bits, at least one and no others (for
+ * enable and read); progress_interval_ms is 0 (500) or 250 to 10000; max_count
+ * is 0 (up to 1000) to 10000; after_seq is at most the last number recorded.
+ * Anything else is INVALID_ARGUMENT.
+ *
+ * Limits (per context):
+ *
+ *   limit            value             when reached
+ *   stored events    4096, 4 MiB       the oldest go, counted in *out_lost
+ *   text             1024 bytes        cut
+ *   subject_id       256 bytes         cut
+ *
+ * Sealing: none of these calls seals.
+ *
+ * Ownership: free the array with lftp_api_event_array_free(); it stays valid
+ * after lftp_api_ctx_destroy(). All four out parameters of
+ * lftp_api_events_read() are mandatory and set to 0 on entry, the next cursor
+ * too: keep your own until the call is LFTP_API_OK. An empty answer is
+ * LFTP_API_OK with *out_events NULL and *out_count 0.
+ *
+ * A read loop:
+ *
+ *   unsigned long long cursor = 0;
+ *   lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, 0);
+ *   while(running) {
+ *      lftp_api_event_t *events = NULL;
+ *      size_t count = 0;
+ *      unsigned long long next = 0, lost = 0;
+ *      lftp_api_ctx_step(ctx);
+ *      if(lftp_api_events_read(ctx, cursor, LFTP_API_EVENT_ALL, 0,
+ *                              &events, &count, &next, &lost) != LFTP_API_OK)
+ *         break;
+ *      if(lost)
+ *         read_the_state_again(ctx);
+ *      for(size_t i = 0; i < count; i++)
+ *         handle(&events[i]);
+ *      lftp_api_event_array_free(events, count);
+ *      cursor = next;
+ *      poll(NULL, 0, 10);
+ *   }
+ */
+typedef enum lftp_api_event_type {
+   LFTP_API_EVENT_JOB_CREATED = 1 << 0,
+   LFTP_API_EVENT_JOB_STATE_CHANGED = 1 << 1,
+   LFTP_API_EVENT_JOB_PROGRESS = 1 << 2,
+   LFTP_API_EVENT_JOB_COMPLETED = 1 << 3,
+   LFTP_API_EVENT_JOB_FAILED = 1 << 4,
+   LFTP_API_EVENT_QUEUE_UPDATED = 1 << 5,
+   LFTP_API_EVENT_SETTING_CHANGED = 1 << 6,
+   LFTP_API_EVENT_SESSION_CONNECTED = 1 << 7,
+   LFTP_API_EVENT_SESSION_DISCONNECTED = 1 << 8,
+   LFTP_API_EVENT_ALL = (1 << 9) - 1
+} lftp_api_event_type_t;
+
+typedef struct lftp_api_event {
+   unsigned long long seq;
+   lftp_api_event_type_t type;    /* one bit */
+   long long time_ms;
+   const char *subject_id;
+   const char *text;
+   long long bytes_done;
+   long long bytes_total;
+   long long rate_bps;
+   long long eta_sec;
+   long long items_done;
+   long long items_total;
+} lftp_api_event_t;
+
+lftp_api_err_t lftp_api_events_enable(lftp_api_ctx_t *ctx, unsigned mask, long progress_interval_ms);
+lftp_api_err_t lftp_api_events_disable(lftp_api_ctx_t *ctx);
+lftp_api_err_t lftp_api_events_read(
+   lftp_api_ctx_t *ctx, unsigned long long after_seq, unsigned mask, long max_count,
+   lftp_api_event_t **out_events, size_t *out_count,
+   unsigned long long *out_next_seq, unsigned long long *out_lost);
+
+void lftp_api_event_array_free(lftp_api_event_t *events, size_t count);
 
 #ifdef __cplusplus
 }

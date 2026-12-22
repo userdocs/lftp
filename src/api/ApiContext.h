@@ -97,8 +97,9 @@ public:
    void Seal();
    // One turn of the scheduler and of the services. A caller that sleeps in
    // SMTask::Block() between steps:
-   //  - after any call that starts or resumes something (a job, an operation, a
-   //    verification) steps once more before it blocks: only Step() plans the wake-up;
+   //  - after any call that starts or resumes something (a job, a schedule, an
+   //    operation, a verification) steps once more before it blocks: only Step()
+   //    plans the wake-up;
    //  - with several contexts in one process gets only the wake-up of the one that
    //    was stepped last, as each Step() empties what Block() waits for.
    int Step();
@@ -158,6 +159,13 @@ public:
    ApiStatus FreezeQueue(const char *queue_id);
    ApiStatus StartQueue(const char *queue_id);
    ApiStatus SetParallel(const char *queue_id, int n);
+
+   // Creating and deleting a schedule seal the policy first; the list goes
+   // through Jobs(). Events have no calls of their own here beyond
+   // EnableEvents() and DisableEvents(): they are read through Events().
+   ApiStatus CreateSchedule(const lftp_api_action_t *action, const ApiScheduleParams &params,
+                            ApiScheduleInfo *out);
+   ApiStatus DeleteSchedule(const char *schedule_id);
 };
 
 } // namespace lftp_api
