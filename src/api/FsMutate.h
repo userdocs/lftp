@@ -21,9 +21,11 @@
 #define API_FS_MUTATE_H
 
 #include "api/FsOperation.h"
+#include "api/FsTree.h"
 #include "FileSet.h"
 #include "Ref.h"
 #include "StringSet.h"
+#include "xmap.h"
 #include "xstring.h"
 
 struct mode_change;   // modechange.h
@@ -41,7 +43,33 @@ struct FsMutateItem {
    bool target_absent;     // RENAME and links: path2 must not exist; with `overwrite` a file may
    bool relative_mode;     // CHANGE_MODE: the new mode follows the old one, which is listed first
    bool no_special_bits;   // CHANGE_MODE: refuse to add the setuid or setgid bit
-   FsMutateItem() : protect(false), overwrite(false), target_absent(false), relative_mode(false), no_special_bits(false) {}
+   // The rest is for an entry that a scan has planned (rm -r, mrm, mmv, chmod -R).
+   bool planned;
+   bool directory;         // changed only when nothing below it has failed
+   ApiStatus refused;      // not ok: never sent, a failed item
+   xstring_c key;          // the entry as a normalised path: duplicates and blocked parents
+   bool has_mode;          // the mode the listing showed
+   unsigned old_mode;
+   FsMutateItem()
+      : protect(false), overwrite(false), target_absent(false), relative_mode(false), no_special_bits(false),
+        planned(false), directory(false), has_mode(false), old_mode(0) {}
+};
+
+// What a local target must satisfy, checked once everything has been scanned.
+class FsTargetRules {
+public:
+   virtual ~FsTargetRules() {}
+   // `typed` names the entry as an operand; `resolved` is what the backend gets.
+   virtual ApiStatus Check(const char *typed, const char *resolved, const char *field) const = 0;
+};
+
+// One operand of a scan.
+struct FsScanOperand {
+   xstring_c typed;        // the operand, or the pattern's base as typed ("" for the session's directory)
+   xstring_c resolved;     // the same for the backend
+   xstring_c rest;         // "" for a plain name; else the pattern from its first wildcard on
+   bool dirs_only;         // the pattern ends in '/': directories only, never a link
+   FsScanOperand() : dirs_only(false) {}
 };
 
 // A list of changes, made one after the other under the rules of design D6:
@@ -55,7 +83,14 @@ struct FsMutateItem {
 //
 // A tick takes the result of a change already sent (Settle()) before the timeout
 // is looked at, so that items_ok never misses a confirmed change.
-class FsMutateOperation : public FsOperation {
+//
+// With SetScan() (rm -r, mrm, mmv, chmod -R) the changes are not appended: they are
+// planned first (FsPlan.cc). Every operand is looked up, every pattern expanded and
+// every tree walked before anything is changed; a limit, an operand that cannot be
+// scanned, a pattern without a match or a refused target ends the operation with
+// nothing sent. The plan lists what a directory holds before the directory, which is
+// then changed only if everything below it was read, can be named and was changed.
+class FsMutateOperation : public FsOperation, private FsScanSink {
    enum stage_t {
       ST_START,        // before the first change: learn the cwd and home if they are not known
       ST_LOCATE,       // ... waiting for the listing that connects
@@ -70,7 +105,20 @@ class FsMutateOperation : public FsOperation {
       ST_COMP,         // mkdir -p one by one: look up the next component
       ST_COMP_PARENT,  // ... list its parent
       ST_COMP_RUN,     // ... create it
+      ST_DEST,         // mmv: list the destination
+      ST_SCAN_OPERAND, // the next operand
+      ST_SCAN_ITSELF,  // ... a plain name, looked up by itself (file: and HTTP)
+      ST_SCAN_PARENT,  // ... a plain name, looked up in its parent's listing
+      ST_SCAN_MISSING, // ... the listing lacks it: is it there at all?
+      ST_SCAN_WALK,    // ... a pattern or a tree is being walked
+      ST_SCAN_MATCH,   // ... the next directory a pattern matched
+      ST_CHECK,        // every operand and match against the cwd, the home and the roots
       ST_END
+   };
+
+   // What fs_check_mutation_target() and the local rules still have to see.
+   struct Check {
+      xstring_c typed, resolved;
    };
 
    RefArray<FsMutateItem> items;
@@ -99,11 +147,42 @@ class FsMutateOperation : public FsOperation {
    bool failed;
    ApiStatus first_error;
 
+   // the plan (FsPlan.cc)
+   bool scan_mode;
+   bool recursive;
+   bool overwrite;
+   bool relative_mode;
+   mode_t absolute_mode;
+   xstring_c field;            // the parameter the operands came from
+   Ref<FsTargetRules> rules;   // file: only
+   RefArray<FsScanOperand> operands;
+   xstring_c dest_typed, dest_resolved;   // mmv
+   Ref<FsTreeScan> walk;
+   bool walk_is_pattern;
+   bool in_matches;            // the walk is of a directory a pattern matched
+   int operand_at;
+   int match_at;
+   long match_count;
+   RefArray<FsScanNode> match_dirs;   // directories a pattern matched, to be walked
+   ApiStatus pattern_error;    // the first directory of this pattern that was not read
+   long scanned_total;
+   long tick_scanned;
+   bool plan_cut;              // the plan does not fit in the result memory
+   long long plan_bytes;       // charged for the plan, and given back with it
+   RefArray<Check> checks;
+   int check_at;
+   xmap<int> planned;          // key -> index in `items` + 1
+   xmap<char> blocked;         // keys of directories with a failed entry below them
+   xmap<char> dest_names;      // the destination's listing: 2 a plain file, 1 anything else
+   xmap<char> taken;           // names that a rename has been sent to
+   bool look_was_directory;
+
    FsMutateItem &Cur() { return *items[cur].get_non_const(); }
    void DropPendingWork();
    ApiStatus StartLook(const char *path, bool itself, unsigned need, bool from_server = false);
    bool PollLook();
-   bool CheckProtect(const FsMutateItem &it, const char *cwd, const char *home, bool final_pass, ApiStatus *st) const;
+   bool CheckProtect(const char *typed, const char *param, const char *cwd, const char *home, bool final_pass,
+                     ApiStatus *st) const;
    void ItemOk();
    void ItemFail(const ApiStatus &st);
    void NextItem();
@@ -116,6 +195,10 @@ class FsMutateOperation : public FsOperation {
    bool StageChmodLook();
    bool ParentListingRefused();
    bool PlanChmod(const FileInfo &fi);
+   bool PlanMode(bool is_directory, bool mode_known, unsigned old_mode);
+   bool PollComp();
+   bool StagePlanned();
+   bool StageRename();
    bool StageTargetParent();
    bool StageTargetLook();
    bool StageRun();
@@ -125,6 +208,35 @@ class FsMutateOperation : public FsOperation {
    bool StageCompRun();
    void StageEnd();
 
+   // FsPlan.cc
+   bool StageDest();
+   bool StageScanOperand();
+   bool StageScanItself();
+   bool StageScanParent();
+   bool StageScanMissing();
+   bool StageScanWalk();
+   bool StageScanMatch();
+   bool StageCheck();
+   void PlanOperand(const FileInfo &fi, bool was_directory);
+   void StartWalk(bool pattern);
+   void Stop(const ApiStatus &st);
+   void ReleasePlan();
+   bool TakePlanMemory(long long bytes);
+   bool AddCheck(const FsScanNode &node);
+   void PathKey(const char *path, xstring &out) const;
+   void BlockAbove(const char *key, bool with_itself);
+   void PlanEntry(const FsScanNode &node, const ApiStatus &not_whole, bool is_operand);
+   void AddPlanned(FsMutateItem *it);
+   // FsScanSink
+   bool Visit(const FileInfo &fi, const FsScanNode &node);
+   void Leave(const FsScanNode &dir, bool whole);
+   void Failed(const FsScanNode &node, const ApiStatus &st);
+   long long BudgetBytes() { return BudgetLeft(); }
+   bool Hold(long long bytes) { return HoldBytes(bytes); }
+   void Unhold(long long bytes) { ReleaseHeld(bytes); }
+   bool Usable(const char *name);
+   void Unfollowed(const FsScanNode &node);
+
 public:
    FsMutateOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, const char *op_id, const char *session_id,
                      const FsLimits &lim, long long *ctx_bytes, long long ctx_cap);
@@ -133,6 +245,16 @@ public:
    FsMutateItem *Append(const FsMutation &m);
    // chmod: the compiled mode string for the relative items; owned from now on.
    void SetModeChange(struct mode_change *spec);
+   // The changes are planned from a scan of the operands. recurse: directories with
+   // their contents. overwrite_files: mmv may replace a plain file. target_rules: for a
+   // file: session, owned from now on; 0 for a remote one.
+   void SetScan(bool recurse, bool overwrite_files, FsTargetRules *target_rules, const char *param);
+   // chmod -R: whether the mode string depends on the old mode, and what it gives when not.
+   void SetScanMode(bool relative, mode_t absolute);
+   // mmv: the directory everything is moved into.
+   void SetDestination(const char *typed, const char *resolved);
+   // Copied.
+   void AddOperand(const FsScanOperand &operand);
    // After the last Append(): checks every `protect` item against the cwd and home
    // the backend reports now. A refusal is returned and the operation must be
    // dropped. Where the home is not known yet the check is repeated by the

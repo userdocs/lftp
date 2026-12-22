@@ -793,7 +793,7 @@ Four leaks exist today:
 
 - **Scan contract (from the Task 5 review).** Nothing is changed when `FsTreeScan::WasCut()` is true or the scan did not end with `FS_READY`. The scan runs with `max_depth = -1`. A directory is removed only after `Leave(dir, true)`, which means that its whole subtree was read and every name in it can be used; otherwise it is reported "not attempted" (an HTTP `DELETE` would remove the unseen files too). Every change uses the node's resolved path, never the typed path resolved again.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
   - `test_recursive_rm()`: removes the tree children first; a symlink inside is removed and its target kept; a directory without `recursive` stays.
   - `test_recursive_rm_swap()` (Review Focus 1): start on a tree of 600 files so that it needs several ticks; after the scan, swap one directory for a symlink to the outside directory, and in a second run to another directory inside the root. Neither target loses a file; the operation is `FAILED` with `POLICY_DENIED` for those items. Repeat with the forked swapper from Task 2.
@@ -805,13 +805,13 @@ Four leaks exist today:
   - Remote: `rm -r`, `mrm` and `mmv` on FTP and SFTP. With the names `"../evil"` (FTP) and `"a\nb"` (SFTP) in the tree, neither appears in a request, both are item errors. HTTP `rm -r` deletes files first. `rm -r /home/alice` and `mrm /home/*` on an unconnected FTP session with that home change nothing.
   - Cancel after some deletions: `CANCELLED`, and `items_ok` equals the number of files gone.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, `patterns` and `recursive` give `INTERNAL`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, `patterns` and `recursive` give `INTERNAL`.
 
-- [ ] **Step 3: Implement.** Phase 1 scans every operand with `refresh = 1` into one list (`Leave` gives children-first order); any limit, start failure or unmatched pattern ends the operation. An entry that could not be inspected becomes a failed item, is never unlinked, and protects its parents. Phase 2 removes duplicates and checks every operand and every match with `fs_check_mutation_target`, using the cwd and home from `GetLocation` now that the backend is connected. Phase 3 runs the list. `mmv` lists `dest_dir` once and checks names against that list, adding each name it moves.
+- [x] **Step 3: Implement.** Phase 1 scans every operand with `refresh = 1` into one list (`Leave` gives children-first order); any limit, start failure or unmatched pattern ends the operation. An entry that could not be inspected becomes a failed item, is never unlinked, and protects its parents. Phase 2 removes duplicates and checks every operand and every match with `fs_check_mutation_target`, using the cwd and home from `GetLocation` now that the backend is connected. Phase 3 runs the list. `mmv` lists `dest_dir` once and checks names against that list, adding each name it moves.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS, totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): add recursive and pattern mutations`
+- [x] **Step 5: Commit** — `feat(api): add recursive and pattern mutations`
 
 ---
 

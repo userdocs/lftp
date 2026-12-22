@@ -186,6 +186,8 @@ class MockFtpServer {
       const MockNode *n = tree.Find(path);
       if(!n)
          return false;
+      if(n->IsDir() && deny_path.length() > 0 && !strcmp(path.get(), deny_path.get()))
+         return false;
       if(n->IsDir() && deny_dir_list)
          return false;               // refused with 550, as a server that does not let this user list
       out.set("");
@@ -230,6 +232,8 @@ class MockFtpServer {
       xstring entry;
       entry.setf("c%d %s\n", c.ordinal, line);
       log.append(entry);
+      if(stall_verb.length() > 0 && !strncasecmp(line, stall_verb.get(), stall_verb.length()))
+         return;                // read, and never answered
 
       const char *arg = strchr(line, ' ');
       arg = arg ? arg + 1 : "";
@@ -288,6 +292,7 @@ class MockFtpServer {
          // a bare CWD means the home directory
          xstring target;
          mock_resolve_path(line[3] == 0 ? mock_home(c.user.get()) : arg, c.cwd.get(), target);
+         tree.Follow(target, target);   // a link to a directory is entered, as servers do
          if(c.logged_in && tree.IsDir(target.get())) {
             c.cwd.set(target.get());
             Reply(c, "250 directory changed");
@@ -518,6 +523,8 @@ public:
    bool drop_data;         // both connections are closed as soon as the data connection is there
    bool no_pwd;            // PWD is not implemented: the home directory cannot be learned
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
+   xstring deny_path;      // LIST of this one directory is refused
+   xstring stall_verb;     // a command that starts like this is never answered
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),

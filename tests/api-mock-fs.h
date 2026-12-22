@@ -85,6 +85,8 @@ struct MockNode {
    bool IsDir() const { return kind == DIR_NODE; }
 };
 
+inline void mock_resolve_path(const char *arg, const char *cwd, xstring &out);
+
 class MockTree {
    RefArray<MockNode> nodes;
    xstring_c loop_path;   // a directory that contains itself (AddLoop); "" when there is none
@@ -209,6 +211,36 @@ public:
             return nodes[i].get_non_const();
       }
       return 0;
+   }
+   // The path with every link on the way, the last component included, replaced by what it
+   // points at, as a server follows them.
+   void Follow(const char *given, xstring &out) const
+   {
+      xstring cur;
+      cur.set("/");
+      const char *p = given;
+      while(*p) {
+         while(*p == '/')
+            p++;
+         if(!*p)
+            break;
+         const char *end = strchr(p, '/');
+         const size_t len = end ? static_cast<size_t>(end - p) : strlen(p);
+         xstring comp, next;
+         comp.nset(p, static_cast<int>(len));
+         p += len;
+         mock_resolve_path(comp, cur, next);
+         for(int hops = 0; hops < 8; hops++) {
+            const MockNode *n = Find(next);
+            if(!n || n->kind != MockNode::LINK_NODE)
+               break;
+            xstring up;
+            mock_resolve_path(n->content.get(), cur, up);
+            next.set(up.get());
+         }
+         cur.set(next.get());
+      }
+      out.set(cur.get());
    }
    bool Has(const char *path) const { return Find(path) != 0; }
    bool IsDir(const char *path) const
@@ -1054,6 +1086,7 @@ class Server {
    xstring_c home;
    bool deny_locked;      // mode "denied": everything at or below /home/test/locked is PERMISSION_DENIED
    bool stall_opendir;    // mode "stall": OPENDIR is read and never answered
+   bool stall_remove;     // mode "stallremove": REMOVE is read and never answered
 
    void Log(const char *what, const char *arg)
    {
@@ -1236,6 +1269,23 @@ class Server {
       }
       if(!strcmp(mode, "stall"))
          stall_opendir = true;
+      if(!strcmp(mode, "stallremove"))
+         stall_remove = true;
+      if(!strcmp(mode, "tree") || !strcmp(mode, "stallremove")) {
+         // trees to change: links to directories, a name that cannot be sent, a move
+         tree.AddFile("/home/test/tree/f1", "1");
+         tree.AddFile("/home/test/tree/.hid", "h");
+         tree.AddFile("/home/test/tree/sub/f2", "2");
+         tree.AddLink("/home/test/tree/dl", "../keep");
+         tree.AddRaw("/home/test/tree", "a\nb");
+         tree.AddFile("/home/test/keep/precious", "p");
+         tree.AddLink("/home/test/dlink", "keep");
+         tree.AddFile("/home/test/clean/c1", "1");
+         tree.AddFile("/home/test/clean/sub/c2", "2");
+         tree.AddFile("/home/test/mv/m1", "1");
+         tree.AddFile("/home/test/mv/m2", "new");
+         tree.AddFile("/home/test/dest/m2", "old");
+      }
       if(!strcmp(mode, "data")) {
          // files to read: bytes with NUL and CRLF, one that takes several READs, a "~" name
          xstring bytes;
@@ -1250,7 +1300,7 @@ class Server {
 
 public:
    Server(const char *mode, const char *log_path)
-      : logf(0), next_handle(0), deny_locked(false), stall_opendir(false)
+      : logf(0), next_handle(0), deny_locked(false), stall_opendir(false), stall_remove(false)
    {
       home.set("/home/test");
       BuildTree(mode);
@@ -1305,6 +1355,7 @@ public:
          Log("OPENDIR", a.get());
          xstring p;
          Resolve(a.get(), p);
+         tree.Follow(p, p);
          if(stall_opendir)
             break;                  // no answer, ever: the client has to give up
          if(IsLocked(p.get()))
@@ -1399,6 +1450,8 @@ public:
          }
          xarray<MockNode *> kids;
          MockNode *n = tree.Find(p);
+         if(type == FXP_REMOVE && stall_remove)
+            break;                  // the change is never confirmed
          if(!n || (type == FXP_REMOVE) == n->IsDir())
             Status(id, NO_SUCH_FILE, "No such file");
          else if(n->IsDir() && tree.Children(p, kids) > 0)
@@ -1472,7 +1525,8 @@ public:
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
 // closes the connection. `mode` is "plain", "hostile" (names that are data, among them
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
-// `locked` that refuses everything), "hidden" (the plain tree and a link `hl` to a.txt that
+// `locked` that refuses everything), "tree" (trees to remove and move, links to directories),
+// "stallremove" (the same, and REMOVE is never answered), "hidden" (the plain tree and a link `hl` to a.txt that
 // a listing leaves out), "stall" (OPENDIR is never answered) or "data" (the
 // plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
 // optionally followed by

@@ -116,6 +116,11 @@ class FilesystemService {
    // mkdir, rm, rmdir and chmod: the operands, the checks that need no connection, one item each.
    ApiStatus StartPathsOp(lftp_api_fs_op_kind_t kind, const char *session_id, const char *const *paths, size_t count,
                           const lftp_api_fs_limits_t &limits, bool parents, const char *mode_text, ApiFsOperation *out);
+   // rm with patterns or recursive, chmod with recursive, and mmv: the operands and the
+   // checks that need no connection; the operation scans before it changes anything.
+   ApiStatus StartScanOp(lftp_api_fs_op_kind_t kind, const char *session_id, const char *const *paths, size_t count,
+                         const lftp_api_fs_limits_t &limits, bool patterns, bool recursive, bool overwrite,
+                         const char *mode_text, const char *dest_dir, ApiFsOperation *out);
 
 public:
    // Result memory of one context when nothing else is asked for.
@@ -151,14 +156,16 @@ public:
    // (INVALID_ARGUMENT) for rm, rmdir, chmod and the source of mv. On a remote
    // session whose home is not known yet, the operation itself lists the first
    // target (which connects) and repeats the check for every target before it
-   // changes anything. Item results are in GetItemErrors(); until recursion and
-   // patterns come (Task 8), those flags give INTERNAL.
+   // changes anything. Item results are in GetItemErrors(). rm with patterns or
+   // recursive, chmod with recursive and mmv scan everything before the first
+   // change (see api.h).
    ApiStatus StartMkdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out);
    // HTTP: REMOTE_PROTOCOL (a DELETE of a directory takes its tree).
    ApiStatus StartRmdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out);
    ApiStatus StartRm(const char *session_id, const lftp_api_fs_rm_params_t &p, ApiFsOperation *out);
    // An existing target is CONFLICT; with overwrite a file (and nothing else) is replaced.
    ApiStatus StartMv(const char *session_id, const lftp_api_fs_mv_params_t &p, ApiFsOperation *out);
+   ApiStatus StartMmv(const char *session_id, const lftp_api_fs_mmv_params_t &p, ApiFsOperation *out);
    // HTTP: REMOTE_PROTOCOL. A symbolic link's target is text; on a local session it
    // must be relative without ".." or an absolute path the policy accepts.
    ApiStatus StartLn(const char *session_id, const lftp_api_fs_ln_params_t &p, ApiFsOperation *out);
@@ -180,6 +187,8 @@ public:
    void ReleaseSession(const char *session_id, bool cancel_running);
    // Idle connections kept for the next operation, one per session at most.
    int IdleWorkerCount() const { return workers.count(); }
+   // Result memory that the operations of this context hold now.
+   long long ResultBytesInUse() const { return context_bytes; }
 };
 
 } // namespace lftp_api

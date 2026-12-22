@@ -101,6 +101,11 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
 // of only dots). A cwd or home that is not known is not compared.
 ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field);
 
+// FTP only: a name that a VMS server reads as a directory specification ("[...",
+// "NAME:[..."). fs_check_ftp_alias() refuses it at the start of a target and as its
+// last component, which is what is sent after a CWD.
+bool fs_ftp_name_is_vms(const char *name);
+
 } // namespace lftp_api
 
 #endif // API_FS_PATH_H

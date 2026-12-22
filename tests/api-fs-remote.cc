@@ -3733,6 +3733,625 @@ static void test_change_counted_before_timeout()
    f.fs.ReleaseSession(sid, true);
 }
 
+// ---------------------------------------------------------------------------
+// Recursive and pattern changes (rm -r, mrm, mmv, chmod -R)
+// ---------------------------------------------------------------------------
+
+// One such call: the record of the operation and its item errors as "\npath code\n" lines.
+struct ScanRun {
+   ApiStatus st;
+   ApiFsOperation op;
+   xstring errors;
+   lftp_api_err_t code() const { return st.ok() ? op.error_code : st.code; }
+};
+
+static void finish_run(RemoteFixture &f, ScanRun &r, const ApiFsOperation &started, lftp_api_fs_op_kind_t kind)
+{
+   r.errors.set("\n");
+   if(!r.st.ok())
+      return;
+   CHECK(started.state == LFTP_API_FS_RUNNING && started.kind == kind);
+   xstring id(S(started.op_id));
+   r.op = wait_op(f, id);
+   xarray_p<ApiFsItemError> &list = error_scratch();
+   assert(f.fs.GetItemErrors(id, list).ok());
+   for(int i = 0; i < list.count(); i++)
+      r.errors.appendf("%s %d\n", S(list[i]->path), static_cast<int>(list[i]->code));
+   assert(f.fs.ReleaseOperation(id).ok());
+}
+
+static bool has_error(const ScanRun &r, const char *path, lftp_api_err_t code)
+{
+   xstring line;
+   line.setf("\n%s %d\n", path, static_cast<int>(code));
+   return strstr(r.errors.get(), line.get()) != 0;
+}
+
+static void show_run(const ScanRun &r)
+{
+   (void)fprintf(stderr, "Start %d \"%s\", state %d, code %d \"%s\", ok %ld failed %ld\nitems:%s",
+                 static_cast<int>(r.st.code), S(r.st.message), static_cast<int>(r.op.state),
+                 static_cast<int>(r.op.error_code), S(r.op.error_message), r.op.items_ok, r.op.items_failed,
+                 r.errors.get());
+}
+
+static bool run_done(const ScanRun &r, long ok)
+{
+   return r.st.ok() && r.op.state == LFTP_API_FS_DONE && r.op.items_ok == ok && r.op.items_failed == 0;
+}
+
+static bool run_failed(const ScanRun &r, lftp_api_err_t code, long ok, long failed)
+{
+   return r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.error_code == code && r.op.items_ok == ok
+          && r.op.items_failed == failed;
+}
+
+#define CHECK_RUN(run, cond) \
+   do { \
+      if(!(cond)) \
+         show_run(run); \
+      CHECK(cond); \
+   } while(0)
+
+static void s_rm(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, bool patterns, bool recursive,
+                 long max_entries = 0, const char *path2 = 0)
+{
+   const char *paths[2] = { path, path2 };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = path2 ? 2 : 1;
+   p.patterns = patterns ? 1 : 0;
+   p.recursive = recursive ? 1 : 0;
+   p.limits.max_entries = max_entries;
+   ApiFsOperation started;
+   r.st = f.fs.StartRm(sid, p, &started);
+   finish_run(f, r, started, LFTP_API_FS_RM);
+}
+
+static void s_chmod(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, const char *mode)
+{
+   const char *paths[1] = { path };
+   lftp_api_fs_chmod_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   p.mode = mode;
+   p.recursive = 1;
+   ApiFsOperation started;
+   r.st = f.fs.StartChmod(sid, p, &started);
+   finish_run(f, r, started, LFTP_API_FS_CHMOD);
+}
+
+static void s_mmv(RemoteFixture &f, const char *sid, ScanRun &r, const char *pattern, const char *dest,
+                  bool overwrite = false, const char *pattern2 = 0)
+{
+   const char *patterns[2] = { pattern, pattern2 };
+   lftp_api_fs_mmv_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.patterns = patterns;
+   p.pattern_count = pattern2 ? 2 : 1;
+   p.dest_dir = dest;
+   p.overwrite = overwrite ? 1 : 0;
+   ApiFsOperation started;
+   r.st = f.fs.StartMmv(sid, p, &started);
+   finish_run(f, r, started, LFTP_API_FS_MMV);
+}
+
+static void close_session(RemoteFixture &f, const char *sid)
+{
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
+static void open_alice(RemoteFixture &f, MockFtpServer &srv, xstring &sid)
+{
+   f.servers.ftp = &srv;
+   xstring url;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+}
+
+static void change_tree(MockFtpServer &srv)
+{
+   srv.tree.AddFile("/home/alice/tree/a", "a");
+   srv.tree.AddFile("/home/alice/tree/.hid", "h");
+   srv.tree.AddFile("/home/alice/tree/sub/c", "c");
+   srv.tree.AddLink("/home/alice/tree/dl", "/home/alice/keep");
+   srv.tree.AddLink("/home/alice/tree/fl", "../keep/precious");
+   srv.tree.AddFile("/home/alice/keep/precious", "p");
+}
+
+static void test_ftp_recursive_rm()
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   // a link to a directory goes; what the directory holds stays
+   static const char *const how[] = { "dlink", "dli*", "dli?k" };
+   for(int i = 0; i < 3; i++) {
+      srv.tree.AddLink("/home/alice/dlink", "keep");
+      s_rm(f, sid, r, how[i], i > 0, i != 1);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(!exists_in(srv, "/home/alice/dlink") && exists_in(srv, "/home/alice/keep/precious"));
+   }
+   CHECK(!ftp_command(srv, "RMD"));
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_done(r, 7));
+   CHECK(!exists_in(srv, "/home/alice/tree") && !exists_in(srv, "/home/alice/tree/.hid"));
+   CHECK(exists_in(srv, "/home/alice/keep/precious"));
+   close_session(f, sid);
+}
+
+static void test_ftp_recursive_refusals()
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   srv.tree.AddFile("/home/alice/h/x", "x");
+   srv.tree.AddFile("/home/alice/h/sub/y", "y");
+   // the listing parser of core drops a name with a slash (the API never sees it); a
+   // carriage return gets through, and such a name cannot be sent
+   srv.tree.AddRaw("/home/alice/h/sub", "../evil");
+   srv.tree.AddRaw("/home/alice/h/sub", "a\rZZZ");
+   srv.tree.AddFile("/home/alice/h2/z", "z");
+   srv.tree.AddRaw("/home/alice/h2", "../evil");
+   srv.tree.AddFile("/home/alice/v/[x]/inner", "i");
+   srv.tree.AddFile("/home/alice/v/[y]", "y");
+   srv.tree.AddFile("/home/alice/v/ok", "o");
+   srv.tree.AddLink("/home/alice/hd", "keep");
+   srv.tree.Find("/home/alice/hd")->hidden = true;
+   srv.tree.AddFile("/home/alice/hf", "h");
+   srv.tree.Find("/home/alice/hf")->hidden = true;
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   // a name the parent's listing leaves out has no known type: nothing is sent
+   static const char *const hidden[] = { "hd", "hf" };
+   for(int i = 0; i < 2; i++) {
+      s_rm(f, sid, r, hidden[i], false, true);
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+      s_chmod(f, sid, r, hidden[i], "700");
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+   }
+   s_rm(f, sid, r, "nothing", false, true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   // a cut, a pattern without a match, a match with a VMS name: nothing is changed
+   s_rm(f, sid, r, "tree", false, true, 3);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0));
+   s_rm(f, sid, r, "tree/a", true, false, 0, "tree/zz*");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_rm(f, sid, r, "v/*", true, true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 0, 0));
+   CHECK(!ftp_changed(srv));
+   // a name that cannot be sent: an item error for its directory, which stays with its parents
+   s_rm(f, sid, r, "h", false, true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 2, 3));
+   CHECK(has_error(r, "h/sub", LFTP_API_ERR_INVALID_ARGUMENT) && has_error(r, "h/sub", LFTP_API_ERR_CONFLICT));
+   CHECK(has_error(r, "h", LFTP_API_ERR_CONFLICT));
+   CHECK(!srv.Saw("ZZZ") && !exists_in(srv, "/home/alice/h/x") && !exists_in(srv, "/home/alice/h/sub/y"));
+   CHECK(srv.tree.IsDir("/home/alice/h/sub") && !srv.Saw("RMD sub"));
+   // the dropped name: the server itself refuses to remove the directory that holds it
+   s_rm(f, sid, r, "h2", false, true);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 1 && r.op.items_failed == 1);
+   CHECK(!srv.Saw("evil") && srv.tree.IsDir("/home/alice/h2") && !exists_in(srv, "/home/alice/h2/z"));
+   // inside a tree a VMS-like name is a failed item and is never sent
+   s_rm(f, sid, r, "v", false, true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 1, 3));
+   CHECK(!srv.Saw("[x]") && !srv.Saw("[y]") && !exists_in(srv, "/home/alice/v/ok"));
+   CHECK(exists_in(srv, "/home/alice/v/[x]/inner") && exists_in(srv, "/home/alice/v/[y]"));
+   // a directory that cannot be listed: its siblings are removed, its parents stay
+   srv.deny_path.set("/home/alice/tree/sub");
+   s_chmod(f, sid, r, "tree", "700");
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 2 && r.op.items_failed == 2);
+   CHECK(has_error(r, "tree", LFTP_API_ERR_CONFLICT) && !srv.Saw("CHMOD 700 tree"));
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 4 && r.op.items_failed == 2);
+   CHECK(has_error(r, "tree", LFTP_API_ERR_CONFLICT));
+   CHECK(exists_in(srv, "/home/alice/tree/sub/c") && !exists_in(srv, "/home/alice/tree/a"));
+   CHECK(exists_in(srv, "/home/alice/keep/precious"));
+   close_session(f, sid);
+}
+
+static void test_ftp_recursive_protects_the_home()
+{
+   for(int i = 0; i < 6; i++) {
+      MockFtpServer srv;
+      change_tree(srv);
+      RemoteFixture f;
+      xstring sid;
+      open_alice(f, srv, sid);
+      ScanRun r;
+      if(i == 0)
+         s_rm(f, sid, r, "/home/alice", false, true);
+      else if(i == 1)
+         s_rm(f, sid, r, "/home/*", true, true);
+      else if(i == 2)
+         s_rm(f, sid, r, "/home/al*", true, false);
+      else if(i == 3)
+         s_chmod(f, sid, r, "/home", "700");
+      else if(i == 4)
+         s_mmv(f, sid, r, "/home/*", "/srv");
+      else
+         s_rm(f, sid, r, "/home/alice/", true, true);
+      CHECK_RUN(r, r.code() == LFTP_API_ERR_INVALID_ARGUMENT && r.st.ok());
+      CHECK(!ftp_changed(srv));
+      close_session(f, sid);
+   }
+}
+
+static void test_ftp_mmv()
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   srv.tree.AddFile("/home/alice/src/a", "a");
+   srv.tree.AddFile("/home/alice/src/b", "b");
+   srv.tree.AddFile("/home/alice/src/c", "c");
+   srv.tree.AddFile("/home/alice/src2/a", "a2");
+   srv.tree.AddFile("/home/alice/dest/b", "hidden");
+   srv.tree.Find("/home/alice/dest/b")->hidden = true;
+   srv.tree.AddLink("/home/alice/dest/c", "../keep/precious");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   // the destination has to be a directory, and the match may not be it or hold it
+   s_mmv(f, sid, r, "src/*", "nodir");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_mmv(f, sid, r, "src/*", "keep/precious");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 0, 0));
+   s_mmv(f, sid, r, "tre*", "tree/sub");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 0, 1));
+   CHECK(!ftp_changed(srv));
+   s_mmv(f, sid, r, "~/src/*", "dest");
+   CHECK_RUN(r, !r.st.ok() && r.st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   s_mmv(f, sid, r, "src/*", "~/dest");
+   CHECK_RUN(r, !r.st.ok() && r.st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   // a hidden target and a link are never replaced; a name sent once is taken
+   s_mmv(f, sid, r, "src/*", "dest", true, "src2/a");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 1, 3));
+   CHECK(has_error(r, "src/b", LFTP_API_ERR_CONFLICT) && has_error(r, "src/c", LFTP_API_ERR_CONFLICT)
+         && has_error(r, "src2/a", LFTP_API_ERR_CONFLICT));
+   CHECK(exists_in(srv, "/home/alice/dest/a") && !exists_in(srv, "/home/alice/src/a"));
+   CHECK(exists_in(srv, "/home/alice/src/b") && exists_in(srv, "/home/alice/src/c") && exists_in(srv, "/home/alice/src2/a"));
+   const MockNode *c = srv.tree.Find("/home/alice/dest/c");
+   CHECK(c && c->kind == MockNode::LINK_NODE);
+   CHECK(srv.Count("RNFR") == 1);
+   close_session(f, sid);
+}
+
+static void test_sftp_recursive()
+{
+   Dirs d;
+   set_sftp_program("tree", d.sub("sftp.log"));
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      ScanRun r;
+      s_rm(f, sid, r, "dlink", false, true);
+      CHECK_RUN(r, run_done(r, 1));
+      s_rm(f, sid, r, "clean", false, true);
+      CHECK_RUN(r, run_done(r, 4));
+      s_rm(f, sid, r, "tree", false, true);
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 5, 2));
+      CHECK(has_error(r, "tree", LFTP_API_ERR_INVALID_ARGUMENT) && has_error(r, "tree", LFTP_API_ERR_CONFLICT));
+      s_mmv(f, sid, r, "mv/*", "dest");
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 1, 1));
+      close_session(f, sid);
+   }
+   {
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);   // a new server: the trees are there again
+      ScanRun r;
+      s_rm(f, sid, r, "dli*", true, false);
+      CHECK_RUN(r, run_done(r, 1));
+      s_rm(f, sid, r, "clean/*", true, true);
+      CHECK_RUN(r, run_done(r, 3));
+      close_session(f, sid);
+   }
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(strstr(text.get(), "REMOVE /home/test/dlink\n") && strstr(text.get(), "REMOVE /home/test/tree/dl\n"));
+   CHECK(!strstr(text.get(), "OPENDIR /home/test/dlink") && !strstr(text.get(), "OPENDIR /home/test/tree/dl"));
+   CHECK(!strstr(text.get(), "precious") && !strstr(text.get(), "a\\x0ab"));
+   CHECK(strstr(text.get(), "RENAME /home/test/mv/m1\n") && !strstr(text.get(), "RENAME /home/test/mv/m2"));
+   CHECK(!strstr(text.get(), "RMDIR /home/test/tree\n"));
+}
+
+// A directory on the way of a pattern that cannot be read is an item error; with no match at
+// all its error is the operation's.
+static void test_sftp_pattern_over_a_refused_directory()
+{
+   Dirs d;
+   set_sftp_program("denied", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "sftp", sid);
+   const lftp_api_err_t denied = run_list(f, sid, list_params("locked"), id).error_code;
+   CHECK(denied != LFTP_API_OK && denied != LFTP_API_ERR_NOT_FOUND);
+   ScanRun r;
+   s_rm(f, sid, r, "*/secret*", true, false);
+   CHECK_RUN(r, run_failed(r, denied, 0, 0));
+   s_rm(f, sid, r, "sub", false, true, 0, "locked");
+   CHECK_RUN(r, run_failed(r, denied, 0, 0));
+   xstring text;
+   read_text(d.sub("sftp.log"), text);
+   CHECK(!strstr(text.get(), "REMOVE") && !strstr(text.get(), "RMDIR"));
+   s_rm(f, sid, r, "*/inner*", true, false);
+   CHECK_RUN(r, run_failed(r, denied, 1, 1));
+   CHECK(has_error(r, "locked", denied));
+   close_session(f, sid);
+}
+
+static void fish_change_tree(const Dirs &d)
+{
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/tree"), 0700) == 0);
+   write_file(d.sub("fish-root/tree/a"), "a");
+   assert(mkdir(d.sub("fish-root/tree/sub"), 0700) == 0);
+   write_file(d.sub("fish-root/tree/sub/c"), "c");
+   assert(symlink("../keep", d.sub("fish-root/tree/dl")) == 0);
+   assert(mkdir(d.sub("fish-root/tree/no"), 0700) == 0);
+   write_file(d.sub("fish-root/tree/no/n"), "n");
+   assert(mkdir(d.sub("fish-root/keep"), 0700) == 0);
+   write_file(d.sub("fish-root/keep/precious"), "p");
+   write_file(d.sub("fish-root/x1"), "x");
+}
+
+static void test_fish_recursive()
+{
+   Dirs d;
+   fish_change_tree(d);
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"),
+      "#!/bin/sh\ncase \"$PWD:$*\" in */no:-la*|*-la*/no|*-la*/no/) echo \"ls: cannot open directory: Permission denied\" >&2; exit 2;; esac\n"
+      "exec /bin/ls \"$@\"\n", script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   ScanRun r;
+   struct stat st;
+   static const char *const how[] = { "dlink", "dli*" };
+   for(int i = 0; i < 2; i++) {
+      assert(symlink("keep", d.sub("fish-root/dlink")) == 0);
+      s_rm(f, sid, r, how[i], i > 0, i == 0);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(lstat(d.sub("fish-root/dlink"), &st) != 0 && lstat(d.sub("fish-root/keep/precious"), &st) == 0);
+   }
+   // a refused base, a refused destination: nothing is changed
+   s_rm(f, sid, r, "tree/no/*", true, false);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+   s_mmv(f, sid, r, "x*", "tree/no");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+   CHECK(lstat(d.sub("fish-root/x1"), &st) == 0);
+   // a refused directory inside a tree
+   s_chmod(f, sid, r, "tree", "750");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 3, 2));
+   CHECK(has_error(r, "tree/no", LFTP_API_ERR_REMOTE_PROTOCOL) && has_error(r, "tree", LFTP_API_ERR_CONFLICT));
+   CHECK(stat(d.sub("fish-root/tree/a"), &st) == 0 && (st.st_mode & 07777) == 0750);
+   CHECK(stat(d.sub("fish-root/tree"), &st) == 0 && (st.st_mode & 07777) == 0700);
+   CHECK(stat(d.sub("fish-root/keep"), &st) == 0 && (st.st_mode & 07777) == 0700);
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 4, 2));
+   CHECK(has_error(r, "tree/no", LFTP_API_ERR_REMOTE_PROTOCOL) && has_error(r, "tree", LFTP_API_ERR_CONFLICT));
+   CHECK(lstat(d.sub("fish-root/tree/no/n"), &st) == 0 && lstat(d.sub("fish-root/tree/a"), &st) != 0);
+   CHECK(lstat(d.sub("fish-root/tree/dl"), &st) != 0 && lstat(d.sub("fish-root/keep/precious"), &st) == 0);
+   // the read-only walks report the refused directory too
+   xstring op_id;
+   ApiFsOperation walked = run_find(f, sid, "tree", op_id);
+   CHECK(walked.items_failed == 1);
+   walked = run_du(f, sid, "tree/no", op_id);
+   CHECK(walked.state == LFTP_API_FS_FAILED && walked.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   walked = run_glob(f, sid, "tree/no/*", op_id);
+   CHECK(walked.state == LFTP_API_FS_FAILED && walked.error_code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   close_session(f, sid);
+}
+
+static void test_fish_recursive_hidden_and_indented()
+{
+   {
+      Dirs d;
+      fish_change_tree(d);
+      assert(symlink("keep", d.sub("fish-root/sl")) == 0);
+      xstring script;
+      make_fish_script_with_ls(d, d.sub("fish-root"),
+         "#!/bin/sh\ncase \"$*\" in *-lLd*) exec /bin/ls \"$@\";; esac\n"
+         "/bin/ls \"$@\" | sed -e '/ sl -> /d' -e '/^sl$/d'\n", script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      ScanRun r;
+      s_rm(f, sid, r, "sl", false, true);
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+      s_chmod(f, sid, r, "sl", "750");
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+      struct stat st;
+      CHECK(lstat(d.sub("fish-root/sl"), &st) == 0 && lstat(d.sub("fish-root/keep/precious"), &st) == 0);
+      CHECK(stat(d.sub("fish-root/keep"), &st) == 0 && (st.st_mode & 07777) == 0700);
+      close_session(f, sid);
+   }
+   {
+      // an `ls` that indents every name, "." too: the names are not the real ones
+      Dirs d;
+      fish_change_tree(d);
+      xstring script;
+      make_fish_script_with_ls(d, d.sub("fish-root"),
+         "#!/bin/sh\n/bin/ls \"$@\" | sed 's/\\([0-9][0-9]:[0-9][0-9]\\) /\\1  /'\n", script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      ScanRun r;
+      s_rm(f, sid, r, "tree", false, true);
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+      s_rm(f, sid, r, "tree/*", true, false);
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+      MutCall c = m_chmod(f, sid, "tree/a", "600");
+      CHECK_CALL("chmod with an indented parent listing", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      struct stat st;
+      CHECK(lstat(d.sub("fish-root/tree/a"), &st) == 0 && lstat(d.sub("fish-root/tree/sub/c"), &st) == 0);
+      close_session(f, sid);
+   }
+}
+
+static void test_http_recursive()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/clean/x", "x");
+   srv.tree.AddFile("/pub/clean/s/y", "y");
+   srv.tree.AddFile("/pub/tree/a", "a");
+   srv.tree.AddFile("/pub/tree/sub/b", "b");
+   srv.tree.AddFile("/pub/tree/coll/k", "k");
+   srv.ListWithoutSlash("/pub/tree/coll");
+   srv.tree.AddFile("/pub/tree/lnk", "listed as a file");
+   srv.AddRedirect("/pub/tree/lnk", 302, "/pub/clean/x");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   ScanRun r;
+   s_chmod(f, sid, r, "clean", "700");
+   CHECK(!r.st.ok() && r.st.code == LFTP_API_ERR_REMOTE_PROTOCOL);
+   // what the server calls a collection or redirects is no plain file: it and its parents stay
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 3 && r.op.items_failed == 3);
+   CHECK(has_error(r, "tree/coll", LFTP_API_ERR_INVALID_ARGUMENT)
+         && has_error(r, "tree/lnk", LFTP_API_ERR_INVALID_ARGUMENT) && has_error(r, "tree", LFTP_API_ERR_CONFLICT));
+   CHECK(!srv.Saw("DELETE /pub/tree/coll") && !srv.Saw("DELETE /pub/tree/lnk") && !srv.Saw("DELETE /pub/tree/ "));
+   CHECK(!srv.tree.Has("/pub/tree/a") && !srv.tree.Has("/pub/tree/sub") && srv.tree.Has("/pub/tree/coll/k"));
+   // files first, then the directories that held them
+   s_rm(f, sid, r, "clean", false, true);
+   CHECK_RUN(r, run_done(r, 4));
+   const char *log = srv.log.get();
+   const char *y = strstr(log, "DELETE /pub/clean/s/y ");
+   const char *s = strstr(log, "DELETE /pub/clean/s/ ");
+   const char *x = strstr(log, "DELETE /pub/clean/x ");
+   const char *top = strstr(log, "DELETE /pub/clean/ ");
+   CHECK(y && s && x && top && y < s && s < top && x < top);
+   CHECK(!srv.tree.Has("/pub/clean/x"));
+   close_session(f, sid);
+}
+
+// A change that is still scanning, and one with a change in flight: cancel, close and destroy
+// (how: 0 close, 1 destroy, 2 cancel). Nothing more is sent, and the memory is given back.
+static void ftp_change_lifecycle(int how, bool changing)
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   const int pooled = pool_count();
+   RemoteFixture *f = new RemoteFixture;
+   xstring sid, id;
+   open_alice(*f, srv, sid);
+   if(changing)
+      srv.stall_verb.set("DELE");
+   else
+      srv.stall_data = true;
+   const char *paths[1] = { "tree" };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   p.recursive = 1;
+   ApiFsOperation op;
+   assert(f->fs.StartRm(sid, p, &op).ok());
+   id.set(S(op.op_id));
+   wait_log(*f, srv, changing ? " DELE " : " LIST");
+   pump_n(*f, 30);
+   assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.items_ok == 0);
+   if(how == 0) {
+      close_session(*f, sid);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+   } else if(how == 2) {
+      assert(f->fs.CancelOperation(id).ok());
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+   }
+   if(how != 1) {
+      CHECK(f->fs.ResultBytesInUse() == 0);
+      pump_n(*f, 50);
+      CHECK(f->fs.IdleWorkerCount() == 0);
+      assert(f->fs.ReleaseOperation(id).ok());
+      if(how != 0)
+         close_session(*f, sid);
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   for(int i = 0; i < 20; i++) {
+      srv.Step();
+      SMTask::Schedule();
+      usleep(300);
+   }
+   CHECK(srv.Count(" DELE ") == (changing ? 1 : 0) && !ftp_command(srv, "RMD"));
+   CHECK(pool_count() == pooled);
+}
+
+static int count_lines(const char *log_path_arg, const char *needle)
+{
+   xstring log_path, text;
+   log_path.set(log_path_arg);
+   read_text(log_path, text);
+   int n = 0;
+   for(const char *p = text.get(); (p = strstr(p, needle)) != 0; p += strlen(needle))
+      n++;
+   return n;
+}
+
+static void sftp_change_lifecycle(int how, bool changing)
+{
+   Dirs d;
+   set_sftp_program(changing ? "stallremove" : "stall", d.sub("sftp.log"));
+   RemoteFixture *f = new RemoteFixture;
+   xstring sid, id;
+   open_mock_verified(*f, "sftp", sid);
+   const char *paths[1] = { changing ? "clean" : "sub" };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   p.recursive = 1;
+   ApiFsOperation op;
+   assert(f->fs.StartRm(sid, p, &op).ok());
+   id.set(S(op.op_id));
+   wait_sftp_log(*f, d.sub("sftp.log"), changing ? "REMOVE " : "OPENDIR");
+   pump_n(*f, 30);
+   assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.items_ok == 0);
+   if(how == 0) {
+      close_session(*f, sid);
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+   } else if(how == 2) {
+      assert(f->fs.CancelOperation(id).ok());
+      assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+   }
+   if(how != 1) {
+      CHECK(f->fs.ResultBytesInUse() == 0);
+      pump_n(*f, 50);
+      assert(f->fs.ReleaseOperation(id).ok());
+      if(how != 0)
+         close_session(*f, sid);
+   }
+   delete f;
+   SMTask::CollectGarbage();
+   CHECK(count_lines(d.sub("sftp.log"), "REMOVE ") == (changing ? 1 : 0));
+   CHECK(count_lines(d.sub("sftp.log"), "RMDIR ") == 0);
+}
+
+static void test_recursive_lifecycle()
+{
+   for(int how = 0; how < 3; how++) {
+      for(int changing = 0; changing < 2; changing++) {
+         ftp_change_lifecycle(how, changing != 0);
+         sftp_change_lifecycle(how, changing != 0);
+      }
+   }
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -3818,5 +4437,15 @@ int main(int argc, char **argv)
    RUN(test_hidden_links_are_not_changed);
    RUN(test_fish_refused_parent_listing);
    RUN(test_change_counted_before_timeout);
+   RUN(test_ftp_recursive_rm);
+   RUN(test_ftp_recursive_refusals);
+   RUN(test_ftp_recursive_protects_the_home);
+   RUN(test_ftp_mmv);
+   RUN(test_sftp_recursive);
+   RUN(test_sftp_pattern_over_a_refused_directory);
+   RUN(test_fish_recursive);
+   RUN(test_fish_recursive_hidden_and_indented);
+   RUN(test_http_recursive);
+   RUN(test_recursive_lifecycle);
    return 0;
 }

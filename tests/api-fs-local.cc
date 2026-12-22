@@ -5410,10 +5410,7 @@ static void test_chmod_modes()
       expect_failed(run_chmod(f.fs, f.sid, "lnk", "u+x"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
       assert(path_mode(p) == 0640);
       expect_failed(run_chmod(f.fs, f.sid, "missing", "644"), LFTP_API_ERR_NOT_FOUND, 0, 1);
-      // recursion comes later
-      cp.mode = "644";
-      cp.recursive = 1;
-      assert(f.fs.StartChmod(f.sid, cp, &out).code == LFTP_API_ERR_INTERNAL);
+
    }
    remove_all(base);
 }
@@ -5627,13 +5624,6 @@ static void test_mutation_arguments()
       assert(f.fs.StartMkdir(f.sid, paths_params(up, 1), &out).code == LFTP_API_ERR_POLICY_DENIED);
       join_path(p, outside, "x");
       assert(!path_exists(p));
-      // rm with patterns or recursive is not available yet
-      lftp_api_fs_rm_params_t rp = rm_params(one, 1);
-      rp.patterns = 1;
-      assert(f.fs.StartRm(f.sid, rp, &out).code == LFTP_API_ERR_INTERNAL);
-      rp.patterns = 0;
-      rp.recursive = 1;
-      assert(f.fs.StartRm(f.sid, rp, &out).code == LFTP_API_ERR_INTERNAL);
       // a limit that is negative
       lftp_api_fs_paths_params_t pp = paths_params(one, 1);
       pp.limits.timeout_ms = -1;
@@ -5855,74 +5845,1039 @@ static void test_http_rm_takes_plain_files_only()
    }
 }
 
+// ---------------------------------------------------------------------------
+// Recursive and pattern changes (rm -r, mrm, mmv, chmod -R)
+// ---------------------------------------------------------------------------
+
+// A path below `base`, kept in `out`.
+static const char *at(xstring &out, const xstring &base, const char *rel)
+{
+   out.setf("%s/%s", base.get(), rel);
+   return out.get();
+}
+
+static void mk_dir(const xstring &base, const char *rel)
+{
+   xstring p;
+   at(p, base, rel);
+   make_dir(p);
+}
+
+static void mk_file(const xstring &base, const char *rel, const char *text = "x")
+{
+   xstring p;
+   at(p, base, rel);
+   write_text(p, text);
+}
+
+static void mk_link(const xstring &base, const char *rel, const char *target)
+{
+   xstring p;
+   at(p, base, rel);
+   make_link(target, p);
+}
+
+// `count` files "<prefix>000".. in base/rel.
+static void mk_many(const xstring &base, const char *rel, const char *prefix, int count)
+{
+   for(int i = 0; i < count; i++) {
+      xstring p;
+      p.setf("%s/%s/%s%03d", base.get(), rel, prefix, i);
+      write_text(p, "m");
+   }
+}
+
+static bool has(const xstring &base, const char *rel)
+{
+   xstring p;
+   return path_exists(at(p, base, rel));
+}
+
+// Entries below `path` (not counted itself), links not followed.
+static long count_below(const char *path)
+{
+   DIR *d = opendir(path);
+   if(!d)
+      return 0;
+   long n = 0;
+   struct dirent *e;
+   while((e = readdir(d)) != 0) {
+      if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+         continue;
+      n++;
+      xstring child;
+      child.setf("%s/%s", path, e->d_name);
+      if(path_is_dir(child))
+         n += count_below(child);
+   }
+   closedir(d);
+   return n;
+}
+
+static lftp_api_fs_rm_params_t scan_params(const char *const *paths, size_t n, bool patterns, bool recursive)
+{
+   lftp_api_fs_rm_params_t p = rm_params(paths, n);
+   p.patterns = patterns ? 1 : 0;
+   p.recursive = recursive ? 1 : 0;
+   return p;
+}
+
+static lftp_api_fs_mmv_params_t mmv_params(const char *const *patterns, size_t n, const char *dest,
+                                           bool overwrite = false)
+{
+   lftp_api_fs_mmv_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.patterns = patterns;
+   p.pattern_count = n;
+   p.dest_dir = dest;
+   p.overwrite = overwrite ? 1 : 0;
+   return p;
+}
+
+static ApiFsOperation run_rm_p(FilesystemService &fs, const char *sid, const lftp_api_fs_rm_params_t &p)
+{
+   ApiFsOperation started;
+   ApiStatus st = fs.StartRm(sid, p, &started);
+   return finish_start(fs, st, started, LFTP_API_FS_RM);
+}
+
+// rm of one operand with the two flags.
+static ApiFsOperation run_rm1(FilesystemService &fs, const char *sid, const char *path, bool patterns, bool recursive)
+{
+   const char *paths[1] = { path };
+   return run_rm_p(fs, sid, scan_params(paths, 1, patterns, recursive));
+}
+
+static ApiFsOperation run_mmv1(FilesystemService &fs, const char *sid, const char *pattern, const char *dest,
+                               bool overwrite = false)
+{
+   const char *patterns[1] = { pattern };
+   ApiFsOperation started;
+   ApiStatus st = fs.StartMmv(sid, mmv_params(patterns, 1, dest, overwrite), &started);
+   return finish_start(fs, st, started, LFTP_API_FS_MMV);
+}
+
+static ApiFsOperation run_chmod_r(FilesystemService &fs, const char *sid, const char *path, const char *mode)
+{
+   const char *paths[1] = { path };
+   lftp_api_fs_chmod_params_t p = chmod_params(paths, 1, mode);
+   p.recursive = 1;
+   ApiFsOperation started;
+   ApiStatus st = fs.StartChmod(sid, p, &started);
+   return finish_start(fs, st, started, LFTP_API_FS_CHMOD);
+}
+
+// The code of the item error for `path`; OK when there is none. It must be there once.
+static lftp_api_err_t item_code(FilesystemService &fs, const ApiFsOperation &op, const char *path)
+{
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   assert(fs.GetItemErrors(S(op.op_id), errors).ok());
+   lftp_api_err_t code = LFTP_API_OK;
+   int found = 0;
+   for(int i = 0; i < errors.count(); i++) {
+      if(!strcmp(S(errors[i]->path), path)) {
+         code = errors[i]->code;
+         found++;
+      }
+   }
+   assert(found <= 1);
+   return code;
+}
+
+static void show_errors(FilesystemService &fs, const ApiFsOperation &op)
+{
+   xarray_p<ApiFsItemError> &errors = error_scratch();
+   assert(fs.GetItemErrors(S(op.op_id), errors).ok());
+   for(int i = 0; i < errors.count(); i++)
+      (void)fprintf(stderr, "  item %s: %d %s\n", S(errors[i]->path), static_cast<int>(errors[i]->code),
+                    S(errors[i]->message));
+}
+
+// Steps until something has been changed; the operation is still running then.
+static ApiFsOperation step_until_changing(FilesystemService &fs, const char *op_id)
+{
+   ApiFsOperation op;
+   for(int i = 0; i < 10000; i++) {
+      assert(fs.GetOperation(op_id, &op).ok());
+      if(op.state != LFTP_API_FS_RUNNING || op.items_ok > 0)
+         break;
+      fs_step(fs);
+   }
+   assert(op.state == LFTP_API_FS_RUNNING && op.items_ok > 0);
+   return op;
+}
+
+static void test_recursive_rm()
+{
+   xstring base, root, outside, p;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   at(outside, base, "outside");
+   make_dir(outside);
+   mk_file(outside, "sentinel", "out");
+   mk_dir(root, "keepdir");
+   mk_file(root, "keepdir/k");
+   mk_file(root, "keepfile");
+   mk_dir(root, "tree");
+   mk_file(root, "tree/a");
+   mk_file(root, "tree/b");
+   mk_file(root, "tree/.hidden");
+   mk_dir(root, "tree/sub");
+   mk_file(root, "tree/sub/c");
+   mk_dir(root, "tree/sub/deeper");
+   mk_file(root, "tree/sub/deeper/d");
+   mk_dir(root, "tree/empty");
+   mk_link(root, "tree/l_in", "../keepdir");
+   mk_link(root, "tree/l_out", outside);
+   mk_link(root, "tree/l_file", "../keepfile");
+   assert(mkfifo(at(p, root, "tree/fifo"), 0600) == 0);
+   mk_link(root, "dl", "keepdir");
+   {
+      FsFixture f(root);
+      const int fds = count_open_descriptors();
+      // without recursive a directory stays, also as a literal operand of mrm
+      ApiFsOperation op = run_rm1(f.fs, f.sid, "tree", true, false);
+      expect_failed(op, LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(has(root, "tree/a") && has(root, "tree/sub/deeper/d"));
+      // the tree goes, children first; links are removed and their targets kept
+      op = run_rm1(f.fs, f.sid, "tree", false, true);
+      expect_done(op, 13);
+      assert(!has(root, "tree"));
+      assert(has(root, "keepdir/k") && has(root, "keepfile") && has(outside, "sentinel"));
+      // a link to a directory as the operand: the link, never what it holds
+      expect_done(run_rm1(f.fs, f.sid, "dl", false, true), 1);
+      assert(!has(root, "dl") && has(root, "keepdir/k"));
+      mk_link(root, "dl", "keepdir");
+      expect_done(run_rm1(f.fs, f.sid, "dl/", false, true), 1);
+      assert(!has(root, "dl") && has(root, "keepdir/k"));
+      // one operand that cannot be scanned: nothing is changed
+      const char *two[2] = { "keepdir", "missing" };
+      op = run_rm_p(f.fs, f.sid, scan_params(two, 2, false, true));
+      expect_failed(op, LFTP_API_ERR_NOT_FOUND, 0, 0);
+      assert(has(root, "keepdir/k"));
+      // a file is no tree
+      expect_done(run_rm1(f.fs, f.sid, "keepfile", false, true), 1);
+      assert(!has(root, "keepfile"));
+      // targets that are refused, before anything starts
+      const char *refused[] = { ".", "./", "/", "~", "..", "keepdir/..", root.get(), base.get() };
+      for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+         const char *one[1] = { refused[i] };
+         ApiFsOperation out;
+         ApiStatus st = f.fs.StartRm(f.sid, scan_params(one, 1, false, true), &out);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+         st = f.fs.StartRm(f.sid, scan_params(one, 1, true, true), &out);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      assert(has(root, "keepdir/k"));
+      assert(count_open_descriptors() == fds);
+   }
+   remove_all(base);
+}
+
+// 600 files and then a directory that is swapped for a link once the first files are gone.
+static void rm_swap_case(bool target_outside)
+{
+   xstring base, root, outside, other, z, z_moved;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   at(outside, base, "outside");
+   make_dir(outside);
+   mk_dir(root, "other");
+   at(other, root, "other");
+   const xstring &target = target_outside ? outside : other;
+   mk_file(target, "victim", "s");
+   mk_file(target, "v2", "s");
+   mk_dir(root, "tree");
+   mk_many(root, "tree", "a", 600);
+   mk_dir(root, "tree/zz");
+   mk_file(root, "tree/zz/victim");
+   mk_file(root, "tree/zz/v2");
+   at(z, root, "tree/zz");
+   at(z_moved, base, "zz.real");
+   {
+      FsFixture f(root);
+      const char *one[1] = { "tree" };
+      ApiFsOperation op;
+      assert(f.fs.StartRm(f.sid, scan_params(one, 1, false, true), &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      op = step_until_changing(f.fs, id);
+      assert(op.items_ok <= 64);
+      rename_to(z, z_moved);
+      make_link(target, z);
+      op = wait_op(f.fs, id);
+      if(op.items_failed != 4)
+         show_errors(f.fs, op);
+      expect_failed(op, LFTP_API_ERR_POLICY_DENIED, 600, 4);
+      assert(item_code(f.fs, op, "tree/zz/victim") == LFTP_API_ERR_POLICY_DENIED);
+      assert(item_code(f.fs, op, "tree/zz/v2") == LFTP_API_ERR_POLICY_DENIED);
+      assert(item_code(f.fs, op, "tree/zz") == LFTP_API_ERR_CONFLICT);
+      assert(item_code(f.fs, op, "tree") == LFTP_API_ERR_CONFLICT);
+   }
+   assert(has(target, "victim") && has(target, "v2"));
+   assert(path_is_link(z) && has(base, "zz.real/victim"));
+   remove_all(base);
+}
+
+// A forked process swaps a directory of the tree for a link as fast as it can.
+static void rm_swapper_main(const char *d, const char *d_real, const char *target, pid_t parent)
+{
+   struct timespec t0;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   for(;;) {
+      if(seconds_since(t0) > 3.0 || getppid() != parent)
+         _exit(0);
+      // the tree is removed and made again meanwhile: a failed call is no error
+      if(rename(d, d_real) == 0) {
+         if(symlink(target, d) == 0) {
+            (void)usleep(50);
+            (void)unlink(d);
+         }
+         (void)rename(d_real, d);
+         (void)usleep(50);
+      }
+   }
+}
+
+static void rm_swap_race(bool target_outside)
+{
+   xstring base, root, outside, other, d, d_real;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   at(outside, base, "outside");
+   make_dir(outside);
+   mk_dir(root, "other");
+   at(other, root, "other");
+   const xstring &target = target_outside ? outside : other;
+   mk_many(target, ".", "v", 20);
+   at(d, root, "tree/d");
+   at(d_real, root, "d.real");
+   mk_dir(root, "tree");
+   {
+      FsFixture f(root);
+      void (*old_abort)(int) = signal(SIGABRT, kill_swapper_on_abort);
+      const pid_t parent = getpid();
+      pid_t pid = fork();
+      assert(pid >= 0);
+      if(pid == 0)
+         rm_swapper_main(d, d_real, target, parent);
+      swapper_pid = pid;
+      long runs = 0, done = 0, failed = 0;
+      struct timespec t0;
+      clock_gettime(CLOCK_MONOTONIC, &t0);
+      while(seconds_since(t0) < 2.0) {
+         (void)mkdir(at(d_real, root, "tree"), 0700);
+         (void)mkdir(d, 0700);
+         for(int i = 0; i < 20; i++) {
+            xstring p;
+            p.setf("%s/v%03d", d.get(), i);
+            int fd = open(p, O_CREAT | O_WRONLY, 0600);
+            if(fd >= 0)
+               (void)close(fd);
+         }
+         at(d_real, root, "d.real");
+         const char *one[1] = { "tree" };
+         ApiFsOperation op;
+         ApiStatus st = f.fs.StartRm(f.sid, scan_params(one, 1, false, true), &op);
+         if(!st.ok())
+            continue;
+         xstring id;
+         id.set(S(op.op_id));
+         op = wait_op(f.fs, id);
+         assert(op.state != LFTP_API_FS_RUNNING);
+         runs++;
+         if(op.state == LFTP_API_FS_DONE)
+            done++;
+         else
+            failed++;
+         assert(f.fs.ReleaseOperation(id).ok());
+         // nothing behind the link has been touched
+         for(int i = 0; i < 20; i++) {
+            xstring p;
+            p.setf("%s/v%03d", target.get(), i);
+            assert(path_exists(p));
+         }
+      }
+      kill(pid, SIGKILL);
+      int status = 0;
+      pid_t waited = waitpid(pid, &status, 0);
+      swapper_pid = -1;
+      (void)signal(SIGABRT, old_abort);
+      (void)fprintf(stderr, "rm swap race: runs=%ld done=%ld failed=%ld\n", runs, done, failed);
+      assert(waited == pid);
+      assert(runs > 0);
+   }
+   remove_all(base);
+}
+
+static void test_recursive_rm_swap()
+{
+   rm_swap_case(true);
+   rm_swap_case(false);
+   rm_swap_race(true);
+   rm_swap_race(false);
+}
+
+static void test_nothing_changes_before_the_scan_ends()
+{
+   xstring base, root;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   mk_dir(root, "big");
+   mk_many(root, "big", "f", 20);
+   mk_dir(root, "deep");
+   mk_dir(root, "deep/sub");
+   mk_file(root, "deep/sub/file");
+   mk_file(root, "a1");
+   mk_file(root, "a2");
+   mk_dir(root, "t1");
+   mk_many(root, "t1", "x", 6);
+   mk_dir(root, "t2");
+   mk_many(root, "t2", "y", 6);
+   const long all = count_below(root);
+   {
+      FsFixture f(root);
+      const char *big[1] = { "big" };
+      lftp_api_fs_rm_params_t p = scan_params(big, 1, false, true);
+      p.limits.max_entries = 10;
+      ApiFsOperation op = run_rm_p(f.fs, f.sid, p);
+      expect_failed(op, LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(count_below(root) == all);
+      p.limits.max_entries = 0;
+      p.limits.max_result_bytes = 2000;
+      expect_failed(run_rm_p(f.fs, f.sid, p), LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(count_below(root) == all);
+      const char *deep[1] = { "deep" };
+      lftp_api_fs_rm_params_t dp = scan_params(deep, 1, false, true);
+      dp.limits.depth_cap = 1;
+      expect_failed(run_rm_p(f.fs, f.sid, dp), LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(count_below(root) == all);
+      const char *nomatch[2] = { "a*", "nomatch*" };
+      expect_failed(run_rm_p(f.fs, f.sid, scan_params(nomatch, 2, true, false)), LFTP_API_ERR_NOT_FOUND, 0, 0);
+      assert(count_below(root) == all);
+      // the limits hold for the whole operation, not for each walk
+      const char *two[2] = { "t1", "t2" };
+      lftp_api_fs_rm_params_t tp = scan_params(two, 2, false, true);
+      tp.limits.max_entries = 10;
+      expect_failed(run_rm_p(f.fs, f.sid, tp), LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(count_below(root) == all);
+      const char *two_p[2] = { "t1/*", "t2/*" };
+      lftp_api_fs_rm_params_t pp = scan_params(two_p, 2, true, false);
+      pp.limits.max_entries = 10;
+      expect_failed(run_rm_p(f.fs, f.sid, pp), LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(count_below(root) == all);
+      // chmod -R: the same
+      assert(chmod(under(root, "big"), 0755) == 0);
+      const char *cm[1] = { "big" };
+      lftp_api_fs_chmod_params_t cp = chmod_params(cm, 1, "700");
+      cp.recursive = 1;
+      cp.limits.max_entries = 10;
+      ApiFsOperation started;
+      ApiStatus st = f.fs.StartChmod(f.sid, cp, &started);
+      expect_failed(finish_start(f.fs, st, started, LFTP_API_FS_CHMOD), LFTP_API_ERR_PAYLOAD_TOO_LARGE, 0, 0);
+      assert(path_mode(under(root, "big")) == 0755 && path_mode(under(root, "big/f000")) == 0600);
+      // mmv: a pattern without a match moves nothing
+      const char *mv[2] = { "a*", "nomatch*" };
+      st = f.fs.StartMmv(f.sid, mmv_params(mv, 2, "big"), &started);
+      expect_failed(finish_start(f.fs, st, started, LFTP_API_FS_MMV), LFTP_API_ERR_NOT_FOUND, 0, 0);
+      assert(has(root, "a1") && has(root, "a2") && count_below(root) == all);
+      // and with room for all of them the two trees go
+      tp.limits.max_entries = 14;
+      expect_done(run_rm_p(f.fs, f.sid, tp), 14);
+      assert(!has(root, "t1") && !has(root, "t2"));
+   }
+   remove_all(base);
+}
+
+// vanish: the file is gone by its turn, so its directory is empty and would be removed
+// were it not for the failure; else it is a directory by then.
+static void failed_child_case(bool vanish)
+{
+   xstring base, root, x;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   mk_dir(root, "tree");
+   mk_many(root, "tree", "f", 100);
+   mk_file(root, "tree/k1");
+   mk_dir(root, "tree/sub");
+   mk_file(root, "tree/sub/s1");
+   mk_dir(root, "tree/sub/inner");
+   mk_file(root, "tree/sub/inner/x");
+   mk_dir(root, "tree/other");
+   mk_file(root, "tree/other/o1");
+   mk_file(root, "tree/z1");
+   {
+      FsFixture f(root);
+      const char *one[1] = { "tree" };
+      ApiFsOperation op;
+      assert(f.fs.StartRm(f.sid, scan_params(one, 1, false, true), &op).ok());
+      xstring id;
+      id.set(S(op.op_id));
+      op = step_until_changing(f.fs, id);
+      at(x, root, "tree/sub/inner/x");
+      remove_name(x);
+      if(!vanish)
+         make_dir(x);
+      const lftp_api_err_t why = vanish ? LFTP_API_ERR_NOT_FOUND : LFTP_API_ERR_INVALID_ARGUMENT;
+      op = wait_op(f.fs, id);
+      if(op.items_failed != 4)
+         show_errors(f.fs, op);
+      expect_failed(op, why, 105, 4);
+      assert(item_code(f.fs, op, "tree/sub/inner/x") == why);
+      assert(item_code(f.fs, op, "tree/sub/inner") == LFTP_API_ERR_CONFLICT);
+      assert(item_code(f.fs, op, "tree/sub") == LFTP_API_ERR_CONFLICT);
+      assert(item_code(f.fs, op, "tree") == LFTP_API_ERR_CONFLICT);
+      // every sibling is gone; sub, sub/inner (and x, when it is a directory) stay
+      assert(count_below(under(root, "tree")) == (vanish ? 2 : 3));
+   }
+   remove_all(base);
+}
+
+static void test_failed_child_protects_parent()
+{
+   failed_child_case(false);
+   failed_child_case(true);
+}
+
+static void test_mrm_matches()
+{
+   xstring base, root, sdir, p, abs;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   mk_dir(root, "s");
+   mk_file(root, "s/.hid");
+   mk_file(root, "s/v1");
+   mk_dir(root, "s/d");
+   mk_file(root, "s/d/inside");
+   mk_dir(root, "d1");
+   mk_file(root, "d1/f1");
+   mk_file(root, "d1/f2");
+   mk_dir(root, "d2");
+   mk_file(root, "d2/f1");
+   mk_file(root, "d2/g");
+   // the link's target lies one level deeper, where "*/f?" does not reach
+   mk_dir(root, "far");
+   mk_dir(root, "far/keep");
+   mk_file(root, "far/keep/f1");
+   mk_link(root, "dl", "far/keep");
+   mk_file(root, "q*");
+   mk_file(root, "qq");
+   mk_file(root, "v1");
+   mk_file(root, "v2");
+   at(sdir, root, "s");
+   {
+      FsFixture f(root);
+      xstring sid;
+      f.OpenFileSession(sdir, sid);
+      // "*" skips a leading dot; a directory match stays, the others go
+      ApiFsOperation op = run_rm1(f.fs, sid, "*", true, false);
+      expect_failed(op, LFTP_API_ERR_INVALID_ARGUMENT, 1, 1);
+      assert(item_code(f.fs, op, "d") == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(!has(root, "s/v1") && has(root, "s/.hid") && has(root, "s/d/inside"));
+      expect_done(run_rm1(f.fs, sid, ".h*", true, false), 1);
+      assert(!has(root, "s/.hid"));
+      // a directory on the way is entered, a link is not
+      expect_done(run_rm1(f.fs, f.sid, "*/f?", true, false), 3);
+      assert(!has(root, "d1/f1") && !has(root, "d1/f2") && !has(root, "d2/f1"));
+      assert(has(root, "far/keep/f1") && has(root, "d2/g"));
+      // a quoted wildcard is a plain name
+      expect_done(run_rm1(f.fs, f.sid, "q\\*", true, false), 1);
+      assert(!has(root, "q*") && has(root, "qq"));
+      // the same file through two patterns is removed once
+      const char *twice[3] = { "v1", "v*", "./v?" };
+      expect_done(run_rm_p(f.fs, f.sid, scan_params(twice, 3, true, false)), 2);
+      assert(!has(root, "v1") && !has(root, "v2"));
+      // a match that is the working directory or a parent of it: nothing changes
+      mk_file(root, "zz");
+      xstring pattern;
+      pattern.setf("%s/*", root.get());
+      const char *cwdp[1] = { pattern.get() };
+      ApiFsOperation out;
+      ApiStatus st = f.fs.StartRm(sid, scan_params(cwdp, 1, true, true), &out);
+      assert(st.ok());
+      op = wait_op(f.fs, S(out.op_id));
+      expect_failed(op, LFTP_API_ERR_INVALID_ARGUMENT, 0, 0);
+      assert(has(root, "zz") && has(root, "s/d/inside") && has(root, "d2/g"));
+      // refused at once: "..", "~user" and URLs
+      const char *bad[] = { "../*", "a*/../x", "~root/*", "~r*", "file:*", "d1/\\.\\./x*" };
+      for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+         const char *one[1] = { bad[i] };
+         st = f.fs.StartRm(f.sid, scan_params(one, 1, true, false), &out);
+         if(st.code != LFTP_API_ERR_INVALID_ARGUMENT)
+            (void)fprintf(stderr, "pattern %s: %d\n", bad[i], static_cast<int>(st.code));
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      // "d*/" takes directories only, never a link
+      op = run_rm1(f.fs, f.sid, "d*/", true, true);
+      expect_done(op, 3);
+      assert(!has(root, "d1") && !has(root, "d2") && has(root, "dl") && has(root, "far/keep/f1"));
+      // a link among the matches goes, what it points at stays
+      expect_done(run_rm1(f.fs, f.sid, "d*", true, true), 1);
+      assert(!has(root, "dl") && has(root, "far/keep/f1"));
+   }
+   remove_all(base);
+}
+
+static void mmv_tree(const xstring &root)
+{
+   mk_dir(root, "src");
+   mk_file(root, "src/a.txt", "src-a");
+   mk_file(root, "src/b.txt", "src-b");
+   mk_file(root, "src/c.txt", "src-c");
+   mk_dir(root, "src/dir");
+   mk_file(root, "src/dir/inside");
+   mk_dir(root, "other");
+   mk_file(root, "other/a.txt", "other-a");
+   mk_dir(root, "dest");
+   mk_file(root, "dest/b.txt", "dest-b");
+}
+
+static bool content_is(const xstring &base, const char *rel, const char *want)
+{
+   xstring p, text;
+   read_all(at(p, base, rel), text);
+   return !strcmp(text, want);
+}
+
+static void test_mmv()
+{
+   for(int overwrite = 0; overwrite < 2; overwrite++) {
+      xstring base, root;
+      make_base(base);
+      at(root, base, "root");
+      make_dir(root);
+      mmv_tree(root);
+      mk_file(root, "file");
+      {
+         FsFixture f(root);
+         // the destination has to be a directory, or nothing moves
+         expect_failed(run_mmv1(f.fs, f.sid, "src/*", "nodest"), LFTP_API_ERR_NOT_FOUND, 0, 0);
+         expect_failed(run_mmv1(f.fs, f.sid, "src/*", "file"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 0);
+         assert(has(root, "src/a.txt") && has(root, "src/c.txt"));
+         const char *two[2] = { "src/*", "other/a.txt" };
+         ApiFsOperation started;
+         ApiStatus st = f.fs.StartMmv(f.sid, mmv_params(two, 2, "dest", overwrite != 0), &started);
+         ApiFsOperation op = finish_start(f.fs, st, started, LFTP_API_FS_MMV);
+         // b.txt is there already; the second a.txt is taken, with or without overwrite
+         if(overwrite) {
+            expect_failed(op, LFTP_API_ERR_CONFLICT, 4, 1);
+            assert(content_is(root, "dest/b.txt", "src-b") && !has(root, "src/b.txt"));
+         } else {
+            expect_failed(op, LFTP_API_ERR_CONFLICT, 3, 2);
+            assert(content_is(root, "dest/b.txt", "dest-b") && content_is(root, "src/b.txt", "src-b"));
+            assert(item_code(f.fs, op, "src/b.txt") == LFTP_API_ERR_CONFLICT);
+         }
+         assert(item_code(f.fs, op, "other/a.txt") == LFTP_API_ERR_CONFLICT);
+         assert(content_is(root, "dest/a.txt", "src-a") && content_is(root, "other/a.txt", "other-a"));
+         assert(content_is(root, "dest/c.txt", "src-c") && has(root, "dest/dir/inside") && !has(root, "src/dir"));
+      }
+      remove_all(base);
+   }
+   xstring base, root, abs;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   mk_dir(root, "m");
+   mk_dir(root, "m/n");
+   mk_file(root, "m/n/x");
+   mk_dir(root, "dest");
+   mk_file(root, "dest/a", "dest-a");
+   mk_dir(root, "dest/dd");
+   mk_link(root, "dest/l", "a");
+   mk_dir(root, "src");
+   mk_file(root, "src/l", "src-l");
+   mk_file(root, "src/dd", "src-dd");
+   mk_file(root, "src/ok", "src-ok");
+   {
+      FsFixture f(root);
+      // a source that is its own target
+      expect_failed(run_mmv1(f.fs, f.sid, "dest/a", "dest", true), LFTP_API_ERR_CONFLICT, 0, 1);
+      assert(content_is(root, "dest/a", "dest-a"));
+      // a match that is the destination, or a parent of it
+      expect_failed(run_mmv1(f.fs, f.sid, "m*", "m/n"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      expect_failed(run_mmv1(f.fs, f.sid, "m/n", "m/n"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(has(root, "m/n/x"));
+      // overwrite never replaces a link or a directory
+      ApiFsOperation op = run_mmv1(f.fs, f.sid, "src/*", "dest", true);
+      expect_failed(op, LFTP_API_ERR_CONFLICT, 1, 2);
+      assert(path_is_link(under(root, "dest/l")) && path_is_dir(under(root, "dest/dd")));
+      assert(content_is(root, "src/l", "src-l") && content_is(root, "src/dd", "src-dd"));
+      assert(content_is(root, "dest/ok", "src-ok"));
+      // the working directory is not moved
+      xstring sub_sid, sdir, pattern;
+      at(sdir, root, "src");
+      f.OpenFileSession(sdir, sub_sid);
+      pattern.setf("%s/s*", root.get());
+      const char *cwdp[1] = { pattern.get() };
+      ApiFsOperation out;
+      xstring dest;
+      at(dest, root, "dest");
+      assert(f.fs.StartMmv(sub_sid, mmv_params(cwdp, 1, dest), &out).ok());
+      expect_failed(wait_op(f.fs, S(out.op_id)), LFTP_API_ERR_INVALID_ARGUMENT, 0, 0);
+      assert(has(root, "src/l"));
+      // arguments
+      const char *one[1] = { "src/*" };
+      assert(f.fs.StartMmv(f.sid, mmv_params(one, 1, ""), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMmv(f.sid, mmv_params(one, 1, 0), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMmv(f.sid, mmv_params(one, 0, "dest"), &out).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(f.fs.StartMmv(f.sid, mmv_params(one, 1, "../x"), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartMmv(f.sid, mmv_params(one, 1, base), &out).code == LFTP_API_ERR_POLICY_DENIED);
+   }
+   remove_all(base);
+}
+
+static void test_recursive_chmod()
+{
+   xstring base, root, outside;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   at(outside, base, "outside");
+   write_text(outside, "o");
+   mk_dir(root, "tree");
+   mk_file(root, "tree/f");
+   mk_dir(root, "tree/sub");
+   mk_file(root, "tree/sub/g");
+   mk_link(root, "tree/l", "f");
+   mk_link(root, "tree/lo", outside);
+   mk_link(root, "tl", "tree");
+   mk_dir(root, "many");
+   mk_many(root, "many", "f", 100);
+   assert(chmod(under(root, "tree"), 0700) == 0);
+   assert(chmod(under(root, "tree/sub"), 0700) == 0);
+   assert(chmod(under(root, "many"), 0700) == 0);
+   assert(chmod(outside, 0600) == 0);
+   {
+      FsFixture f(root);
+      // links are skipped and counted nowhere
+      expect_done(run_chmod_r(f.fs, f.sid, "tree", "go+r"), 4);
+      assert(path_mode(under(root, "tree")) == 0744 && path_mode(under(root, "tree/f")) == 0644);
+      assert(path_mode(under(root, "tree/sub")) == 0744 && path_mode(under(root, "tree/sub/g")) == 0644);
+      assert(path_mode(outside) == 0600);
+      // "X" adds search to directories, not to files without it
+      expect_done(run_chmod_r(f.fs, f.sid, "tree", "a+X"), 4);
+      assert(path_mode(under(root, "tree/sub")) == 0755 && path_mode(under(root, "tree/sub/g")) == 0644);
+      // an absolute mode
+      expect_done(run_chmod_r(f.fs, f.sid, "tree", "700"), 4);
+      assert(path_mode(under(root, "tree")) == 0700 && path_mode(under(root, "tree/sub/g")) == 0700);
+      // a link as the operand, as without recursive
+      expect_failed(run_chmod_r(f.fs, f.sid, "tl", "755"), LFTP_API_ERR_INVALID_ARGUMENT, 0, 1);
+      assert(path_mode(under(root, "tree")) == 0700);
+      // the special bits are refused at once
+      const char *one[1] = { "tree" };
+      lftp_api_fs_chmod_params_t cp = chmod_params(one, 1, "u+s");
+      cp.recursive = 1;
+      ApiFsOperation out;
+      assert(f.fs.StartChmod(f.sid, cp, &out).code == LFTP_API_ERR_POLICY_DENIED);
+      // children first: the directory changes after what it holds
+      const char *many[1] = { "many" };
+      lftp_api_fs_chmod_params_t mp = chmod_params(many, 1, "755");
+      mp.recursive = 1;
+      assert(f.fs.StartChmod(f.sid, mp, &out).ok());
+      xstring id;
+      id.set(S(out.op_id));
+      ApiFsOperation op = step_until_changing(f.fs, id);
+      assert(path_mode(under(root, "many/f000")) == 0755 && path_mode(under(root, "many")) == 0700);
+      // a child that fails keeps the mode of its parents
+      xstring last;
+      at(last, root, "many/f099");
+      remove_name(last);
+      make_link(outside, last);
+      op = wait_op(f.fs, id);
+      expect_failed(op, LFTP_API_ERR_INVALID_ARGUMENT, 99, 2);
+      assert(item_code(f.fs, op, "many") == LFTP_API_ERR_CONFLICT);
+      assert(path_mode(under(root, "many")) == 0700 && path_mode(outside) == 0600);
+   }
+   remove_all(base);
+}
+
+static void test_recursive_cancel()
+{
+   for(int how = 0; how < 3; how++) {
+      xstring base, root;
+      make_base(base);
+      at(root, base, "root");
+      make_dir(root);
+      mk_dir(root, "tree");
+      mk_many(root, "tree", "f", 300);
+      {
+         FsFixture *f = new FsFixture(root);
+         const int fds = count_open_descriptors();
+         const char *one[1] = { "tree" };
+         ApiFsOperation op;
+         assert(f->fs.StartRm(f->sid, scan_params(one, 1, false, true), &op).ok());
+         xstring id;
+         id.set(S(op.op_id));
+         if(how == 2) {
+            // while it is still scanning
+            fs_step(f->fs);
+            assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_RUNNING && op.items_ok == 0);
+         } else {
+            op = step_until_changing(f->fs, id);
+         }
+         if(how == 1) {
+            delete f;   // the context goes while the operation runs
+            SMTask::CollectGarbage();
+            assert(count_below(under(root, "tree")) > 0);
+            remove_all(base);
+            continue;
+         }
+         assert(f->fs.CancelOperation(id).ok());
+         assert(f->fs.GetOperation(id, &op).ok() && op.state == LFTP_API_FS_CANCELLED);
+         const long gone = 300 - count_below(under(root, "tree"));
+         assert(op.items_ok == gone && (how == 2 ? gone == 0 : gone > 0 && gone < 300));
+         assert(f->fs.ResultBytesInUse() == 0);
+         for(int i = 0; i < 10; i++)
+            fs_step(f->fs);
+         assert(300 - count_below(under(root, "tree")) == gone);
+         assert(f->fs.ReleaseOperation(id).ok());
+         assert(count_open_descriptors() == fds);
+         delete f;
+      }
+      remove_all(base);
+   }
+}
+
+// The same entry through two operands is handled once, and a failure below it keeps the
+// directories of both.
+static void test_duplicate_operands()
+{
+   // three operand orders, each with x turned into a directory and with x gone
+   for(int i = 0; i < 6; i++) {
+      const int order = i % 3;
+      const bool vanish = i >= 3;
+      xstring base, root, abs, x;
+      make_base(base);
+      at(root, base, "root");
+      make_dir(root);
+      mk_dir(root, "a");
+      mk_dir(root, "a/b");
+      mk_many(root, "a/b", "f", 100);
+      mk_file(root, "a/b/x");
+      mk_file(root, "a/k");
+      at(abs, root, "a/b");
+      {
+         FsFixture f(root);
+         const char *first[2] = { "a", "a/b" };
+         const char *second[2] = { "a/b", "a" };
+         const char *third[3] = { abs.get(), "./a", "a/b" };
+         const char *const *paths = order == 0 ? first : order == 1 ? second : third;
+         ApiFsOperation op;
+         assert(f.fs.StartRm(f.sid, scan_params(paths, order == 2 ? 3 : 2, false, true), &op).ok());
+         xstring id;
+         id.set(S(op.op_id));
+         op = step_until_changing(f.fs, id);
+         at(x, root, "a/b/x");
+         remove_name(x);
+         if(!vanish)
+            make_dir(x);
+         op = wait_op(f.fs, id);
+         if(op.items_failed != 3 || op.items_ok != 101)
+            show_errors(f.fs, op);
+         expect_failed(op, vanish ? LFTP_API_ERR_NOT_FOUND : LFTP_API_ERR_INVALID_ARGUMENT, 101, 3);
+         assert(!has(root, "a/k") && count_below(under(root, "a")) == (vanish ? 1 : 2));
+         assert(count_below(under(root, "a/b")) == (vanish ? 0 : 1));
+      }
+      remove_all(base);
+   }
+}
+
+// FTP servers that show VMS paths in Unix form: the leaf is what is sent.
+static void test_ftp_alias_leaf()
+{
+   static const char *const vms[] = { "./[ALICE]", "dir/[ALICE]", "dir/DISK:[X]", "a/b/[x]/", "[ALICE]" };
+   for(size_t i = 0; i < sizeof(vms) / sizeof(vms[0]); i++) {
+      ApiStatus st = fs_check_ftp_alias(vms[i], "/home/bob", "/home/bob", "path");
+      if(st.code != LFTP_API_ERR_CONFLICT)
+         (void)fprintf(stderr, "%s: %d\n", vms[i], static_cast<int>(st.code));
+      assert(st.code == LFTP_API_ERR_CONFLICT);
+   }
+   assert(fs_check_ftp_alias("dir/a[1]", "/home/bob", "/home/bob", "path").ok());
+   assert(fs_check_ftp_alias("dir/x:y", "/home/bob", "/home/bob", "path").ok());
+}
+
+// mkdir -p one component at a time (FISH, HTTP), with a server that confirms when told to.
+class StepwiseMkdirBackend : public FsBackend {
+public:
+   int *started;
+   bool *confirm;
+   bool itself;
+   bool mutating;
+   StepwiseMkdirBackend(int *s, bool *c) : started(s), confirm(c), itself(false), mutating(false) {}
+   bool IsLocal() const { return false; }
+   const char *Protocol() const { return "fish"; }
+   ApiStatus Resolve(const char *, bool, xstring *) { return ApiStatus::Ok(); }
+   ApiStatus StartList(const char *, bool only_itself, bool, unsigned)
+   {
+      itself = only_itself;
+      mutating = false;
+      return ApiStatus::Ok();
+   }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &)
+   {
+      (*started)++;
+      mutating = true;
+      return ApiStatus::Ok();
+   }
+   fs_poll_t Poll(ApiStatus *error)
+   {
+      if(mutating)
+         return *confirm ? FS_READY : FS_PENDING;
+      if(itself) {
+         *error = ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file");
+         return FS_FAILED;
+      }
+      return FS_READY;
+   }
+   FileSet *TakeList(bool *was_directory)
+   {
+      if(was_directory)
+         *was_directory = true;
+      FileSet *set = new FileSet;
+      set->Add(new FileInfo("."));
+      return set;
+   }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/pub");
+      if(home)
+         home->set("/");
+   }
+};
+
+static void test_mkdir_component_settles_before_timeout()
+{
+   for(int parts = 1; parts <= 2; parts++) {
+      int started = 0;
+      bool confirm = false;
+      lftp_api_fs_limits_t asked;
+      memset(&asked, 0, sizeof(asked));
+      asked.timeout_ms = 20;
+      FsLimits lim;
+      assert(fs_resolve_limits(asked, &lim).ok());
+      long long ctx = 0;
+      FsMutateOperation op(new StepwiseMkdirBackend(&started, &confirm), LFTP_API_FS_MKDIR, "t1", "s1", lim, &ctx,
+                           1LL << 30);
+      FsMutation m;
+      m.kind = FsMutation::MAKE_DIR;
+      m.path.set(parts == 1 ? "new" : "new/deeper");
+      m.parents = true;
+      op.Append(m)->label.set("new");
+      assert(op.Begin().ok());
+      for(int i = 0; i < 20 && started == 0; i++)
+         op.Tick();
+      assert(op.IsRunning() && started == 1 && op.Info().items_ok == 0);
+      usleep(40000);
+      confirm = true;
+      op.Settle();
+      // the last component counts the item; an earlier one starts nothing here
+      assert(started == 1);
+      assert(op.Info().items_ok == (parts == 1 ? 1 : 0));
+      assert(op.CheckTimeout(fs_monotonic_ms()));
+      assert(op.Info().state == LFTP_API_FS_FAILED && op.Info().error_code == LFTP_API_ERR_TIMEOUT);
+      assert(started == 1);
+   }
+}
+
+static const char *g_only = 0;
+#define RUN(t) \
+   do { \
+      if(!g_only || !strcmp(g_only, #t)) \
+         t(); \
+   } while(0)
+
 int main(int argc, char **argv)
 {
+   // `api-fs-local NAME` runs only the test NAME
+   if(argc >= 2)
+      g_only = argv[1];
    static char fallback_prog[] = "api-fs-local";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    FileAccess::ClassInit();
    // Never touch ~/.local/share/lftp/bookmarks from unit tests.
    assert(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
-   test_operand_rules();
-   test_mutation_grid();
-   test_errno_mapping();
-   test_confined_dir_walk();
-   test_open_dir_step();
-   test_local_listing();
-   test_local_home_expansion();
-   test_local_listing_unreadable_entry();
-   test_local_listing_is_batched();
-   test_local_listing_swap();
-   test_list_operation();
-   test_list_itself_of_root();
-   test_listed_path_is_a_valid_operand();
-   test_list_limits();
-   test_context_result_memory();
-   test_operation_lifecycle();
-   test_operation_timeout();
-   test_session_events();
-   test_list_walks_again_at_tick();
-   test_list_unreadable_entries();
-   test_local_scan_limit();
-   test_list_scan_is_bounded();
-   test_start_entry_of_itself();
-   test_memory_limit_for_inspection();
-   test_scan_bytes_are_a_lower_bound();
-   test_large_directory_ticks();
-   test_find();
-   test_find_does_not_follow_links();
-   test_find_unreadable_subdirectory();
-   test_find_unreadable_entries();
-   test_find_at_the_root();
-   test_du();
-   test_glob();
-   test_walk_memory_limit();
-   test_walk_cancel_and_teardown();
-   test_scan_states_what_it_saw();
-   test_pattern_walk_starts_and_inspects();
-   test_glob_quoting();
-   test_glob_missing_base();
-   test_cut_is_reported_when_room_grows();
-   test_walk_holds_and_releases_memory();
-   test_walk_timeout();
-   test_cat_content();
-   test_cat_arguments();
-   test_cat_refuses_what_is_not_a_file();
-   test_cat_swap();
-   test_cat_swap_race();
-   test_cat_progress_and_memory();
-   test_cat_memory_limits();
-   test_ftp_alias_and_path_corrections();
-   test_mutation_basics();
-   test_partial_failure();
-   test_refused_targets();
-   test_refused_roots();
-   test_symlinked_home();
-   test_mv_and_ln_targets();
-   test_chmod_modes();
-   test_chmod_special_bits_swap();
-   test_mutation_swap();
-   test_mutation_arguments();
-   test_mutation_settles_before_timeout();
-   test_http_rm_takes_plain_files_only();
+   RUN(test_operand_rules);
+   RUN(test_mutation_grid);
+   RUN(test_errno_mapping);
+   RUN(test_confined_dir_walk);
+   RUN(test_open_dir_step);
+   RUN(test_local_listing);
+   RUN(test_local_home_expansion);
+   RUN(test_local_listing_unreadable_entry);
+   RUN(test_local_listing_is_batched);
+   RUN(test_local_listing_swap);
+   RUN(test_list_operation);
+   RUN(test_list_itself_of_root);
+   RUN(test_listed_path_is_a_valid_operand);
+   RUN(test_list_limits);
+   RUN(test_context_result_memory);
+   RUN(test_operation_lifecycle);
+   RUN(test_operation_timeout);
+   RUN(test_session_events);
+   RUN(test_list_walks_again_at_tick);
+   RUN(test_list_unreadable_entries);
+   RUN(test_local_scan_limit);
+   RUN(test_list_scan_is_bounded);
+   RUN(test_start_entry_of_itself);
+   RUN(test_memory_limit_for_inspection);
+   RUN(test_scan_bytes_are_a_lower_bound);
+   RUN(test_large_directory_ticks);
+   RUN(test_find);
+   RUN(test_find_does_not_follow_links);
+   RUN(test_find_unreadable_subdirectory);
+   RUN(test_find_unreadable_entries);
+   RUN(test_find_at_the_root);
+   RUN(test_du);
+   RUN(test_glob);
+   RUN(test_walk_memory_limit);
+   RUN(test_walk_cancel_and_teardown);
+   RUN(test_scan_states_what_it_saw);
+   RUN(test_pattern_walk_starts_and_inspects);
+   RUN(test_glob_quoting);
+   RUN(test_glob_missing_base);
+   RUN(test_cut_is_reported_when_room_grows);
+   RUN(test_walk_holds_and_releases_memory);
+   RUN(test_walk_timeout);
+   RUN(test_cat_content);
+   RUN(test_cat_arguments);
+   RUN(test_cat_refuses_what_is_not_a_file);
+   RUN(test_cat_swap);
+   RUN(test_cat_swap_race);
+   RUN(test_cat_progress_and_memory);
+   RUN(test_cat_memory_limits);
+   RUN(test_ftp_alias_and_path_corrections);
+   RUN(test_mutation_basics);
+   RUN(test_partial_failure);
+   RUN(test_refused_targets);
+   RUN(test_refused_roots);
+   RUN(test_symlinked_home);
+   RUN(test_mv_and_ln_targets);
+   RUN(test_chmod_modes);
+   RUN(test_chmod_special_bits_swap);
+   RUN(test_mutation_swap);
+   RUN(test_mutation_arguments);
+   RUN(test_mutation_settles_before_timeout);
+   RUN(test_http_rm_takes_plain_files_only);
+   RUN(test_recursive_rm);
+   RUN(test_recursive_rm_swap);
+   RUN(test_nothing_changes_before_the_scan_ends);
+   RUN(test_failed_child_protects_parent);
+   RUN(test_mrm_matches);
+   RUN(test_mmv);
+   RUN(test_recursive_chmod);
+   RUN(test_recursive_cancel);
+   RUN(test_duplicate_operands);
+   RUN(test_ftp_alias_leaf);
+   RUN(test_mkdir_component_settles_before_timeout);
    return 0;
 }

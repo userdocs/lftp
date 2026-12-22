@@ -47,21 +47,13 @@ static bool proto_is_fish(const char *p)
    return !strcmp(p, "fish");
 }
 
-// A FISH listing that succeeded always holds ".", because of `ls -la`. When the server refuses
-// to read the directory the error goes to stderr and the listing is empty, yet successful: it
-// proves nothing about the names in it.
+// The listing that was waited for proves nothing: see fs_check_listing().
 bool FsMutateOperation::ParentListingRefused()
 {
-   if(!proto_is_fish(Backend()->Protocol()))
+   const ApiStatus st = fs_check_listing(Backend()->Protocol(), *look_set, true);
+   if(st.ok())
       return false;
-   for(int i = 0; i < look_set->count(); i++) {
-      const char *n = (*look_set)[i]->name;
-      while(n && *n == ' ')   // a uutils `ls` indents the names when one of them has a quote
-         n++;
-      if(n && !strcmp(n, "."))
-         return false;
-   }
-   ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server did not list the parent directory", "path"));
+   ItemFail(st);
    return true;
 }
 
@@ -77,12 +69,16 @@ FsMutateOperation::FsMutateOperation(FsBackend *be, lftp_api_fs_op_kind_t kind, 
    : FsOperation(be, kind, op_id, session_id, lim, ctx_bytes, ctx_cap),
      cur(0), stage(ST_START), need_location(false), ftp(false), chmod_spec(0), tick_items(0),
      look_started(false), look_ok(false), run_started(false), in_listing(false), in_listing_file(false),
-     comps_absolute(false), ci(0), comp_probe(false), failed(false)
+     comps_absolute(false), ci(0), comp_probe(false), failed(false),
+     scan_mode(false), recursive(false), overwrite(false), relative_mode(false), absolute_mode(0),
+     walk_is_pattern(false), in_matches(false), operand_at(0), match_at(0), match_count(0),
+     scanned_total(0), tick_scanned(0), plan_cut(false), plan_bytes(0), check_at(0), look_was_directory(false)
 {
 }
 
 FsMutateOperation::~FsMutateOperation()
 {
+   ReleasePlan();   // the walk gives back what it holds through this object, still whole here
    free(chmod_spec);
 }
 
@@ -106,6 +102,7 @@ FsMutateItem *FsMutateOperation::Append(const FsMutation &m)
 
 void FsMutateOperation::DropPendingWork()
 {
+   ReleasePlan();
    look_set.unset();
    stage = ST_END;
 }
@@ -115,16 +112,16 @@ void FsMutateOperation::DropPendingWork()
 // the cwd and the home are known (a CONFLICT for that reason, or an acceptance
 // with no home); the caller asks again after a listing has connected. With
 // final_pass nothing is deferred: what the check says now stands.
-bool FsMutateOperation::CheckProtect(const FsMutateItem &it, const char *cwd, const char *home, bool final_pass,
-                                     ApiStatus *st) const
+bool FsMutateOperation::CheckProtect(const char *typed, const char *param, const char *cwd, const char *home,
+                                     bool final_pass, ApiStatus *st) const
 {
-   *st = fs_check_mutation_target(it.typed, cwd, home, it.field);
+   *st = fs_check_mutation_target(typed, cwd, home, param);
    if(!final_pass && (st->code == LFTP_API_ERR_CONFLICT || (st->ok() && !api_has(home))))
       return true;
    if(!st->ok())
       return false;
    if(ftp)
-      *st = fs_check_ftp_alias(it.typed, cwd, home, it.field);
+      *st = fs_check_ftp_alias(typed, cwd, home, param);
    return false;
 }
 
@@ -135,12 +132,22 @@ ApiStatus FsMutateOperation::Begin()
       return ApiStatus::Ok();   // nothing is learned later: the caller has checked with what it knows
    xstring_c cwd, home;
    Backend()->GetLocation(&cwd, &home);
+   // A scan checks everything again once it has connected; what is refused already
+   // does not start.
+   for(int i = 0; i < operands.count(); i++) {
+      const FsScanOperand &o = *operands[i];
+      if(api_has(o.rest))
+         continue;
+      ApiStatus st;
+      if(!CheckProtect(o.typed, field, api_nz(cwd), api_nz(home), false, &st) && !st.ok())
+         return st;
+   }
    for(int i = 0; i < items.count(); i++) {
       const FsMutateItem &it = *items[i];
       if(!it.protect)
          continue;
       ApiStatus st;
-      if(CheckProtect(it, api_nz(cwd), api_nz(home), false, &st))
+      if(CheckProtect(it.typed, it.field, api_nz(cwd), api_nz(home), false, &st))
          need_location = true;
       else if(!st.ok())
          return st;
@@ -179,8 +186,8 @@ bool FsMutateOperation::PollLook()
       look_err = err;
       return true;
    }
-   bool was_directory = false;
-   look_set = Backend()->TakeList(&was_directory);
+   look_was_directory = false;
+   look_set = Backend()->TakeList(&look_was_directory);
    look_ok = look_set.get() != 0;
    if(!look_ok)
       look_err = ApiStatus::Error(LFTP_API_ERR_INTERNAL, "the listing has no result");
@@ -236,6 +243,8 @@ void FsMutateOperation::ItemOk()
 
 void FsMutateOperation::ItemFail(const ApiStatus &st)
 {
+   if(Cur().planned)
+      BlockAbove(Cur().key, false);
    AddItemError(Cur().label, st);
    if(!failed) {
       failed = true;
@@ -267,15 +276,24 @@ bool FsMutateOperation::PollRun()
    return true;
 }
 
+// Takes a change that has ended; starts nothing.
 void FsMutateOperation::Settle()
 {
-   if(IsRunning() && stage == ST_RUN && run_started)
+   if(!IsRunning() || !run_started)
+      return;
+   if(stage == ST_RUN)
       PollRun();
+   else if(stage == ST_COMP_RUN)
+      PollComp();
 }
 
 // Learns the cwd and home with a listing of the first target, which connects.
 bool FsMutateOperation::StageStart()
 {
+   if(scan_mode) {
+      stage = api_has(dest_resolved) ? ST_DEST : ST_SCAN_OPERAND;   // the scan connects
+      return true;
+   }
    if(!need_location) {
       stage = ST_ITEM;
       return true;
@@ -309,7 +327,7 @@ bool FsMutateOperation::StageLocate()
       if(!it.protect)
          continue;
       ApiStatus st;
-      CheckProtect(it, api_nz(cwd), api_nz(home), true, &st);
+      CheckProtect(it.typed, it.field, api_nz(cwd), api_nz(home), true, &st);
       if(!st.ok()) {
          Finish(st);
          return false;
@@ -363,6 +381,8 @@ bool FsMutateOperation::StageItem()
    look_started = false;
    in_listing = false;
    in_listing_file = false;
+   if(it.planned)
+      return StagePlanned();
    switch(it.m.kind) {
    case FsMutation::CHANGE_MODE:
       // A server's chmod follows a symlink: every remote change looks at the item first, in
@@ -398,6 +418,70 @@ bool FsMutateOperation::StageItem()
    return true;
 }
 
+// An entry of a scan: the listing that showed it is where its type comes from, so
+// nothing about it is looked up again. HTTP is the exception (an index shows a collection
+// or a redirect as a plain name): the server is asked before a DELETE of a "file".
+bool FsMutateOperation::StagePlanned()
+{
+   FsMutateItem &it = Cur();
+   if(!it.refused.ok()) {
+      ItemFail(it.refused);
+      return true;
+   }
+   if(it.directory && blocked.exists(xstring::get_tmp(it.key))) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "not attempted: an entry below it failed", "path"));
+      return true;
+   }
+   switch(it.m.kind) {
+   case FsMutation::REMOVE_FILE:
+      stage = proto_is_http(Backend()->Protocol()) ? ST_PRELIST : ST_RUN;
+      break;
+   case FsMutation::CHANGE_MODE:
+      if(it.relative_mode)
+         return PlanMode(it.directory, it.has_mode, it.old_mode);
+      stage = ST_RUN;
+      break;
+   case FsMutation::RENAME:
+      return StageRename();
+   default:
+      stage = ST_RUN;
+      break;
+   }
+   return true;
+}
+
+// mmv: the rules that hold before the target is looked up.
+bool FsMutateOperation::StageRename()
+{
+   FsMutateItem &it = Cur();
+   xstring parent, leaf, target_key, dest_key;
+   fs_split(it.m.path2, parent, leaf);
+   PathKey(it.m.path2, target_key);
+   PathKey(dest_resolved, dest_key);
+   const char *key = it.key;
+   const size_t len = strlen(key);
+   if(!strcmp(dest_key, key)
+      || (!strncmp(dest_key, key, len) && (dest_key[static_cast<int>(len)] == '/' || !strcmp(key, "/")))) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the match is the destination or holds it", "patterns"));
+      return true;
+   }
+   if(!strcmp(target_key, key)) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the source is the target", "dest_dir"));
+      return true;
+   }
+   if(taken.exists(leaf)) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_CONFLICT, "another match has been moved to this name", "dest_dir"));
+      return true;
+   }
+   // The destination's listing stands for the listing of the target's parent; the
+   // target itself is still looked up now.
+   const int there = static_cast<unsigned char>(dest_names.lookup(leaf));
+   in_listing = there != 0;
+   in_listing_file = there == 2;
+   stage = ST_TGT_LOOK;
+   return true;
+}
+
 bool FsMutateOperation::StagePrelist()
 {
    FsMutateItem &it = Cur();
@@ -405,7 +489,8 @@ bool FsMutateOperation::StagePrelist()
       // On HTTP an index lists a collection or a redirect as a plain name: the item is
       // asked about before a DELETE (which takes a collection with all below it).
       const bool from_server = it.m.kind == FsMutation::REMOVE_FILE && proto_is_http(Backend()->Protocol());
-      ApiStatus st = StartLook(it.m.path, true, it.m.kind == FsMutation::CHANGE_MODE ? FileInfo::MODE : 0u, from_server);
+      const unsigned need = it.m.kind == FsMutation::CHANGE_MODE ? static_cast<unsigned>(FileInfo::MODE) : 0u;
+      ApiStatus st = StartLook(it.m.path, true, need, from_server);
       if(!st.ok()) {
          ItemFail(st);
          return true;
@@ -470,12 +555,20 @@ bool FsMutateOperation::PlanChmod(const FileInfo &fi)
          return true;
       }
    }
-   if(!fi.Has(FileInfo::MODE)) {
+   return PlanMode(entry_is(fi, FileInfo::DIRECTORY), fi.Has(FileInfo::MODE),
+                   fi.Has(FileInfo::MODE) ? static_cast<unsigned>(fi.mode & 07777) : 0);
+}
+
+// The new mode of a relative change ("X" and the special bits differ for a directory).
+bool FsMutateOperation::PlanMode(bool is_directory, bool mode_known, unsigned old_bits)
+{
+   FsMutateItem &it = Cur();
+   if(!mode_known) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the old mode", "path"));
       return true;
    }
-   const mode_t old_mode = static_cast<mode_t>(fi.mode & 07777);
-   const mode_t new_mode = static_cast<mode_t>(mode_adjust(old_mode, false, 022, chmod_spec, 0) & 07777);
+   const mode_t old_mode = static_cast<mode_t>(old_bits);
+   const mode_t new_mode = static_cast<mode_t>(mode_adjust(old_mode, is_directory, 022, chmod_spec, 0) & 07777);
    if(it.no_special_bits && (new_mode & 06000 & ~old_mode)) {
       ItemFail(ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode"));
       return true;
@@ -632,6 +725,11 @@ bool FsMutateOperation::StageRun()
          return true;
       }
       run_started = true;
+      if(it.planned && it.m.kind == FsMutation::RENAME) {
+         xstring parent, leaf;
+         fs_split(it.m.path2, parent, leaf);
+         taken.add(leaf, 1);
+      }
    }
    if(!PollRun())
       return false;
@@ -764,6 +862,12 @@ bool FsMutateOperation::StageCompRun()
       }
       run_started = true;
    }
+   return PollComp();
+}
+
+// One poll of the mkdir of a component. The last one that is made finishes the item.
+bool FsMutateOperation::PollComp()
+{
    ApiStatus err;
    fs_poll_t r = Backend()->Poll(&err);
    if(r == FS_PENDING)
@@ -776,11 +880,14 @@ bool FsMutateOperation::StageCompRun()
    ci++;
    comp_probe = false;
    stage = ST_COMP;
+   if(ci >= comps.Count())
+      ItemOk();
    return true;
 }
 
 void FsMutateOperation::StageEnd()
 {
+   ReleasePlan();
    if(failed)
       Finish(first_error);
    else
@@ -790,6 +897,7 @@ void FsMutateOperation::StageEnd()
 void FsMutateOperation::Tick()
 {
    tick_items = 0;
+   tick_scanned = 0;
    for(;;) {
       if(!IsRunning() || !Backend())
          return;
@@ -835,6 +943,30 @@ void FsMutateOperation::Tick()
          break;
       case ST_COMP_RUN:
          go = StageCompRun();
+         break;
+      case ST_DEST:
+         go = StageDest();
+         break;
+      case ST_SCAN_OPERAND:
+         go = StageScanOperand();
+         break;
+      case ST_SCAN_ITSELF:
+         go = StageScanItself();
+         break;
+      case ST_SCAN_PARENT:
+         go = StageScanParent();
+         break;
+      case ST_SCAN_MISSING:
+         go = StageScanMissing();
+         break;
+      case ST_SCAN_WALK:
+         go = StageScanWalk();
+         break;
+      case ST_SCAN_MATCH:
+         go = StageScanMatch();
+         break;
+      case ST_CHECK:
+         go = StageCheck();
          break;
       case ST_END:
       default:

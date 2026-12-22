@@ -29,7 +29,7 @@ namespace lftp_api {
 // Entries handled in one Poll(): keeps one walk from starving the event loop.
 static const int entries_per_poll = 256;
 
-static void copy_node(FsScanNode &dst, const FsScanNode &src)
+void fs_copy_node(FsScanNode &dst, const FsScanNode &src)
 {
    dst.path.set(api_nz(src.path.get()));
    dst.resolved.set(api_nz(src.resolved.get()));
@@ -38,6 +38,27 @@ static void copy_node(FsScanNode &dst, const FsScanNode &src)
    dst.has_mode = src.has_mode;
    dst.mode = src.mode;
    dst.depth = src.depth;
+   dst.holder_path.set(api_nz(src.holder_path.get()));
+   dst.holder_resolved.set(api_nz(src.holder_resolved.get()));
+   dst.raw_name.set(api_nz(src.raw_name.get()));
+}
+
+// ---------------------------------------------------------------------------
+// Listings
+// ---------------------------------------------------------------------------
+
+ApiStatus fs_check_listing(const char *protocol, const FileSet &set, bool strict)
+{
+   if(strcmp(api_nz(protocol), "fish") != 0)
+      return ApiStatus::Ok();
+   for(int i = 0; i < set.count(); i++) {
+      const char *n = set[i]->name;
+      while(!strict && n && *n == ' ')
+         n++;
+      if(n && !strcmp(n, "."))
+         return ApiStatus::Ok();
+   }
+   return ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server did not list the directory", "path");
 }
 
 // ---------------------------------------------------------------------------
@@ -113,7 +134,7 @@ void fs_glob_split(const char *pattern, xstring &base, xstring &rest, bool *dirs
 
 FsTreeScan::FsTreeScan(FsBackend &be, FsScanSink &snk, long max_depth_value, bool refresh_cache)
    : backend(be), sink(snk), max_depth(max_depth_value), depth_cap(64), max_entries(10000),
-     entry_overhead(0), need(0), refresh(refresh_cache), pattern_mode(false), phase(IDLE), scanned(0),
+     entry_overhead(0), need(0), strict_listing(false), refresh(refresh_cache), pattern_mode(false), phase(IDLE), scanned(0),
      cut(false), stopped(false), entries_cut(false), memory_cut(false), depth_cut(false),
      failed_seen(false), entry_problem(false), depth_limited(false), ready(false), aborted(false),
      start_started(false), glob_type(LFTP_API_FS_GLOB_ANY), inspecting(false)
@@ -165,6 +186,19 @@ ApiStatus FsTreeScan::StartTree(const char *resolved, const char *typed)
    return ApiStatus::Ok();
 }
 
+ApiStatus FsTreeScan::StartDirectory(const FsScanNode &dir)
+{
+   if(phase != IDLE)
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "the walk was started already");
+   pattern_mode = false;
+   start_resolved.set(api_nz(dir.resolved.get()));
+   start_typed.set(api_nz(dir.path.get()));
+   PushFrame(start_resolved, start_typed, 0, 0, true, &dir);
+   stack.last().get_non_const()->node.depth = 0;
+   phase = WALK;
+   return ApiStatus::Ok();
+}
+
 ApiStatus FsTreeScan::StartPattern(const char *resolved_base, const char *typed_base, const char *pattern_rest,
                                    lftp_api_fs_glob_type_t type)
 {
@@ -204,7 +238,7 @@ void FsTreeScan::PushFrame(const char *resolved, const char *typed, int depth, i
    f->comp_pos = comp_pos;
    f->is_start = is_start;
    if(node) {
-      copy_node(f->node, *node);
+      fs_copy_node(f->node, *node);
    } else {
       f->node.path.set(f->typed.get()[0] ? f->typed.get() : ".");
       f->node.resolved.set(f->resolved.get());
@@ -218,7 +252,7 @@ void FsTreeScan::PopFrame()
 {
    Frame *f = stack.last().get_non_const();
    FsScanNode dir;
-   copy_node(dir, f->node);
+   fs_copy_node(dir, f->node);
    const bool whole = f->whole;
    if(f->held > 0)
       sink.Unhold(f->held);
@@ -400,6 +434,9 @@ bool FsTreeScan::TakeListing(Frame &f, ApiStatus *st)
       *st = ApiStatus::Error(LFTP_API_ERR_CONFLICT, "not a directory any more", "path");
       return false;
    }
+   *st = fs_check_listing(backend.Protocol(), *set, strict_listing);   // "." goes next
+   if(!st->ok())
+      return false;
    set->ExcludeDots();
    set->Sort(FileSet::BYNAME);
    int limit = set->count();
@@ -496,7 +533,9 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
          return true;
    }
    FsScanNode node;
-   node.operable = fs_name_is_operable(name, Local());
+   node.operable = fs_name_is_operable(name, Local()) && ((pattern_mode && last) || sink.Usable(name));
+   node.holder_path.set(f.typed.get()[0] ? f.typed.get() : ".");
+   node.holder_resolved.set(f.resolved.get());
    node.type = fs_entry_type(*fi, Local());
    node.has_mode = fi->Has(FileInfo::MODE);
    node.mode = node.has_mode ? static_cast<unsigned>(fi->mode & 07777) : 0;
@@ -507,21 +546,25 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
       node.resolved.set(child_resolved.get());
    } else {
       node.path.set("");
+      node.raw_name.set(name);
    }
    // Neither type nor mode: a local entry that could not be inspected. Why?
    const bool uninspectable = Local() && node.operable && !fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::MODE);
    if(pattern_mode && !last) {
       // Only a directory leads on; a link never does.
       node.depth = f.depth + 1;
-      if(node.type == LFTP_API_FS_TYPE_UNKNOWN || (node.type == LFTP_API_FS_TYPE_DIRECTORY && !node.operable))
+      if(node.type == LFTP_API_FS_TYPE_UNKNOWN || (node.type == LFTP_API_FS_TYPE_DIRECTORY && !node.operable)) {
          entry_problem = true;   // it might lead on, and the walk cannot follow it
+         if(!uninspectable)
+            sink.Unfollowed(node);
+      }
       if(uninspectable) {
          ApiStatus st = backend.StartList(child_resolved, true, false, 0);
          if(!st.ok()) {
             ReportFailed(node, st);
          } else {
             inspecting = true;
-            copy_node(inspect_node, node);
+            fs_copy_node(inspect_node, node);
          }
          return true;
       }
@@ -552,7 +595,7 @@ bool FsTreeScan::ProcessEntry(Frame &f, FileInfo *fi, bool *pushed)
          f.whole = false;
       } else {
          inspecting = true;
-         copy_node(inspect_node, node);
+         fs_copy_node(inspect_node, node);
       }
       return true;
    }

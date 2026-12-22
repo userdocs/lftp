@@ -469,8 +469,29 @@ typedef struct lftp_api_fs_cat_params {
    item's error code, items_ok, items_failed and one item error per failure.
    A target that is the working directory, the home directory, an ancestor of
    either, the root, "~user", an allowed directory or an ancestor of one is
-   refused (INVALID_ARGUMENT), and so is a ".." component. Until recursion and
-   wildcards come, patterns and recursive must be 0 (INTERNAL otherwise). */
+   refused (INVALID_ARGUMENT), and so is a ".." component. On FTP a path that
+   a server may read as another one (a VMS directory specification) is CONFLICT.
+
+   rm with patterns or recursive, mmv and chmod with recursive first look up
+   every path, expand every pattern and walk every tree; only then are the
+   changes made, what a directory holds before the directory. The operation ends
+   with nothing changed when a path, or a directory that a pattern matched and
+   that has to be walked, cannot be looked up or listed (a remote path must be
+   shown by the listing of its parent: else REMOTE_PROTOCOL, "its type is not
+   known"), when a pattern matches nothing (NOT_FOUND, or the error of a
+   directory on its way that could not be read), when max_entries, depth_cap or
+   max_result_bytes is reached (PAYLOAD_TOO_LARGE; the limits hold for all paths
+   together), or when a path or a match is one of the targets refused above.
+
+   Inside a tree a failed entry does not stop the others, but every directory
+   above it, up to the path that was given, is left as it is (CONFLICT, "not
+   attempted"). Failed entries are: a directory that cannot be listed, a name
+   that cannot be sent, a redirect (INVALID_ARGUMENT: never removed, moved or
+   changed), an entry of unknown type (REMOTE_PROTOCOL, or the reason why it
+   could not be read), and a change that the server or system refuses. An entry
+   that is reached twice is handled once. On HTTP, removing a directory removes
+   everything in it, also what the server's index does not show; an entry that
+   the index shows as a file is asked about before it is removed. */
 typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */
    const char *const *paths;
    size_t path_count;
@@ -481,10 +502,26 @@ typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */
 typedef struct lftp_api_fs_rm_params {
    const char *const *paths;
    size_t path_count;
-   int patterns;            /* 1: expand wildcards ("mrm") */
-   int recursive;           /* 1: remove directories with their contents */
+   int patterns;            /* 1: expand wildcards ("mrm"); a directory that
+                               matches is removed only with recursive */
+   int recursive;           /* 1: remove directories with their contents; a
+                               link to a directory is removed, not followed */
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_rm_params_t;
+
+/* mmv: moves every match of the patterns into dest_dir, which must be a
+   directory; directories are moved as a whole. A match whose name is in dest_dir
+   already (unless overwrite replaces it), or was taken by an earlier match, is
+   CONFLICT, and so is a match that is in dest_dir already. A match that is
+   dest_dir or a directory above it is INVALID_ARGUMENT. */
+typedef struct lftp_api_fs_mmv_params {
+   const char *const *patterns;
+   size_t pattern_count;
+   const char *dest_dir;    /* a remote path starting with '~' is refused */
+   int overwrite;           /* 1: replace an existing file, never a directory,
+                               and never a name another match was moved to */
+   lftp_api_fs_limits_t limits;
+} lftp_api_fs_mmv_params_t;
 
 typedef struct lftp_api_fs_mv_params {
    const char *from;
@@ -504,7 +541,7 @@ typedef struct lftp_api_fs_chmod_params {
    const char *const *paths;
    size_t path_count;
    const char *mode;        /* "644", "u+x,go-w" */
-   int recursive;
+   int recursive;           /* 1: the contents too; links below a path are skipped */
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_chmod_params_t;
 

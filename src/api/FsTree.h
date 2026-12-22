@@ -42,8 +42,15 @@ struct FsScanNode {
    bool has_mode;
    unsigned mode;
    int depth;               // the start path is 0
+   // The directory that holds the entry, as an operand ("." for the session's) and for
+   // the backend. Set for an entry of a listing, not for a start path.
+   xstring_c holder_path;
+   xstring_c holder_resolved;
+   xstring_c raw_name;      // !operable: the name as received; never send it
    FsScanNode() : type(LFTP_API_FS_TYPE_UNKNOWN), operable(true), has_mode(false), mode(0), depth(0) {}
 };
+
+void fs_copy_node(FsScanNode &dst, const FsScanNode &src);
 
 // What a walk reports to. Called from FsTreeScan::Poll() only.
 class FsScanSink {
@@ -74,7 +81,21 @@ public:
    virtual void Unhold(long long /*bytes*/) {}
    // True for an entry that is skipped altogether: not reported, not entered.
    virtual bool Excluded(const FileInfo & /*fi*/) { return false; }
+   // False: the sink's caller can never send this name, so the entry is treated as
+   // not operable. Not asked for the last component of a pattern.
+   virtual bool Usable(const char * /*name*/) { return true; }
+   // Pattern walks: an entry on the way that might lead on and is not followed, because
+   // its name is not operable or its type is not known.
+   virtual void Unfollowed(const FsScanNode & /*node*/) {}
 };
+
+// A FISH listing that succeeded holds "." (`ls -la`). When the server refuses to read
+// the directory the error goes to stderr and the listing is empty, yet successful: it
+// proves nothing about the names in it. Returns an error for such a listing, Ok for
+// every other one and every other protocol. `strict`, for a caller that changes
+// something: also refused when "." only appears with leading spaces (a uutils `ls`
+// indents every name when one of them has a quote, so the names are not the real ones).
+ApiStatus fs_check_listing(const char *protocol, const FileSet &set, bool strict);
 
 // The walk of find, du and glob (and, in Task 8, of the scan before a recursive
 // delete): one directory is listed at a time, one FileSet is kept per level, a
@@ -130,6 +151,7 @@ class FsTreeScan {
    long max_entries;
    long long entry_overhead;
    unsigned need;
+   bool strict_listing;      // see fs_check_listing()
    bool refresh;
    bool pattern_mode;
    phase_t phase;
@@ -183,9 +205,14 @@ public:
    // result (for the memory limit) and the FileInfo bits the backend must supply.
    void SetLimits(long depth_cap_value, long max_entries_value, long long entry_overhead_value);
    void SetNeed(unsigned bits) { need = bits; }
+   // For a walk whose names are changed: see fs_check_listing().
+   void SetStrictListing() { strict_listing = true; }
    // Visits the start path, then its tree. `resolved` is for the backend, `typed`
    // names the start as an operand ("" for the session's directory).
    ApiStatus StartTree(const char *resolved, const char *typed);
+   // The tree of a path that is already known to be a directory: it is not looked up and
+   // not visited (nor counted), only its entries are. Leave() is called for it at the end.
+   ApiStatus StartDirectory(const FsScanNode &dir);
    // `pattern` is what follows the base: components separated by single '/', no
    // wildcard-free prefix. Empty: the base itself is the one candidate.
    ApiStatus StartPattern(const char *resolved_base, const char *typed_base, const char *pattern_rest,

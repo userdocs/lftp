@@ -527,19 +527,28 @@ bool expand_home(const char *p, const char *home, xstring &out)
 
 } // namespace
 
+bool fs_ftp_name_is_vms(const char *name)
+{
+   name = api_nz(name);
+   if(name[0] == '[')
+      return true;
+   size_t n = 0;
+   while(name[n] && (isalnum(static_cast<unsigned char>(name[n])) || name[n] == '$' || name[n] == '_' || name[n] == '-'))
+      n++;
+   return n > 0 && name[n] == ':' && name[n + 1] == '[';
+}
+
 ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field)
 {
    path = api_nz(path);
    cwd = api_nz(cwd);
    home = api_nz(home);
 
-   // "[DIR]" and "NAME:[DIR]" are VMS directory specifications.
-   if(path[0] == '[')
-      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what a VMS directory specification stands for", field);
-   size_t n = 0;
-   while(path[n] && (isalnum(static_cast<unsigned char>(path[n])) || path[n] == '$' || path[n] == '_' || path[n] == '-'))
-      n++;
-   if(n > 0 && path[n] == ':' && path[n + 1] == '[')
+   // "[DIR]" and "NAME:[DIR]" are VMS directory specifications, as the whole target and
+   // as the name that is sent once the directory before it has been entered.
+   xstring holder, leaf;
+   fs_split(path, holder, leaf);
+   if(fs_ftp_name_is_vms(path) || fs_ftp_name_is_vms(leaf))
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what a VMS directory specification stands for", field);
 
    // The three as absolute paths, where that can be told; what cannot is left to

@@ -578,6 +578,24 @@ ApiStatus check_not_a_root(const ApiPolicy &policy, const char *resolved, const 
    return ApiStatus::Ok();
 }
 
+// The same rules for what a scan finds: the typed and the resolved form against the
+// cwd and home, and the resolved one against the allowed directories.
+class LocalRules : public FsTargetRules {
+   const ApiPolicy &policy;
+public:
+   LocalFacts facts;
+   explicit LocalRules(const ApiPolicy &p) : policy(p) {}
+   ApiStatus Check(const char *typed, const char *resolved, const char *field) const
+   {
+      ApiStatus st = facts.Check(typed, field);
+      if(st.ok())
+         st = facts.Check(resolved, field);
+      if(st.ok())
+         st = check_not_a_root(policy, resolved, field);
+      return st;
+   }
+};
+
 bool is_http_proto(const char *p)
 {
    return !strcmp(p, "http") || !strcmp(p, "https") || !strcmp(p, "hftp");
@@ -740,12 +758,192 @@ ApiStatus FilesystemService::StartRmdir(const char *session_id, const lftp_api_f
    return StartPathsOp(LFTP_API_FS_RMDIR, session_id, p.paths, p.path_count, p.limits, false, 0, out);
 }
 
+ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char *session_id,
+                                         const char *const *paths, size_t count, const lftp_api_fs_limits_t &asked,
+                                         bool patterns, bool recursive, bool overwrite, const char *mode_text,
+                                         const char *dest_dir, ApiFsOperation *out)
+{
+   xstring_c sid_copy;
+   sid_copy.set(api_nz(session_id));
+   session_id = sid_copy.get();
+   if(out)
+      *out = ApiFsOperation();
+   if(!api_has(session_id))
+      return api_bad_arg("session id is required", "session_id");
+   const bool mmv = kind == LFTP_API_FS_MMV;
+   const char *field = mmv || patterns ? "patterns" : "paths";
+   FsLimits lim;
+   ApiStatus st = fs_resolve_limits(asked, &lim);
+   if(!st.ok())
+      return st;
+   if(!paths || count == 0 || count > max_operands)
+      return api_bad_arg("paths are missing or there are too many", field);
+   for(size_t i = 0; i < count; i++) {
+      if(!api_has(paths[i]))
+         return api_bad_arg("a path is empty", field);
+      st = fs_check_operand(paths[i], true, field);
+      if(!st.ok())
+         return st;
+   }
+   if(mmv) {
+      if(!api_has(dest_dir))
+         return api_bad_arg("dest_dir is required", "dest_dir");
+      st = fs_check_operand(dest_dir, true, "dest_dir");
+      if(!st.ok())
+         return st;
+   }
+   ModeGuard mode;
+   bool relative_mode = false;
+   mode_t absolute_mode = 0;
+   if(kind == LFTP_API_FS_CHMOD) {
+      if(!api_has(mode_text))
+         return api_bad_arg("mode is required", "mode");
+      mode.spec = mode_compile(mode_text);
+      if(!mode.spec)
+         return api_bad_arg("invalid mode string", "mode");
+      relative_mode = mode_adjust(07777, false, 0, mode.spec, 0) != mode_adjust(0, false, 0, mode.spec, 0);
+      absolute_mode = static_cast<mode_t>(mode_adjust(0, false, 022, mode.spec, 0) & 07777);
+   }
+
+   Ref<FsBackend> backend;
+   st = MakeBackend(session_id, paths[0], field, backend);
+   if(!st.ok())
+      return st;
+   const bool local = backend->IsLocal();
+   if(!local && is_http_proto(backend->Protocol()) && kind == LFTP_API_FS_CHMOD)
+      return not_supported("chmod");
+   if(local && kind == LFTP_API_FS_CHMOD && (absolute_mode & 06000))
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode");
+   if(local && kind == LFTP_API_FS_CHMOD && relative_mode && (mode_adjust(0, false, 022, mode.spec, 0) & 06000))
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "the setuid and setgid bits cannot be set", "mode");
+
+   Ref<LocalRules> rules;
+   if(local) {
+      rules = new LocalRules(policy);
+      rules->facts.Load(*backend);
+   }
+   xstring dest_resolved;
+   if(mmv) {
+      // The spellings that mv refuses are refused here too.
+      if(!local) {
+         st = check_remote_operand(dest_dir, "dest_dir", true);
+         if(!st.ok())
+            return st;
+      }
+      st = backend->Resolve(dest_dir, true, &dest_resolved);
+      if(!st.ok())
+         return st;
+   }
+
+   // Every operand, before anything is started.
+   RefArray<FsScanOperand> operands;
+   for(size_t i = 0; i < count; i++) {
+      const char *raw = paths[i];
+      FsScanOperand *o = new FsScanOperand;
+      operands.append(o);
+      xstring literal, base, rest;
+      bool dirs_only = false;
+      literal.set(raw);
+      if(patterns) {
+         // "~user" and ".." are refused whatever the wildcards around them, and the
+         // base is checked as it reads without its quoting.
+         fs_glob_split(raw, base, rest, &dirs_only);
+         const char *texts[2] = { raw, base.get() };
+         for(int k = 0; k < 2; k++) {
+            if(texts[k][0] == '~' && texts[k][1] && texts[k][1] != '/')
+               return api_bad_arg("'~user' is not accepted here", field);
+            if(fs_has_dotdot_component(texts[k]))
+               return api_bad_arg("'..' is not allowed in a path that is changed", field);
+         }
+         // mmv refuses a remote "~" however it is spelled.
+         if(mmv && !local && raw[0] == '~')
+            return api_bad_arg("a path that starts with '~' is not accepted here: write ./~name", field);
+         if(rest.length() == 0)
+            literal.set(base);
+      }
+      if(rest.length() > 0) {
+         if(base.length() > 0) {
+            st = local ? fs_check_operand(base, true, field) : check_remote_operand(base, field, mmv);
+            if(!st.ok())
+               return st;
+         }
+         xstring resolved;
+         st = backend->Resolve(base.length() > 0 ? base.get() : ".", true, &resolved);
+         if(!st.ok())
+            return st;
+         o->typed.set(base);
+         o->resolved.set(resolved);
+         o->rest.set(rest);
+         o->dirs_only = dirs_only;
+         continue;
+      }
+      st = local ? rules->facts.Check(literal, field) : check_remote_operand(literal, field, mmv);
+      if(!st.ok())
+         return st;
+      while(literal.length() > 1 && literal.last_char() == '/')
+         literal.truncate(literal.length() - 1);
+      xstring resolved;
+      st = backend->Resolve(literal, false, &resolved);
+      if(!st.ok())
+         return st;
+      if(local) {
+         st = rules->facts.Check(resolved, field);
+         if(st.ok())
+            st = check_not_a_root(policy, resolved, field);
+         if(!st.ok())
+            return st;
+      }
+      o->typed.set(literal);
+      o->resolved.set(resolved);
+   }
+
+   st = CheckRoom();
+   if(!st.ok())
+      return st;
+   xstring id;
+   NextId(id);
+   FsMutateOperation *op = new FsMutateOperation(backend.borrow(), kind, id, session_id, lim, &context_bytes,
+                                                 context_cap);
+   op->SetScan(recursive, overwrite, rules.borrow(), field);
+   if(kind == LFTP_API_FS_CHMOD) {
+      op->SetScanMode(relative_mode, absolute_mode);
+      op->SetModeChange(mode.Take());
+   }
+   if(mmv)
+      op->SetDestination(dest_dir, dest_resolved);
+   for(int i = 0; i < operands.count(); i++)
+      op->AddOperand(*operands[i]);
+   st = op->Begin();
+   if(!st.ok()) {
+      delete op;
+      return st;
+   }
+   // A remote name that stands for no entry of a directory ("." and "/") is refused
+   // by the check above; one that the check lets through is refused here.
+   if(!local) {
+      for(int i = 0; i < operands.count(); i++) {
+         if(api_has(operands[i]->rest))
+            continue;
+         xstring parent, leaf;
+         fs_split(operands[i]->resolved, parent, leaf);
+         if(!fs_name_is_operable(leaf, false)) {
+            delete op;
+            return api_bad_arg("path does not name an entry of a directory", field);
+         }
+      }
+   }
+   next_id++;
+   ops.append(op);
+   if(out)
+      *out = op->Info();
+   return ApiStatus::Ok();
+}
+
 ApiStatus FilesystemService::StartRm(const char *session_id, const lftp_api_fs_rm_params_t &p, ApiFsOperation *out)
 {
    if(p.patterns || p.recursive) {
-      if(out)
-         *out = ApiFsOperation();
-      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "patterns and recursive are not available yet", "recursive");
+      return StartScanOp(LFTP_API_FS_RM, session_id, p.paths, p.path_count, p.limits, p.patterns != 0,
+                         p.recursive != 0, false, 0, 0, out);
    }
    return StartPathsOp(LFTP_API_FS_RM, session_id, p.paths, p.path_count, p.limits, false, 0, out);
 }
@@ -753,11 +951,16 @@ ApiStatus FilesystemService::StartRm(const char *session_id, const lftp_api_fs_r
 ApiStatus FilesystemService::StartChmod(const char *session_id, const lftp_api_fs_chmod_params_t &p, ApiFsOperation *out)
 {
    if(p.recursive) {
-      if(out)
-         *out = ApiFsOperation();
-      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "recursive is not available yet", "recursive");
+      return StartScanOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, true, false, p.mode, 0,
+                         out);
    }
    return StartPathsOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, p.mode, out);
+}
+
+ApiStatus FilesystemService::StartMmv(const char *session_id, const lftp_api_fs_mmv_params_t &p, ApiFsOperation *out)
+{
+   return StartScanOp(LFTP_API_FS_MMV, session_id, p.patterns, p.pattern_count, p.limits, true, false, p.overwrite != 0,
+                      0, p.dest_dir, out);
 }
 
 ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_mv_params_t &p, ApiFsOperation *out)
