@@ -21,6 +21,8 @@
 #include <string.h>
 #include "api/JobQueueService.h"
 #include "api/ApiText.h"
+#include "CmdExec.h"
+#include "Job.h"
 
 namespace lftp_api {
 
@@ -33,14 +35,14 @@ static const int max_taken_errors = 1000;      // an operation stores no more
 ApiJobInfo::ApiJobInfo()
    : kind(), state(LFTP_API_JOB_WAITING), error_code(LFTP_API_OK),
      created_ms(-1), start_ms(-1), end_ms(-1), items_ok(-1), items_failed(-1), bytes_done(-1), bytes_total(-1),
-     rate_bps(-1), eta_sec(-1)
+     rate_bps(-1), eta_sec(-1), core(false)
 {
 }
 
 ApiJobInfo::ApiJobInfo(const ApiJobInfo &other)
    : kind(), state(LFTP_API_JOB_WAITING), error_code(LFTP_API_OK),
      created_ms(-1), start_ms(-1), end_ms(-1), items_ok(-1), items_failed(-1), bytes_done(-1), bytes_total(-1),
-     rate_bps(-1), eta_sec(-1)
+     rate_bps(-1), eta_sec(-1), core(false)
 {
    *this = other;
 }
@@ -70,6 +72,7 @@ ApiJobInfo &ApiJobInfo::operator=(const ApiJobInfo &other)
    bytes_total = other.bytes_total;
    rate_bps = other.rate_bps;
    eta_sec = other.eta_sec;
+   core = other.core;
    return *this;
 }
 
@@ -153,6 +156,101 @@ static const char *state_name(lftp_api_job_state_t state)
    return "";
 }
 
+// ---- Jobs of the command line: read only (nothing of them is kept) ----------
+//
+// Of such a job only its type, numbers and state are read: its command line,
+// status text, URL and session can hold a password or a file name.
+
+// The walk of Job::NextJob() without the shell itself, which `jobs` does not
+// list either.
+static Job *next_core_job(const Job *prev)
+{
+   Job *j = Job::NextJob(prev);
+   if(j && j == CmdExec::top.get_non_const())
+      j = Job::NextJob(j);
+   return j;
+}
+
+// Empty for no job, for one without a number and for the shell.
+static void core_id(const Job *j, xstring &id)
+{
+   id.set("");
+   if(j && j->jobno >= 0 && j != CmdExec::top.get_non_const())
+      id.setf("core-%d", j->jobno);
+}
+
+// The job with the id, or 0. Good only until the next scheduling.
+static Job *find_core_job(const char *id)
+{
+   // the API's own ids, which are polled, do not walk the list
+   if(!api_has(id) || strncmp(id, "core-", 5) != 0)
+      return 0;
+   xstring text;
+   for(Job *j = next_core_job(0); j; j = next_core_job(j)) {
+      core_id(j, text);
+      if(!strcmp(text, id))
+         return j;
+   }
+   return 0;
+}
+
+// The types whose GetBytesCount() and GetTransferRate() say something; the
+// other classes only add up what they wait for.
+static bool moves_data(const char *type)
+{
+   static const char *const types[] = { "cat", "copy", "get", "mget", "mirror", "pget" };
+   for(size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++) {
+      if(!strcmp(type, types[i]))
+         return true;
+   }
+   return false;
+}
+
+// Calls each function of the job at most once. Some of them change its state a
+// little or ask to be woken, as they do for `jobs`.
+static void core_info(Job *j, ApiJobInfo *out)
+{
+   *out = ApiJobInfo();
+   out->core = true;
+   const char *type = j->TypeName();
+   xstring id;
+   core_id(j, id);
+   out->id.set(id);
+   core_id(j->parent, id);
+   out->parent_id.set(id);
+   out->type.set(type);
+   out->label.set(type);
+   out->session_id.set("");
+   out->queue_id.set("");
+   out->schedule_id.set("");
+   out->op_id.set("");
+   out->error_message.set("");
+
+   // CmdExec::Done() can open /dev/tty: a command list is never asked.
+   const bool commands = !strcmp(type, "cmd") || !strcmp(type, "queue");
+   if(!commands && j->Done()) {
+      // a torrent that failed says 0 here
+      const int code = j->ExitCode();
+      out->state = code ? LFTP_API_JOB_FAILED : LFTP_API_JOB_DONE;
+      if(code) {
+         out->error_code = LFTP_API_ERR_INTERNAL;
+         id.setf("exit code %d", code);
+         out->error_message.set(id);
+      }
+   } else {
+      out->state = j->IsSuspended() ? LFTP_API_JOB_SUSPENDED : LFTP_API_JOB_RUNNING;
+   }
+
+   if(moves_data(type)) {
+      const long long bytes = j->GetBytesCount();
+      const double rate = j->GetTransferRate();
+      if(bytes >= 0)
+         out->bytes_done = bytes;
+      if(rate >= 0 && rate < 1e18)
+         out->rate_bps = static_cast<long long>(rate);
+   }
+}
+
 JobQueueService::JobQueueService(FilesystemService &filesystem, SessionSlotService &sess, ApiEventBus &bus,
                                  const ApiClock *time, const Limits &lim)
    : fs(filesystem), sessions(sess), events(bus), clock(time ? *time : real_clock), limits(lim), last_id(0),
@@ -178,7 +276,9 @@ JobQueueService::Rec *JobQueueService::Find(const char *id, ApiStatus *st) const
       return 0;
    }
    Rec *r = by_id.lookup(id);
-   if(!r)
+   if(!r && find_core_job(id))
+      *st = ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "a job of the command line is read only", "job_id");
+   else if(!r)
       *st = ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such job", "job_id");
    return r;
 }
@@ -453,6 +553,11 @@ ApiStatus JobQueueService::GetJob(const char *id, ApiJobInfo *out) const
 {
    if(!out)
       return api_bad_arg("output pointer is null", "out");
+   // found before *out, which `id` may point into, is touched
+   if(Job *j = find_core_job(id)) {
+      core_info(j, out);
+      return ApiStatus::Ok();
+   }
    ApiStatus st;
    const Rec *r = Find(id, &st);
    if(!r)
@@ -479,12 +584,22 @@ ApiStatus JobQueueService::ListJobs(long offset, long max_count, xarray_p<ApiJob
       if(at++ >= offset)
          out.append(new ApiJobInfo(r->info));
    }
+   // a job outside the page is not asked anything
+   for(Job *j = next_core_job(0); j && out.count() < max_count; j = next_core_job(j)) {
+      if(at++ >= offset) {
+         ApiJobInfo *info = new ApiJobInfo;
+         core_info(j, info);
+         out.append(info);
+      }
+   }
    return ApiStatus::Ok();
 }
 
 ApiStatus JobQueueService::GetJobErrors(const char *id, xarray_p<ApiFsItemError> &out) const
 {
    out.truncate();
+   if(find_core_job(id))
+      return ApiStatus::Ok();   // none are recorded
    ApiStatus st;
    const Rec *r = Find(id, &st);
    if(!r)

@@ -2866,6 +2866,32 @@ static OutputJob *add_output(Job *parent, const char *name)
    return out;
 }
 
+// The types whose jobs report bytes and a rate.
+static bool moves_data(const char *type)
+{
+   return !strcmp(type, "copy") || !strcmp(type, "pget") || !strcmp(type, "cat") || !strcmp(type, "get")
+          || !strcmp(type, "mget") || !strcmp(type, "mirror");
+}
+
+// The service on one job of every class, as made by the walk test.
+static void check_listing_of_every_class()
+{
+   JobFx f;
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == made_count);
+   for(int k = 0; k < list.count(); k++) {
+      const int i = made_count - 1 - k;
+      const ApiJobInfo &j = *list[k];
+      CHECK(j.core && !strcmp(j.type, made_type[i]) && !strcmp(j.label, made_type[i]));
+      CHECK((made[i]->jobno < 0) == !strcmp(j.id, ""));
+      CHECK((j.bytes_done >= 0) == moves_data(made_type[i]));
+      CHECK((j.rate_bps >= 0) == moves_data(made_type[i]));
+      CHECK(j.state != LFTP_API_JOB_WAITING && j.state != LFTP_API_JOB_CANCELLED);
+      if(!strcmp(j.type, "cmd") || !strcmp(j.type, "queue"))
+         CHECK(j.state == LFTP_API_JOB_RUNNING || j.state == LFTP_API_JOB_SUSPENDED);
+   }
+}
+
 // Nothing is scheduled: the jobs are made and never run.
 static void test_job_walk_and_type_names()
 {
@@ -2922,16 +2948,20 @@ static void test_job_walk_and_type_names()
       }
    }
    CHECK(i == 0);
+   check_listing_of_every_class();
 
    // A job that is being deleted is left out, also while it is still listed.
    int self = 0, others = 0;
    DyingJob *dying = new DyingJob(&self, &others);
    add_job(shell, dying);
+   // newer, so it comes before the dying one, which is then left out mid-walk
+   Job *later = add_job(shell, new TreeJob());
    dying->IncRefCount();   // kept in memory, to ask about it
    SMTask::Delete(dying);
-   CHECK(self == 0 && others == made_count);
+   CHECK(self == 0 && others == made_count + 1);
    CHECK(Job::NextJob(dying) == 0);   // off the list: there is no next one
-   CHECK(Job::NextJob(0) == made[made_count - 1]);
+   CHECK(Job::NextJob(0) == later);
+   CHECK(Job::NextJob(later) == made[made_count - 1]);
    dying->DecRefCount();
    SMTask::CollectGarbage();
 
@@ -2945,16 +2975,241 @@ static void test_job_walk_and_type_names()
    CHECK(stand_in != 0 && stand_in != victim);
    CHECK(!strcmp(stand_in->TypeName(), "job") && stand_in->ExitCode() == 255);
    CHECK(Job::NextJob(stand_in) == waiter);
+   {
+      JobFx f;
+      xarray_p<ApiJobInfo> &list = job_list();
+      CHECK(f.jobs.ListJobs(0, 1, list).ok() && list.count() == 1);
+      CHECK(!strcmp(list[0]->type, "job") && !strcmp(list[0]->id, ""));
+      CHECK(list[0]->state == LFTP_API_JOB_FAILED && !strcmp(list[0]->error_message, "exit code 255"));
+   }
 
    queue->RemoveFeeder();
    delete_job(shell);
    CHECK(Job::NextJob(0) == 0);
 }
 
+// A core job of any type, with numbers, that counts what is asked of it.
+class CountedJob : public TreeJob
+{
+public:
+   const char *type;
+   int code;
+   long long bytes;
+   double speed;
+   int done_calls, code_calls, bytes_calls, rate_calls;
+
+   explicit CountedJob(const char *t, const char *line = 0)
+      : TreeJob(line), type(t), code(0), bytes(0), speed(0)
+   {
+      Forget();
+   }
+   void Forget() { done_calls = code_calls = bytes_calls = rate_calls = 0; }
+   bool Untouched() const { return !done_calls && !code_calls && !bytes_calls && !rate_calls; }
+   const char *TypeName() const { return type; }
+   int Done() { done_calls++; return finished; }
+   int ExitCode() { code_calls++; return code; }
+   off_t GetBytesCount() { bytes_calls++; return bytes; }
+   double GetTransferRate() { rate_calls++; return speed; }
+};
+
+static void core_id_of(const Job *j, xstring &id)
+{
+   id.set("");
+   if(j->jobno >= 0)
+      id.setf("core-%d", j->jobno);
+}
+
+static const char secret[] = "S3cretPw";
+static const char secret_line[] = "get ftp://bob:S3cretPw@host/S3cretPw.txt";
+
+// What every core job's record says, whatever the job is.
+static void check_core_record(const ApiJobInfo &j)
+{
+   CHECK(j.core && j.kind == 0);
+   CHECK(!strcmp(j.label, j.type));
+   CHECK(!strcmp(j.session_id, "") && !strcmp(j.queue_id, ""));
+   CHECK(!strcmp(j.schedule_id, "") && !strcmp(j.op_id, ""));
+   CHECK(j.created_ms == -1 && j.start_ms == -1 && j.end_ms == -1);
+   CHECK(j.items_ok == -1 && j.items_failed == -1 && j.bytes_total == -1 && j.eta_sec == -1);
+   const char *const texts[] = { j.id, j.parent_id, j.type, j.label, j.error_message };
+   for(int i = 0; i < 5; i++)
+      CHECK(texts[i] != 0 && !holds(texts[i], secret));
+   if(j.state != LFTP_API_JOB_FAILED)
+      CHECK(j.error_code == LFTP_API_OK && !strcmp(j.error_message, ""));
+}
+
+// The record of `job` in `list`, which must hold it at `at`.
+static const ApiJobInfo &listed_at(const xarray_p<ApiJobInfo> &list, int at, const Job *job,
+                                   const Job *parent, lftp_api_job_state_t state)
+{
+   CHECK(at < list.count());
+   const ApiJobInfo &j = *list[at];
+   xstring id, parent_id("");
+   core_id_of(job, id);
+   if(parent)
+      core_id_of(parent, parent_id);
+   CHECK(!strcmp(j.id, id) && !strcmp(j.parent_id, parent_id));
+   CHECK(!strcmp(j.type, job->TypeName()));
+   CHECK(j.state == state);
+   check_core_record(j);
+   return j;
+}
+
+static void expect_denied(JobFx &f, const char *id, lftp_api_err_t code)
+{
+   expect_error(f.jobs.KillJob(id), code, "job_id");
+   expect_error(f.jobs.SuspendJob(id), code, "job_id");
+   expect_error(f.jobs.ResumeJob(id), code, "job_id");
+   expect_error(f.jobs.ReleaseJob(id), code, "job_id");
+}
+
+static void expect_no_job(JobFx &f, const char *id)
+{
+   ApiJobInfo info;
+   expect_error(f.jobs.GetJob(id, &info), LFTP_API_ERR_NOT_FOUND, "job_id");
+   expect_error(f.jobs.GetJobErrors(id, job_errors()), LFTP_API_ERR_NOT_FOUND, "job_id");
+   expect_denied(f, id, LFTP_API_ERR_NOT_FOUND);
+}
+
+static void test_core_jobs_are_listed_read_only()
+{
+   JobFx f;
+   CmdExec *shell = new CmdExec(FileAccess::New("file"), 0);
+   shell->AllocJobno();
+   CmdExec::top = shell;
+
+   CountedJob *running = new CountedJob("get", secret_line);
+   running->bytes = 10;
+   running->speed = 20.9;
+   add_job(shell, running);
+   CountedJob *child = new CountedJob("copy", secret_line);
+   add_job(running, child);
+   Job *unnumbered = new TreeJob(secret_line);
+   unnumbered->SetParent(running);
+   Job *grandchild = add_job(unnumbered, new TreeJob(secret_line));
+   CountedJob *suspended = new CountedJob("mirror", secret_line);
+   add_job(shell, suspended);
+   suspended->Suspend();
+   CountedJob *done = new CountedJob("mkdir", secret_line);
+   done->finished = true;
+   done->bytes = 7;
+   done->speed = 7;
+   add_job(shell, done);
+   CountedJob *failed = new CountedJob("rm", secret_line);
+   failed->finished = true;
+   failed->code = 3;
+   add_job(shell, failed);
+   // With no feeder and nothing to do, its Done() would say true: it is not asked.
+   Job *cmd = add_job(shell, new CmdExec(FileAccess::New("file"), 0), secret_line);
+   Job *stopped = add_job(shell, new CmdExec(FileAccess::New("file"), 0), secret_line);
+   stopped->Suspend();
+
+   // every job but the shell, the newest first
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 9);
+   listed_at(list, 0, stopped, 0, LFTP_API_JOB_SUSPENDED);
+   listed_at(list, 1, cmd, 0, LFTP_API_JOB_RUNNING);
+   const ApiJobInfo &bad = listed_at(list, 2, failed, 0, LFTP_API_JOB_FAILED);
+   CHECK(bad.error_code == LFTP_API_ERR_INTERNAL && !strcmp(bad.error_message, "exit code 3"));
+   const ApiJobInfo &good = listed_at(list, 3, done, 0, LFTP_API_JOB_DONE);
+   check_numbers_unknown(good);
+   listed_at(list, 4, suspended, 0, LFTP_API_JOB_SUSPENDED);
+   listed_at(list, 5, grandchild, 0, LFTP_API_JOB_RUNNING);   // its parent has no id
+   const ApiJobInfo &quiet = listed_at(list, 6, unnumbered, running, LFTP_API_JOB_RUNNING);
+   CHECK(!strcmp(quiet.id, ""));
+   listed_at(list, 7, child, running, LFTP_API_JOB_RUNNING);
+   const ApiJobInfo &moving = listed_at(list, 8, running, 0, LFTP_API_JOB_RUNNING);
+   CHECK(moving.bytes_done == 10 && moving.rate_bps == 20);
+
+   // each function at most once, and none for numbers that a type does not have
+   CHECK(running->done_calls == 1 && running->code_calls == 0);
+   CHECK(running->bytes_calls == 1 && running->rate_calls == 1);
+   CHECK(failed->done_calls == 1 && failed->code_calls == 1);
+   CHECK(done->done_calls == 1 && done->code_calls == 1);
+   CHECK(done->bytes_calls == 0 && done->rate_calls == 0);
+
+   // one job by its id
+   xstring running_id, done_id, suspended_id, shell_id;
+   core_id_of(running, running_id);
+   core_id_of(done, done_id);
+   core_id_of(suspended, suspended_id);
+   core_id_of(shell, shell_id);
+   ApiJobInfo info;
+   CHECK(f.jobs.GetJob(running_id, &info).ok());
+   CHECK(!strcmp(info.id, running_id) && !strcmp(info.type, "get") && info.bytes_done == 10);
+   check_core_record(info);
+   // the id may be the one in the record that is filled
+   CHECK(f.jobs.GetJob(info.id, &info).ok() && !strcmp(info.id, running_id));
+   const ApiJobInfo copy(info);
+   CHECK(copy.core);
+   CHECK(f.jobs.GetJobErrors(running_id, job_errors()).ok());
+
+   // nothing changes a core job
+   const char *const there[] = { running_id, done_id, suspended_id };
+   for(int i = 0; i < 3; i++)
+      expect_denied(f, there[i], LFTP_API_ERR_POLICY_DENIED);
+   f.jobs.Tick();
+   CHECK(!running->IsSuspended() && suspended->IsSuspended());
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 9);
+   expect_events(f, "");
+
+   // the shell is no job; only the exact id names one
+   xstring padded;
+   padded.setf("core-0%d", running->jobno);
+   const char *const missing[] = { shell_id, "core-999", "core-", "core--1", padded };
+   for(int i = 0; i < 5; i++)
+      expect_no_job(f, missing[i]);
+   expect_error(f.jobs.KillJob(""), LFTP_API_ERR_INVALID_ARGUMENT, "job_id");
+   expect_error(f.jobs.GetJob("", &info), LFTP_API_ERR_INVALID_ARGUMENT, "job_id");
+
+   // the API's own jobs come first, and a page asks no job outside it
+   xstring own;
+   f.Sleep(100000, own);
+   (void)f.Events();
+   CHECK(!f.Job(own).core);
+   running->Forget();
+   failed->Forget();
+   CHECK(f.jobs.ListJobs(0, 1, list).ok() && list.count() == 1);
+   CHECK(!list[0]->core && !strcmp(list[0]->id, own));
+   CHECK(running->Untouched() && failed->Untouched());
+   CHECK(f.jobs.ListJobs(2, 2, list).ok() && list.count() == 2);
+   listed_at(list, 0, cmd, 0, LFTP_API_JOB_RUNNING);
+   listed_at(list, 1, failed, 0, LFTP_API_JOB_FAILED);
+   CHECK(running->Untouched() && failed->done_calls == 1);
+   CHECK(f.jobs.ListJobs(10, 0, list).ok() && list.count() == 0);
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 10);
+   CHECK(!list[0]->core && list[1]->core);
+   CHECK(f.jobs.ReleaseJob(own).code == LFTP_API_ERR_CONFLICT);
+   CHECK(f.jobs.KillJob(own).ok() && f.jobs.ReleaseJob(own).ok());
+   (void)f.Events();
+
+   // a job can go between two calls
+   delete_job(done);
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 8);
+   listed_at(list, 3, suspended, 0, LFTP_API_JOB_SUSPENDED);
+   expect_no_job(f, done_id);
+
+   // Before it is collected: its numbered child is now the shell's, the other
+   // one and that one's child are gone with it.
+   running->DeleteLater();
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 5);
+   listed_at(list, 3, suspended, 0, LFTP_API_JOB_SUSPENDED);
+   listed_at(list, 4, child, 0, LFTP_API_JOB_RUNNING);
+   expect_no_job(f, running_id);
+   expect_events(f, "");
+
+   CmdExec::top = 0;
+   while(SMTask::CollectGarbage() > 0) {
+   }
+   CHECK(Job::NextJob(0) == 0);
+}
+
+// The first one in main(): it needs an empty job list and literal job numbers.
 static void test_core_jobs()
 {
    test_jobs_listing_text();
    test_job_walk_and_type_names();
+   test_core_jobs_are_listed_read_only();
 }
 
 int main(int argc, char **argv)
@@ -2968,6 +3223,7 @@ int main(int argc, char **argv)
    CHECK(ResMgr::Set("net:timeout", 0, "20") == 0);
    CHECK(ResMgr::Set("ftp:ssl-allow", 0, "no") == 0);
    CHECK(ResMgr::Set("ftp:use-feat", 0, "no") == 0);
+   test_core_jobs();
    test_order_and_copies();
    test_masks_counts_and_errors();
    test_eviction_and_disable();
@@ -3012,6 +3268,5 @@ int main(int argc, char **argv)
    test_a_verifying_login_cancels_jobs();
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
-   test_core_jobs();
    return 0;
 }

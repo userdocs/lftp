@@ -36,6 +36,9 @@
 namespace lftp_api {
 
 // A copy of one job record. Unknown numbers and times are -1, never 0.
+// Of a job of the command line (`core`) only the type, which is also its label,
+// the ids, the state and, for a job that moves data, the bytes and the rate are
+// known.
 struct ApiJobInfo {
    xstring_c id, parent_id, type, label, session_id, queue_id, schedule_id, op_id;
    lftp_api_action_kind_t kind;
@@ -44,6 +47,7 @@ struct ApiJobInfo {
    xstring_c error_message;
    long long created_ms, start_ms, end_ms;       // wall clock
    long long items_ok, items_failed, bytes_done, bytes_total, rate_bps, eta_sec;
+   bool core;                                    // a job of the command line, read only
    ApiJobInfo();
    ApiJobInfo(const ApiJobInfo &other);
    ApiJobInfo &operator=(const ApiJobInfo &other);
@@ -56,6 +60,13 @@ struct ApiJobInfo {
 //
 // The service never seals the policy; a caller that wants "starting a job
 // seals" seals before StartJob().
+//
+// The jobs of the command line in the same process are listed read-only, after
+// the API's own, with the id "core-<jobno>"; the shell itself is left out. A
+// number can come back for another job. A job without one has an empty id, and a
+// parent without one gives an empty parent_id. They have no events, and nothing
+// of them is kept between calls. A failed torrent has exit code 0 and is listed
+// as done.
 //
 // Requests in flight: a suspended job holds no place among the running
 // operations, though its last request may still be unanswered. Suspending in a
@@ -138,10 +149,12 @@ public:
    // job. `a` may refer to *out.
    ApiStatus StartJob(const lftp_api_action_t *a, ApiJobInfo *out);
    ApiStatus GetJob(const char *id, ApiJobInfo *out) const;
-   // In order of creation; max_count 0: up to 1000, at most 10 000.
+   // The API's jobs in order of creation, then the command line's, newest first;
+   // max_count 0: up to 1000, at most 10 000.
    ApiStatus ListJobs(long offset, long max_count, xarray_p<ApiJobInfo> &out) const;
    ApiStatus GetJobErrors(const char *id, xarray_p<ApiFsItemError> &out) const;
-   // A job that has ended (also in a way not seen yet) is CONFLICT.
+   // A job that has ended (also in a way not seen yet) is CONFLICT. A job of the
+   // command line, in any state, is POLICY_DENIED, here and in the next three.
    ApiStatus KillJob(const char *id);
    ApiStatus SuspendJob(const char *id);        // RUNNING only
    ApiStatus ResumeJob(const char *id);         // SUSPENDED only; RATE_LIMITED: still suspended
