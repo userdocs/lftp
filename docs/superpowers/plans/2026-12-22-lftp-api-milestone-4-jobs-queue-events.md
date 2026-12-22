@@ -224,8 +224,8 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiAction.{h,cc}`.
 
-- [ ] Tests first: each kind is validated, copied and started; labels hold no password and no raw control characters; parameter memory is counted and given back.
-- [ ] Implement the action classes. Gates: all. Commit.
+- [x] Tests first: each kind is validated, copied and started; labels hold no password and no raw control characters; parameter memory is counted and given back.
+- [x] Implement the action classes. Gates: all. Commit.
 
 ### Task 3B: Jobs and their events
 
