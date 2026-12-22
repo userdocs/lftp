@@ -248,10 +248,10 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiQueue.{h,cc}`; change `JobQueueService.{h,cc}`.
 
-- [ ] Tests first: order; insert at a position; move and delete by item id, also for the item that starts in the same step; freeze lets running jobs finish; parallel count; a failed item does not stop the queue; `cd` after queuing; the operation limit makes a queue wait.
-- [ ] Implement `CreateQueue`, `DeleteQueue`, `ListQueues`, `ListItems`, `AddItem`, `MoveItem`, `DeleteItem`, `FreezeQueue`, `StartQueue`, `SetParallel`.
-- [ ] Publish `queue.updated`.
-- [ ] Gates: all. Commit.
+- [x] Tests first: order; insert at a position; move and delete by item id, also for the item that starts in the same step; freeze lets running jobs finish; parallel count; a failed item does not stop the queue; `cd` after queuing; the operation limit makes a queue wait.
+- [x] Implement `CreateQueue`, `DeleteQueue`, `ListQueues`, `ListItems`, `AddItem`, `MoveItem`, `DeleteItem`, `FreezeQueue`, `StartQueue`, `SetParallel`.
+- [x] Publish `queue.updated`.
+- [x] Gates: all. Commit.
 
 ### Task 5: `sleep`, `at` and `repeat`
 
