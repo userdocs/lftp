@@ -231,10 +231,10 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `JobQueueService.{h,cc}`; change `ApiContext.{h,cc}`.
 
-- [ ] Tests first: each kind from start to `DONE`, `FAILED` and `CANCELLED`; ids are not reused; record count and record memory; the limit on active jobs; kill, suspend and resume in every state; login and close cancel; a start waits for a verifying session.
-- [ ] Implement `StartJob`, `GetJob`, `ListJobs`, `GetJobErrors`, `KillJob`, `SuspendJob`, `ResumeJob`, `ReleaseJob`, `Tick`, `ReleaseSession`.
-- [ ] Publish the `job.*` events; pass the next deadline to `SMTask::Timeout()`.
-- [ ] Gates: all. Commit.
+- [x] Tests first: each kind from start to `DONE`, `FAILED` and `CANCELLED`; ids are not reused; record count and record memory; the limit on active jobs; kill, suspend and resume in every state; login and close cancel; a start waits for a verifying session.
+- [x] Implement `StartJob`, `GetJob`, `ListJobs`, `GetJobErrors`, `KillJob`, `SuspendJob`, `ResumeJob`, `ReleaseJob`, `Tick`, `ReleaseSession`.
+- [x] Publish the `job.*` events; pass the next deadline to `SMTask::Timeout()`.
+- [x] Gates: all. Commit.
 
 ### Task 3C: Listing core jobs
 
