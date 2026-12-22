@@ -240,9 +240,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** change `src/Job.h`, `src/Job.cc` and the job classes that get a type name; `JobQueueService.{h,cc}`.
 
-- [ ] Tests first: a core job and its child are listed with type, parent and progress and without their command line; every change is `POLICY_DENIED`; the output of the command line's `jobs` is unchanged.
-- [ ] Implement the iterator and `TypeName()`. Name every class touched in the report.
-- [ ] Gates: all. Commit.
+- [x] Tests first: a core job and its child are listed with type, parent and progress and without their command line; every change is `POLICY_DENIED`; the output of the command line's `jobs` is unchanged.
+- [x] Implement the iterator and `TypeName()`. Name every class touched in the report.
+- [x] Gates: all. Commit.
 
 ### Task 4: Queues
 
