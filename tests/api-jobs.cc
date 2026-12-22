@@ -21,6 +21,7 @@
 #include <assert.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +35,7 @@
 #include "api/ApiContext.h"
 #include "api/ApiEventBus.h"
 #include "api/ApiObservers.h"
+#include "api/ApiSchedule.h"
 #include "api/ApiPolicy.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
@@ -3866,6 +3868,888 @@ static void test_context_runs_a_queue_for_a_blocking_caller()
    CHECK(f.State(first.id) == LFTP_API_JOB_DONE);
 }
 
+// ---- at and repeat schedules -------------------------------------------------
+
+static void advance(JobFx &f, long long ms)
+{
+   f.clock.mono += ms;
+   f.clock.wall += ms;
+}
+
+static ApiScheduleParams at_time(long long at_sec)
+{
+   ApiScheduleParams p;
+   p.at_sec = at_sec;
+   return p;
+}
+
+static ApiScheduleParams every(long long delay_ms, long max_count = 0, ApiRepeatStop stop = API_REPEAT_ALWAYS)
+{
+   ApiScheduleParams p;
+   p.repeat = true;
+   p.delay_ms = delay_ms;
+   p.max_count = max_count;
+   p.stop = stop;
+   return p;
+}
+
+// Static, in turn: see scratch().
+static xarray_p<ApiScheduleInfo> &schedule_list()
+{
+   static xarray_p<ApiScheduleInfo> pool[4];
+   static unsigned used;
+   return pool[used++ % 4];
+}
+
+static const ApiScheduleInfo &schedule(JobFx &f, const char *id)
+{
+   static ApiScheduleInfo pool[8];
+   static unsigned used;
+   ApiScheduleInfo &info = pool[used++ % 8];
+   CHECK(f.jobs.GetSchedule(id, &info).ok());
+   return info;
+}
+
+static void new_schedule(JobFx &f, const lftp_api_action_t &a, const ApiScheduleParams &p, xstring &id)
+{
+   ApiScheduleInfo info;
+   const ApiStatus st = f.jobs.CreateSchedule(&a, p, &info);
+   if(!st.ok())
+      (void)fprintf(stderr, "CreateSchedule: %d %s\n", static_cast<int>(st.code), S(st.message));
+   CHECK(st.ok());
+   id.set(S(info.id));
+}
+
+static void sleep_schedule(JobFx &f, long long ms, const ApiScheduleParams &p, xstring &id)
+{
+   lftp_api_action_t a;
+   sleep_action(a, ms);
+   new_schedule(f, a, p, id);
+}
+
+static void rm_schedule(JobFx &f, const char *path, const ApiScheduleParams &p, xstring &id, const char *session = 0)
+{
+   lftp_api_action_t a;
+   rm_action(a, session ? session : f.sid.get(), &path, 1);
+   new_schedule(f, a, p, id);
+}
+
+static int schedule_count(JobFx &f)
+{
+   xarray_p<ApiScheduleInfo> &list = schedule_list();
+   CHECK(f.jobs.ListSchedules(list).ok());
+   return list.count();
+}
+
+// The records of the schedule's runs that are left.
+static int records_of(JobFx &f, const char *sid)
+{
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 10000, list).ok());
+   int n = 0;
+   for(int i = 0; i < list.count(); i++) {
+      if(!strcmp(list[i]->schedule_id, sid))
+         n++;
+   }
+   return n;
+}
+
+static int job_count(JobFx &f)
+{
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 10000, list).ok());
+   return list.count();
+}
+
+// Steps, with the clock standing, until run number `n` of the schedule has ended.
+static const ApiScheduleInfo &wait_run(JobFx &f, const char *id, long n)
+{
+   for(int i = 0; i < 20000; i++) {
+      const ApiScheduleInfo &s = schedule(f, id);
+      CHECK(s.runs <= n);
+      if(s.runs == n && s.last_state >= 0 && is_final(static_cast<lftp_api_job_state_t>(s.last_state)))
+         return s;
+      f.Step();
+   }
+   CHECK(!"the run did not end");
+   return schedule(f, id);
+}
+
+static void expect_over(JobFx &f, const char *id, long runs, int last_state)
+{
+   const ApiScheduleInfo &s = schedule(f, id);
+   CHECK(s.ended && s.next_run_ms == -1 && s.runs == runs && s.last_state == last_state);
+}
+
+// A day later, by both clocks, there is still no further run.
+static void expect_no_more_runs(JobFx &f, const char *id, long runs)
+{
+   advance(f, 86400000);
+   f.Pump(3);
+   CHECK(schedule(f, id).runs == runs);
+}
+
+static void refused_schedule(JobFx &f, const lftp_api_action_t *a, const ApiScheduleParams &p, lftp_api_err_t code,
+                             const char *field)
+{
+   ApiScheduleInfo info;
+   info.id.set("stale");
+   info.runs = 7;
+   const int before = schedule_count(f);
+   const ApiStatus st = f.jobs.CreateSchedule(a, p, &info);
+   expect_error(st, code, field);
+   CHECK(!*S(info.id) && info.runs == 0 && schedule_count(f) == before);
+}
+
+static void test_schedule_parameters_are_checked()
+{
+   JobFx f;
+   const long long day = 86400000, most = LLONG_MAX / 1000;
+   lftp_api_action_t a;
+   sleep_action(a, 0);
+   CHECK(f.jobs.CreateSchedule(&a, every(100), 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   const long long bad_times[] = { -1, most + 1, LLONG_MAX, LLONG_MIN };
+   for(size_t i = 0; i < sizeof(bad_times) / sizeof(bad_times[0]); i++) {
+      refused_schedule(f, &a, at_time(bad_times[i]), LFTP_API_ERR_INVALID_ARGUMENT, "at_sec");
+      ApiScheduleParams p = every(100);
+      p.at_sec = bad_times[i];
+      refused_schedule(f, &a, p, LFTP_API_ERR_INVALID_ARGUMENT, "at_sec");
+   }
+   const long long bad_delays[] = { LLONG_MIN, -1, 0, 99, 365 * day + 1, LLONG_MAX };
+   for(size_t i = 0; i < sizeof(bad_delays) / sizeof(bad_delays[0]); i++)
+      refused_schedule(f, &a, every(bad_delays[i]), LFTP_API_ERR_INVALID_ARGUMENT, "delay_ms");
+   refused_schedule(f, &a, every(100, -1), LFTP_API_ERR_INVALID_ARGUMENT, "max_count");
+   const int bad_stops[] = { -1, 3, 1000 };
+   for(size_t i = 0; i < sizeof(bad_stops) / sizeof(bad_stops[0]); i++) {
+      // as a C caller can put it there
+      ApiScheduleParams p = every(100);
+      memcpy(&p.stop, &bad_stops[i], sizeof(p.stop));
+      refused_schedule(f, &a, p, LFTP_API_ERR_INVALID_ARGUMENT, "stop");
+   }
+   // `at` is one run: nothing of `repeat`
+   ApiScheduleParams p = at_time(1);
+   p.delay_ms = 100;
+   refused_schedule(f, &a, p, LFTP_API_ERR_INVALID_ARGUMENT, "delay_ms");
+   p = at_time(1);
+   p.max_count = 1;
+   refused_schedule(f, &a, p, LFTP_API_ERR_INVALID_ARGUMENT, "max_count");
+   p = at_time(1);
+   p.stop = API_REPEAT_UNTIL_OK;
+   refused_schedule(f, &a, p, LFTP_API_ERR_INVALID_ARGUMENT, "stop");
+
+   // the action is refused as a direct start refuses it
+   refused_schedule(f, 0, every(100), LFTP_API_ERR_INVALID_ARGUMENT, "action");
+   const char *path = "f1";
+   lftp_api_action_t rm;
+   rm_action(rm, "no-such-session", &path, 1);
+   ApiJobInfo job;
+   const ApiStatus want = f.jobs.StartJob(&rm, &job);
+   CHECK(!want.ok());
+   ApiScheduleInfo info;
+   expect_same(f.jobs.CreateSchedule(&rm, every(100), &info), want, "schedule");
+   a.session_id = f.sid;
+   refused_schedule(f, &a, every(100), LFTP_API_ERR_INVALID_ARGUMENT, "session_id");
+   a.session_id = 0;
+
+   // the extremes are accepted and nothing overflows
+   xstring far, shortest, longest, id;
+   sleep_schedule(f, 0, at_time(most), far);
+   CHECK(schedule(f, far).next_run_ms == most * 1000);
+   CHECK(f.jobs.NextWaitMs() == 60000);
+   f.jobs.Tick();
+   CHECK(schedule(f, far).runs == 0 && job_count(f) == 0);
+   sleep_schedule(f, 0, every(100), shortest);
+   sleep_schedule(f, 0, every(365 * day, LONG_MAX, API_REPEAT_WHILE_OK), longest);
+   ApiScheduleParams last = every(100);
+   last.at_sec = most;
+   sleep_schedule(f, 0, last, id);
+   f.jobs.Tick();
+   CHECK(schedule(f, longest).runs == 1 && schedule(f, longest).next_run_ms == f.clock.wall + 365 * day);
+   CHECK(schedule(f, id).runs == 0);
+}
+
+static void test_schedules_are_created_listed_and_deleted()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   CHECK(schedule_count(f) == 0 && f.jobs.NextWaitMs() == -1);
+   const char *path = "f1";
+   lftp_api_action_t a;
+   rm_action(a, f.sid, &path, 1);
+   ApiScheduleInfo info;
+   CHECK(f.jobs.CreateSchedule(&a, every(5000, 3, API_REPEAT_UNTIL_OK), &info).ok());
+   CHECK(!strcmp(info.id, "sched-1") && !strcmp(info.type, "fs.rm") && !strcmp(info.label, "rm \"f1\""));
+   CHECK(!strcmp(info.session_id, f.sid) && info.params.repeat && info.params.at_sec == 0);
+   CHECK(info.params.delay_ms == 5000 && info.params.max_count == 3 && info.params.stop == API_REPEAT_UNTIL_OK);
+   CHECK(info.runs == 0 && !*S(info.last_job_id) && info.last_state == -1 && !info.ended);
+   CHECK(info.next_run_ms == f.clock.wall);
+   // nothing starts before the next tick
+   CHECK(job_count(f) == 0 && f.Operations() == 0 && exists(f.a, "f1") && f.jobs.NextWaitMs() == 0);
+   expect_events(f, "");
+
+   // the parameters and the id may be read from the output
+   const long long at = f.clock.wall / 1000 + 30;
+   info.params = at_time(at);
+   CHECK(f.jobs.CreateSchedule(&a, info.params, &info).ok());
+   CHECK(!strcmp(info.id, "sched-2") && !info.params.repeat && info.params.at_sec == at);
+   CHECK(info.next_run_ms == at * 1000);
+   CHECK(f.jobs.GetSchedule(info.id, &info).ok() && !strcmp(info.id, "sched-2"));
+
+   xarray_p<ApiScheduleInfo> &list = schedule_list();
+   CHECK(f.jobs.ListSchedules(list).ok() && list.count() == 2);
+   CHECK(!strcmp(list[0]->id, "sched-1") && !strcmp(list[1]->id, "sched-2"));
+
+   expect_error(f.jobs.GetSchedule("sched-9", &info), LFTP_API_ERR_NOT_FOUND, "schedule_id");
+   expect_error(f.jobs.DeleteSchedule("sched-9"), LFTP_API_ERR_NOT_FOUND, "schedule_id");
+   expect_error(f.jobs.DeleteSchedule(""), LFTP_API_ERR_INVALID_ARGUMENT, "schedule_id");
+   expect_error(f.jobs.DeleteSchedule(0), LFTP_API_ERR_INVALID_ARGUMENT, "schedule_id");
+   expect_error(f.jobs.GetSchedule(0, &info), LFTP_API_ERR_INVALID_ARGUMENT, "schedule_id");
+   CHECK(f.jobs.GetSchedule("sched-1", 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   CHECK(f.jobs.DeleteSchedule(list[1]->id).ok() && schedule_count(f) == 1);
+   xstring id;
+   sleep_schedule(f, 0, every(100), id);
+   CHECK(!strcmp(id, "sched-3"));
+   CHECK(f.jobs.DeleteSchedule("sched-1").ok() && f.jobs.DeleteSchedule(id).ok());
+   f.jobs.Tick();
+   CHECK(job_count(f) == 0 && schedule_count(f) == 0 && f.jobs.NextWaitMs() == -1);
+}
+
+static void test_at_follows_the_wall_clock()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   const long long now = f.clock.wall / 1000;
+   // a time in the past, and the epoch
+   xstring past, epoch;
+   rm_schedule(f, "f1", at_time(now - 100), past);
+   sleep_schedule(f, 0, at_time(0), epoch);
+   CHECK(schedule(f, past).next_run_ms == (now - 100) * 1000 && f.jobs.NextWaitMs() == 0);
+   f.jobs.Tick();
+   const ApiScheduleInfo &started = schedule(f, past);
+   CHECK(started.runs == 1 && started.next_run_ms == -1 && !started.ended);
+   CHECK(!strcmp(started.last_job_id, "job-1") && started.last_state == LFTP_API_JOB_RUNNING);
+   CHECK(!strcmp(f.Job("job-1").schedule_id, past) && !strcmp(f.Job("job-1").session_id, f.sid));
+   expect_over(f, epoch, 1, LFTP_API_JOB_DONE);
+   (void)wait_run(f, past, 1);
+   expect_over(f, past, 1, LFTP_API_JOB_DONE);
+   CHECK(!exists(f.a, "f1") && f.jobs.NextWaitMs() == -1);
+   expect_no_more_runs(f, past, 1);
+   advance(f, -86400000);        // back again, and further
+   f.clock.wall -= 86400000;
+   f.Pump(3);
+   CHECK(schedule(f, past).runs == 1);
+
+   // the future: a wake-up at least every minute, and the clock set forward
+   xstring ahead;
+   sleep_schedule(f, 0, at_time(f.clock.wall / 1000 + 100000), ahead);
+   CHECK(f.jobs.NextWaitMs() == 60000);
+   f.jobs.Tick();
+   CHECK(schedule(f, ahead).runs == 0);
+   f.clock.wall += 100000000;
+   CHECK(f.jobs.NextWaitMs() == 0);
+   f.jobs.Tick();
+   expect_over(f, ahead, 1, LFTP_API_JOB_DONE);
+
+   // the clock set back delays it, and the monotonic clock has no say
+   xstring later;
+   const long long at = f.clock.wall / 1000 + 10;
+   sleep_schedule(f, 0, at_time(at), later);
+   f.clock.wall = at * 1000 - 10000;
+   CHECK(f.jobs.NextWaitMs() == 10000);
+   f.clock.wall -= 3600000;
+   f.clock.mono += 100000000;
+   f.jobs.Tick();
+   CHECK(schedule(f, later).runs == 0 && f.jobs.NextWaitMs() == 60000);
+   CHECK(schedule(f, later).next_run_ms == at * 1000);
+   f.clock.wall = at * 1000 - 1;
+   f.jobs.Tick();
+   CHECK(schedule(f, later).runs == 0 && f.jobs.NextWaitMs() == 1);
+   f.clock.wall = at * 1000;
+   f.jobs.Tick();
+   expect_over(f, later, 1, LFTP_API_JOB_DONE);
+}
+
+static void test_repeat_waits_from_the_end_of_a_run()
+{
+   JobFx f;
+   xstring id;
+   sleep_schedule(f, 1000, every(100), id);
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 1 && schedule(f, id).next_run_ms == -1);
+   advance(f, 500);              // the delay is over, the run is not
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 1 && job_count(f) == 1);
+   advance(f, 500);
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 1 && schedule(f, id).last_state == LFTP_API_JOB_DONE);
+   CHECK(schedule(f, id).next_run_ms == f.clock.wall + 100 && f.jobs.NextWaitMs() == 100);
+   f.clock.mono += 99;
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 1 && f.jobs.NextWaitMs() == 1);
+   // the wall clock has no say
+   f.clock.wall += 100000000;
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 1);
+   f.clock.wall -= 200000000;
+   f.clock.mono += 1;
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 2 && job_count(f) == 2);
+
+   // a suspended run holds the schedule
+   xstring run;
+   run.set(S(schedule(f, id).last_job_id));
+   CHECK(f.jobs.SuspendJob(run).ok());
+   advance(f, 100000);
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 2 && schedule(f, id).last_state == LFTP_API_JOB_SUSPENDED);
+   CHECK(schedule(f, id).next_run_ms == -1 && f.jobs.NextWaitMs() == -1);
+   CHECK(f.jobs.ResumeJob(run).ok());
+   advance(f, 1000);
+   f.jobs.Tick();
+   CHECK(schedule(f, id).last_state == LFTP_API_JOB_DONE && schedule(f, id).runs == 2);
+   advance(f, 100);
+   f.jobs.Tick();
+   CHECK(schedule(f, id).runs == 3);
+   CHECK(f.jobs.DeleteSchedule(id).ok());
+}
+
+static void test_repeat_count_and_first_time()
+{
+   JobFx f;
+   xstring id;
+   sleep_schedule(f, 0, every(100, 3), id);
+   for(long n = 1; n <= 3; n++) {
+      f.jobs.Tick();
+      CHECK(schedule(f, id).runs == n && schedule(f, id).ended == (n == 3));
+      f.jobs.Tick();             // no second run in the same moment
+      CHECK(schedule(f, id).runs == n);
+      advance(f, 100);
+   }
+   expect_over(f, id, 3, LFTP_API_JOB_DONE);
+   expect_no_more_runs(f, id, 3);
+
+   // the last run has to end first
+   xstring two;
+   sleep_schedule(f, 50, every(100, 1), two);
+   f.jobs.Tick();
+   CHECK(schedule(f, two).runs == 1 && !schedule(f, two).ended);
+   advance(f, 50);
+   f.jobs.Tick();
+   expect_over(f, two, 1, LFTP_API_JOB_DONE);
+
+   // a first run at a given time, the others by the delay
+   ApiScheduleParams p = every(100, 2);
+   p.at_sec = f.clock.wall / 1000 + 5;
+   xstring timed;
+   sleep_schedule(f, 0, p, timed);
+   CHECK(schedule(f, timed).next_run_ms == p.at_sec * 1000);
+   f.clock.mono += 100000;
+   f.jobs.Tick();
+   CHECK(schedule(f, timed).runs == 0);
+   f.clock.wall = p.at_sec * 1000;
+   f.jobs.Tick();
+   CHECK(schedule(f, timed).runs == 1);
+   f.clock.wall -= 100000000;
+   f.clock.mono += 100;
+   f.jobs.Tick();
+   expect_over(f, timed, 2, LFTP_API_JOB_DONE);
+}
+
+static void test_stop_rules()
+{
+   const ApiRepeatStop stops[] = { API_REPEAT_ALWAYS, API_REPEAT_UNTIL_OK, API_REPEAT_WHILE_OK };
+   for(int s = 0; s < 3; s++) {
+      for(int fails = 0; fails < 2; fails++) {
+         JobFx f;
+         xstring id;
+         rm_schedule(f, fails ? "nothing" : "f1", every(100, 0, stops[s]), id);
+         const ApiScheduleInfo &r = wait_run(f, id, 1);
+         CHECK(r.last_state == (fails ? LFTP_API_JOB_FAILED : LFTP_API_JOB_DONE));
+         const bool ends = stops[s] == (fails ? API_REPEAT_WHILE_OK : API_REPEAT_UNTIL_OK);
+         CHECK(r.ended == ends);
+         advance(f, 100);
+         f.jobs.Tick();
+         CHECK(schedule(f, id).runs == (ends ? 1 : 2));
+      }
+   }
+   // until a run is DONE
+   JobFx f;
+   xstring until, whilst;
+   rm_schedule(f, "later", every(100, 0, API_REPEAT_UNTIL_OK), until);
+   rm_schedule(f, "f1", every(100, 0, API_REPEAT_WHILE_OK), whilst);
+   CHECK(wait_run(f, until, 1).last_state == LFTP_API_JOB_FAILED);
+   CHECK(wait_run(f, whilst, 1).last_state == LFTP_API_JOB_DONE);
+   write_file(f.a, "later");
+   advance(f, 100);
+   CHECK(wait_run(f, until, 2).last_state == LFTP_API_JOB_DONE);
+   CHECK(wait_run(f, whilst, 2).last_state == LFTP_API_JOB_FAILED);
+   expect_over(f, until, 2, LFTP_API_JOB_DONE);
+   expect_over(f, whilst, 2, LFTP_API_JOB_FAILED);
+}
+
+static void test_a_cancelled_run_ends_the_schedule()
+{
+   const ApiRepeatStop stops[] = { API_REPEAT_ALWAYS, API_REPEAT_UNTIL_OK, API_REPEAT_WHILE_OK };
+   for(int s = 0; s < 3; s++) {
+      for(int what = 0; what < 3; what++) {    // running, suspended, waiting
+         JobFx f;
+         if(what == 2)
+            f.Fill();
+         xstring id;
+         rm_schedule(f, "f1", every(100, 0, stops[s]), id);
+         f.jobs.Tick();
+         const xstring &run = xstring::get_tmp(S(schedule(f, id).last_job_id));
+         if(what == 1)
+            CHECK(f.jobs.SuspendJob(run).ok());
+         CHECK(schedule(f, id).last_state
+               == (what == 0 ? LFTP_API_JOB_RUNNING : what == 1 ? LFTP_API_JOB_SUSPENDED : LFTP_API_JOB_WAITING));
+         CHECK(f.jobs.KillJob(S(schedule(f, id).last_job_id)).ok());
+         expect_over(f, id, 1, LFTP_API_JOB_CANCELLED);
+         expect_no_more_runs(f, id, 1);
+         CHECK(f.jobs.NextWaitMs() == -1);
+      }
+   }
+   JobFx f;
+   xstring id;
+   sleep_schedule(f, 1000, at_time(0), id);
+   f.jobs.Tick();
+   CHECK(f.jobs.KillJob("job-1").ok());
+   expect_over(f, id, 1, LFTP_API_JOB_CANCELLED);
+}
+
+enum ScheduleStop { STOP_DELETE, STOP_KILL, STOP_RELEASE, STOP_END };
+enum ScheduleMoment { BEFORE_THE_START, RIGHT_AFTER_THE_START, BEFORE_THE_END_IS_SEEN, MOMENT_END };
+
+// The schedule deleted, its run killed or its session released at the very step
+// in which a run starts or ends.
+static void test_a_schedule_stopped_in_the_step_of_a_start_or_end()
+{
+   for(int what = 0; what < STOP_END; what++) {
+      for(int when = 0; when < MOMENT_END; when++) {
+         if(what == STOP_KILL && when == BEFORE_THE_START)
+            continue;            // there is no run to kill
+         JobFx f;
+         CHECK(f.events.Enable(API_EVENT_ALL).ok());
+         xstring id;
+         rm_schedule(f, "f1", every(100), id);
+         if(when != BEFORE_THE_START)
+            f.jobs.Tick();
+         if(when == BEFORE_THE_END_IS_SEEN)
+            end_operation(f, "job-1");
+         if(what == STOP_DELETE)
+            CHECK(f.jobs.DeleteSchedule(id).ok());
+         else if(what == STOP_KILL && when == BEFORE_THE_END_IS_SEEN)
+            CHECK(f.jobs.KillJob("job-1").code == LFTP_API_ERR_CONFLICT);
+         else if(what == STOP_KILL)
+            CHECK(f.jobs.KillJob("job-1").ok());
+         else
+            f.jobs.ReleaseSession(f.sid);
+         f.Pump(3);
+         if(when == BEFORE_THE_START) {
+            CHECK(job_count(f) == 0 && f.Operations() == 0 && exists(f.a, "f1"));
+         } else {
+            // a deleted schedule's run goes on; a killed or released one does not
+            const bool cancelled = what != STOP_DELETE && when == RIGHT_AFTER_THE_START;
+            CHECK(f.Wait("job-1").state == (cancelled ? LFTP_API_JOB_CANCELLED : LFTP_API_JOB_DONE));
+            CHECK(!strcmp(f.Job("job-1").schedule_id, id));
+         }
+         if(what == STOP_KILL && when == BEFORE_THE_END_IS_SEEN) {
+            // the run was over: nothing was cancelled, the schedule goes on
+            CHECK(!schedule(f, id).ended);
+            advance(f, 100);
+            f.jobs.Tick();
+            CHECK(schedule(f, id).runs == 2);
+            continue;
+         }
+         advance(f, 100000);
+         f.Pump(3);
+         CHECK(job_count(f) == (when == BEFORE_THE_START ? 0 : 1) && f.Operations() == 0);
+         if(what == STOP_DELETE)
+            CHECK(schedule_count(f) == 0);
+         else
+            CHECK(schedule(f, id).ended);
+      }
+   }
+}
+
+static void test_deleting_a_schedule()
+{
+   JobFx f;
+   // a suspended run stays and goes on
+   xstring suspended;
+   rm_schedule(f, "f1", every(100), suspended);
+   f.jobs.Tick();
+   CHECK(f.jobs.SuspendJob("job-1").ok());
+   CHECK(f.jobs.DeleteSchedule(suspended).ok());
+   CHECK(f.State("job-1") == LFTP_API_JOB_SUSPENDED && !strcmp(f.Job("job-1").schedule_id, suspended));
+   CHECK(f.jobs.ResumeJob("job-1").ok());
+   CHECK(f.Wait("job-1").state == LFTP_API_JOB_DONE && !exists(f.a, "f1"));
+   // a waiting run is cancelled
+   f.Fill();
+   xstring waiting;
+   rm_schedule(f, "f2", at_time(0), waiting);
+   f.jobs.Tick();
+   CHECK(f.State("job-2") == LFTP_API_JOB_WAITING);
+   CHECK(f.jobs.DeleteSchedule(waiting).ok());
+   CHECK(f.State("job-2") == LFTP_API_JOB_CANCELLED && !strcmp(f.Job("job-2").schedule_id, waiting));
+   f.Pump(3);
+   CHECK(exists(f.a, "f2") && job_count(f) == 2 && f.jobs.NextWaitMs() == -1);
+}
+
+static void test_a_schedule_run_waits_like_a_direct_job()
+{
+   {
+      JobFx f;
+      xstring ops[16], id;
+      f.Fill(ops);
+      rm_schedule(f, "f1", every(100), id);
+      for(int i = 0; i < 3; i++) {
+         f.jobs.Tick();
+         advance(f, 1000);
+      }
+      CHECK(schedule(f, id).runs == 1 && job_count(f) == 1);
+      CHECK(schedule(f, id).last_state == LFTP_API_JOB_WAITING && schedule(f, id).next_run_ms == -1);
+      CHECK(f.jobs.NextWaitMs() == 100);
+      // a newer direct job does not overtake it
+      xstring direct;
+      f.Rm("f2", direct);
+      CHECK(f.State(direct) == LFTP_API_JOB_WAITING);
+      CHECK(f.fs.CancelOperation(ops[0]).ok());
+      f.jobs.Tick();
+      CHECK(schedule(f, id).last_state == LFTP_API_JOB_RUNNING && f.State(direct) == LFTP_API_JOB_WAITING);
+   }
+   // at the limit on jobs there is no run yet, and it is not lost
+   JobQueueService::Limits limits;
+   limits.live_jobs = 1;
+   JobFx f(limits);
+   xstring holder, a, b;
+   f.Sleep(100000, holder);
+   sleep_schedule(f, 0, every(100), a);
+   sleep_schedule(f, 50, every(100), b);
+   f.jobs.Tick();
+   CHECK(schedule(f, a).runs == 0 && schedule(f, b).runs == 0 && job_count(f) == 1);
+   CHECK(schedule(f, a).next_run_ms == -1 && f.jobs.NextWaitMs() == 100);
+   CHECK(f.jobs.KillJob(holder).ok());
+   f.jobs.Tick();
+   CHECK(schedule(f, a).runs == 1 && schedule(f, b).runs == 0);
+   // the one that waited longest is next, not the first one again
+   advance(f, 100);
+   f.jobs.Tick();
+   CHECK(schedule(f, a).runs == 1 && schedule(f, b).runs == 1);
+}
+
+static void test_every_run_checks_again()
+{
+   JobFx f;
+   xstring id;
+   rm_schedule(f, "f1", every(100), id);
+   f.Cd("d");                    // the directory is the one of the creation
+   CHECK(wait_run(f, id, 1).last_state == LFTP_API_JOB_DONE && !exists(f.a, "f1"));
+   write_file(f.a, "f1");
+   CHECK(f.policy.ClearAllowedLocalDirs().ok());
+   advance(f, 100);
+   CHECK(wait_run(f, id, 2).last_state == LFTP_API_JOB_FAILED && !schedule(f, id).ended);
+   CHECK(f.Job("job-2").error_code == LFTP_API_ERR_POLICY_DENIED && exists(f.a, "f1"));
+   CHECK(f.policy.AddAllowedLocalDir(f.root).ok());
+   advance(f, 100);
+   CHECK(wait_run(f, id, 3).last_state == LFTP_API_JOB_DONE && !exists(f.a, "f1"));
+}
+
+static void test_a_schedule_keeps_ten_records()
+{
+   JobFx f;
+   xstring direct, one, other, last;
+   f.Sleep(0, direct);
+   sleep_schedule(f, 0, every(100), one);
+   sleep_schedule(f, 0, every(100, 3), other);
+   for(int i = 0; i < 25; i++) {
+      f.jobs.Tick();
+      advance(f, 100);
+   }
+   CHECK(schedule(f, one).runs == 25 && records_of(f, one) == 10 && records_of(f, other) == 3);
+   CHECK(f.State(direct) == LFTP_API_JOB_DONE && job_count(f) == 14);
+   // the newest ones
+   last.set(S(schedule(f, one).last_job_id));
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 0, list).ok());
+   CHECK(!strcmp(list[list.count() - 1]->id, last));
+   ApiJobInfo info;
+   CHECK(f.jobs.GetJob("job-2", &info).code == LFTP_API_ERR_NOT_FOUND);
+   // the record may be gone, its name stays
+   CHECK(f.jobs.ReleaseJob(last).ok());
+   CHECK(!strcmp(schedule(f, one).last_job_id, last) && schedule(f, one).last_state == LFTP_API_JOB_DONE);
+   CHECK(records_of(f, one) == 9);
+   CHECK(f.jobs.DeleteSchedule(one).ok());
+   CHECK(records_of(f, one) == 9);
+   for(int i = 0; i < 3; i++) {
+      f.jobs.Tick();
+      advance(f, 100);
+   }
+   CHECK(records_of(f, one) == 9);
+}
+
+static void test_ended_schedules_stay_until_room_is_needed()
+{
+   JobQueueService::Limits limits;
+   limits.schedules = 3;
+   JobFx f(limits);
+   const long long now = f.clock.wall / 1000;
+   xstring a, b, c, d, e, g;
+   sleep_schedule(f, 0, at_time(now + 2), a);
+   sleep_schedule(f, 0, at_time(now + 1), b);
+   sleep_schedule(f, 0, at_time(now + 3), c);
+   lftp_api_action_t act;
+   sleep_action(act, 0);
+   refused_schedule(f, &act, every(100), LFTP_API_ERR_RATE_LIMITED, "action");
+   for(int i = 0; i < 3; i++) {   // b, a, c end in this order
+      advance(f, 1000);
+      f.jobs.Tick();
+   }
+   CHECK(schedule(f, a).ended && schedule(f, b).ended && schedule(f, c).ended && schedule_count(f) == 3);
+   // a refused call drops nothing
+   refused_schedule(f, &act, every(1), LFTP_API_ERR_INVALID_ARGUMENT, "delay_ms");
+   CHECK(schedule_count(f) == 3);
+   sleep_schedule(f, 0, every(100), d);
+   ApiScheduleInfo info;
+   CHECK(f.jobs.GetSchedule(b, &info).code == LFTP_API_ERR_NOT_FOUND);
+   CHECK(schedule_count(f) == 3 && records_of(f, b) == 1);
+   sleep_schedule(f, 0, every(100), e);
+   CHECK(f.jobs.GetSchedule(a, &info).code == LFTP_API_ERR_NOT_FOUND && schedule(f, c).ended);
+   sleep_schedule(f, 0, every(100), g);
+   CHECK(f.jobs.GetSchedule(c, &info).code == LFTP_API_ERR_NOT_FOUND);
+   refused_schedule(f, &act, every(100), LFTP_API_ERR_RATE_LIMITED, "action");
+}
+
+static void test_a_schedule_holds_its_parameters_once()
+{
+   ActionFx probe;
+   const char *path = "f1";
+   lftp_api_action_t a;
+   rm_action(a, probe.sid, &path, 1);
+   const long long one = param_bytes(probe, a);
+   JobQueueService::Limits limits;
+   limits.param_bytes = one + one / 2;
+   for(int how = 0; how < 3; how++) {
+      JobFx f(limits);
+      rm_action(a, f.sid, &path, 1);
+      CHECK(param_bytes(f, a) <= limits.param_bytes && 2 * param_bytes(f, a) > limits.param_bytes);
+      xstring id;
+      new_schedule(f, a, every(100, 3), id);
+      ApiJobInfo job;
+      refused_schedule(f, &a, every(100), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
+      CHECK(f.jobs.StartJob(&a, &job).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+      if(how == 0) {             // by its last run
+         for(long n = 1; n <= 3; n++) {
+            (void)wait_run(f, id, n);
+            if(n < 3)
+               CHECK(f.jobs.StartJob(&a, &job).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+            advance(f, 100);
+         }
+         CHECK(schedule(f, id).ended);
+      } else if(how == 1) {      // deleted: the run that goes on holds them
+         f.jobs.Tick();
+         CHECK(f.jobs.DeleteSchedule(id).ok());
+         CHECK(f.jobs.StartJob(&a, &job).code == LFTP_API_ERR_PAYLOAD_TOO_LARGE);
+         CHECK(f.Wait("job-1").state == LFTP_API_JOB_DONE);
+      } else {                   // its session released
+         f.jobs.ReleaseSession(f.sid);
+         CHECK(schedule(f, id).ended);
+      }
+      CHECK(f.jobs.StartJob(&a, &job).ok());
+   }
+}
+
+static void test_release_session_ends_schedules()
+{
+   JobFx f;
+   ApiSessionOpenParams p;
+   xstring url;
+   url.setf("file://%s", f.b.get());
+   p.url_or_host.set(url);
+   ApiSessionInfo other_info;
+   CHECK(f.sessions.OpenSession(p, &other_info).ok());
+   xstring other;
+   other.set(S(other_info.session_id));
+
+   xstring ahead, running, waiting, idle, theirs, sleeping;
+   rm_schedule(f, "f2", at_time(f.clock.wall / 1000 + 100), ahead);
+   rm_schedule(f, "nothing", every(100), idle);
+   (void)wait_run(f, idle, 1);
+   rm_schedule(f, "f1", every(100), running);
+   f.jobs.Tick();
+   xstring ops[16];
+   f.Fill(ops);
+   rm_schedule(f, "x.o", every(100), waiting);
+   f.jobs.Tick();
+   CHECK(schedule(f, waiting).last_state == LFTP_API_JOB_WAITING);
+   rm_schedule(f, "f1", every(100), theirs, other);
+   sleep_schedule(f, 0, every(100), sleeping);
+   f.jobs.ReleaseSession(0);
+   f.jobs.ReleaseSession("");
+   f.jobs.ReleaseSession("nobody");
+   CHECK(!schedule(f, ahead).ended && !schedule(f, idle).ended && !schedule(f, running).ended);
+   f.jobs.ReleaseSession(f.sid);
+   expect_over(f, ahead, 0, -1);
+   expect_over(f, idle, 1, LFTP_API_JOB_FAILED);
+   expect_over(f, running, 1, LFTP_API_JOB_CANCELLED);
+   expect_over(f, waiting, 1, LFTP_API_JOB_CANCELLED);
+   CHECK(!schedule(f, theirs).ended && !schedule(f, sleeping).ended);
+   CHECK(wait_run(f, theirs, 1).last_state == LFTP_API_JOB_DONE && !exists(f.b, "f1"));
+   advance(f, 200000);
+   f.Pump(3);
+   CHECK(exists(f.a, "f2") && exists(f.a, "x.o"));
+   CHECK(schedule(f, ahead).runs == 0 && schedule(f, idle).runs == 1 && schedule(f, running).runs == 1);
+   CHECK(schedule(f, theirs).runs == 2 && schedule(f, sleeping).runs == 2);
+}
+
+static void test_destroyed_with_schedules_in_every_state()
+{
+   {
+      JobFx f;
+      xstring ahead, over, idle, running, suspended, waiting, sleeping, released;
+      rm_schedule(f, "f2", at_time(f.clock.wall / 1000 + 100), released);
+      f.jobs.ReleaseSession(f.sid);
+      CHECK(schedule(f, released).ended);
+      rm_schedule(f, "f2", at_time(f.clock.wall / 1000 + 100), ahead);
+      sleep_schedule(f, 0, at_time(0), over);
+      sleep_schedule(f, 0, every(100), idle);
+      sleep_schedule(f, 100000, every(100), sleeping);
+      f.jobs.Tick();
+      rm_schedule(f, "x.o", every(100), running);
+      rm_schedule(f, "y.o", every(100), suspended);
+      f.jobs.Tick();
+      CHECK(f.jobs.SuspendJob(S(schedule(f, suspended).last_job_id)).ok());
+      f.Fill();
+      rm_schedule(f, "f1", every(100), waiting);
+      f.jobs.Tick();
+      CHECK(schedule(f, waiting).last_state == LFTP_API_JOB_WAITING);
+      CHECK(schedule(f, running).last_state == LFTP_API_JOB_RUNNING);
+   }
+   // and before the operations of the service are gone
+   ActionFx a;
+   ApiEventBus events;
+   {
+      JobQueueService jobs(a.fs, a.sessions, events);
+      const char *path = "f1";
+      lftp_api_action_t act;
+      rm_action(act, a.sid, &path, 1);
+      ApiScheduleInfo info;
+      CHECK(jobs.CreateSchedule(&act, every(100), &info).ok() && a.Operations() == 0);
+      jobs.Tick();
+      CHECK(a.Operations() == 1);
+   }
+   CHECK(a.Operations() == 0);
+}
+
+static void test_the_limit_of_schedules_with_the_shortest_delay()
+{
+   JobFx f;
+   xstring id;
+   for(int i = 0; i < 256; i++)
+      sleep_schedule(f, 0, every(100), id);
+   lftp_api_action_t a;
+   sleep_action(a, 0);
+   refused_schedule(f, &a, every(100), LFTP_API_ERR_RATE_LIMITED, "action");
+   CHECK(!strcmp(id, "sched-256"));
+   xarray_p<ApiScheduleInfo> &list = schedule_list();
+   for(long round = 1; round <= 10; round++) {
+      int ticks = 0;
+      do {
+         f.jobs.Tick();
+         ticks++;
+      } while(f.jobs.NextWaitMs() == 0 && ticks < 100);
+      CHECK(ticks < 10 && f.jobs.NextWaitMs() == 100);
+      CHECK(f.jobs.ListSchedules(list).ok());
+      for(int i = 0; i < list.count(); i++)
+         CHECK(list[i]->runs == round && list[i]->last_state == LFTP_API_JOB_DONE);
+      advance(f, 100);
+   }
+   CHECK(job_count(f) == 1000);
+}
+
+// ---- schedules in an ApiContext ----------------------------------------------
+
+static const char *context_schedule(ContextFx &f, const char *sid, const ApiScheduleParams &p, xstring &id)
+{
+   const char *path = "r";
+   lftp_api_action_t a;
+   rm_action(a, sid, &path, 1);
+   ApiScheduleInfo info;
+   CHECK(f.ctx.Jobs().CreateSchedule(&a, p, &info).ok());
+   id.set(S(info.id));
+   return id;
+}
+
+static bool context_schedule_ended(ContextFx &f, const char *id)
+{
+   ApiScheduleInfo info;
+   CHECK(f.ctx.Jobs().GetSchedule(id, &info).ok());
+   return info.ended;
+}
+
+static void test_context_session_changes_end_schedules()
+{
+   for(int what = 0; what < 4; what++) {
+      ContextFx f;
+      xstring mine, theirs, ahead, other;
+      // port 1: never reached, as nothing here steps
+      f.Open("ftp://alice:pw@127.0.0.1:1", mine);
+      f.Open("ftp://alice:pw@127.0.0.1:1", theirs);
+      const long long later = ApiClock().WallMs() / 1000 + 3600;
+      context_schedule(f, mine, at_time(later), ahead);
+      context_schedule(f, theirs, at_time(later), other);
+      ApiSessionInfo info;
+      // a refused call ends nothing
+      CHECK(!f.ctx.LoginSession(mine, "", "x", false, &info).ok());
+      CHECK(!context_schedule_ended(f, ahead));
+      switch(what) {
+      case 0: CHECK(f.ctx.LoginSession(mine, "bob", "other", false, &info).ok()); break;
+      case 1: CHECK(f.ctx.AnonymousLoginSession(mine, false, &info).ok()); break;
+      case 2: CHECK(f.ctx.LoginSession(mine, "bob", "other", true, &info).ok()); break;
+      default: CHECK(f.ctx.CloseSession(mine, true).ok()); break;
+      }
+      CHECK(context_schedule_ended(f, ahead) && !context_schedule_ended(f, other));
+   }
+}
+
+// The one test on the real clock.
+static void test_context_runs_a_repeat_for_a_blocking_caller()
+{
+   ContextFx f;
+   Timer far_timer(30);       // see test_context_wakes_a_blocking_caller()
+   lftp_api_action_t a;
+   sleep_action(a, 0);
+   ApiScheduleInfo info;
+   const long long t0 = real_ms();
+   CHECK(f.ctx.Jobs().CreateSchedule(&a, every(100, 3), &info).ok());
+   xstring id;
+   id.set(S(info.id));
+   int steps = 0;
+   while(!info.ended && steps < 100000) {
+      f.ctx.Step();
+      steps++;
+      CHECK(f.ctx.Jobs().GetSchedule(id, &info).ok());
+      if(!info.ended)
+         SMTask::Block();
+   }
+   const long long took = real_ms() - t0;
+   CHECK(info.ended && info.runs == 3 && info.last_state == LFTP_API_JOB_DONE);
+   CHECK(took >= 200 && took < 20000 && steps < 60);
+
+   // and a time that is near
+   ApiScheduleParams p = at_time(ApiClock().WallMs() / 1000 + 1);
+   CHECK(f.ctx.Jobs().CreateSchedule(&a, p, &info).ok());
+   id.set(S(info.id));
+   for(steps = 0; !info.ended && steps < 100000; steps++) {
+      f.ctx.Step();
+      CHECK(f.ctx.Jobs().GetSchedule(id, &info).ok());
+      if(!info.ended)
+         SMTask::Block();
+   }
+   CHECK(info.ended && ApiClock().WallMs() >= p.at_sec * 1000 && steps < 60);
+}
+
 // ---- Core jobs: type names, the walk over the job list, the text of `jobs` ----
 
 #include "CatJob.h"
@@ -5047,5 +5931,24 @@ int main(int argc, char **argv)
    test_random_queue_operations_against_a_model();
    test_destroyed_with_queue_items_in_every_state();
    test_context_runs_a_queue_for_a_blocking_caller();
+   test_schedule_parameters_are_checked();
+   test_schedules_are_created_listed_and_deleted();
+   test_at_follows_the_wall_clock();
+   test_repeat_waits_from_the_end_of_a_run();
+   test_repeat_count_and_first_time();
+   test_stop_rules();
+   test_a_cancelled_run_ends_the_schedule();
+   test_a_schedule_stopped_in_the_step_of_a_start_or_end();
+   test_deleting_a_schedule();
+   test_a_schedule_run_waits_like_a_direct_job();
+   test_every_run_checks_again();
+   test_a_schedule_keeps_ten_records();
+   test_ended_schedules_stay_until_room_is_needed();
+   test_a_schedule_holds_its_parameters_once();
+   test_release_session_ends_schedules();
+   test_destroyed_with_schedules_in_every_state();
+   test_the_limit_of_schedules_with_the_shortest_delay();
+   test_context_session_changes_end_schedules();
+   test_context_runs_a_repeat_for_a_blocking_caller();
    return 0;
 }

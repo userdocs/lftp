@@ -86,7 +86,7 @@ static void copy_error(const ApiFsItemError &src, ApiFsItemError &dst)
    dst.sys_errno = src.sys_errno;
 }
 
-static const char *type_name(lftp_api_action_kind_t kind)
+const char *api_action_type_name(lftp_api_action_kind_t kind)
 {
    switch(kind) {
    case LFTP_API_ACTION_FS_MKDIR: return "fs.mkdir";
@@ -213,7 +213,7 @@ JobQueueService::JobQueueService(FilesystemService &filesystem, SessionSlotServi
                                  const ApiClock *time, const Limits &lim)
    : fs(filesystem), sessions(sess), events(bus), clock(time ? *time : real_clock), limits(lim), last_id(0),
      progress_ms(500), live_jobs(0), finished_jobs(0), param_bytes(0), finished_bytes(0),
-     last_queue_id(0), queued(0), more_to_start(false)
+     last_queue_id(0), queued(0), more_to_start(false), last_schedule_id(0)
 {
    turns.add_tail(direct.turn);
 }
@@ -271,29 +271,29 @@ void JobQueueService::SetState(Rec *r, lftp_api_job_state_t state)
    Publish(API_EVENT_JOB_STATE_CHANGED, r, state_name(state));
 }
 
-JobQueueService::Rec *JobQueueService::Add(Ref<ApiAction> &action, ApiQueue *queue, const char *schedule_id)
+JobQueueService::Rec *JobQueueService::Add(const ApiActionRef &action, ApiQueue *queue, ApiSchedule *schedule)
 {
    Rec *r = new Rec;
-   r->action = action.borrow();
+   r->action.Share(action);
    ApiJobInfo &i = r->info;
    xstring id;
    id.setf("job-%lu", ++last_id);
    i.id.set(id);
    i.parent_id.set("");
    i.kind = r->action->Kind();
-   i.type.set(type_name(i.kind));
+   i.type.set(api_action_type_name(i.kind));
    i.label.set(r->action->Label());
    i.session_id.set(r->action->SessionId());
    i.queue_id.set(queue ? queue->id.get() : "");
-   i.schedule_id.set(api_nz(schedule_id));
+   i.schedule_id.set(schedule ? schedule->id.get() : "");
    i.op_id.set("");
    i.error_message.set("");
    i.created_ms = clock.WallMs();
    r->queue = queue;
+   r->schedule = schedule;
    r->live = !queue;
    if(r->live)
       live_jobs++;
-   param_bytes += r->action->ParamBytes();
    all.add_tail(r->all_node);
    by_id.add(id, r);
    Publish(API_EVENT_JOB_CREATED, r, i.label);
@@ -451,7 +451,6 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
       api_redact_error_text(st.message.get() ? st.message.get() : lftp_api_err_name(st.code), 0, text);
       i.error_message.set(text);
    }
-   param_bytes -= r->action->ParamBytes();
    r->action.unset();         // a record needs only its label
    if(r->live) {
       r->live = false;
@@ -478,6 +477,11 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
       finished.add_tail(r->node);
    finished_jobs++;
    finished_bytes += r->bytes;
+   if(ApiSchedule *s = r->schedule) {
+      s->finished.add_tail(r->sched_node);
+      s->kept++;
+      RunEnded(*s, state);
+   }
 
    SetState(r, state);
    if(state == LFTP_API_JOB_DONE)
@@ -496,6 +500,10 @@ void JobQueueService::Delete(Rec *r)
    }
    if(r->node.listed())
       r->node.remove();
+   if(r->sched_node.listed()) {
+      r->sched_node.remove();
+      r->schedule->kept--;
+   }
    r->all_node.remove();
    by_id.remove(xstring::get_tmp(r->info.id));
    delete r;
@@ -503,6 +511,12 @@ void JobQueueService::Delete(Rec *r)
 
 void JobQueueService::Trim()
 {
+   // first those of the schedules, so that these push out nothing else
+   for(int i = 0; i < schedules.count(); i++) {
+      ApiSchedule *s = schedules[i].get_non_const();
+      while(s->kept > ApiSchedule::KEPT_RUNS)
+         Delete(s->finished.first_obj());
+   }
    // the newest one stays, also when it alone is over the memory
    while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes))
       Delete(unstarted.get_next() != &unstarted ? unstarted.first_obj() : finished.first_obj());
@@ -532,7 +546,9 @@ ApiStatus JobQueueService::StartJob(const lftp_api_action_t *a, ApiJobInfo *out)
    if(param_bytes + action->ParamBytes() > limits.param_bytes)
       return ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE,
                               "the parameters of the jobs that have not ended are too large", "params");
-   Rec *r = Add(action, 0, "");
+   ApiActionRef held;
+   held.Own(action, param_bytes);
+   Rec *r = Add(held, 0, 0);
    // Older jobs that wait go first, also when a place got free just now: Tick()
    // starts them in order. A sleep takes no place.
    const bool behind = !r->IsSleep() && FsJobPending();
@@ -768,6 +784,7 @@ void JobQueueService::Tick()
       xlist_for_each_safe(Rec, active, node, r, next)
          (void)Collect(r);
    }
+   MakeRuns();
    StartWaiting();
    SampleProgress(clock.MonotonicMs());
    Trim();
@@ -777,6 +794,12 @@ void JobQueueService::ReleaseSession(const char *session_id)
 {
    if(!api_has(session_id))
       return;
+   // first, so that no run that ends now is followed by another
+   for(int i = 0; i < schedules.count(); i++) {
+      ApiSchedule *s = schedules[i].get_non_const();
+      if(!s->ended && !strcmp(s->session_id, session_id))
+         EndSchedule(*s);
+   }
    xlist_for_each(Rec, all, node, r) {
       if(!r->IsFinal() && !strcmp(r->info.session_id, session_id) && !Collect(r))
          Cancel(r);
@@ -801,14 +824,23 @@ long JobQueueService::NextWaitMs() const
       if(wait < 0 || left < wait)
          wait = left;
    }
+   const long long wall = clock.WallMs();
+   xlist_for_each(ApiSchedule, idle, node, s) {
+      long long left = s->LeftMs(now, wall);
+      if(left == 0 && live_jobs >= limits.live_jobs)
+         left = retry_ms;
+      if(wait < 0 || left < wait)
+         wait = left;
+   }
    bool can_start = false;
    for(int i = 0; i < queues.count(); i++) {
       if(queues[i]->CanStart())
          can_start = true;
    }
-   if(can_start && more_to_start)
+   const bool waiting = can_start || pending.get_next() != &pending;
+   if(waiting && more_to_start)
       wait = 0;
-   else if((can_start || pending.get_next() != &pending) && (wait < 0 || wait > retry_ms))
+   else if(waiting && (wait < 0 || wait > retry_ms))
       wait = retry_ms;
    // a sleep of a year does not fit a 32-bit long
    return static_cast<long>(wait > 3600000 ? 3600000 : wait);

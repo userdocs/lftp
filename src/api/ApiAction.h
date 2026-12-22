@@ -82,6 +82,51 @@ public:
    ApiStatus StartFs(FilesystemService &fs, ApiFsOperation *out) const;
 };
 
+// A share of one accepted action, whose parameter memory is added to a total
+// once, however many hold it, and taken off with the last share: what is charged
+// is what is alive. A job that was started or queued holds the only share of its
+// action; a schedule and each of its runs hold one. The total must outlive them.
+class ApiActionRef {
+   struct Shared {
+      Ref<ApiAction> action;
+      long long &total;
+      int users;
+      Shared(ApiAction *a, long long &sum) : action(a), total(sum), users(1) { total += a->ParamBytes(); }
+      ~Shared() { total -= action->ParamBytes(); }
+   private:
+      Shared(const Shared &);
+      Shared &operator=(const Shared &);
+   };
+   Shared *shared;
+
+   ApiActionRef(const ApiActionRef &);
+   ApiActionRef &operator=(const ApiActionRef &);
+
+public:
+   ApiActionRef() : shared(0) {}
+   ~ApiActionRef() { unset(); }
+   // Takes the action, which must not be null, from `a` and charges it to `total`.
+   void Own(Ref<ApiAction> &a, long long &total)
+   {
+      unset();
+      shared = new Shared(a.borrow(), total);
+   }
+   void Share(const ApiActionRef &other)
+   {
+      if(other.shared)
+         other.shared->users++;
+      unset();
+      shared = other.shared;
+   }
+   void unset()
+   {
+      if(shared && --shared->users == 0)
+         delete shared;
+      shared = 0;
+   }
+   const ApiAction *operator->() const { return shared->action.get_non_const(); }
+};
+
 } // namespace lftp_api
 
 #endif // API_ACTION_H

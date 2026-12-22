@@ -25,6 +25,7 @@
 #include "api/ApiClock.h"
 #include "api/ApiEventBus.h"
 #include "api/ApiQueue.h"
+#include "api/ApiSchedule.h"
 #include "api/ApiStatus.h"
 #include "api/FilesystemService.h"
 #include "api/SessionSlotService.h"
@@ -68,6 +69,13 @@ struct ApiJobInfo {
 // whose session is being verified, holds back its queue only. The queues and the
 // direct waiting jobs take turns, the one that started a job longest ago first.
 //
+// A schedule (design D7) keeps the action it was made with and makes a job from
+// it for every run, so that every check runs again at each run. A run is a direct
+// job: at Limits::live_jobs the schedule stays due, else the job takes its turn
+// with the direct ones. Runs never overlap. A CANCELLED run ends the schedule. A
+// schedule that has ended stays until it is deleted or its place is needed. Of
+// its finished records the newest ApiSchedule::KEPT_RUNS stay.
+//
 // The service never seals the policy; a caller that wants "starting a job
 // seals" seals before StartJob().
 //
@@ -87,13 +95,14 @@ class JobQueueService {
 public:
    struct Limits {
       int live_jobs;             // running, suspended and directly started waiting jobs
-      long long param_bytes;     // the parameters of the actions of jobs that have not ended
+      long long param_bytes;     // the parameters of the actions of jobs and schedules not ended
       int finished_records;
       long long record_bytes;    // of the finished records with their item errors
       int queues;
       long queue_items;          // waiting, over all queues
+      int schedules;             // the ended ones too
       Limits() : live_jobs(256), param_bytes(16LL * 1024 * 1024), finished_records(1000),
-                 record_bytes(16LL * 1024 * 1024), queues(64), queue_items(10000) {}
+                 record_bytes(16LL * 1024 * 1024), queues(64), queue_items(10000), schedules(256) {}
    };
 
 private:
@@ -130,13 +139,20 @@ private:
    ApiQueue direct;                       // the turn of the direct jobs
    xlist_head<ApiQueue> turns;
 
+   unsigned long last_schedule_id;        // ids are never reused
+   RefArray<ApiSchedule> schedules;       // in order of creation
+   // A schedule without a run that goes on is in one of these.
+   xlist_head<ApiSchedule> idle;          // the one that has been so longest is first
+   xlist_head<ApiSchedule> ended;         // in order of their end
+
    JobQueueService(const JobQueueService &);
    JobQueueService &operator=(const JobQueueService &);
 
    Rec *Find(const char *id, ApiStatus *st) const;
-   // A new WAITING record, not yet in `pending` or in the queue's items; takes the
-   // action. queue 0: a direct job, which counts as active from now on.
-   Rec *Add(Ref<ApiAction> &action, ApiQueue *queue, const char *schedule_id);
+   // A new WAITING record, not yet in `pending` or in the queue's items, with a
+   // share of the action. queue 0: a direct job, which counts as active from now
+   // on; so does a schedule's run.
+   Rec *Add(const ApiActionRef &action, ApiQueue *queue, ApiSchedule *schedule);
    // Starts a waiting job if it can. START_TAKEN: it is running or has ended.
    StartResult Start(Rec *r);
    bool FsJobPending() const;
@@ -168,6 +184,14 @@ private:
    bool StartDirect(xlist<Rec> **next, bool *room);
    bool StartHead(ApiQueue &q, bool *room);
    void StartWaiting();
+
+   int FindScheduleAt(const char *id, ApiStatus *st) const;     // -1: none
+   void GetScheduleInfo(const ApiSchedule &s, ApiScheduleInfo *out) const;
+   // Its records no longer belong to it; needed before it is removed.
+   void Detach(ApiSchedule &s);
+   void EndSchedule(ApiSchedule &s);
+   void RunEnded(ApiSchedule &s, lftp_api_job_state_t state);
+   void MakeRuns();
 
 public:
    // All references are kept. clock 0: the real clock.
@@ -216,12 +240,22 @@ public:
    ApiStatus FreezeQueue(const char *queue_id);     // running jobs go on
    ApiStatus StartQueue(const char *queue_id);      // undoes the freeze
    ApiStatus SetParallel(const char *queue_id, int n);      // stops nothing
+   // Schedules, "sched-<n>". An unknown one is NOT_FOUND. The action is refused
+   // as by StartJob() and the parameters by ApiSchedule::Check(); nothing starts
+   // before the next Tick(). Limits::schedules is RATE_LIMITED when none has
+   // ended, Limits::param_bytes PAYLOAD_TOO_LARGE. `a` and `p` may refer to *out.
+   ApiStatus CreateSchedule(const lftp_api_action_t *a, const ApiScheduleParams &p, ApiScheduleInfo *out);
+   // Starts nothing more; a waiting run is CANCELLED, one that has started goes
+   // on and keeps the id as text.
+   ApiStatus DeleteSchedule(const char *id);
+   ApiStatus GetSchedule(const char *id, ApiScheduleInfo *out) const;
+   ApiStatus ListSchedules(xarray_p<ApiScheduleInfo> &out) const;    // in order of creation
    // 250 to 10 000, default 500; active jobs are sampled at most `ms` from now on.
    ApiStatus SetProgressInterval(long ms);
    void Tick();
    // The session logged in (again) or was closed: its jobs that have not ended
-   // are CANCELLED; those whose operation is over keep that result. The only
-   // thing that keeps a job from running under a new identity.
+   // are CANCELLED; those whose operation is over keep that result. Its schedules
+   // end. The only thing that keeps a job from running under a new identity.
    void ReleaseSession(const char *session_id);
    // Milliseconds until Tick() has something to do without any other event; -1: none.
    long NextWaitMs() const;

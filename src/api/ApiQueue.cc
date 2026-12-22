@@ -261,7 +261,9 @@ ApiStatus JobQueueService::AddItem(const char *queue_id, const lftp_api_action_t
    if(param_bytes + action->ParamBytes() > limits.param_bytes)
       return ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE,
                               "the parameters of the jobs that have not ended are too large", "params");
-   Rec *r = Add(action, q, "");
+   ApiActionRef held;
+   held.Own(action, param_bytes);
+   Rec *r = Add(held, q, 0);
    q->Insert(r->node, position);
    queued++;
    PublishQueue(*q, "item_added");

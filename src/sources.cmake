@@ -56,6 +56,8 @@ set(liblftp_api_la_SOURCES
   api/JobRec.h
   api/ApiQueue.h
   api/ApiQueue.cc
+  api/ApiSchedule.h
+  api/ApiSchedule.cc
   api/FsPath.h
   api/FsPath.cc
   api/ConfinedDir.h

@@ -45,13 +45,18 @@ struct ApiJobNumbers {
    }
 };
 
+// The type text of an action's jobs and schedules.
+const char *api_action_type_name(lftp_api_action_kind_t kind);
+
 struct ApiJobRec {
    ApiJobInfo info;
-   Ref<ApiAction> action;                 // until the job ends
+   ApiActionRef action;                   // until the job ends
    RefArray<ApiFsItemError> errors;       // not xarray_p: see FsOperation
    xlist<ApiJobRec> all_node;
    xlist<ApiJobRec> node;                 // in pending, a queue's items, active, finished or unstarted
    ApiQueue *queue;                       // of a queue's item, waiting or active; 0 once it is gone
+   ApiSchedule *schedule;                 // of a schedule's run; 0 once that is gone
+   xlist<ApiJobRec> sched_node;           // in the schedule's finished records
    bool live;                             // counts in live_jobs: not an item that waits, not ended
    long failed_seen;                      // items_failed when the errors were last taken
    long long sleep_left_ms;               // suspended sleep
@@ -60,8 +65,8 @@ struct ApiJobRec {
    ApiJobNumbers sent;                    // at the start or in the last progress event
    long long bytes;                       // of a finished record
 
-   ApiJobRec() : all_node(this), node(this), queue(0), live(false), failed_seen(0), sleep_left_ms(0),
-      sleep_end_ms(0), sample_ms(0), bytes(0)
+   ApiJobRec() : all_node(this), node(this), queue(0), schedule(0), sched_node(this), live(false),
+      failed_seen(0), sleep_left_ms(0), sleep_end_ms(0), sample_ms(0), bytes(0)
    {
       sent.Take(info);
    }
