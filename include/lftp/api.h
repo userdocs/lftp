@@ -409,8 +409,8 @@ lftp_api_err_t lftp_api_cache_configure(
  * was absolute or began with "~", it is relative to the directory the session had
  * when the operation started: after lftp_api_session_cd() (or a login) the same
  * text names another file, which matters for rm, mv and the other changes. Make
- * the changes before the session's directory does, or give the read an absolute
- * path, so that the paths it returns are absolute too.
+ * the changes while the session's directory is still the same, or give the read an
+ * absolute path, so that the paths it returns are absolute too.
  *
  * Limits (0 selects the default; a negative value or one above the maximum is
  * LFTP_API_ERR_INVALID_ARGUMENT, but a cat max_bytes above its maximum is
@@ -593,10 +593,11 @@ typedef struct lftp_api_fs_cat_params {
    a server may read as another one (a VMS directory specification) is CONFLICT.
    In a session opened as "http://host/dir", without the final slash, relative
    paths are read next to "dir", and both directories, "dir" and the one that
-   holds it, are protected; after lftp_api_session_cd(), or once a verified open
-   has found "dir" to be a directory (a PROPFIND answer, http:use-propfind), they
-   are read inside it. An entry named "~" at the root cannot be addressed
-   over HTTP (INVALID_ARGUMENT).
+   holds it, are protected. Once a verified open has found "dir" to be a directory
+   (a PROPFIND answer, http:use-propfind), they are read inside it. After
+   lftp_api_session_cd() they are read inside the directory that the call named; a
+   relative one is itself read next to "dir". An entry named "~" at the root
+   cannot be addressed over HTTP (INVALID_ARGUMENT).
 
    rm with patterns or recursive, mmv and chmod with recursive first look up
    every path, expand every pattern and walk every tree; only then are the
@@ -735,8 +736,12 @@ lftp_api_err_t lftp_api_fs_du(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_du_params_t *params, lftp_api_fs_op_t **out_op);
 /* glob: the entries whose path matches params->pattern, component by component.
- * A pattern that ends in "/" matches directories only. A type that is not one of
- * lftp_api_fs_glob_type_t is LFTP_API_ERR_INVALID_ARGUMENT. */
+ * A "/" at the end of the pattern selects LFTP_API_FS_GLOB_DIRS when type is ANY;
+ * a type that was given wins over it. A type leaves out only what is known to be
+ * of the other kind: symbolic links, also links to files, and entries of unknown
+ * type are returned with FILES and with DIRS, so look at the type of an entry
+ * before changing it. A type that is not one of lftp_api_fs_glob_type_t is
+ * LFTP_API_ERR_INVALID_ARGUMENT. */
 lftp_api_err_t lftp_api_fs_glob(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_glob_params_t *params, lftp_api_fs_op_t **out_op);
