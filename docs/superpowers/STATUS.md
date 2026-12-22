@@ -2,8 +2,8 @@
 
 - **Active Branch:** `feat/native-api`
 - **Design Specification:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`
-- **Active Milestone:** none; Milestone 3 is complete, Milestone 4 has a reviewed plan that is not approved yet
-- **Active Plan:** none (waiting for approval: `docs/superpowers/plans/2026-12-22-lftp-api-milestone-4-jobs-queue-events.md`)
+- **Active Milestone:** Milestone 4 (jobs, queues, scheduling, events)
+- **Active Plan:** `docs/superpowers/plans/2026-12-22-lftp-api-milestone-4-jobs-queue-events.md` (approved by the user on 2026-12-22)
 - **Execution Mode:** Subagent-driven (`superpowers:subagent-driven-development`)
 - **Build Image:** `lftp-api-builder:ubuntu-26.04` (`tools/dev/Dockerfile`)
 
@@ -12,9 +12,9 @@
 ## Current State
 
 - **Priority (set by the user):** The API and the CMake build come first. Alpine (Milestone 2b, Task 6) stays open but must not delay Milestone 3. The fully static binary comes after both.
-- **Last Completed Task:** Milestone 3, Task 10 with the milestone review (`5fbe89b0`). 9B: `f8593f42`; 10: `e9c6a216`, `02efa1d1`; review fixes in four rounds: `0468560f`, `96dc254b`, `54307210`, `5fbe89b0`. The review found that a forged `ls` line could lead `rm -r` over FISH out of its tree; API sessions now ask the server before entering a directory.
+- **Last Completed Task:** Milestone 4, Task 1 (`b1b98b18`): `ApiEventBus` and the `api-jobs` test program; review clean, four Minors in the ledger `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
 - **After Milestone 3:** a cleanup round fixed the flaky `test_fish_no_command_injection`, PROPFIND listings that held the directory itself, and two gaps in `api.h` (`9c401be2`).
-- **Next Task Up:** the Milestone 4 plan is reviewed (1 Critical, 12 Important, all worked in; no second review); it needs the user's approval before Task 1 starts. Or Milestone 2b Task 6 (Alpine).
+- **Next Task Up:** Milestone 4, Task 2A (a given directory and validate-only in `FilesystemService`), once the user says go. It decides what is deleted: review with opus/high.
 - **Open, Not Blocking:** Milestone 2b, Task 6 (native Alpine builds) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
 - **Queued After the API and CMake Work:** Fully static musl binary (no dynamic dependencies), built on Alpine. Wanted by the user; no plan yet.
 - **Carry Forward (Milestone 3 review):**
@@ -32,7 +32,7 @@
   - Gate: the modular install is compared with Autotools by hand only. `$ORIGIN/../..` is checked for two modules only, an empty RPATH entry passes, and the consumer `ldd` check passes if no `liblftp` library is listed. `find -printf` and `stat -c` are GNU-only (Task 6).
 - **Review Minors (Milestone 2b, Task 5):** The sanitizer options and flags are repeated in `verify.sh`, `ci.yml` and `CMakePresets.json`, and nothing compares them. A modular build installed with another `--prefix` looks for modules under its configured prefix (the gate's modular consumer sets `LFTP_MODULE_PATH`); the README does not say so, nor that prefix `/usr` puts `lftp.conf` in `/etc`. `tidy-gate.sh` matches CMake's JSON text, so a format change would fail it. The CI `cmake` and `clang-tidy` jobs have not run on GitHub yet; their commands and package lists pass in a plain `ubuntu:26.04` container.
 - **Deferred Minor:** `lftp_api_bookmark_set` returns OK when the file could not be written, and lock contention blocks up to 5 s. Core `SFtp.cc`/`Fish.cc` still pass a host starting with `-` to `ssh` (the API refuses such hosts). Not masked: percent-encoded nested URLs (`next=ftp%3A%2F%2Fu%3Apw%40h`) and a lower-case percent-encoded echo of the session password. Milestone 1 C functions do not zero outputs on a NULL ctx.
-- **Latest Verification:** `9c401be2`: all gates PASS (static 14 tests/5 skips, modules 14/4, no-API 7/5, asan 14/5).
+- **Latest Verification:** `b1b98b18`: all gates PASS (static 15 tests/5 skips, modules 15/4, no-API 7/5, asan 15/5).
 
 ---
 
@@ -52,7 +52,7 @@
 | **Milestone 2** | Sessions, Slots, Connection Cache (`SessionSlotService`) & Bookmarks/Aliases/Cache (`BookmarkAliasCacheService`) | **Complete** (4/4 tasks) |
 | **Milestone 2b** | CMake build alongside Autotools: presets, `find_package(lftp)`, drift gates, native Alpine (musl) builds | In progress (5/6 tasks) |
 | **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | **Complete** (12/12 tasks) |
-| **Milestone 4** | Jobs, Typed Queues (`ApiQueue`, separate from `QueueFeeder`), Scheduling & `ApiEventBus` | Plan reviewed, 0/12 tasks |
+| **Milestone 4** | Jobs, Typed Queues (`ApiQueue`, separate from `QueueFeeder`), Scheduling & `ApiEventBus` | In progress (1/12 tasks) |
 | **Milestone 5** | Transfers & Recursive Mirror Sync (`TransferSyncService`: `get`, `put`, `mget`, `mput`, `pget`, `MirrorJob`) | Planned |
 | **Milestone 6** | BitTorrent & DHT Parity (`TorrentService`) | Planned |
 | **Milestone 7** | Hardened HTTP/1.1 + JSON + SSE Daemon Transport (`cmd-api` / `--api`, `llhttp`, `yyjson`, OpenAPI 3.1 + Postman CI) | Planned |
