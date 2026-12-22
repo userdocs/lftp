@@ -63,7 +63,7 @@ if WITH_API
 
   api_jobs_SOURCES = api-jobs.cc
   api_jobs_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
-  api_jobs_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
+  api_jobs_LDADD = $(top_builddir)/src/liblftp-api.la $(PROTO_FTP) $(LIBJOBS) $(LIBTASKS)
 endif
 
 check_LTLIBRARIES = module1.la

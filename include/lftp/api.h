@@ -695,6 +695,40 @@ typedef struct lftp_api_fs_chmod_params {
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_chmod_params_t;
 
+/* ---- Actions --------------------------------------------------------------
+ *
+ * An action is one call that runs later: from a queue, from a schedule or
+ * directly as a job. It is checked when it is accepted, as far as that needs no
+ * connection, with the refusals of the call itself, and everything it points to
+ * is copied then. A file system action also remembers the directory that its
+ * session has at that moment and acts there, whatever "cd" comes later.
+ *
+ * Zero the whole struct before filling it in. Later versions add kinds, so its
+ * size can grow, and fields that are not set must be 0. */
+typedef enum lftp_api_action_kind {   /* 0 is no kind: a zeroed struct is refused */
+   LFTP_API_ACTION_FS_MKDIR = 1, LFTP_API_ACTION_FS_RMDIR = 2, LFTP_API_ACTION_FS_RM = 3,
+   LFTP_API_ACTION_FS_MV = 4, LFTP_API_ACTION_FS_MMV = 5, LFTP_API_ACTION_FS_LN = 6,
+   LFTP_API_ACTION_FS_CHMOD = 7, LFTP_API_ACTION_SLEEP = 8
+} lftp_api_action_kind_t;
+
+typedef struct lftp_api_sleep_params {
+   long long duration_ms;   /* 0 to 365 days */
+} lftp_api_sleep_params_t;
+
+typedef struct lftp_api_action {
+   lftp_api_action_kind_t kind;
+   const char *session_id;  /* required for LFTP_API_ACTION_FS_*; NULL or "" for SLEEP */
+   union {                  /* the member that "kind" names */
+      lftp_api_fs_paths_params_t paths;   /* FS_MKDIR and FS_RMDIR */
+      lftp_api_fs_rm_params_t rm;
+      lftp_api_fs_mv_params_t mv;
+      lftp_api_fs_mmv_params_t mmv;
+      lftp_api_fs_ln_params_t ln;
+      lftp_api_fs_chmod_params_t chmod;
+      lftp_api_sleep_params_t sleep;
+   } params;
+} lftp_api_action_t;
+
 /* A record of one operation, as it was when it was read. */
 typedef struct lftp_api_fs_op {
    const char *op_id;

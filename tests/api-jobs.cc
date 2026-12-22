@@ -19,12 +19,25 @@
 
 #include <config.h>
 #include <assert.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 #include "lftp/api.h"
+#include "api/ApiAction.h"
 #include "api/ApiEventBus.h"
+#include "api/ApiPolicy.h"
+#include "api/BookmarkAliasCacheService.h"
+#include "api/FilesystemService.h"
+#include "api/SessionSlotService.h"
+#include "FileAccess.h"
+#include "Ref.h"
+#include "ResMgr.h"
+#include "SMTask.h"
 #include "xarray.h"
 #include "xstring.h"
 
@@ -370,8 +383,901 @@ static void test_random_against_model()
    }
 }
 
-int main()
+// ---- typed actions (ApiAction) ---------------------------------------------
+
+static const char *S(const char *s)
 {
+   return s ? s : "";
+}
+
+static void make_dir(const xstring &path)
+{
+   CHECK(mkdir(path, 0700) == 0);
+}
+
+static void join_path(xstring &out, const xstring &dir, const char *name)
+{
+   out.setf("%s/%s", dir.get(), name);
+}
+
+static void write_file(const xstring &dir, const char *name)
+{
+   xstring p;
+   join_path(p, dir, name);
+   int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+   CHECK(fd >= 0);
+   CHECK(write(fd, "x\n", 2) == 2);
+   CHECK(close(fd) == 0);
+}
+
+// Removes a tree without following a link. Test clean-up only.
+static void remove_all(const char *path)
+{
+   struct stat st;
+   if(lstat(path, &st) != 0)
+      return;
+   if(S_ISDIR(st.st_mode)) {
+      DIR *dir = opendir(path);
+      CHECK(dir != 0);
+      struct dirent *de;
+      while((de = readdir(dir)) != 0) {
+         if(!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."))
+            continue;
+         xstring child;
+         child.setf("%s/%s", path, de->d_name);
+         remove_all(child);
+      }
+      CHECK(closedir(dir) == 0);
+      CHECK(rmdir(path) == 0);
+   } else {
+      CHECK(unlink(path) == 0);
+   }
+}
+
+// The same content in "a" and "b": a change in the wrong directory would show.
+static void make_tree(const xstring &dir)
+{
+   make_dir(dir);
+   write_file(dir, "f1");
+   write_file(dir, "f2");
+   write_file(dir, "x.o");
+   write_file(dir, "y.o");
+   xstring p;
+   join_path(p, dir, "d");
+   make_dir(p);
+   write_file(p, "inner");
+   join_path(p, dir, "e");
+   make_dir(p);
+}
+
+// 0 when there is nothing; otherwise the mode of lstat().
+static mode_t mode_at(const xstring &dir, const char *name)
+{
+   xstring p;
+   join_path(p, dir, name);
+   struct stat st;
+   return lstat(p, &st) == 0 ? st.st_mode : 0;
+}
+
+static bool exists(const xstring &dir, const char *name)
+{
+   return mode_at(dir, name) != 0;
+}
+
+// An allowed root holding the trees "a" and "b", and a file: session in "a".
+// The policy is left unsealed: neither an action nor a start seals it.
+struct ActionFx {
+   xstring root, a, b, sid;
+   ApiPolicy policy;
+   BookmarkAliasCacheService bm;
+   SessionSlotService sessions;
+   FilesystemService fs;
+
+   ActionFx() : bm(policy), sessions(policy, bm), fs(policy, sessions)
+   {
+      char tmpl[] = "/tmp/lftp-api-jobs-XXXXXX";
+      CHECK(mkdtemp(tmpl) != 0);
+      char *real = realpath(tmpl, 0);
+      CHECK(real != 0);
+      root.set(real);
+      free(real);
+      join_path(a, root, "a");
+      join_path(b, root, "b");
+      make_tree(a);
+      make_tree(b);
+      CHECK(policy.ClearAllowedLocalDirs().ok());
+      CHECK(policy.AddAllowedLocalDir(root).ok());
+      xstring url;
+      url.setf("file://%s", a.get());
+      ApiSessionOpenParams p;
+      p.url_or_host.set(url);
+      ApiSessionInfo info;
+      CHECK(sessions.OpenSession(p, &info).ok());
+      sid.set(S(info.session_id));
+   }
+   ~ActionFx()
+   {
+      CHECK(!policy.IsSealed());
+      remove_all(root);
+   }
+   void Rebuild()
+   {
+      remove_all(a);
+      remove_all(b);
+      make_tree(a);
+      make_tree(b);
+   }
+   void Cd(const char *dir)
+   {
+      ApiSessionInfo info;
+      CHECK(sessions.ChangeRemoteDir(sid, dir, false, &info).ok());
+   }
+   int Operations()
+   {
+      static xarray_p<ApiFsOperation> list;
+      CHECK(fs.ListOperations(list).ok());
+      return list.count();
+   }
+   // Steps until the operation is over, checks that it did everything, and drops it.
+   void Finish(const char *op_id)
+   {
+      ApiFsOperation op;
+      for(int i = 0; i < 10000; i++) {
+         CHECK(fs.GetOperation(op_id, &op).ok());
+         if(op.state != LFTP_API_FS_RUNNING)
+            break;
+         SMTask::Schedule();
+         fs.TickOperations();
+         SMTask::CollectGarbage();
+      }
+      CHECK(op.state == LFTP_API_FS_DONE && op.items_failed == 0);
+      CHECK(fs.ReleaseOperation(op_id).ok());
+   }
+};
+
+// Memory of a caller: handed to an action, then overwritten and freed.
+struct CallerMemory {
+   void *block[32];
+   size_t size[32];
+   int n;
+   CallerMemory() : n(0) {}
+   ~CallerMemory() { Destroy(); }
+   void *Take(size_t len)
+   {
+      CHECK(n < 32);
+      block[n] = calloc(1, len);
+      CHECK(block[n] != 0);
+      size[n] = len;
+      return block[n++];
+   }
+   const char *Str(const char *s)
+   {
+      if(!s)
+         return 0;
+      char *p = static_cast<char *>(Take(strlen(s) + 1));
+      memcpy(p, s, strlen(s) + 1);
+      return p;
+   }
+   const char *const *List(const char *first, const char *second, size_t *count)
+   {
+      const char **l = static_cast<const char **>(Take(2 * sizeof(char *)));
+      l[0] = Str(first);
+      l[1] = Str(second);
+      *count = second ? 2 : 1;
+      return l;
+   }
+   lftp_api_action_t *Action(lftp_api_action_kind_t kind, const char *sid)
+   {
+      lftp_api_action_t *act = static_cast<lftp_api_action_t *>(Take(sizeof(lftp_api_action_t)));
+      act->kind = kind;
+      act->session_id = Str(sid);
+      return act;
+   }
+   void Destroy()
+   {
+      while(n > 0) {
+         n--;
+         memset(block[n], 'X', size[n]);
+         free(block[n]);
+      }
+   }
+};
+
+static void expect_same(const ApiStatus &got, const ApiStatus &want, const char *what)
+{
+   if(got.code != want.code || strcmp(S(got.field), S(want.field)) != 0 || strcmp(S(got.message), S(want.message)) != 0) {
+      (void)fprintf(stderr, "%s: %d \"%s\" \"%s\", wanted %d \"%s\" \"%s\"\n", what, static_cast<int>(got.code),
+                    S(got.field), S(got.message), static_cast<int>(want.code), S(want.field), S(want.message));
+      exit(1);
+   }
+}
+
+static void expect_error(const ApiStatus &got, lftp_api_err_t code, const char *field)
+{
+   if(got.code != code || strcmp(S(got.field), field) != 0) {
+      (void)fprintf(stderr, "got %d \"%s\" \"%s\", wanted %d \"%s\"\n", static_cast<int>(got.code), S(got.field),
+                    S(got.message), static_cast<int>(code), field);
+      exit(1);
+   }
+}
+
+enum fs_case_t {
+   C_MKDIR, C_MKDIR_P, C_RMDIR, C_RM, C_RM_R, C_MRM, C_MV, C_MMV, C_LN_S, C_LN, C_CHMOD, C_CHMOD_R, C_END
+};
+
+static lftp_api_action_t *build_case(fs_case_t c, CallerMemory &m, const char *sid)
+{
+   static const lftp_api_action_kind_t kinds[C_END] = {
+      LFTP_API_ACTION_FS_MKDIR, LFTP_API_ACTION_FS_MKDIR, LFTP_API_ACTION_FS_RMDIR, LFTP_API_ACTION_FS_RM,
+      LFTP_API_ACTION_FS_RM, LFTP_API_ACTION_FS_RM, LFTP_API_ACTION_FS_MV, LFTP_API_ACTION_FS_MMV,
+      LFTP_API_ACTION_FS_LN, LFTP_API_ACTION_FS_LN, LFTP_API_ACTION_FS_CHMOD, LFTP_API_ACTION_FS_CHMOD
+   };
+   lftp_api_action_t *act = m.Action(kinds[c], sid);
+   size_t *count = &act->params.paths.path_count;
+   switch(c) {
+   case C_MKDIR:
+      act->params.paths.paths = m.List("new", 0, count);
+      break;
+   case C_MKDIR_P:
+      act->params.paths.paths = m.List("p/q", 0, count);
+      act->params.paths.parents = 1;
+      break;
+   case C_RMDIR:
+      act->params.paths.paths = m.List("e", 0, count);
+      break;
+   case C_RM:
+      act->params.rm.paths = m.List("f1", "f2", &act->params.rm.path_count);
+      break;
+   case C_RM_R:
+      act->params.rm.paths = m.List("d", 0, &act->params.rm.path_count);
+      act->params.rm.recursive = 1;
+      break;
+   case C_MRM:
+      act->params.rm.paths = m.List("*.o", 0, &act->params.rm.path_count);
+      act->params.rm.patterns = 1;
+      break;
+   case C_MV:
+      act->params.mv.from = m.Str("f1");
+      act->params.mv.to = m.Str("moved");
+      break;
+   case C_MMV:
+      act->params.mmv.patterns = m.List("*.o", 0, &act->params.mmv.pattern_count);
+      act->params.mmv.dest_dir = m.Str("d");
+      break;
+   case C_LN_S:
+   case C_LN:
+      act->params.ln.target = m.Str("f1");
+      act->params.ln.link_path = m.Str("l");
+      act->params.ln.symbolic = c == C_LN_S;
+      break;
+   case C_CHMOD:
+      act->params.chmod.paths = m.List("f1", 0, &act->params.chmod.path_count);
+      act->params.chmod.mode = m.Str("640");
+      break;
+   case C_CHMOD_R:
+      act->params.chmod.paths = m.List("d", 0, &act->params.chmod.path_count);
+      act->params.chmod.mode = m.Str("711");
+      act->params.chmod.recursive = 1;
+      break;
+   case C_END:
+      CHECK(false);
+   }
+   return act;
+}
+
+// The effect of a case in the directory it was made for.
+static bool case_done(fs_case_t c, const xstring &dir)
+{
+   switch(c) {
+   case C_MKDIR:
+      return S_ISDIR(mode_at(dir, "new"));
+   case C_MKDIR_P:
+      return S_ISDIR(mode_at(dir, "p/q"));
+   case C_RMDIR:
+      return !exists(dir, "e") && exists(dir, "d");
+   case C_RM:
+      return !exists(dir, "f1") && !exists(dir, "f2") && exists(dir, "x.o");
+   case C_RM_R:
+      return !exists(dir, "d") && exists(dir, "e");
+   case C_MRM:
+      return !exists(dir, "x.o") && !exists(dir, "y.o") && exists(dir, "f1");
+   case C_MV:
+      return !exists(dir, "f1") && exists(dir, "moved");
+   case C_MMV:
+      return !exists(dir, "x.o") && exists(dir, "d/x.o") && exists(dir, "d/y.o");
+   case C_LN_S:
+      return S_ISLNK(mode_at(dir, "l"));
+   case C_LN:
+      return S_ISREG(mode_at(dir, "l"));
+   case C_CHMOD:
+      return (mode_at(dir, "f1") & 07777) == 0640;
+   case C_CHMOD_R:
+      return (mode_at(dir, "d") & 07777) == 0711 && (mode_at(dir, "d/inner") & 07777) == 0711;
+   case C_END:
+      break;
+   }
+   CHECK(false);
+   return false;
+}
+
+static void test_actions_run_in_the_remembered_directory()
+{
+   static const char *const labels[C_END] = {
+      "mkdir \"new\"", "mkdir -p \"p/q\"", "rmdir \"e\"", "rm \"f1\" \"f2\"", "rm -r \"d\"", "mrm \"*.o\"",
+      "mv \"f1\" \"moved\"", "mmv \"*.o\" \"d\"", "ln -s \"f1\" \"l\"", "ln \"f1\" \"l\"", "chmod 640 \"f1\"",
+      "chmod -R 711 \"d\""
+   };
+   for(int i = 0; i < C_END; i++) {
+      const fs_case_t c = static_cast<fs_case_t>(i);
+      ActionFx f;
+      CallerMemory m;
+      lftp_api_action_t *a = build_case(c, m, f.sid);
+      const lftp_api_action_kind_t kind = a->kind;
+      Ref<ApiAction> act;
+      ApiStatus st = ApiAction::Create(a, f.fs, f.sessions, &act);
+      expect_same(st, ApiStatus::Ok(), labels[i]);
+      m.Destroy();
+      CHECK(act.get() != 0);
+      CHECK(f.Operations() == 0 && !case_done(c, f.a));
+      CHECK(act->Kind() == kind);
+      CHECK(!strcmp(act->SessionId(), f.sid));
+      CHECK(!strcmp(act->Label(), labels[i]));
+      CHECK(act->SleepMs() == 0);
+      f.Cd(f.b);
+      for(int round = 0; round < 2; round++) {
+         if(round)
+            f.Rebuild();
+         ApiFsOperation op;
+         expect_same(act->StartFs(f.fs, &op), ApiStatus::Ok(), labels[i]);
+         f.Finish(op.op_id);
+         CHECK(case_done(c, f.a));
+         CHECK(!case_done(c, f.b));
+      }
+   }
+}
+
+static void test_sleep_action()
+{
+   ActionFx f;
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_SLEEP;
+   const long long max_ms = 365LL * 24 * 60 * 60 * 1000;
+   static const struct { long long ms; const char *label; } good[] = {
+      { 0, "sleep 0s" }, { 5000, "sleep 5s" }, { 1500, "sleep 1500ms" }, { 1, "sleep 1ms" },
+      { 365LL * 24 * 60 * 60 * 1000, "sleep 31536000s" }
+   };
+   for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+      a.params.sleep.duration_ms = good[i].ms;
+      a.session_id = i ? "" : 0;
+      Ref<ApiAction> act;
+      CHECK(ApiAction::Create(&a, f.fs, f.sessions, &act).ok());
+      CHECK(act->Kind() == LFTP_API_ACTION_SLEEP && act->SleepMs() == good[i].ms);
+      CHECK(!strcmp(act->SessionId(), ""));
+      CHECK(!strcmp(act->Label(), good[i].label));
+      CHECK(act->ParamBytes() > static_cast<long long>(strlen(good[i].label)));
+      ApiFsOperation op;
+      expect_error(act->StartFs(f.fs, &op), LFTP_API_ERR_INVALID_ARGUMENT, "kind");
+   }
+   const long long bad[] = { -1, max_ms + 1 };
+   for(int i = 0; i < 2; i++) {
+      a.params.sleep.duration_ms = bad[i];
+      a.session_id = 0;
+      Ref<ApiAction> act;
+      expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_INVALID_ARGUMENT, "duration_ms");
+      CHECK(act.get() == 0);
+   }
+   a.params.sleep.duration_ms = 1;
+   a.session_id = f.sid;
+   Ref<ApiAction> act;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_INVALID_ARGUMENT, "session_id");
+   CHECK(act.get() == 0 && f.Operations() == 0);
+}
+
+// The same call without an action.
+static ApiStatus direct_start(FilesystemService &fs, const lftp_api_action_t &a)
+{
+   ApiFsOperation out;
+   switch(a.kind) {
+   case LFTP_API_ACTION_FS_MKDIR:
+      return fs.StartMkdir(a.session_id, a.params.paths, &out);
+   case LFTP_API_ACTION_FS_RMDIR:
+      return fs.StartRmdir(a.session_id, a.params.paths, &out);
+   case LFTP_API_ACTION_FS_RM:
+      return fs.StartRm(a.session_id, a.params.rm, &out);
+   case LFTP_API_ACTION_FS_MV:
+      return fs.StartMv(a.session_id, a.params.mv, &out);
+   case LFTP_API_ACTION_FS_MMV:
+      return fs.StartMmv(a.session_id, a.params.mmv, &out);
+   case LFTP_API_ACTION_FS_LN:
+      return fs.StartLn(a.session_id, a.params.ln, &out);
+   case LFTP_API_ACTION_FS_CHMOD:
+      return fs.StartChmod(a.session_id, a.params.chmod, &out);
+   case LFTP_API_ACTION_SLEEP:
+      break;
+   }
+   CHECK(false);
+   return ApiStatus::Ok();
+}
+
+// Refused, with the answer of a direct start, and nothing is left behind.
+static void refused(ActionFx &f, const lftp_api_action_t &a, const char *what)
+{
+   const ApiStatus want = direct_start(f.fs, a);
+   CHECK(!want.ok());
+   lftp_api_action_t ok;
+   memset(&ok, 0, sizeof(ok));
+   ok.kind = LFTP_API_ACTION_SLEEP;
+   Ref<ApiAction> act;
+   CHECK(ApiAction::Create(&ok, f.fs, f.sessions, &act).ok());   // an error must take this away
+   expect_same(ApiAction::Create(&a, f.fs, f.sessions, &act), want, what);
+   CHECK(act.get() == 0);
+   CHECK(f.Operations() == 0);
+}
+
+static void test_refusals_equal_a_direct_start()
+{
+   ActionFx f;
+   static const char *many[1001];
+   for(int i = 0; i < 1001; i++)
+      many[i] = "f1";
+   const char *one[] = { "f1" };
+   const char *empty[] = { "" };
+   const char *null_element[] = { "f1", 0 };
+   const char *outside[] = { "/etc/passwd" };
+   const char *parent[] = { "../x" };
+   const lftp_api_action_kind_t list_kinds[] = {
+      LFTP_API_ACTION_FS_MKDIR, LFTP_API_ACTION_FS_RMDIR, LFTP_API_ACTION_FS_RM, LFTP_API_ACTION_FS_MMV,
+      LFTP_API_ACTION_FS_CHMOD
+   };
+   const char *const sids[] = { f.sid.get(), 0, "", "s999" };
+   for(size_t k = 0; k < sizeof(list_kinds) / sizeof(list_kinds[0]); k++) {
+      for(size_t s = 0; s < sizeof(sids) / sizeof(sids[0]); s++) {
+         for(int scan = 0; scan < 2; scan++) {
+            static const struct { int which; size_t count; } lists[] = {
+               { 0, 2 }, { 1, 0 }, { 2, 1001 }, { 3, 1 }, { 4, 2 }, { 5, 1 }, { 6, 1 }, { 1, 1 }
+            };
+            for(size_t l = 0; l < sizeof(lists) / sizeof(lists[0]); l++) {
+               const char *const *values[] = { 0, one, many, empty, null_element, outside, parent };
+               const char *const *paths = values[lists[l].which];
+               const size_t count = lists[l].count;
+               const bool good = lists[l].which == 1 && count == 1;
+               if(good && s == 0)
+                  continue;
+               lftp_api_action_t a;
+               memset(&a, 0, sizeof(a));
+               a.kind = list_kinds[k];
+               a.session_id = sids[s];
+               switch(a.kind) {
+               case LFTP_API_ACTION_FS_RM:
+                  a.params.rm.paths = paths;
+                  a.params.rm.path_count = count;
+                  a.params.rm.recursive = scan;
+                  break;
+               case LFTP_API_ACTION_FS_MMV:
+                  a.params.mmv.patterns = paths;
+                  a.params.mmv.pattern_count = count;
+                  a.params.mmv.dest_dir = "d";
+                  break;
+               case LFTP_API_ACTION_FS_CHMOD:
+                  a.params.chmod.paths = paths;
+                  a.params.chmod.path_count = count;
+                  a.params.chmod.mode = "644";
+                  a.params.chmod.recursive = scan;
+                  break;
+               default:
+                  a.params.paths.paths = paths;
+                  a.params.paths.path_count = count;
+                  break;
+               }
+               // mkdir of "../x" and of a path outside are refusals too; rm of a missing name is not.
+               char what[80];
+               (void)snprintf(what, sizeof(what), "kind %d session %d list %d scan %d", static_cast<int>(a.kind),
+                              static_cast<int>(s), static_cast<int>(l), scan);
+               refused(f, a, what);
+            }
+         }
+      }
+   }
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.session_id = f.sid;
+   a.kind = LFTP_API_ACTION_FS_CHMOD;
+   a.params.chmod.paths = one;
+   a.params.chmod.path_count = 1;
+   static const char *const modes[] = { 0, "", "nonsense", "u+s", "4755" };
+   for(size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+      a.params.chmod.mode = modes[i];
+      refused(f, a, "mode");
+   }
+   a.params.chmod.mode = "644";
+   a.params.chmod.limits.timeout_ms = -1;
+   refused(f, a, "chmod timeout");
+   a.params.chmod.limits.timeout_ms = 0;
+   a.params.chmod.limits.max_entries = -1;
+   refused(f, a, "chmod max_entries");
+
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_MV;
+   static const char *const pairs[][2] = {
+      { 0, "x" }, { "f1", 0 }, { "", "x" }, { "f1", "" }, { "/etc/passwd", "x" }, { "f1", "/etc/x" }, { ".", "x" },
+      { "f1", "bm:x" }
+   };
+   for(size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+      a.params.mv.from = pairs[i][0];
+      a.params.mv.to = pairs[i][1];
+      refused(f, a, "mv");
+   }
+   a.params.mv.from = "f1";
+   a.params.mv.to = "x";
+   a.params.mv.timeout_ms = -1;
+   refused(f, a, "mv timeout");
+
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_LN;
+   static const char *const links[][2] = {
+      { 0, "l" }, { "f1", 0 }, { "", "l" }, { "f1", "" }, { "/etc/passwd", "l" }, { "../x", "l" }, { "f1", "/etc/l" }
+   };
+   for(size_t i = 0; i < sizeof(links) / sizeof(links[0]); i++) {
+      a.params.ln.target = links[i][0];
+      a.params.ln.link_path = links[i][1];
+      a.params.ln.symbolic = 1;
+      refused(f, a, "ln");
+   }
+   a.params.ln.target = "f1";
+   a.params.ln.link_path = "l";
+   a.params.ln.timeout_ms = -1;
+   refused(f, a, "ln timeout");
+
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_MMV;
+   a.params.mmv.patterns = one;
+   a.params.mmv.pattern_count = 1;
+   static const char *const dests[] = { 0, "", "/etc", "file:x" };
+   for(size_t i = 0; i < sizeof(dests) / sizeof(dests[0]); i++) {
+      a.params.mmv.dest_dir = dests[i];
+      refused(f, a, "mmv dest");
+   }
+
+   // what only an action can get wrong
+   Ref<ApiAction> act;
+   expect_error(ApiAction::Create(0, f.fs, f.sessions, &act), LFTP_API_ERR_INVALID_ARGUMENT, "action");
+   memset(&a, 0, sizeof(a));
+   a.session_id = f.sid;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_INVALID_ARGUMENT, "kind");
+   const int unknown[] = { 9, 99, -1 };
+   for(int i = 0; i < 3; i++) {
+      CHECK(sizeof(a.kind) == sizeof(int));
+      memcpy(&a.kind, &unknown[i], sizeof(int));
+      expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_INVALID_ARGUMENT, "kind");
+      CHECK(act.get() == 0);
+   }
+   a.kind = LFTP_API_ACTION_SLEEP;
+   a.session_id = 0;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, 0), LFTP_API_ERR_INVALID_ARGUMENT, "out");
+}
+
+// A session on a server that is never reached: nothing here steps the scheduler.
+static void open_ftp(ActionFx &f, const char *password, bool verify, xstring &sid)
+{
+   ApiSessionOpenParams p;
+   p.url_or_host.set("127.0.0.1");
+   p.proto.set("ftp");
+   p.port.set("1");
+   p.user.set("alice");
+   p.password.set(password);
+   p.has_password = true;
+   p.verify = verify;
+   ApiSessionInfo info;
+   CHECK(f.sessions.OpenSession(p, &info).ok());
+   sid.set(S(info.session_id));
+}
+
+static void test_verifying_session()
+{
+   ActionFx f;
+   xstring sid;
+   open_ftp(f, "pw", true, sid);
+   const char *one[] = { "f1" };
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.session_id = sid;
+   a.params.rm.paths = one;
+   a.params.rm.path_count = 1;
+   refused(f, a, "verifying");
+   Ref<ApiAction> act;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_CONFLICT, "session_id");
+   a.params.rm.paths = 0;
+   refused(f, a, "verifying, null paths");
+}
+
+static void test_start_checks_again()
+{
+   const char *one[] = { "f1" };
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.params.rm.paths = one;
+   a.params.rm.path_count = 1;
+   {
+      // the directory was swapped for a link
+      ActionFx f;
+      a.session_id = f.sid;
+      Ref<ApiAction> act;
+      CHECK(ApiAction::Create(&a, f.fs, f.sessions, &act).ok());
+      xstring moved;
+      join_path(moved, f.root, "moved");
+      CHECK(rename(f.a, moved) == 0);
+      CHECK(symlink("b", f.a) == 0);
+      ApiFsOperation op;
+      expect_error(act->StartFs(f.fs, &op), LFTP_API_ERR_POLICY_DENIED, "cwd");
+      CHECK(exists(f.b, "f1") && exists(moved, "f1") && f.Operations() == 0);
+   }
+   {
+      // the policy no longer allows the directory
+      ActionFx f;
+      a.session_id = f.sid;
+      Ref<ApiAction> act;
+      CHECK(ApiAction::Create(&a, f.fs, f.sessions, &act).ok());
+      CHECK(f.policy.ClearAllowedLocalDirs().ok());
+      CHECK(f.policy.AddAllowedLocalDir(f.b).ok());
+      ApiFsOperation op;
+      CHECK(act->StartFs(f.fs, &op).code == LFTP_API_ERR_POLICY_DENIED);
+      CHECK(exists(f.a, "f1") && f.Operations() == 0);
+   }
+   {
+      // the session is gone
+      ActionFx f;
+      a.session_id = f.sid;
+      Ref<ApiAction> act;
+      CHECK(ApiAction::Create(&a, f.fs, f.sessions, &act).ok());
+      CHECK(f.sessions.CloseSession(f.sid, true).ok());
+      ApiFsOperation op;
+      expect_error(act->StartFs(f.fs, &op), LFTP_API_ERR_NOT_FOUND, "session_id");
+      CHECK(exists(f.a, "f1") && f.Operations() == 0);
+   }
+}
+
+static void label_of(ActionFx &f, const lftp_api_action_t &a, xstring &out)
+{
+   Ref<ApiAction> act;
+   const ApiStatus st = ApiAction::Create(&a, f.fs, f.sessions, &act);
+   expect_same(st, ApiStatus::Ok(), "label");
+   out.set(act->Label());
+}
+
+static void rm_action(lftp_api_action_t &a, const char *sid, const char *const *paths, size_t count)
+{
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.session_id = sid;
+   a.params.rm.paths = paths;
+   a.params.rm.path_count = count;
+}
+
+static void rm_label(ActionFx &f, const char *sid, const char *operand, xstring &out)
+{
+   const char *one[] = { operand };
+   lftp_api_action_t a;
+   rm_action(a, sid, one, 1);
+   label_of(f, a, out);
+}
+
+static void expect_text(const xstring &got, const char *want)
+{
+   if(strcmp(got, want) != 0) {
+      (void)fprintf(stderr, "label [%s], wanted [%s]\n", got.get(), want);
+      exit(1);
+   }
+}
+
+static void append_times(xstring &s, const char *piece, int times)
+{
+   for(int i = 0; i < times; i++)
+      s.append(piece);
+}
+
+static void test_label_forms_and_escapes()
+{
+   ActionFx f;
+   xstring got;
+   static const char *many[1000];
+   for(int i = 0; i < 1000; i++)
+      many[i] = i == 0 ? "a" : i == 1 ? "b" : "c";
+   lftp_api_action_t a;
+   rm_action(a, f.sid, many, 1000);
+   label_of(f, a, got);
+   expect_text(got, "rm \"a\" \"b\" (+998 more)");
+   rm_action(a, f.sid, many, 3);
+   a.params.rm.patterns = 1;
+   a.params.rm.recursive = 1;
+   label_of(f, a, got);
+   expect_text(got, "mrm -r \"a\" \"b\" (+1 more)");
+
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_MMV;
+   a.params.mmv.patterns = many;
+   a.params.mmv.pattern_count = 4;
+   a.params.mmv.dest_dir = "dir";
+   label_of(f, a, got);
+   expect_text(got, "mmv \"a\" \"b\" (+2 more) \"dir\"");
+
+   static const struct { const char *operand, *label; } escapes[] = {
+      { "old", "rm \"old\"" },
+      { "a\" \"b", "rm \"a\\\" \\\"b\"" },
+      { "c\\d", "rm \"c\\\\d\"" },
+      { "a\nb\x1b[31m\x7f\r\t", "rm \"a\\x0ab\\x1b[31m\\x7f\\x0d\\x09\"" },
+      { "\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80", "rm \"\xc3\xa9 \xe4\xb8\xad \xf0\x9f\x98\x80\"" },
+      { "\xc2\x80\xc2\x85\xc2\x9f", "rm \"\\u{0080}\\u{0085}\\u{009f}\"" },
+      { "a\xe2\x80\xae" "b", "rm \"a\\u{202e}b\"" },
+      { "\xe2\x80\x8b\xe2\x80\x8f\xe2\x80\xa8\xe2\x81\xa6\xef\xbb\xbf",
+        "rm \"\\u{200b}\\u{200f}\\u{2028}\\u{2066}\\u{feff}\"" },
+      { "\xc2\xad\xd8\x9c\xf3\xa0\x81\x81", "rm \"\\u{00ad}\\u{061c}\\u{e0041}\"" },
+      { "\xff\x85\xc0\xaf", "rm \"\\xff\\x85\\xc0\\xaf\"" },
+      { "\xed\xa0\x80", "rm \"\\xed\\xa0\\x80\"" },
+      { "\xe0\x80\xaf\xf4\x90\x80\x80", "rm \"\\xe0\\x80\\xaf\\xf4\\x90\\x80\\x80\"" },
+      { "\xe2\x80", "rm \"\\xe2\\x80\"" }
+   };
+   for(size_t i = 0; i < sizeof(escapes) / sizeof(escapes[0]); i++) {
+      rm_label(f, f.sid, escapes[i].operand, got);
+      expect_text(got, escapes[i].label);
+   }
+
+   // The cut: 256 bytes with "...", never inside a character or an escape.
+   static const struct { const char *piece, *shown, *tail; int times, kept; } cuts[] = {
+      { "a", "a", "\"", 251, 251 },          // exactly 256
+      { "a", "a", "...", 252, 249 },
+      { "a/", "a/", "a...", 1000, 124 },
+      { "\xc3\xa9", "\xc3\xa9", "...", 126, 124 },
+      { "\x01", "\\x01", "...", 100, 62 },
+      { "\"", "\\\"", "...", 200, 124 },
+      { "\xe2\x80\xae", "\\u{202e}", "...", 40, 31 }
+   };
+   for(size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+      xstring operand, want;
+      append_times(operand, cuts[i].piece, cuts[i].times);
+      want.set("rm \"");
+      append_times(want, cuts[i].shown, cuts[i].kept);
+      want.append(cuts[i].tail);
+      CHECK(want.length() <= 256);
+      rm_label(f, f.sid, operand, got);
+      expect_text(got, want);
+   }
+}
+
+// No label of this session may hold a part of its password.
+static void test_labels_hold_no_password()
+{
+   ActionFx f;
+   const char *password = "Zq{9}sentinel";
+   xstring sid;
+   open_ftp(f, password, false, sid);
+   xstring got;
+   static const struct { const char *operand, *label; } cases[] = {
+      { "Zq{9}sentinel", "rm \"***\"" },
+      { "x-Zq{9}sentinel-y", "rm \"x-***-y\"" },
+      { "Zq%7B9%7Dsentinel", "rm \"***\"" },
+      { "d/ftp://alice:Zq{9}sentinel@h/p", "rm \"d/ftp://alice:***@h/p\"" },
+      { "d/ftp://alice:Zq%7B9%7Dsentinel@h/p", "rm \"d/ftp://alice:***@h/p\"" },
+      { "d/ftp://bob:otherpw@h/p", "rm \"d/ftp://bob:***@h/p\"" }
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      rm_label(f, sid, cases[i].operand, got);
+      expect_text(got, cases[i].label);
+   }
+   // across the cut: the password is masked before the label is cut
+   for(int n = 230; n < 262; n++) {
+      xstring operand;
+      append_times(operand, "a", n);
+      operand.append(password);
+      rm_label(f, sid, operand, got);
+      CHECK(got.length() <= 256);
+      CHECK(!strstr(got, "Zq") && !strstr(got, "sentinel"));
+   }
+   // every operand of every kind
+   const char *pw_list[] = { "Zq{9}sentinel", "d/Zq{9}sentinel" };
+   for(int c = 0; c < C_END; c++) {
+      CallerMemory m;
+      lftp_api_action_t *a = build_case(static_cast<fs_case_t>(c), m, sid);
+      lftp_api_action_t x = *a;
+      switch(x.kind) {
+      case LFTP_API_ACTION_FS_MV:
+         x.params.mv.from = pw_list[0];
+         x.params.mv.to = pw_list[1];
+         break;
+      case LFTP_API_ACTION_FS_MMV:
+         x.params.mmv.patterns = pw_list;
+         x.params.mmv.pattern_count = 2;
+         x.params.mmv.dest_dir = password;
+         break;
+      case LFTP_API_ACTION_FS_LN:
+         x.params.ln.target = pw_list[0];
+         x.params.ln.link_path = pw_list[1];
+         break;
+      case LFTP_API_ACTION_FS_RM:
+         x.params.rm.paths = pw_list;
+         x.params.rm.path_count = 2;
+         break;
+      case LFTP_API_ACTION_FS_CHMOD:
+         x.params.chmod.paths = pw_list;
+         x.params.chmod.path_count = 2;
+         break;
+      default:
+         x.params.paths.paths = pw_list;
+         x.params.paths.path_count = 2;
+         break;
+      }
+      label_of(f, x, got);
+      CHECK(strstr(got, "***") && !strstr(got, "Zq") && !strstr(got, "sentinel"));
+   }
+   // a password with URL delimiters can hide a URL: the whole operand goes
+   xstring other;
+   open_ftp(f, "a:b/c@d", false, other);
+   rm_label(f, other, "x-a:b/c@d", got);
+   expect_text(got, "rm \"***\"");
+}
+
+static long long param_bytes(ActionFx &f, const lftp_api_action_t &a)
+{
+   Ref<ApiAction> act;
+   expect_same(ApiAction::Create(&a, f.fs, f.sessions, &act), ApiStatus::Ok(), "param_bytes");
+   return act->ParamBytes();
+}
+
+static void test_param_bytes_and_cap()
+{
+   ActionFx f;
+   const char *paths[] = { "f1", "f2", "a-longer-operand", "x" };
+   lftp_api_action_t a;
+   rm_action(a, f.sid, paths, 3);
+   const long long three = param_bytes(f, a);
+   // at least the strings with their terminators, the pointers and the remembered path
+   CHECK(three > static_cast<long long>(3 + 3 + 17 + 3 * sizeof(char *) + f.a.length() + 1));
+   a.params.rm.path_count = 4;
+   CHECK(param_bytes(f, a) == three + 2 + static_cast<long long>(sizeof(char *)));
+   const char *longer[] = { "f1", "f2", "a-longer-operand-and-more" };
+   rm_action(a, f.sid, longer, 3);
+   CHECK(param_bytes(f, a) == three + 9);
+
+   const long long cap = 16LL * 1024 * 1024;
+   const char *one[] = { "f1" };
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_CHMOD;
+   a.session_id = f.sid;
+   a.params.chmod.paths = one;
+   a.params.chmod.path_count = 1;
+   // "u+xxx...x" is a valid mode of any length
+   char *mode = static_cast<char *>(malloc(cap + 2));
+   CHECK(mode != 0);
+   memset(mode, 'x', cap + 1);
+   memcpy(mode, "u+", 2);
+   a.params.chmod.mode = mode;
+   mode[1000] = 0;
+   const long long small = param_bytes(f, a);
+   mode[1000] = 'x';
+   const long long length = 1000 + (cap - small);   // gives exactly the cap
+   mode[length] = 0;
+   CHECK(param_bytes(f, a) == cap);
+   mode[length] = 'x';
+   mode[length + 1] = 0;
+   Ref<ApiAction> act;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
+   CHECK(act.get() == 0);
+   mode[length + 1] = 'x';
+   mode[cap + 1] = 0;
+   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
+   CHECK(act.get() == 0 && f.Operations() == 0);
+   free(mode);
+}
+
+int main(int argc, char **argv)
+{
+   static char fallback_prog[] = "api-jobs";
+   program_name = argc > 0 ? argv[0] : fallback_prog;
+   FileAccess::ClassInit();
+   // Never touch ~/.local/share/lftp/bookmarks from unit tests.
+   CHECK(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
    test_order_and_copies();
    test_masks_counts_and_errors();
    test_eviction_and_disable();
@@ -379,5 +1285,13 @@ int main()
    test_progress();
    test_lost_bound();
    test_random_against_model();
+   test_actions_run_in_the_remembered_directory();
+   test_sleep_action();
+   test_refusals_equal_a_direct_start();
+   test_verifying_session();
+   test_start_checks_again();
+   test_label_forms_and_escapes();
+   test_labels_hold_no_password();
+   test_param_bytes_and_cap();
    return 0;
 }

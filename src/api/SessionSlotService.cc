@@ -1016,6 +1016,17 @@ ApiStatus SessionSlotService::GetRemoteCwdPath(const char *session_id, FileAcces
    return ApiStatus::Ok();
 }
 
+ApiStatus SessionSlotService::RedactForSession(const char *session_id, const char *text, xstring_c &out) const
+{
+   out.set("");
+   ApiStatus err;
+   const SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   api_redact_error_text(text, e->fa->GetPassword(), out);
+   return ApiStatus::Ok();
+}
+
 // ---------------------------------------------------------------------------
 // Slot binding
 // ---------------------------------------------------------------------------
