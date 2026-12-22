@@ -690,7 +690,7 @@ typedef struct lftp_api_fs_ln_params {
 typedef struct lftp_api_fs_chmod_params {
    const char *const *paths;
    size_t path_count;
-   const char *mode;        /* "644", "u+x,go-w" */
+   const char *mode;        /* "644", "u+x,go-w"; at most 4096 bytes */
    int recursive;           /* 1: the contents too; links below a path are skipped */
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_chmod_params_t;

@@ -1010,6 +1010,12 @@ ApiStatus FilesystemService::StartRm(const char *session_id, const lftp_api_fs_r
 ApiStatus FilesystemService::StartChmod(const char *session_id, const lftp_api_fs_chmod_params_t &p, ApiFsOperation *out,
                                         const FsStartOptions *opt)
 {
+   // mode_compile() allocates for every operator, so the length comes first.
+   if(p.mode && strnlen(p.mode, max_operand_bytes + 1) > max_operand_bytes) {
+      if(out)
+         *out = ApiFsOperation();
+      return api_bad_arg("mode is longer than 4096 bytes", "mode");
+   }
    if(p.recursive) {
       return StartScanOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, true, false, p.mode, 0,
                          out, opt);

@@ -207,7 +207,9 @@ public:
    // Does not seal.
    ApiStatus GetRemoteCwdPath(const char *session_id, FileAccess::Path *out) const;
    // A text that a client sent, as it may be shown: api_redact_error_text() with
-   // the session's password, which stays here. out is "" on an error.
+   // the session's password, which stays here. The text is taken for one token (an
+   // operand), so a URL in it goes on past spaces and control characters. out is ""
+   // on an error.
    ApiStatus RedactForSession(const char *session_id, const char *text, xstring_c &out) const;
 
    // Named slots. A name is [A-Za-z0-9._-]{1,64}. A session is bound to at most one slot and

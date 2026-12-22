@@ -1023,7 +1023,16 @@ ApiStatus SessionSlotService::RedactForSession(const char *session_id, const cha
    const SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
-   api_redact_error_text(text, e->fa->GetPassword(), out);
+   xstring_c masked;
+   api_redact_error_text(text, e->fa->GetPassword(), masked);
+   // The text is one token, so a space or control character in it does not end a
+   // URL. As for the cwd in fill_endpoint(), the URLs are masked again in the
+   // encoded form, which has neither and comes back unchanged.
+   xstring enc;
+   enc.set(url::encode(api_nz(masked.get()), URL_PATH_UNSAFE).get());
+   xstring red;
+   ApiPolicy::RedactEmbeddedUrls(api_nz(enc.get()), red);
+   out.set(url::decode(api_nz(red.get())));
    return ApiStatus::Ok();
 }
 

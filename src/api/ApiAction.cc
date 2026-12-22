@@ -129,25 +129,29 @@ bool is_hidden_char(unsigned c)
 }
 
 // Builds a label from whole units (a character or an escape), so that the cut
-// never goes through one.
+// never goes through one. The count of the operands that are not named is kept
+// apart, with room reserved for it: it is never cut or left out.
 class LabelBuilder {
    const SessionSlotService &sessions;
    const char *sid;
    ApiStatus status;
-   xstring &out;
-   size_t keep;      // the longest run of whole units that leaves room for "..."
+   xstring &out;     // without `more`
+   xstring more;     // " (+N more)", or empty
+   size_t more_at;   // where it goes in a label that is not cut
+   size_t keep;      // the longest run of whole units that leaves room for "..." and `more`
    bool full;
 
    void Unit(const char *s, size_t len)
    {
       if(full)
          return;
-      if(out.length() + len > max_label_bytes) {
+      const size_t room = max_label_bytes - more.length();
+      if(out.length() + len > room) {
          full = true;
          return;
       }
       out.append(s, len);
-      if(out.length() <= max_label_bytes - 3)
+      if(out.length() <= room - 3)
          keep = out.length();
    }
    // Text of a client: never raw when it could be taken for something else.
@@ -172,10 +176,13 @@ class LabelBuilder {
    }
 
 public:
-   LabelBuilder(const SessionSlotService &s, const char *session_id, xstring &o)
-      : sessions(s), sid(session_id), out(o), keep(0), full(false)
+   // `operands` is the length of the array that Operands() is called with.
+   LabelBuilder(const SessionSlotService &s, const char *session_id, size_t operands, xstring &o)
+      : sessions(s), sid(session_id), out(o), more_at(0), keep(0), full(false)
    {
       out.set("");
+      if(operands > label_operands)
+         more.setf(" (+%lu more)", static_cast<unsigned long>(operands - label_operands));
    }
    // Text of this file.
    void Word(const char *s)
@@ -203,17 +210,20 @@ public:
    {
       for(size_t i = 0; i < count && i < label_operands; i++)
          Operand(texts[i]);
-      if(count > label_operands) {
-         xstring more;
-         more.setf(" (+%lu more)", static_cast<unsigned long>(count - label_operands));
-         Word(more);
-      }
+      more_at = out.length();
    }
    ApiStatus Finish()
    {
       if(full) {
          out.truncate(keep);
          out.append("...");
+         out.append(more);
+      } else if(more.length() > 0) {
+         xstring tail;
+         tail.set(out.get() + more_at);
+         out.truncate(more_at);
+         out.append(more);
+         out.append(tail);
       }
       return status;
    }
@@ -290,7 +300,9 @@ void ApiAction::CopyParameters(size_t string_bytes, size_t list_count)
 
 ApiStatus ApiAction::MakeLabel(const SessionSlotService &sessions)
 {
-   LabelBuilder l(sessions, session, label);
+   ActionStrings s;
+   find_strings(call, &s);
+   LabelBuilder l(sessions, session, s.count, label);
    switch(call.kind) {
    case LFTP_API_ACTION_FS_MKDIR:
       l.Word(call.params.paths.parents ? "mkdir -p" : "mkdir");
@@ -396,11 +408,6 @@ ApiStatus ApiAction::Build(const lftp_api_action_t *a, FilesystemService &fs, co
 
    const ApiStatus too_large = ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE,
                                                 "the parameters of the action are too large", "params");
-   const size_t cap = static_cast<size_t>(MaxParamBytes());
-   // The one string whose length no start limits: not even compiled when too long.
-   if(kind == LFTP_API_ACTION_FS_CHMOD && asked.params.chmod.mode && strnlen(asked.params.chmod.mode, cap) >= cap)
-      return too_large;
-
    FileAccess::Path dir;
    const ApiStatus no_dir = sessions.GetRemoteCwdPath(asked.session_id, &dir);
    // Also without a directory, so that the refusal is that of a direct start.
@@ -421,7 +428,7 @@ ApiStatus ApiAction::Build(const lftp_api_action_t *a, FilesystemService &fs, co
    const size_t without_label = sizeof(ApiAction) + string_bytes + s.count * sizeof(char *)
                                 + stored_bytes(asked.session_id) + stored_bytes(dir.path) + stored_bytes(dir.url);
    // A long parameter makes a label of the full length, so the bound is exact then.
-   if(without_label + max_label_bytes + 1 > cap)
+   if(without_label + max_label_bytes + 1 > static_cast<size_t>(MaxParamBytes()))
       return too_large;
 
    made = new ApiAction;

@@ -1117,7 +1117,19 @@ static void test_label_forms_and_escapes()
       { "\xff\x85\xc0\xaf", "rm \"\\xff\\x85\\xc0\\xaf\"" },
       { "\xed\xa0\x80", "rm \"\\xed\\xa0\\x80\"" },
       { "\xe0\x80\xaf\xf4\x90\x80\x80", "rm \"\\xe0\\x80\\xaf\\xf4\\x90\\x80\\x80\"" },
-      { "\xe2\x80", "rm \"\\xe2\\x80\"" }
+      { "\xe2\x80", "rm \"\\xe2\\x80\"" },
+      // no URL: nothing is masked, and nothing comes out encoded
+      { "a b@c", "rm \"a b@c\"" },
+      { "x:y@z", "rm \"x:y@z\"" },
+      { "u:pw @h", "rm \"u:pw @h\"" },
+      { "a%20b 100% #?&+", "rm \"a%20b 100% #?&+\"" },
+      { "d/ftp://h:21/a b@c", "rm \"d/ftp://h:21/a b@c\"" },
+      // an operand is one token: a break does not end the URL in it
+      { "d/ftp://bob:my pw@h/p", "rm \"d/ftp://bob:***@h/p\"" },
+      { "d/ftp://bob:my\npw@h/p", "rm \"d/ftp://bob:***@h/p\"" },
+      { "d/ftp://bob:12 34@h/p", "rm \"d/ftp://bob:***@h/p\"" },
+      { "d/ftp://bob:a\tb\x7f" "c@h/p q", "rm \"d/ftp://bob:***@h/p q\"" },
+      { "d/ftp://bob:my pw/x@h/p", "rm \"d/ftp://bob:***@h/p\"" }
    };
    for(size_t i = 0; i < sizeof(escapes) / sizeof(escapes[0]); i++) {
       rm_label(f, f.sid, escapes[i].operand, got);
@@ -1160,7 +1172,9 @@ static void test_labels_hold_no_password()
       { "Zq%7B9%7Dsentinel", "rm \"***\"" },
       { "d/ftp://alice:Zq{9}sentinel@h/p", "rm \"d/ftp://alice:***@h/p\"" },
       { "d/ftp://alice:Zq%7B9%7Dsentinel@h/p", "rm \"d/ftp://alice:***@h/p\"" },
-      { "d/ftp://bob:otherpw@h/p", "rm \"d/ftp://bob:***@h/p\"" }
+      { "d/ftp://bob:otherpw@h/p", "rm \"d/ftp://bob:***@h/p\"" },
+      { "d/ftp://bob:other pw@h/p", "rm \"d/ftp://bob:***@h/p\"" },
+      { "d/ftp://alice:Zq{9}sentinel@h/p a", "rm \"d/ftp://alice:***@h/p a\"" }
    };
    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       rm_label(f, sid, cases[i].operand, got);
@@ -1211,11 +1225,136 @@ static void test_labels_hold_no_password()
       label_of(f, x, got);
       CHECK(strstr(got, "***") && !strstr(got, "Zq") && !strstr(got, "sentinel"));
    }
+   // The password is looked for in the text as it is, not as it is shown: this one
+   // is written differently when escaped.
+   const char *odd = "Zq\"9\\se\xe2\x80\xae" "nt";
+   xstring odd_sid;
+   open_ftp(f, odd, false, odd_sid);
+   xstring in_url;
+   in_url.vset("d/ftp://alice:", odd, "@h/p", NULL);
+   xstring inside;
+   inside.vset("x-", odd, "-y", NULL);
+   const struct { const char *operand, *label; } odd_cases[] = {
+      { odd, "rm \"***\"" },
+      { inside, "rm \"x-***-y\"" },
+      { in_url, "rm \"d/ftp://alice:***@h/p\"" },
+      { "Zq%229%5Cse%E2%80%AEnt", "rm \"***\"" }
+   };
+   for(size_t i = 0; i < sizeof(odd_cases) / sizeof(odd_cases[0]); i++) {
+      rm_label(f, odd_sid, odd_cases[i].operand, got);
+      expect_text(got, odd_cases[i].label);
+   }
    // a password with URL delimiters can hide a URL: the whole operand goes
    xstring other;
    open_ftp(f, "a:b/c@d", false, other);
    rm_label(f, other, "x-a:b/c@d", got);
    expect_text(got, "rm \"***\"");
+}
+
+// A label for more than two operands ends with the whole count, however long the
+// operands before it are.
+static void test_label_count_is_whole()
+{
+   ActionFx f;
+   xstring sid;   // remote: a name of any length is not looked up on the disk
+   open_ftp(f, "pw", false, sid);
+   static const char *many[1000];
+   for(int i = 0; i < 1000; i++)
+      many[i] = "b";
+   lftp_api_action_t a;
+   xstring got;
+   for(int n = 200; n < 300; n++) {
+      xstring first, body, want;
+      append_times(first, "a", n);
+      many[0] = first;
+      rm_action(a, sid, many, 1000);
+      label_of(f, a, got);
+      body.vset("rm \"", first.get(), "\" \"b\"", NULL);
+      want.set(body);
+      if(body.length() + strlen(" (+998 more)") > 256) {
+         want.truncate(256 - 3 - strlen(" (+998 more)"));
+         want.append("...");
+      }
+      want.append(" (+998 more)");
+      CHECK(want.length() <= 256);
+      expect_text(got, want);
+   }
+   // what follows the count is cut before the count is
+   xstring dest, want;
+   append_times(dest, "d", 300);
+   many[0] = "a";
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_MMV;
+   a.params.mmv.patterns = many;
+   a.params.mmv.pattern_count = 4;
+   a.params.mmv.dest_dir = dest;
+   label_of(f, a, got);
+   want.set("mmv \"a\" \"b\" \"");
+   append_times(want, "d", 256 - 3 - static_cast<int>(strlen(" (+2 more)")) - static_cast<int>(want.length()));
+   want.append("... (+2 more)");
+   CHECK(want.length() == 256);
+   expect_text(got, want);
+   // and a long mode, which comes before the operands
+   xstring mode;
+   mode.set("u+");
+   append_times(mode, "x", 1000);
+   memset(&a.params, 0, sizeof(a.params));
+   a.kind = LFTP_API_ACTION_FS_CHMOD;
+   a.params.chmod.paths = many;
+   a.params.chmod.path_count = 3;
+   a.params.chmod.mode = mode;
+   label_of(f, a, got);
+   CHECK(got.length() == 256);
+   CHECK(!strcmp(got.get() + got.length() - strlen("x... (+1 more)"), "x... (+1 more)"));
+}
+
+// A mode is compiled with an allocation for every operator and is part of the
+// label, where the password is looked for: its length is limited.
+static void test_mode_limit()
+{
+   ActionFx f;
+   xstring ftp;
+   open_ftp(f, "x", false, ftp);
+   const char *one[] = { "f1" };
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_CHMOD;
+   a.params.chmod.paths = one;
+   a.params.chmod.path_count = 1;
+   xstring mode;
+   mode.set("u+");
+   mode.append_padding((1 << 20) - 2, 'x');
+   const char *const sids[] = { ftp.get(), f.sid.get() };
+   const size_t too_long[] = { mode.length(), 4097 };
+   for(int l = 0; l < 2; l++) {
+      mode.truncate(too_long[l]);
+      a.params.chmod.mode = mode;
+      for(int s = 0; s < 2; s++) {
+         for(int recursive = 0; recursive < 2; recursive++) {
+            a.session_id = sids[s];
+            a.params.chmod.recursive = recursive;
+            const ApiStatus st = direct_start(f.fs, a);
+            expect_error(st, LFTP_API_ERR_INVALID_ARGUMENT, "mode");
+            CHECK(!strcmp(st.message, "mode is longer than 4096 bytes"));
+            refused(f, a, "long mode");
+         }
+      }
+   }
+   // at the limit only the syntax counts
+   mode.truncate(4096);
+   a.params.chmod.mode = mode;
+   a.params.chmod.recursive = 0;
+   xstring got;
+   for(int s = 0; s < 2; s++) {
+      a.session_id = sids[s];
+      label_of(f, a, got);
+      CHECK(!strncmp(got, "chmod u+", 8) && got.length() <= 256);
+   }
+   xstring bad;
+   append_times(bad, "z", 4096);
+   a.params.chmod.mode = bad;
+   refused(f, a, "bad mode of 4096 bytes");
+   expect_error(direct_start(f.fs, a), LFTP_API_ERR_INVALID_ARGUMENT, "mode");
 }
 
 static long long param_bytes(ActionFx &f, const lftp_api_action_t &a)
@@ -1240,35 +1379,36 @@ static void test_param_bytes_and_cap()
    rm_action(a, f.sid, longer, 3);
    CHECK(param_bytes(f, a) == three + 9);
 
+   // Every operand is limited, the directory that a remote session is in is not:
+   // there an action can be too large.
    const long long cap = 16LL * 1024 * 1024;
-   const char *one[] = { "f1" };
+   xstring sid;
+   open_ftp(f, "pw", false, sid);
+   xstring dir;
+   dir.set("/");
+   dir.append_padding(static_cast<int>(cap) - 3000, 'a');   // one allocation
+   ApiSessionInfo info;
+   CHECK(f.sessions.ChangeRemoteDir(sid, dir, false, &info).ok());
+   xstring operand;
+   append_times(operand, "b", 500);   // long enough for a label of the full length
+   const char *one[] = { operand.get() };
+   // mkdir: rm also takes the directory apart, which for one of this size is
+   // slow under the sanitizers
    memset(&a, 0, sizeof(a));
-   a.kind = LFTP_API_ACTION_FS_CHMOD;
-   a.session_id = f.sid;
-   a.params.chmod.paths = one;
-   a.params.chmod.path_count = 1;
-   // "u+xxx...x" is a valid mode of any length
-   char *mode = static_cast<char *>(malloc(cap + 2));
-   CHECK(mode != 0);
-   memset(mode, 'x', cap + 1);
-   memcpy(mode, "u+", 2);
-   a.params.chmod.mode = mode;
-   mode[1000] = 0;
-   const long long small = param_bytes(f, a);
-   mode[1000] = 'x';
-   const long long length = 1000 + (cap - small);   // gives exactly the cap
-   mode[length] = 0;
+   a.kind = LFTP_API_ACTION_FS_MKDIR;
+   a.session_id = sid;
+   a.params.paths.paths = one;
+   a.params.paths.path_count = 1;
+   const long long more = cap - param_bytes(f, a);
+   CHECK(more > 0 && more < 4096 - 500);
+   append_times(operand, "b", static_cast<int>(more));
+   one[0] = operand;
    CHECK(param_bytes(f, a) == cap);
-   mode[length] = 'x';
-   mode[length + 1] = 0;
+   operand.append('b');
+   one[0] = operand;
    Ref<ApiAction> act;
    expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
-   CHECK(act.get() == 0);
-   mode[length + 1] = 'x';
-   mode[cap + 1] = 0;
-   expect_error(ApiAction::Create(&a, f.fs, f.sessions, &act), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
    CHECK(act.get() == 0 && f.Operations() == 0);
-   free(mode);
 }
 
 int main(int argc, char **argv)
@@ -1292,6 +1432,8 @@ int main(int argc, char **argv)
    test_start_checks_again();
    test_label_forms_and_escapes();
    test_labels_hold_no_password();
+   test_label_count_is_whole();
+   test_mode_limit();
    test_param_bytes_and_cap();
    return 0;
 }
