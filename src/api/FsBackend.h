@@ -92,8 +92,10 @@ public:
    // For the next StartList(), which takes the request and clears it: a change will
    // be decided from this listing. It is read from the server, never from the cache,
    // and over FTP and FISH an entry that the text of the listing is ambiguous about
-   // has an unknown type: a name that is there twice as two kinds of thing, anything
-   // but a link with " -> " in its name, a directory whose name starts with a space.
+   // has an unknown type: a name that is there twice as two kinds of thing; anything
+   // but a link with " -> " in its name; a link without a target that has " -> " in its
+   // name, and the entry named like the part before such an arrow; anything whose name
+   // ends in " ->"; a directory whose name starts with a space.
    // `entering`: the change goes into this directory on the word of an earlier
    // listing, so over FISH the server is asked first and a symbolic link is not
    // listed (the listing is then empty, without "."). Does nothing by default.

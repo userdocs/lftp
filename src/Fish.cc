@@ -714,9 +714,10 @@ int Fish::HandleReplies()
       {
 	 LogError(0,_("Peer closed connection"));
 	 // Solaris' shell exists when is given with wrong directory
-	 // The "cd" before a marked listing was not answered to its end: see above.
+	 // The "cd" was not answered to its end, and the line can be ssh's. Whatever
+	 // the mode is, a session with marked listings does not take it for an answer.
 	 if(!RespQueueIsEmpty() && RespQueue[0]==EXPECT_CWD && message)
-	    SetError(MarkedListing()?FATAL:NO_FILE,message);
+	    SetError(mark_list_end?FATAL:NO_FILE,message);
 	 Disconnect();
 	 m=MOVED;
       }

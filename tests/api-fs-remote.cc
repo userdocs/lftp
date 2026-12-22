@@ -4806,6 +4806,73 @@ static void test_fish_dropped_listing()
    (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
 }
 
+// The same while the "cd" before the listing is unanswered: at the first one, into `sub`,
+// and at a later one, into `sub/nested`.
+static void test_fish_dropped_cd()
+{
+   static const char *const ops[] = { "glob", "list", "mrm", "mmv", "rm -r", "chmod -R" };
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, "1");
+   for(int nested = 0; nested < 2; nested++) for(int op = 0; op < 6; op++) {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/dest"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/sub/nested"), 0700) == 0);
+      write_file(d.sub("fish-root/sub/f.tmp"), "x");
+      write_file(d.sub("fish-root/sub/nested/g.tmp"), "x");
+      assert(chmod(d.sub("fish-root/sub/f.tmp"), 0600) == 0);
+      assert(chmod(d.sub("fish-root/sub/nested/g.tmp"), 0600) == 0);
+      xstring script, pipeline;
+      pipeline.setf("exec 7>&2\nsed -u '/^cd .*%s; echo/s/.*/echo \"%s\" >\\&7; sleep 0.2; kill -9 $PPID; exit/' | /bin/sh",
+                    nested ? "nested" : "sub", terminal_says);
+      make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      ScanRun r;
+      const char *pattern = nested ? "sub/*/*.tmp" : "sub/*.tmp";
+      if(op == 0)
+         r.op = run_glob(f, sid, pattern, id);
+      else if(op == 1)
+         r.op = run_list(f, sid, list_params(nested ? "sub/nested" : "sub"), id);
+      else if(op == 2)
+         s_rm(f, sid, r, pattern, true, false);
+      else if(op == 3)
+         s_mmv(f, sid, r, pattern, "dest");
+      else if(op == 4)
+         s_rm(f, sid, r, "sub", false, true);
+      else
+         s_chmod(f, sid, r, "sub", "750");
+      xstring not_found;
+      not_found.setf(" %d\n", static_cast<int>(LFTP_API_ERR_NOT_FOUND));
+      struct stat inner, outer;
+      const bool inner_kept = lstat(d.sub("fish-root/sub/nested/g.tmp"), &inner) == 0 && (inner.st_mode & 0777) == 0600;
+      const bool outer_kept = lstat(d.sub("fish-root/sub/f.tmp"), &outer) == 0 && (outer.st_mode & 0777) == 0600;
+      // A read that failed below its first directory ends DONE and names what it lacks.
+      bool told = r.op.state == LFTP_API_FS_FAILED && r.op.error_code == LFTP_API_ERR_REMOTE_PROTOCOL;
+      if(nested && op == 0) {
+         xarray_p<ApiFsItemError> &list = error_scratch();
+         assert(f.fs.GetItemErrors(id, list).ok());
+         told = r.op.state == LFTP_API_FS_DONE && r.op.items_failed == 1 && list.count() == 1
+                && list[0]->code == LFTP_API_ERR_REMOTE_PROTOCOL && !strcmp(S(list[0]->path), "sub/nested");
+      }
+      const bool ok = r.st.ok() && told && !(r.errors.get() && strstr(r.errors, not_found)) && inner_kept
+                      && (nested || (outer_kept && r.op.items_ok == 0));
+      if(!ok) {
+         (void)fprintf(stderr, "drop at the %s cd, %s: state %d code %d entries %ld kept %d %d\n",
+                       nested ? "nested" : "first", ops[op], static_cast<int>(r.op.state),
+                       static_cast<int>(r.op.error_code), r.op.entry_count, outer_kept, inner_kept);
+         show_run(r);
+      }
+      CHECK(ok);
+      close_session(f, sid);
+   }
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
+}
+
 // A directory that is not there is still not there: its "cd" is answered.
 static void test_fish_missing_directory()
 {
@@ -4829,6 +4896,12 @@ static void test_fish_missing_directory()
    ScanRun r;
    s_rm(f, sid, r, "nope/*.tmp", true, false);
    CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_mmv(f, sid, r, "nope/*.tmp", ".");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_rm(f, sid, r, "nope", false, true);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.error_code == LFTP_API_ERR_NOT_FOUND);
+   s_chmod(f, sid, r, "nope", "750");
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.error_code == LFTP_API_ERR_NOT_FOUND);
    close_session(f, sid);
 }
 
@@ -4850,13 +4923,13 @@ static int listing_error(RemoteFixture &f, FileAccess *fa)
 
 // What the session itself reports, with the end marker and, as the command line, without:
 // the terminal says something while the listing is read; the shell answers the "cd" before
-// the listing with a line and ends.
+// the listing with a line and ends; the same for a "cd" of its own.
 static void test_fish_dropped_listing_error_codes()
 {
    (void)ResMgr::Set("net:max-retries", 0, "1");
    for(int marked = 0; marked < 2; marked++) {
       const int expected = marked ? FileAccess::FATAL : FileAccess::NO_FILE;
-      for(int at_cd = 0; at_cd < 2; at_cd++) {
+      for(int at_cd = 0; at_cd < 3; at_cd++) {
          Dirs d;
          assert(mkdir(d.sub("fish-root"), 0700) == 0);
          assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
@@ -4875,8 +4948,17 @@ static void test_fish_dropped_listing_error_codes()
          if(marked)
             fa->MarkListEnd();
          if(at_cd)
-            fa->Chdir("sub", false);
-         const int res = listing_error(f, fa.get_non_const());
+            fa->Chdir("sub", at_cd == 2);
+         int res = FileAccess::IN_PROGRESS;
+         if(at_cd == 2) {
+            for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
+               pump(f);
+               res = fa->Done();
+            }
+            fa->Close();
+         } else {
+            res = listing_error(f, fa.get_non_const());
+         }
          if(res != expected)
             (void)fprintf(stderr, "marked %d, at cd %d: %d\n", marked, at_cd, res);
          CHECK(res == expected);
@@ -5689,6 +5771,71 @@ static void test_ftp_newline_target_link()
    MutCall c = m_chmod(f, sid, "victim/link", "777");
    CHECK_CALL("ftp chmod of a forged file line", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
    CHECK(!srv.Saw("CHMOD"));
+   close_session(f, sid);
+}
+
+// A link named "x ->" is printed as "x -> -> ../precious" and read as a link "x": a line
+// forged for "x ->" is then the only one of that name.
+static void test_ftp_arrow_end_link()
+{
+   static const char *const names[] = { "x ->", " ->" };
+   static const char *const targets[] = { "../precious", "\n/../../precious" };
+   for(int n = 0; n < 2; n++) for(int t = 0; t < 2; t++) {
+      for(int op = 0; op < TRAP_OPS; op++) {
+         MockFtpServer srv;
+         xstring line, path;
+         line.setf("a\ndrwxr-xr-x 2 u g 40 Jan  1  2020 %s", names[n]);
+         path.setf("victim/%s", names[n]);
+         ftp_trap_tree(srv, names[n], targets[t], line);
+         if(t == 1)
+            srv.tree.AddDir("/home/alice/victim/\n");
+         RemoteFixture f;
+         xstring sid;
+         open_alice(f, srv, sid);
+         ScanRun r;
+         run_trap(f, sid, r, op);
+         const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
+                         && has_error(r, path, LFTP_API_ERR_REMOTE_PROTOCOL) && !srv.Saw("keep.txt")
+                         && exists_in(srv, "/home/alice/precious/keep.txt");
+         if(!ok) {
+            (void)fprintf(stderr, "name \"%s\", target %d, operation %d, sentinel %s\n", names[n], t, op,
+                          exists_in(srv, "/home/alice/precious/keep.txt") && !srv.Saw("keep.txt") ? "untouched" : "CHANGED");
+            show_run(r);
+         }
+         CHECK(ok);
+         close_session(f, sid);
+      }
+      // a single chmod of such a link, shown as a file by the forged line
+      MockFtpServer srv;
+      xstring line, path, target;
+      line.setf("a\n-rwxr-xr-x 2 u g 40 Jan  1  2020 %s", names[n]);
+      path.setf("victim/%s", names[n]);
+      target.setf("%s/keep.txt", targets[t]);
+      ftp_trap_tree(srv, names[n], target, line);
+      if(t == 1)
+         srv.tree.AddDir("/home/alice/victim/\n");
+      RemoteFixture f;
+      xstring sid;
+      open_alice(f, srv, sid);
+      MutCall c = m_chmod(f, sid, path, "777");
+      CHECK_CALL("ftp chmod of a link that ends in an arrow", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      CHECK(!srv.Saw("CHMOD"));
+      close_session(f, sid);
+   }
+   // an ordinary file with an arrow in its name refuses only itself
+   MockFtpServer srv;
+   srv.tree.AddFile("/home/alice/plain/a -> b", "x");
+   srv.tree.AddFile("/home/alice/plain/a", "x");
+   srv.tree.AddFile("/home/alice/plain/b", "x");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   s_rm(f, sid, r, "plain/*", true, false);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 2 && r.op.items_failed == 1
+                && has_error(r, "plain/a -> b", LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(exists_in(srv, "/home/alice/plain/a -> b") && !exists_in(srv, "/home/alice/plain/a")
+         && !exists_in(srv, "/home/alice/plain/b"));
    close_session(f, sid);
 }
 
@@ -7645,6 +7792,7 @@ int main(int argc, char **argv)
    RUN(test_fish_end_marker);
    RUN(test_fish_cut_listing_is_an_error);
    RUN(test_fish_dropped_listing);
+   RUN(test_fish_dropped_cd);
    RUN(test_fish_missing_directory);
    RUN(test_fish_dropped_listing_error_codes);
    RUN(test_fish_guard_controls);
@@ -7661,6 +7809,7 @@ int main(int argc, char **argv)
    RUN(test_fish_forged_special_line);
    RUN(test_ftp_forged_listing_line);
    RUN(test_ftp_newline_target_link);
+   RUN(test_ftp_arrow_end_link);
    RUN(test_http_recursive);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);

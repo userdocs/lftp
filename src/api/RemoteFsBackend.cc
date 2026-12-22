@@ -66,6 +66,11 @@ static bool entry_is_ambiguous(const FileInfo &fi)
       return false;
    if(!fi.TypeIs(FileInfo::SYMLINK) && strstr(name, " -> "))
       return true;
+   // A link "x ->" is printed as "x -> -> target" and read as a link "x": whatever has
+   // the whole name can be a forged line, and there is no second one to give it away.
+   const size_t len = strlen(name);
+   if(len >= 3 && !strcmp(name + len - 3, " ->"))
+      return true;
    return fi.TypeIs(FileInfo::DIRECTORY) && name[0] == ' ';
 }
 
