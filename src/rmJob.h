@@ -33,6 +33,7 @@ protected:
 
 public:
    void	SayFinal();
+   const char *TypeName() const { return "rm"; }
    void Recurse(); // rm -r
    void Rmdir() { mode=FA::REMOVE_DIR; }
 

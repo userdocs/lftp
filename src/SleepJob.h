@@ -43,6 +43,7 @@ public:
    int Do();
    int Done() { return done; }
    int ExitCode() { return exit_code; }
+   const char *TypeName() const { return "sleep"; }
 
    SleepJob(const TimeInterval &when,FileAccess *s=0,LocalDirectory *cwd=0,char *what=0);
    ~SleepJob();

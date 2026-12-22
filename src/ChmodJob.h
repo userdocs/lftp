@@ -50,6 +50,7 @@ public:
    /* simple "chmod 123" interface: */
    ChmodJob(FileAccess *s,int m,ArgV *a);
    ~ChmodJob();
+   const char *TypeName() const { return "chmod"; }
 
    void SetVerbosity(verbosity v);
    void SetMode(mode_change *newm);

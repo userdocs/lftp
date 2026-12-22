@@ -44,6 +44,7 @@ public:
    int Do();
    int Done() { return done; }
    int ExitCode() { return exit_code; }
+   const char *TypeName() const { return "edit"; }
    void KeepTempFile(bool k) { keep=k; }
 };
 

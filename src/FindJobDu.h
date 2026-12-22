@@ -63,6 +63,7 @@ public:
    FinderJob_Du(FileAccess *s,ArgV *a,FDStream *o);
    ~FinderJob_Du();
    int Done();
+   const char *TypeName() const { return "du"; }
 
    void PrintTotals() { print_totals=true; }
    void SetBlockSize(int n,int ho) { output_block_size = n; human_opts = ho; }

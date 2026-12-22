@@ -184,6 +184,7 @@ public:
    int Done();
    int ExitCode() { return failed_exit_code ? failed_exit_code : exit_code; }
    int Do();
+   const char *TypeName() const { return queue_feeder?"queue":"cmd"; }
    xstring& FormatStatus(xstring&,int,const char *prefix="\t");
    void ShowRunStatus(const SMTaskRef<StatusLine>& s);
    int AcceptSig(int sig);

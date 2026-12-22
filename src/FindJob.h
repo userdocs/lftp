@@ -128,6 +128,7 @@ public:
    void DoLongListing(bool yes=true) { long_listing=yes; }
 
    int Done() { return FinderJob::Done() && buf->Done(); }
+   const char *TypeName() const { return "find"; }
 };
 
 #endif //FINDJOB_H

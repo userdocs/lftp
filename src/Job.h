@@ -52,6 +52,13 @@ public:
    int	 jobno;
    Job	 *parent;
 
+   // A short constant name of the kind of job, never user data.
+   virtual const char *TypeName() const { return "job"; }
+   // Walks all jobs in the order of the list, leaving out those being
+   // deleted: NextJob(0) is the first, 0 is the end. Nothing is kept between
+   // calls, so prev is good only until the next scheduling or job deletion.
+   static Job *NextJob(const Job *prev);
+
    xarray<Job*> waiting;
 
    void AddWaiting(Job *);

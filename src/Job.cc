@@ -82,6 +82,18 @@ Job::~Job()
    assert(!children_jobs_node.listed());
 }
 
+Job *Job::NextJob(const Job *prev)
+{
+   // a job that has left the list has no next one
+   if(prev && !prev->all_jobs_node.listed())
+      return 0;
+   xlist<Job> *node=prev?prev->all_jobs_node.get_next():all_jobs.get_next();
+   for(Job *j; (j=node->get_obj())!=0; node=node->get_next())
+      if(!j->Deleted())
+	 return j;
+   return 0;
+}
+
 Job *Job::FindJob(int n)
 {
    xlist_for_each(Job,all_jobs,node,scan)

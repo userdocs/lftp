@@ -102,6 +102,7 @@ public:
    clsJob(FA *s, ArgV *a, FileSetOutput *_opts, OutputJob *output);
    int Done();
    int Do();
+   const char *TypeName() const { return "cls"; }
 
    void UseCache(bool y=true) { use_cache=y; }
 

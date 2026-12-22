@@ -74,6 +74,7 @@ public:
    pgetJob(FileCopy *c1,const char *n,int m=0);
    ~pgetJob();
    void PrepareToDie();
+   const char *TypeName() const { return "pget"; }
 
    void SetMaxConn(int n) { max_chunks=n; }
    void SetPriorityEnds() { priority_ends=true; }

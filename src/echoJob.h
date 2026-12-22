@@ -32,6 +32,7 @@ public:
    int	 Do() { return STALL; }
    int	 Done();
    int	 ExitCode();
+   const char *TypeName() const { return "echo"; }
 
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);
 

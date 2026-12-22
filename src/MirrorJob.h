@@ -240,6 +240,7 @@ public:
 
    int	 Do();
    int	 Done() { return state==DONE; }
+   const char *TypeName() const { return "mirror"; }
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);
    xstring& FormatStatus(xstring&,int v,const char *);
    xstring& FormatShortStatus(xstring&);

@@ -981,6 +981,7 @@ class TorrentJob : public Job
 public:
    TorrentJob(Torrent *);
    ~TorrentJob();
+   const char *TypeName() const { return "torrent"; }
    int Do();
    int Done() { return done; }
    xstring& FormatStatus(xstring&,int v,const char *tab);

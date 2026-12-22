@@ -39,6 +39,7 @@ public:
    int	 Do();
    int	 Done() { return curr==0; }
    int	 ExitCode() { return failed!=0 && !quiet; }
+   const char *TypeName() const { return "mkdir"; }
 
    xstring& FormatStatus(xstring&,int,const char *);
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);

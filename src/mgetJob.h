@@ -34,6 +34,7 @@ class mgetJob : public GetJob
 
 public:
    int	 Do();
+   const char *TypeName() const { return "mget"; }
    xstring& FormatStatus(xstring&,int,const char *);
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);
 

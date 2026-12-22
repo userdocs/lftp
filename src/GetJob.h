@@ -45,6 +45,7 @@ protected:
 
 public:
    GetJob(FileAccess *s,ArgV *a,bool c=false);
+   const char *TypeName() const { return "get"; }
 
    void DeleteFiles() { delete_files=true; }
    void RemoveSourceLater() { delete_files=true; }

@@ -83,6 +83,7 @@ public:
 
    int Done();
    int Do();
+   const char *TypeName() const { return "output"; }
 
    void Put(const char *buf,int size);
    void Put(const char *buf) { Put(buf,strlen(buf)); }

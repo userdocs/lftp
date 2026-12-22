@@ -39,6 +39,7 @@ public:
    int Do();
    int Done();
    int ExitCode();
+   const char *TypeName() const { return "cat"; }
 
    CatJob(FileAccess *s,OutputJob *output,ArgV *args);
 

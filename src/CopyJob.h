@@ -54,6 +54,7 @@ public:
    int Do();
    int Done() { return done; }
    int ExitCode();
+   const char *TypeName() const { return "copy"; }
 
    void SuspendInternal() { c->SuspendSlave(); }
    void ResumeInternal()  { c->ResumeSlave(); }

@@ -47,6 +47,7 @@ public:
    int	 Do();
    int	 Done() { return done; }
    int	 ExitCode() { return error_count>0; }
+   const char *TypeName() const { return "mmv"; }
 
    xstring& FormatStatus(xstring&,int,const char *);
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);

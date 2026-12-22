@@ -2712,6 +2712,251 @@ static void test_context_wakes_a_blocking_caller()
    CHECK(f.State(info.id) == LFTP_API_JOB_DONE && !exists(f.files.a, "big"));
 }
 
+// ---- Core jobs: type names, the walk over the job list, the text of `jobs` ----
+
+#include "CatJob.h"
+#include "ChmodJob.h"
+#include "CmdExec.h"
+#include "CopyJob.h"
+#include "EditJob.h"
+#include "FileSetOutput.h"
+#include "FindJob.h"
+#include "FindJobDu.h"
+#include "GetJob.h"
+#include "OutputJob.h"
+#include "SysCmdJob.h"
+#include "echoJob.h"
+#include "mgetJob.h"
+#include "mkdirJob.h"
+#include "mmvJob.h"
+#include "mvJob.h"
+#include "pgetJob.h"
+#include "rmJob.h"
+#include "modconfig.h"
+// In a modular build these classes are in modules, which a test cannot link.
+#ifndef MODULE_CMD_MIRROR
+#include "MirrorJob.h"
+#endif
+#ifndef MODULE_CMD_SLEEP
+#include "SleepJob.h"
+#endif
+#ifndef MODULE_CMD_TORRENT
+#include "Torrent.h"
+#endif
+
+// A job that does nothing by itself.
+class TreeJob : public Job
+{
+public:
+   bool finished;
+   explicit TreeJob(const char *line = 0) : finished(false) { if(line) cmdline.set(line); }
+   int Do() { return STALL; }
+   int Done() { return finished; }
+   xstring &FormatStatus(xstring &s, int v, const char *prefix) { return s.appendf("%sstatus v=%d\n", prefix, v); }
+};
+
+// Deletes a job with its children and everything that they held.
+static void delete_job(Job *j)
+{
+   SMTask::Delete(j);
+   while(SMTask::CollectGarbage() > 0) {
+   }
+}
+
+static Job *add_job(Job *parent, Job *j, const char *line = 0)
+{
+   j->SetParent(parent);
+   j->AllocJobno();
+   if(line)
+      j->cmdline.set(line);
+   return j;
+}
+
+// The expected text was taken from the code before Job got TypeName() and
+// NextJob(): the command line's `jobs` must not change.
+static void test_jobs_listing_text()
+{
+   CmdExec *shell = new CmdExec(FileAccess::New("file"), 0);
+   shell->FeedCmd("queue -q\nqueue -q echo queued\n");
+   shell->Roll();
+   CmdExec *queue = static_cast<CmdExec *>(Job::FindJob(shell->last_bg));
+   CHECK(queue != 0 && queue != shell);
+   Job *outer = add_job(shell, new TreeJob("mirror one two"));
+   Job *inner = new TreeJob("get inner");
+   inner->AllocJobno();
+   outer->AddWaiting(inner);
+   (new TreeJob())->SetParent(outer);   // no number and no title, only a status
+   add_job(shell, new TreeJob("sleep 100"))->Suspend();
+   TreeJob *finished = new TreeJob("finished");
+   finished->finished = true;
+   add_job(shell, finished);
+   add_job(shell, new mvJob(FileAccess::New("file"), "a", "b"), "mv a b");
+   add_job(shell, new GetJob(FileAccess::New("file"), new ArgV("get")), "get x");
+   add_job(shell, new SysCmdJob("true"), "!true");
+   Job *awaited = new TreeJob("awaited");
+   awaited->AllocJobno();
+   shell->AddWaiting(awaited);
+   xstring got("");
+   shell->FormatJobs(got, 1);
+   expect_text(got,
+      "[8] awaited \n"
+      "\tstatus v=1\n"
+      "[7] !true \n"
+      "[6] get x \n"
+      "[5] mv a b \n"
+      "\tmv a=>b []\n"
+      "[3] sleep 100 \n"
+      "\tstatus v=1\n"
+      "[1] mirror one two \n"
+      "\tstatus v=1\n"
+      " [2] get inner \n"
+      "\tstatus v=1\n"
+      "\tstatus v=1\n"
+      "[0] queue (file:) \n"
+      "\tQueue is stopped.\n"
+      "\tCommands queued:\n"
+      "\t 1. echo queued\n");
+   queue->RemoveFeeder();
+   delete_job(shell);
+}
+
+// Walks the list from its own PrepareToDie(), when it is still on it.
+class DyingJob : public TreeJob
+{
+public:
+   int *self_seen;
+   int *others_seen;
+   DyingJob(int *self, int *others) : self_seen(self), others_seen(others) {}
+
+protected:
+   void PrepareToDie()
+   {
+      for(Job *j = Job::NextJob(0); j; j = Job::NextJob(j))
+         ++*(j == this ? self_seen : others_seen);
+      TreeJob::PrepareToDie();
+   }
+};
+
+static const int max_made = 64;
+static Job *made[max_made];
+static const char *made_type[max_made];
+static int made_count;
+
+static void note(Job *j, const char *type)
+{
+   CHECK(j != 0 && made_count < max_made);
+   made[made_count] = j;
+   made_type[made_count++] = type;
+}
+
+static void add_typed(Job *parent, Job *j, const char *type)
+{
+   note(add_job(parent, j), type);
+}
+
+static FileCopy *idle_copy()
+{
+   return FileCopy::New(new FileCopyPeerMemory(xstring::get_tmp("x")), new FileCopyPeerMemory(16), false);
+}
+
+static OutputJob *add_output(Job *parent, const char *name)
+{
+   OutputJob *out = new OutputJob(static_cast<FDStream *>(0), name);
+   add_typed(parent, out, "output");
+   return out;
+}
+
+// Nothing is scheduled: the jobs are made and never run.
+static void test_job_walk_and_type_names()
+{
+   CHECK(Job::NextJob(0) == 0);
+   CmdExec *shell = new CmdExec(FileAccess::New("file"), 0);
+   note(shell, "cmd");
+   shell->FeedCmd("queue -q\nqueue -q echo queued\n");
+   shell->Roll();
+   CmdExec *queue = static_cast<CmdExec *>(Job::FindJob(shell->last_bg));
+   note(queue, "queue");
+   add_typed(shell, new TreeJob(), "job");
+   add_typed(shell, new CopyJob(idle_copy(), "f", "copy"), "copy");
+   add_typed(shell, new pgetJob(idle_copy(), "f", 2), "pget");
+   OutputJob *out = add_output(shell, "cat");
+   add_typed(shell, new CatJob(FileAccess::New("file"), out, new ArgV("cat")), "cat");
+   add_typed(shell, new GetJob(FileAccess::New("file"), new ArgV("get")), "get");
+   Ref<ArgV> mget_args(new ArgV("mget"));
+   add_typed(shell, new mgetJob(FileAccess::New("file"), mget_args, false, false), "mget");
+   add_typed(shell, new EditJob(FileAccess::New("file"), "f", "t"), "edit");
+   out = add_output(shell, "cls");
+   add_typed(shell, new clsJob(FileAccess::New("file"), new ArgV("cls"), new FileSetOutput(), out), "cls");
+   out = add_output(shell, "echo");
+   add_typed(shell, new echoJob("x", out), "echo");
+   // writing made the output start a copy job of its own, which is listed too
+   note(Job::NextJob(0), "copy");
+   add_typed(shell, new FinderJob_List(FileAccess::New("file"), new ArgV("find"), 0), "find");
+   add_typed(shell, new FinderJob_Du(FileAccess::New("file"), new ArgV("du"), 0), "du");
+   add_typed(shell, new ChmodJob(FileAccess::New("file"), 0644, new ArgV("chmod")), "chmod");
+   add_typed(shell, new rmJob(FileAccess::New("file"), new ArgV("rm")), "rm");
+   add_typed(shell, new mkdirJob(FileAccess::New("file"), new ArgV("mkdir")), "mkdir");
+   add_typed(shell, new mvJob(FileAccess::New("file"), "a", "b"), "mv");
+   Ref<ArgV> mmv_args(new ArgV("mmv"));
+   add_typed(shell, new mmvJob(FileAccess::New("file"), mmv_args, "d"), "mmv");
+   add_typed(shell, new SysCmdJob("true"), "shell");
+#ifndef MODULE_CMD_MIRROR
+   add_typed(shell, new MirrorJob(0, FileAccess::New("file"), FileAccess::New("file"), "a", "b"), "mirror");
+#endif
+#ifndef MODULE_CMD_SLEEP
+   add_typed(shell, new SleepJob(TimeInterval(3600, 0), FileAccess::New("file")), "sleep");
+#endif
+#ifndef MODULE_CMD_TORRENT
+   add_typed(shell, new TorrentJob(0), "torrent");
+#endif
+
+   // every job once, in the order of the list, where a new job comes first
+   int i = made_count;
+   for(Job *j = Job::NextJob(0); j; j = Job::NextJob(j)) {
+      CHECK(i > 0);
+      --i;
+      CHECK(j == made[i]);
+      if(strcmp(j->TypeName(), made_type[i]) != 0) {
+         (void)fprintf(stderr, "type [%s], wanted [%s]\n", j->TypeName(), made_type[i]);
+         exit(1);
+      }
+   }
+   CHECK(i == 0);
+
+   // A job that is being deleted is left out, also while it is still listed.
+   int self = 0, others = 0;
+   DyingJob *dying = new DyingJob(&self, &others);
+   add_job(shell, dying);
+   dying->IncRefCount();   // kept in memory, to ask about it
+   SMTask::Delete(dying);
+   CHECK(self == 0 && others == made_count);
+   CHECK(Job::NextJob(dying) == 0);   // off the list: there is no next one
+   CHECK(Job::NextJob(0) == made[made_count - 1]);
+   dying->DecRefCount();
+   SMTask::CollectGarbage();
+
+   // the stand-in for a killed job that another one waits for
+   Job *waiter = add_job(shell, new TreeJob());
+   Job *victim = new TreeJob();
+   victim->AllocJobno();
+   waiter->AddWaiting(victim);
+   Job::Kill(victim);
+   Job *stand_in = Job::NextJob(0);
+   CHECK(stand_in != 0 && stand_in != victim);
+   CHECK(!strcmp(stand_in->TypeName(), "job") && stand_in->ExitCode() == 255);
+   CHECK(Job::NextJob(stand_in) == waiter);
+
+   queue->RemoveFeeder();
+   delete_job(shell);
+   CHECK(Job::NextJob(0) == 0);
+}
+
+static void test_core_jobs()
+{
+   test_jobs_listing_text();
+   test_job_walk_and_type_names();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-jobs";
@@ -2767,5 +3012,6 @@ int main(int argc, char **argv)
    test_a_verifying_login_cancels_jobs();
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
+   test_core_jobs();
    return 0;
 }

@@ -36,6 +36,7 @@ public:
    int Done() { return(w && w->GetState()!=w->RUNNING); }
    int AcceptSig(int);
    int ExitCode() { return w?w->GetInfo()>>8:1; }
+   const char *TypeName() const { return "shell"; }
 };
 
 #endif//SYSCMDJOB_H
