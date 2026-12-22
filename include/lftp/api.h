@@ -870,11 +870,17 @@ void lftp_api_fs_data_free(void *data);
 /*
  * Jobs.
  *
- * A job is an action (see "Actions" above) that was accepted to run now.
- * lftp_api_job_start() checks it and starts it at once where it can; after that
- * it advances only inside lftp_api_ctx_step(). Poll it with lftp_api_job_get(),
- * read what failed with lftp_api_job_errors() and drop its record with
- * lftp_api_job_release(). The ids are "job-<n>", never used again in a context.
+ * A job is an action (see "Actions" above) that was accepted, with its record.
+ * lftp_api_job_start() accepts one to run now: it checks it and starts it at
+ * once where it can. lftp_api_queue_add() accepts one to run when its turn
+ * comes (see "Queues" below). Such an item of a queue is a job too, with the
+ * same record and the same job calls. A job advances only inside
+ * lftp_api_ctx_step().
+ * Poll it with lftp_api_job_get(), read what failed with lftp_api_job_errors()
+ * and drop its record with lftp_api_job_release(). The ids are "job-<n>", never
+ * used again in a context. What is said below of starting is about directly
+ * started jobs: an item of a queue, a sleep too, is WAITING until its queue
+ * starts it.
  *
  * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
  * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
@@ -915,13 +921,14 @@ void lftp_api_fs_data_free(void *data);
  * CANCELLED with error_code LFTP_API_OK. A request already sent may still be
  * applied by the server.
  *
- * Suspend (RUNNING jobs only) takes effect between requests: nothing new is
- * sent, but a request on its way goes on, and what the server confirms is
- * counted. The time limit runs while such a request is unanswered and stands
- * otherwise, so a suspended job can still end (FAILED, TIMEOUT). Its connection
- * is not kept open: the server, or net:idle (3 minutes by default), may close
- * it, and the next request after a resume connects again. A suspended job whose
- * connection another session of the same site has taken may wait up to
+ * Suspend (RUNNING jobs only; to hold back a waiting item, freeze its queue or
+ * remove it) takes effect between requests: nothing new is sent, but a request
+ * on its way goes on, and what the server confirms is counted. The time limit
+ * runs while such a request is unanswered and stands otherwise, so a suspended
+ * job can still end (FAILED, TIMEOUT). Its connection is not kept open: the
+ * server, or net:idle (3 minutes by default), may close it, and the next
+ * request after a resume connects again. A suspended job whose connection
+ * another session of the same site has taken may wait up to
  * net:reconnect-interval-base (15 s by default; longer after further failed
  * attempts) after a resume, and that wait counts against timeout_ms. The
  * operation of a suspended job is not among the 16 running ones but still among
@@ -933,9 +940,9 @@ void lftp_api_fs_data_free(void *data);
  * suspend or resume of a job that has ended (also in a way that no step has seen
  * yet: the call then records the end), for suspend of a job that is not RUNNING,
  * resume of one that is not SUSPENDED and release of one that has not ended.
- * RATE_LIMITED from a start when too many jobs have not ended, and from a resume
- * as above. A start that finds no room for the operation is not refused: the job
- * is WAITING.
+ * RATE_LIMITED from a start when too many jobs have not ended (waiting items of
+ * queues are not counted), and from a resume as above. A start that finds no
+ * room for the operation is not refused: the job is WAITING.
  *
  * Records: an ended job stays until lftp_api_job_release(). When there are more
  * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
@@ -948,7 +955,8 @@ void lftp_api_fs_data_free(void *data);
  * Limits (per context):
  *
  *   limit                                   value       when reached
- *   jobs that have not ended                256         start: RATE_LIMITED
+ *   jobs that have not ended, not counting  256         start: RATE_LIMITED,
+ *     waiting items of queues                             queues wait
  *   parameters of jobs that have not ended  16 MiB      start: PAYLOAD_TOO_LARGE
  *   running / held operations, shared with  16 / 64     the job is WAITING (also
  *     lftp_api_fs_*: unreleased ones count              resume: see above)
@@ -1064,6 +1072,120 @@ lftp_api_err_t lftp_api_job_release(lftp_api_ctx_t *ctx, const char *job_id);
 
 void lftp_api_job_free(lftp_api_job_t *job);
 void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
+
+/*
+ * Queues.
+ *
+ * A queue holds jobs that start later, in order. lftp_api_queue_add() takes an
+ * action, checks it as lftp_api_job_start() does and returns its job: WAITING,
+ * with the queue's id in queue_id. That job is the item, and it stays the same
+ * job after it has left the queue (see "Jobs" above): get, errors, kill,
+ * suspend, resume and release work on it by job_id, and lftp_api_job_list()
+ * shows it, in the order of creation and not that of the queue. These queues
+ * belong to the context; they are not the "queue" of lftp's command line.
+ * Their ids are "queue-<n>", never used again in a context.
+ *
+ * Starting: only lftp_api_ctx_step() starts items. A queue that is not frozen
+ * starts them in order while fewer than "parallel" of its jobs are running or
+ * suspended. An item makes room for the next however it ends: a failure does
+ * not stop the queue. An item for which there is no room, or whose session is
+ * being verified, holds back its own queue only. The queues and the directly
+ * started waiting jobs take turns; lftp_api_job_start() does not wait behind
+ * the items of queues. An item that is refused when its turn comes is FAILED,
+ * and its record says why.
+ *
+ * Session and directory are fixed when the item is added, as under "Jobs":
+ * a later lftp_api_session_cd() does not move it, a VERIFYING session accepts
+ * no item (CONFLICT), and lftp_api_session_login(), _anon() and _close() make
+ * the session's waiting items CANCELLED as well as its running ones.
+ *
+ * Editing: positions count from 0 among the waiting items; -1, or one past the
+ * end, is the end. lftp_api_queue_move() moves a waiting item inside its queue
+ * (to_queue_id NULL or "") or to another; "position" is the one that it has
+ * afterwards. lftp_api_queue_remove() makes a waiting item CANCELLED, as
+ * lftp_api_job_kill() does; its record stays. An item that has started can be
+ * neither moved nor removed. lftp_api_queue_freeze() starts nothing more, and
+ * running jobs go on; lftp_api_queue_start() undoes it. A lower "parallel"
+ * stops nothing. lftp_api_queue_delete() makes the waiting items CANCELLED;
+ * running and suspended jobs go on and keep the id in queue_id, which then
+ * names no queue.
+ *
+ * Records are those of jobs (see "Jobs" above), and waiting items are not among
+ * them. After a successful remove or kill of a waiting item, NOT_FOUND for its
+ * id means that it was cancelled and its record has been dropped to make room.
+ *
+ * Refusals: NOT_FOUND for an unknown queue, job or session id. CONFLICT for
+ * move or remove of a job that does not wait in a queue. POLICY_DENIED for move
+ * or remove of a job of the command line. INVALID_ARGUMENT for an empty id, a
+ * position below -1, a negative offset or max_count, and a name or "parallel"
+ * outside the limits.
+ * Otherwise lftp_api_queue_add() is refused as lftp_api_job_start() is, and by
+ * the limits below. A name need not be unique.
+ *
+ * Limits (per context):
+ *
+ *   limit                                   value       when reached
+ *   queues                                  64          create: RATE_LIMITED
+ *   waiting items over all queues           10000       add: RATE_LIMITED
+ *   parameters of jobs that have not        16 MiB      add, start:
+ *     ended, waiting items included                       PAYLOAD_TOO_LARGE
+ *   running or suspended jobs of one queue  1 to 16     INVALID_ARGUMENT;
+ *     ("parallel")                                        create takes 0 as 1
+ *   running and suspended jobs, and         256         queues wait, sleeps too
+ *     directly started waiting ones
+ *   name                                    256 bytes,  INVALID_ARGUMENT
+ *                                           no control
+ *                                           characters
+ *   items of one lftp_api_queue_items()     10000       max_count 0: up to 1000
+ *     call
+ *
+ * Sealing: lftp_api_queue_create(), _delete(), _add(), _move(), _remove(),
+ * _freeze(), _start() and _set_parallel() seal the policy, also when they are
+ * then refused. A call refused for a NULL ctx, queue_id, job_id, action or out
+ * parameter does not seal. lftp_api_queue_list(), _items() and the free
+ * functions never seal.
+ *
+ * Ownership: as under "Jobs". The name and the action are copied during the
+ * call. Free a queue with lftp_api_queue_free(), a list of queues with
+ * lftp_api_queue_array_free(), and items with lftp_api_job_free() or
+ * lftp_api_job_array_free(). Out parameters are mandatory and set to 0 on
+ * entry; an empty list is LFTP_API_OK with NULL and 0.
+ */
+typedef struct lftp_api_queue {
+   const char *queue_id;
+   const char *name;              /* "" if none was given */
+   int frozen;
+   int parallel;
+   long long waiting;             /* items that have not started */
+   long long active;              /* its jobs that are running or suspended */
+} lftp_api_queue_t;
+
+/* name may be NULL; parallel 0 is 1; a frozen queue starts nothing until
+ * lftp_api_queue_start(). */
+lftp_api_err_t lftp_api_queue_create(
+   lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen, lftp_api_queue_t **out_queue);
+lftp_api_err_t lftp_api_queue_delete(lftp_api_ctx_t *ctx, const char *queue_id);
+/* All queues, in order of creation. */
+lftp_api_err_t lftp_api_queue_list(
+   lftp_api_ctx_t *ctx, lftp_api_queue_t **out_items, size_t *out_count);
+/* The waiting items in their order. offset and max_count as in
+ * lftp_api_job_list(). */
+lftp_api_err_t lftp_api_queue_items(
+   lftp_api_ctx_t *ctx, const char *queue_id, long offset, long max_count,
+   lftp_api_job_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_queue_add(
+   lftp_api_ctx_t *ctx, const char *queue_id, const lftp_api_action_t *action, long position,
+   lftp_api_job_t **out_job);
+lftp_api_err_t lftp_api_queue_move(
+   lftp_api_ctx_t *ctx, const char *job_id, const char *to_queue_id, long position);
+lftp_api_err_t lftp_api_queue_remove(lftp_api_ctx_t *ctx, const char *job_id);
+lftp_api_err_t lftp_api_queue_freeze(lftp_api_ctx_t *ctx, const char *queue_id);
+lftp_api_err_t lftp_api_queue_start(lftp_api_ctx_t *ctx, const char *queue_id);
+/* 1 to 16. */
+lftp_api_err_t lftp_api_queue_set_parallel(lftp_api_ctx_t *ctx, const char *queue_id, int parallel);
+
+void lftp_api_queue_free(lftp_api_queue_t *queue);
+void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
 
 #ifdef __cplusplus
 }

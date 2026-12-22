@@ -332,6 +332,22 @@ void clear_c(lftp_api_job_t *item)
    free_text(item->error_message);
 }
 
+void fill_c(const ApiQueueInfo &src, lftp_api_queue_t *dst)
+{
+   dst->queue_id = dup_text(src.id);
+   dst->name = dup_text(src.name);
+   dst->frozen = src.frozen ? 1 : 0;
+   dst->parallel = src.parallel;
+   dst->waiting = src.waiting;
+   dst->active = src.active;
+}
+
+void clear_c(lftp_api_queue_t *item)
+{
+   free_text(item->queue_id);
+   free_text(item->name);
+}
+
 // Shared marshalling of one object or one array into a caller-owned C copy.
 template<typename C, typename Cpp>
 void export_one(const Cpp &src, C **out)
@@ -790,6 +806,55 @@ ApiStatus ApiContext::ResumeJob(const char *job_id)
    return jobs.ResumeJob(job_id);
 }
 
+ApiStatus ApiContext::CreateQueue(const char *name, int parallel, bool frozen, ApiQueueInfo *out)
+{
+   API_SEAL_FIRST();
+   return jobs.CreateQueue(name, parallel, frozen, out);
+}
+
+ApiStatus ApiContext::DeleteQueue(const char *queue_id)
+{
+   API_SEAL_FIRST();
+   return jobs.DeleteQueue(queue_id);
+}
+
+ApiStatus ApiContext::AddItem(const char *queue_id, const lftp_api_action_t *action, long position,
+                              ApiJobInfo *out)
+{
+   API_SEAL_FIRST();
+   return jobs.AddItem(queue_id, action, position, out);
+}
+
+ApiStatus ApiContext::MoveItem(const char *job_id, const char *to_queue_id, long position)
+{
+   API_SEAL_FIRST();
+   return jobs.MoveItem(job_id, to_queue_id, position);
+}
+
+ApiStatus ApiContext::DeleteItem(const char *job_id)
+{
+   API_SEAL_FIRST();
+   return jobs.DeleteItem(job_id);
+}
+
+ApiStatus ApiContext::FreezeQueue(const char *queue_id)
+{
+   API_SEAL_FIRST();
+   return jobs.FreezeQueue(queue_id);
+}
+
+ApiStatus ApiContext::StartQueue(const char *queue_id)
+{
+   API_SEAL_FIRST();
+   return jobs.StartQueue(queue_id);
+}
+
+ApiStatus ApiContext::SetParallel(const char *queue_id, int n)
+{
+   API_SEAL_FIRST();
+   return jobs.SetParallel(queue_id, n);
+}
+
 #undef API_SEAL_FIRST
 
 } // namespace lftp_api
@@ -903,17 +968,29 @@ lftp_api_err_t start_fs(lftp_api_ctx_t *ctx, const char *session_id, const P *pa
    return return_one(ctx, st, op, out_op);
 }
 
-// Kill, suspend and resume: a NULL ctx or job id is refused without sealing.
-lftp_api_err_t control_job(lftp_api_ctx_t *ctx, const char *job_id,
-                           lftp_api::ApiStatus (lftp_api::ApiContext::*control)(const char *))
+// A call that changes the job or queue that one id names: a NULL ctx or id is
+// refused without sealing.
+lftp_api_err_t control_by_id(lftp_api_ctx_t *ctx, const char *id,
+                             lftp_api::ApiStatus (lftp_api::ApiContext::*control)(const char *),
+                             const char *what, const char *field)
 {
    if(!ctx)
       return LFTP_API_ERR_INVALID_ARGUMENT;
-   if(!job_id) {
-      return ctx->impl.RecordStatus(
-         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "job id is required", "job_id"));
-   }
-   return ctx->impl.RecordStatus((ctx->impl.*control)(job_id));
+   if(!id)
+      return ctx->impl.RecordStatus(lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, what, field));
+   return ctx->impl.RecordStatus((ctx->impl.*control)(id));
+}
+
+lftp_api_err_t control_job(lftp_api_ctx_t *ctx, const char *job_id,
+                           lftp_api::ApiStatus (lftp_api::ApiContext::*control)(const char *))
+{
+   return control_by_id(ctx, job_id, control, "job id is required", "job_id");
+}
+
+lftp_api_err_t control_queue(lftp_api_ctx_t *ctx, const char *queue_id,
+                             lftp_api::ApiStatus (lftp_api::ApiContext::*control)(const char *))
+{
+   return control_by_id(ctx, queue_id, control, "queue id is required", "queue_id");
 }
 
 } // namespace
@@ -1885,6 +1962,114 @@ void lftp_api_job_free(lftp_api_job_t *job)
 }
 
 void lftp_api_job_array_free(lftp_api_job_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+// Queues. Every call but the two reads seals, after the NULL checks.
+lftp_api_err_t lftp_api_queue_create(
+   lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen, lftp_api_queue_t **out_queue)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_queue, "out_queue");
+   if(rc != LFTP_API_OK)
+      return rc;
+   lftp_api::ApiQueueInfo queue;
+   lftp_api::ApiStatus st = ctx->impl.CreateQueue(name, parallel, frozen != 0, &queue);
+   return return_one(ctx, st, queue, out_queue);
+}
+
+lftp_api_err_t lftp_api_queue_delete(lftp_api_ctx_t *ctx, const char *queue_id)
+{
+   return control_queue(ctx, queue_id, &lftp_api::ApiContext::DeleteQueue);
+}
+
+lftp_api_err_t lftp_api_queue_list(
+   lftp_api_ctx_t *ctx, lftp_api_queue_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiQueueInfo> items;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().ListQueues(items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_queue_items(
+   lftp_api_ctx_t *ctx, const char *queue_id, long offset, long max_count,
+   lftp_api_job_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiJobInfo> items;
+   lftp_api::ApiStatus st = ctx->impl.Jobs().ListItems(queue_id, offset, max_count, items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_queue_add(
+   lftp_api_ctx_t *ctx, const char *queue_id, const lftp_api_action_t *action, long position,
+   lftp_api_job_t **out_job)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_job, "out_job");
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!queue_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "queue id is required", "queue_id"));
+   }
+   if(!action) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "action is required", "action"));
+   }
+   lftp_api::ApiJobInfo job;
+   lftp_api::ApiStatus st = ctx->impl.AddItem(queue_id, action, position, &job);
+   return return_one(ctx, st, job, out_job);
+}
+
+lftp_api_err_t lftp_api_queue_move(
+   lftp_api_ctx_t *ctx, const char *job_id, const char *to_queue_id, long position)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!job_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "job id is required", "job_id"));
+   }
+   return ctx->impl.RecordStatus(ctx->impl.MoveItem(job_id, to_queue_id, position));
+}
+
+lftp_api_err_t lftp_api_queue_remove(lftp_api_ctx_t *ctx, const char *job_id)
+{
+   return control_job(ctx, job_id, &lftp_api::ApiContext::DeleteItem);
+}
+
+lftp_api_err_t lftp_api_queue_freeze(lftp_api_ctx_t *ctx, const char *queue_id)
+{
+   return control_queue(ctx, queue_id, &lftp_api::ApiContext::FreezeQueue);
+}
+
+lftp_api_err_t lftp_api_queue_start(lftp_api_ctx_t *ctx, const char *queue_id)
+{
+   return control_queue(ctx, queue_id, &lftp_api::ApiContext::StartQueue);
+}
+
+lftp_api_err_t lftp_api_queue_set_parallel(lftp_api_ctx_t *ctx, const char *queue_id, int parallel)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   if(!queue_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "queue id is required", "queue_id"));
+   }
+   return ctx->impl.RecordStatus(ctx->impl.SetParallel(queue_id, parallel));
+}
+
+void lftp_api_queue_free(lftp_api_queue_t *queue)
+{
+   lftp_api::free_one(queue);
+}
+
+void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count)
 {
    lftp_api::free_array(items, count);
 }

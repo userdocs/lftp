@@ -3302,6 +3302,429 @@ static void test_m4_destroy_with_jobs()
    lftp_api_ctx_destroy(observer);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 4: queues
+// ---------------------------------------------------------------------------
+
+// Text fields are never NULL.
+static void check_queue_text(const lftp_api_queue_t *q)
+{
+   assert(q->queue_id != 0 && q->name != 0);
+}
+
+// Creates a queue; its id is copied to `id`.
+static void create_queue(lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen,
+                         char *id, size_t size)
+{
+   lftp_api_queue_t *q = 0;
+   assert(lftp_api_queue_create(ctx, name, parallel, frozen, &q) == LFTP_API_OK);
+   assert(q != 0);
+   check_queue_text(q);
+   copy_text(id, size, q->queue_id);
+   lftp_api_queue_free(q);
+}
+
+// Adds an item, which waits; its id is copied to `id`.
+static void add_item(lftp_api_ctx_t *ctx, const char *queue_id, const lftp_api_action_t &a, long position,
+                     char *id, size_t size)
+{
+   lftp_api_job_t *job = 0;
+   assert(lftp_api_queue_add(ctx, queue_id, &a, position, &job) == LFTP_API_OK);
+   assert(job != 0);
+   check_job_text(job);
+   assert(job->state == LFTP_API_JOB_WAITING);
+   assert(!strcmp(job->queue_id, queue_id) && !strcmp(job->schedule_id, ""));
+   copy_text(id, size, job->job_id);
+   lftp_api_job_free(job);
+}
+
+// The one queue with this id, read through the list.
+static void read_queue(lftp_api_ctx_t *ctx, const char *queue_id, int *frozen, int *parallel,
+                       long long *waiting, long long *active)
+{
+   lftp_api_queue_t *queues = 0;
+   size_t count = 0;
+   assert(lftp_api_queue_list(ctx, &queues, &count) == LFTP_API_OK);
+   size_t i = 0;
+   while(i < count && strcmp(queues[i].queue_id, queue_id) != 0)
+      i++;
+   assert(i < count);
+   *frozen = queues[i].frozen;
+   *parallel = queues[i].parallel;
+   *waiting = queues[i].waiting;
+   *active = queues[i].active;
+   lftp_api_queue_array_free(queues, count);
+}
+
+// The waiting items of a queue are exactly these, in this order.
+static void check_items(lftp_api_ctx_t *ctx, const char *queue_id, const char *const *ids, size_t n)
+{
+   lftp_api_job_t *items = 0;
+   size_t count = 7;
+   assert(lftp_api_queue_items(ctx, queue_id, 0, 0, &items, &count) == LFTP_API_OK);
+   assert(count == n && (n > 0) == (items != 0));
+   for(size_t i = 0; i < n; i++) {
+      check_job_text(&items[i]);
+      assert(!strcmp(items[i].job_id, ids[i]));
+      assert(!strcmp(items[i].queue_id, queue_id) && !strcmp(items[i].schedule_id, ""));
+      assert(items[i].state == LFTP_API_JOB_WAITING);
+   }
+   lftp_api_job_array_free(items, count);
+}
+
+static void test_m4_queue_null_guards_and_free_helpers()
+{
+   const lftp_api_action_t a = sleep_action(0);
+   static lftp_api_queue_t dummy_queue;
+   static lftp_api_job_t dummy_job;
+   lftp_api_queue_t *q = &dummy_queue;
+   lftp_api_job_t *job = &dummy_job;
+   size_t count = 7;
+
+   // NULL ctx: refused, and every output is still zeroed
+   assert(lftp_api_queue_create(0, "n", 1, 0, &q) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(q == 0);
+   q = &dummy_queue;
+   assert(lftp_api_queue_list(0, &q, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(q == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_queue_items(0, "queue-1", 0, 0, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   job = &dummy_job;
+   assert(lftp_api_queue_add(0, "queue-1", &a, -1, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   assert(lftp_api_queue_delete(0, "queue-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_move(0, "job-1", 0, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_remove(0, "job-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_freeze(0, "queue-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_start(0, "queue-1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_set_parallel(0, "queue-1", 2) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+
+   // NULL arguments and outputs: refused before the policy is sealed
+#define REFUSED_NULL(call) do { assert((call) == LFTP_API_ERR_INVALID_ARGUMENT); \
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0); assert(!is_sealed(ctx)); } while(0)
+   REFUSED_NULL(lftp_api_queue_create(ctx, "n", 1, 0, 0));
+   REFUSED_NULL(lftp_api_queue_delete(ctx, 0));
+   job = &dummy_job;
+   REFUSED_NULL(lftp_api_queue_add(ctx, 0, &a, -1, &job));
+   assert(job == 0);
+   job = &dummy_job;
+   REFUSED_NULL(lftp_api_queue_add(ctx, "queue-1", 0, -1, &job));
+   assert(job == 0);
+   REFUSED_NULL(lftp_api_queue_add(ctx, "queue-1", &a, -1, 0));
+   REFUSED_NULL(lftp_api_queue_move(ctx, 0, "queue-1", 0));
+   REFUSED_NULL(lftp_api_queue_remove(ctx, 0));
+   REFUSED_NULL(lftp_api_queue_freeze(ctx, 0));
+   REFUSED_NULL(lftp_api_queue_start(ctx, 0));
+   REFUSED_NULL(lftp_api_queue_set_parallel(ctx, 0, 2));
+
+   // the reads never seal; refused ones zero their outputs
+   count = 7;
+   REFUSED_NULL(lftp_api_queue_list(ctx, 0, &count));
+   assert(count == 0);
+   q = &dummy_queue;
+   REFUSED_NULL(lftp_api_queue_list(ctx, &q, 0));
+   assert(q == 0);
+   count = 7;
+   REFUSED_NULL(lftp_api_queue_items(ctx, "queue-1", 0, 0, 0, &count));
+   assert(count == 0);
+   job = &dummy_job;
+   REFUSED_NULL(lftp_api_queue_items(ctx, "queue-1", 0, 0, &job, 0));
+   assert(job == 0);
+   job = &dummy_job;
+   count = 7;
+   REFUSED_NULL(lftp_api_queue_items(ctx, 0, 0, 0, &job, &count));
+   assert(job == 0 && count == 0);
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_queue_items(ctx, "queue-999", 0, 0, &job, &count) == LFTP_API_ERR_NOT_FOUND);
+   assert(job == 0 && count == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+#undef REFUSED_NULL
+   q = &dummy_queue;
+   count = 7;
+   assert(lftp_api_queue_list(ctx, &q, &count) == LFTP_API_OK);
+   assert(q == 0 && count == 0);   // an empty list is NULL and 0
+   assert(!strcmp(lftp_api_last_error_message(ctx), ""));
+   assert(!is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   lftp_api_queue_free(0);
+   lftp_api_queue_array_free(0, 0);
+   lftp_api_queue_array_free(0, 5);
+}
+
+static lftp_api_err_t call_create(lftp_api_ctx_t *ctx)
+{
+   lftp_api_queue_t *q = 0;
+   const lftp_api_err_t err = lftp_api_queue_create(ctx, 0, 17, 0, &q);   // refused
+   assert(q == 0);
+   return err;
+}
+
+static lftp_api_err_t call_delete(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_delete(ctx, "queue-999");
+}
+
+static lftp_api_err_t call_add(lftp_api_ctx_t *ctx)
+{
+   const lftp_api_action_t a = sleep_action(0);
+   static lftp_api_job_t dummy;
+   lftp_api_job_t *job = &dummy;
+   const lftp_api_err_t err = lftp_api_queue_add(ctx, "queue-999", &a, -1, &job);
+   assert(job == 0);
+   return err;
+}
+
+static lftp_api_err_t call_move(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_move(ctx, "job-999", 0, 0);
+}
+
+static lftp_api_err_t call_remove(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_remove(ctx, "job-999");
+}
+
+static lftp_api_err_t call_freeze(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_freeze(ctx, "queue-999");
+}
+
+static lftp_api_err_t call_start(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_start(ctx, "queue-999");
+}
+
+static lftp_api_err_t call_set_parallel(lftp_api_ctx_t *ctx)
+{
+   return lftp_api_queue_set_parallel(ctx, "queue-999", 2);
+}
+
+// Every queue call but the two reads seals, also when it is then refused.
+static void test_m4_queue_calls_seal()
+{
+   lftp_api_err_t (*const calls[])(lftp_api_ctx_t *) = {
+      call_create, call_delete, call_add, call_move, call_remove, call_freeze, call_start, call_set_parallel
+   };
+   for(size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      assert(!is_sealed(ctx));
+      const lftp_api_err_t err = calls[i](ctx);
+      assert(err == (i == 0 ? LFTP_API_ERR_INVALID_ARGUMENT : LFTP_API_ERR_NOT_FOUND));
+      assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+      assert(is_sealed(ctx));
+      lftp_api_ctx_destroy(ctx);
+   }
+
+   // and when it is accepted
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   char id[64];
+   create_queue(ctx, 0, 0, 0, id, sizeof(id));
+   assert(is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+}
+
+// What the service refuses: the outputs are zeroed and nothing is made.
+static void test_m4_queue_refusals()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   static lftp_api_queue_t dummy_queue;
+   static lftp_api_job_t dummy_job;
+   lftp_api_queue_t *q = &dummy_queue;
+   char long_name[258];
+   memset(long_name, 'a', sizeof(long_name));
+   long_name[257] = '\0';
+   const char *const names[] = { long_name, "a\nb", "n", "n" };
+   const int parallel[] = { 1, 1, -1, 17 };
+   for(int i = 0; i < 4; i++) {
+      q = &dummy_queue;
+      assert(lftp_api_queue_create(ctx, names[i], parallel[i], 0, &q) == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(q == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   }
+   size_t count = 7;
+   assert(lftp_api_queue_list(ctx, &q, &count) == LFTP_API_OK);
+   assert(q == 0 && count == 0);   // a refusal makes no queue
+
+   char id[64];
+   create_queue(ctx, 0, 0, 1, id, sizeof(id));
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));   // a zeroed struct is no action
+   lftp_api_job_t *job = &dummy_job;
+   assert(lftp_api_queue_add(ctx, id, &a, -1, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   a = sleep_action(0);
+   job = &dummy_job;
+   assert(lftp_api_queue_add(ctx, id, &a, -2, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   job = &dummy_job;
+   assert(lftp_api_queue_add(ctx, "", &a, -1, &job) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0);
+   a = mkdir_action("s999", one_dir, 1);
+   job = &dummy_job;
+   assert(lftp_api_queue_add(ctx, id, &a, -1, &job) == LFTP_API_ERR_NOT_FOUND);
+   assert(job == 0);
+   check_items(ctx, id, 0, 0);
+   assert(lftp_api_job_list(ctx, 0, 0, &job, &count) == LFTP_API_OK);
+   assert(job == 0 && count == 0);
+
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_queue_items(ctx, id, -1, 0, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   job = &dummy_job;
+   count = 7;
+   assert(lftp_api_queue_items(ctx, id, 0, -1, &job, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(job == 0 && count == 0);
+   assert(lftp_api_queue_set_parallel(ctx, id, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_set_parallel(ctx, id, 17) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // only a job that waits in a queue can be moved or removed
+   char direct[64], item[64];
+   start_job_id(ctx, sleep_action(3600000), LFTP_API_JOB_RUNNING, direct, sizeof(direct));
+   assert(lftp_api_queue_move(ctx, direct, id, 0) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_queue_remove(ctx, direct) == LFTP_API_ERR_CONFLICT);
+   add_item(ctx, id, sleep_action(0), -1, item, sizeof(item));
+   assert(lftp_api_queue_move(ctx, item, "queue-999", 0) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_queue_move(ctx, item, 0, -2) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_queue_remove(ctx, "core-999") == LFTP_API_ERR_NOT_FOUND);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// A whole life in C: fill a frozen queue, edit it, let it run, delete it.
+static void test_m4_queue_life()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_queue_t *made = 0;
+   assert(lftp_api_queue_create(ctx, "night", 0, 1, &made) == LFTP_API_OK);
+   assert(made != 0 && !strncmp(made->queue_id, "queue-", 6) && !strcmp(made->name, "night"));
+   assert(made->frozen == 1 && made->parallel == 1 && made->waiting == 0 && made->active == 0);
+   char id[64], other[64];
+   copy_text(id, sizeof(id), made->queue_id);
+   create_queue(ctx, 0, 2, 0, other, sizeof(other));
+   assert(strcmp(id, other) != 0);
+
+   // ids in the order a, b, c; the queue holds c, a, b
+   char a[64], b[64], c[64];
+   add_item(ctx, id, sleep_action(3600000), -1, a, sizeof(a));
+   add_item(ctx, id, sleep_action(0), 99, b, sizeof(b));
+   add_item(ctx, id, sleep_action(0), 0, c, sizeof(c));
+   const char *const added[] = { c, a, b };
+   check_items(ctx, id, added, 3);
+   lftp_api_job_t *page = 0;
+   size_t page_count = 0;
+   assert(lftp_api_queue_items(ctx, id, 1, 1, &page, &page_count) == LFTP_API_OK);
+   assert(page_count == 1 && !strcmp(page[0].job_id, a));
+   lftp_api_job_array_free(page, page_count);
+   assert(lftp_api_queue_items(ctx, id, 3, 0, &page, &page_count) == LFTP_API_OK);
+   assert(page == 0 && page_count == 0);
+
+   assert(lftp_api_queue_move(ctx, c, 0, -1) == LFTP_API_OK);
+   assert(!strcmp(lftp_api_last_error_message(ctx), ""));
+   const char *const moved[] = { a, b, c };
+   check_items(ctx, id, moved, 3);
+   assert(lftp_api_queue_move(ctx, c, "", 0) == LFTP_API_OK);   // "" is the same queue too
+   check_items(ctx, id, added, 3);
+   assert(lftp_api_queue_remove(ctx, c) == LFTP_API_OK);
+   assert(job_state(ctx, c) == LFTP_API_JOB_CANCELLED);   // the record stays
+   assert(lftp_api_queue_remove(ctx, c) == LFTP_API_ERR_CONFLICT);
+   const char *const left[] = { a, b };
+   check_items(ctx, id, left, 2);
+
+   // a frozen queue starts nothing
+   int frozen = 0, parallel = 0;
+   long long waiting = 0, active = 0;
+   (void)lftp_api_ctx_step(ctx);
+   read_queue(ctx, id, &frozen, &parallel, &waiting, &active);
+   assert(frozen == 1 && parallel == 1 && waiting == 2 && active == 0);
+   // started, one at a time: the long sleep first
+   assert(lftp_api_queue_start(ctx, id) == LFTP_API_OK);
+   assert(job_state(ctx, a) == LFTP_API_JOB_WAITING);   // only a step starts items
+   (void)lftp_api_ctx_step(ctx);
+   assert(job_state(ctx, a) == LFTP_API_JOB_RUNNING && job_state(ctx, b) == LFTP_API_JOB_WAITING);
+   assert(lftp_api_queue_move(ctx, a, other, 0) == LFTP_API_ERR_CONFLICT);
+   read_queue(ctx, id, &frozen, &parallel, &waiting, &active);
+   assert(frozen == 0 && waiting == 1 && active == 1);
+   // a second place lets the other one run beside it
+   assert(lftp_api_queue_set_parallel(ctx, id, 2) == LFTP_API_OK);
+   lftp_api_job_t *done = wait_job(ctx, b);
+   assert(done->state == LFTP_API_JOB_DONE);
+   assert(!strcmp(done->queue_id, id) && !strcmp(done->schedule_id, ""));
+   assert(job_state(ctx, a) == LFTP_API_JOB_RUNNING);
+
+   // freezing lets the running one go on; a moved item runs in its new queue
+   assert(lftp_api_queue_freeze(ctx, id) == LFTP_API_OK);
+   char d[64], e[64];
+   add_item(ctx, id, sleep_action(0), -1, d, sizeof(d));
+   add_item(ctx, id, sleep_action(3600000), -1, e, sizeof(e));
+   assert(lftp_api_queue_move(ctx, d, other, -1) == LFTP_API_OK);
+   lftp_api_job_t *job = wait_job(ctx, d);
+   assert(job->state == LFTP_API_JOB_DONE && !strcmp(job->queue_id, other));
+   lftp_api_job_free(job);
+   assert(job_state(ctx, a) == LFTP_API_JOB_RUNNING && job_state(ctx, e) == LFTP_API_JOB_WAITING);
+
+   // deleting cancels what waits; the running job goes on and keeps the id
+   assert(lftp_api_queue_delete(ctx, id) == LFTP_API_OK);
+   assert(job_state(ctx, e) == LFTP_API_JOB_CANCELLED);
+   job = get_job(ctx, a);
+   assert(job->state == LFTP_API_JOB_RUNNING);
+   assert(!strcmp(job->queue_id, id) && !strcmp(job->schedule_id, ""));
+   lftp_api_job_free(job);
+   assert(lftp_api_queue_delete(ctx, id) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_queue_items(ctx, id, 0, 0, &page, &page_count) == LFTP_API_ERR_NOT_FOUND);
+   lftp_api_queue_t *queues = 0;
+   size_t count = 0;
+   assert(lftp_api_queue_list(ctx, &queues, &count) == LFTP_API_OK);
+   assert(count == 1 && !strcmp(queues[0].queue_id, other) && !strcmp(queues[0].name, ""));
+   assert(queues[0].parallel == 2 && queues[0].frozen == 0);
+
+   // copies stay valid without the context
+   lftp_api_ctx_destroy(ctx);
+   assert(!strcmp(made->name, "night") && !strcmp(queues[0].name, "") && !strcmp(done->label, "sleep 0s"));
+   lftp_api_queue_free(made);
+   lftp_api_queue_array_free(queues, count);
+   lftp_api_job_free(done);
+}
+
+// File system items: the session calls cancel what waits, and a context can be
+// destroyed with queued and running items.
+static void test_m4_queue_fs_items()
+{
+   lftp_api_ctx_t *observer = lftp_api_ctx_create();
+   assert(observer != 0);
+   (void)lftp_api_ctx_step(observer);
+   const int before = task_count(observer);
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char sid[64], other[64], id[64], first[64], second[64], third[64];
+   open_url(ctx, ftp_url, sid, sizeof(sid));
+   open_url(ctx, ftp_url, other, sizeof(other));
+   create_queue(ctx, "q", 1, 0, id, sizeof(id));
+   add_item(ctx, id, mkdir_action(sid, one_dir, 1), -1, first, sizeof(first));
+   add_item(ctx, id, mkdir_action(sid, one_dir, 1), -1, second, sizeof(second));
+   add_item(ctx, id, mkdir_action(other, one_dir, 1), -1, third, sizeof(third));
+   (void)lftp_api_ctx_step(ctx);
+   assert(job_state(ctx, first) == LFTP_API_JOB_RUNNING);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   assert(job_state(ctx, first) == LFTP_API_JOB_CANCELLED);
+   assert(job_state(ctx, second) == LFTP_API_JOB_CANCELLED);
+   assert(job_state(ctx, third) == LFTP_API_JOB_WAITING);
+   (void)lftp_api_ctx_step(ctx);
+   assert(job_state(ctx, third) == LFTP_API_JOB_RUNNING);
+   add_item(ctx, id, mkdir_action(other, one_dir, 1), -1, second, sizeof(second));
+   (void)lftp_api_ctx_step(ctx);   // the connections are under way
+   assert(task_count(observer) > before);
+   lftp_api_ctx_destroy(ctx);
+   assert(task_count(observer) == before);
+   (void)lftp_api_ctx_step(observer);
+   lftp_api_ctx_destroy(observer);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -3346,5 +3769,10 @@ int main(int argc, char **argv)
    test_m4_fs_job_results();
    test_m4_session_calls_cancel_jobs();
    test_m4_destroy_with_jobs();
+   test_m4_queue_null_guards_and_free_helpers();
+   test_m4_queue_calls_seal();
+   test_m4_queue_refusals();
+   test_m4_queue_life();
+   test_m4_queue_fs_items();
    return 0;
 }

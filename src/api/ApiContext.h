@@ -70,7 +70,8 @@ public:
    const SessionSlotService &Sessions() const { return sessions; }
    // Starting an operation does not seal by itself: the caller calls Seal() first.
    FilesystemService &Filesystem() { return filesystem; }
-   // For reads and release, which do not seal; the job calls that seal are below.
+   // For reads and release, which do not seal; the job and queue calls that seal
+   // are below.
    JobQueueService &Jobs() { return jobs; }
    ApiEventBus &Events() { return events; }
    const ApiSessionObserver &SessionWatch() const { return session_watch; }
@@ -146,6 +147,17 @@ public:
    ApiStatus KillJob(const char *job_id);
    ApiStatus SuspendJob(const char *job_id);
    ApiStatus ResumeJob(const char *job_id);
+
+   // Every queue call that changes something seals the policy first; the reads go
+   // through Jobs().
+   ApiStatus CreateQueue(const char *name, int parallel, bool frozen, ApiQueueInfo *out);
+   ApiStatus DeleteQueue(const char *queue_id);
+   ApiStatus AddItem(const char *queue_id, const lftp_api_action_t *action, long position, ApiJobInfo *out);
+   ApiStatus MoveItem(const char *job_id, const char *to_queue_id, long position);
+   ApiStatus DeleteItem(const char *job_id);
+   ApiStatus FreezeQueue(const char *queue_id);
+   ApiStatus StartQueue(const char *queue_id);
+   ApiStatus SetParallel(const char *queue_id, int n);
 };
 
 } // namespace lftp_api
