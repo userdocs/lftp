@@ -410,7 +410,9 @@ lftp_api_err_t lftp_api_cache_configure(
  * when the operation started: after lftp_api_session_cd() (or a login) the same
  * text names another file, which matters for rm, mv and the other changes. Make
  * the changes while the session's directory is still the same, or give the read an
- * absolute path, so that the paths it returns are absolute too.
+ * absolute path, so that the paths it returns are absolute too. "~" and a path
+ * that began with "~/" are read from the home directory of the user who is logged
+ * in, so after a login as another user they name another file as well.
  *
  * Limits (0 selects the default; a negative value or one above the maximum is
  * LFTP_API_ERR_INVALID_ARGUMENT, but a cat max_bytes above its maximum is
@@ -636,7 +638,10 @@ typedef struct lftp_api_fs_cat_params {
    ambiguous about count as of unknown type and are refused.
 
    In a pattern a backslash makes the next character a plain one: a leading "\~"
-   is a name in the current directory, not the home, and it is read as "./~". */
+   is a name in the current directory, not the home, and it is read as "./~". In
+   rm and mmv a "/" at the end of a pattern that has a wildcard matches directories
+   only, and never a symbolic link, also not one to a directory (glob returns
+   those). Without a wildcard that "/" is ignored: "link/" is the link itself. */
 typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */
    const char *const *paths;
    size_t path_count;
