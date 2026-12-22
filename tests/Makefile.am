@@ -1,6 +1,6 @@
 check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
 if WITH_API
-  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote
+  check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote api-jobs
 endif
 check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
 
@@ -60,6 +60,10 @@ if WITH_API
   api_fs_remote_SOURCES = api-fs-remote.cc
   api_fs_remote_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
   api_fs_remote_LDADD = $(top_builddir)/src/liblftp-api.la $(PROTO_FTP) $(PROTO_HTTP) $(PROTO_SFTP) $(PROTO_FISH) $(LIBJOBS) $(LIBTASKS)
+
+  api_jobs_SOURCES = api-jobs.cc
+  api_jobs_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
+  api_jobs_LDADD = $(top_builddir)/src/liblftp-api.la $(LIBJOBS) $(LIBTASKS)
 endif
 
 check_LTLIBRARIES = module1.la

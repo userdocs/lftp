@@ -44,6 +44,8 @@ set(liblftp_api_la_SOURCES
   api/BookmarkAliasCacheService.cc
   api/ApiText.h
   api/ApiText.cc
+  api/ApiEventBus.h
+  api/ApiEventBus.cc
   api/FsPath.h
   api/FsPath.cc
   api/ConfinedDir.h

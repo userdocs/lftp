@@ -1,6 +1,6 @@
 # Native `lftp` API — Milestone 4 (Jobs, Typed Queues, Scheduling & Events) Implementation Plan
 
-> **Reviewed once (opus/high, 2026-12-22), findings worked in. Do not implement before the user approves it.** Task steps are at brief level; exact test code is written per task.
+> **Reviewed once (opus/high), findings worked in, approved by the user on 2026-12-22.** Task steps are at brief level; exact test code is written per task.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -197,9 +197,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiEventBus.{h,cc}`, `tests/api-jobs.cc`; change the build lists and `tools/dev/cmake-gate.sh` (totals).
 
-- [ ] Tests first: order and sequence numbers; overwriting with the right `lost`; a cursor from the future; mask; memory limit with long texts; progress replacement; nothing stored while disabled.
-- [ ] Implement `Enable`, `Disable`, `Publish`, `Read`.
-- [ ] Gates: all. Commit.
+- [x] Tests first: order and sequence numbers; overwriting with the right `lost`; a cursor from the future; mask; memory limit with long texts; progress replacement; nothing stored while disabled.
+- [x] Implement `Enable`, `Disable`, `Publish`, `Read`.
+- [x] Gates: all. Commit.
 
 ### Task 2A: A given directory and validate-only in `FilesystemService`
 
