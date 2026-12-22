@@ -406,6 +406,7 @@ void FsMutateOperation::Unfollowed(const FsScanNode &node)
 bool FsMutateOperation::StageDest()
 {
    if(!look_started) {
+      Backend()->SetListForChange(false);
       ApiStatus st = StartLook(dest_resolved, false, 0);
       if(!st.ok()) {
          Stop(st);
@@ -500,6 +501,7 @@ bool FsMutateOperation::StageScanParent()
    xstring parent, leaf;
    fs_split(operands[operand_at]->resolved, parent, leaf);
    if(!look_started) {
+      Backend()->SetListForChange(false);
       ApiStatus st = StartLook(parent.length() > 0 ? parent.get() : ".", false,
                                Record().kind == LFTP_API_FS_CHMOD ? static_cast<unsigned>(FileInfo::MODE) : 0u);
       if(!st.ok()) {

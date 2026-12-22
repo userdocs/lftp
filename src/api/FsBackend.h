@@ -88,6 +88,15 @@ public:
    // directory or a redirect as a plain name (HTTP). The next StartList takes the request
    // and clears it. Does nothing by default.
    virtual void SetNameFromServer() {}
+   // For the next StartList(), which takes the request and clears it: a change will
+   // be decided from this listing. It is read from the server, never from the cache,
+   // and over FTP and FISH an entry that the text of the listing is ambiguous about
+   // has an unknown type: a name that is there twice as two kinds of thing, anything
+   // but a link with " -> " in its name, a directory whose name starts with a space.
+   // `entering`: the change goes into this directory on the word of an earlier
+   // listing, so over FISH the server is asked first and a symbolic link is not
+   // listed (the listing is then empty, without "."). Does nothing by default.
+   virtual void SetListForChange(bool /*entering*/) {}
    // A regular file from `offset` on. Poll() gives FS_READY once the file is open
    // (and refused or missing otherwise); Read() then delivers its bytes. A local
    // backend opens and checks the file on the first Poll(); a remote one asks

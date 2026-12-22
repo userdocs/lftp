@@ -55,6 +55,20 @@ static bool passes_root_tilde(const char *cwd, const char *path)
    return false;
 }
 
+// True for an entry of a listing made from lines of text whose type a change must
+// not rely on (see FsBackend::SetListForChange).
+static bool entry_is_ambiguous(const FileInfo &fi)
+{
+   if(fi.ambiguous)
+      return true;
+   const char *name = fi.name;
+   if(!name)
+      return false;
+   if(!fi.TypeIs(FileInfo::SYMLINK) && strstr(name, " -> "))
+      return true;
+   return fi.TypeIs(FileInfo::DIRECTORY) && name[0] == ' ';
+}
+
 static bool is_http_family(const char *proto)
 {
    return !strcmp(proto, "http") || !strcmp(proto, "https") || !strcmp(proto, "hftp");
@@ -71,7 +85,8 @@ ApiStatus RemoteFsBackend::CheckAddressable(const char *path, const char *field)
 }
 
 RemoteFsBackend::RemoteFsBackend(FileAccess *access)
-   : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false)
+   : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false),
+     change_next(false), enter_next(false), distrust(false)
 {
    // A session opened without the final "/" has a "file" as its directory, and HTTP reads
    // a relative path next to it. From here on that is the directory itself, so that a
@@ -84,6 +99,8 @@ RemoteFsBackend::RemoteFsBackend(FileAccess *access)
    }
    // Also when the caller forgot: a hostile listing must not open another site.
    fa->RestrictRedirects();
+   // Nor may a name in a FISH listing end it.
+   fa->MarkListEnd();
 }
 
 RemoteFsBackend::~RemoteFsBackend()
@@ -108,6 +125,12 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    info.unset();
    result.unset();
    fa->Close();
+   const bool for_change = change_next;
+   const bool entering = change_next && enter_next;
+   change_next = enter_next = false;
+   const char *proto = fa->GetProto();
+   distrust = for_change && (!strcmp(proto, "ftp") || !strcmp(proto, "ftps") || !strcmp(proto, "fish"));
+   fa->RefuseLinks(entering);
    const ApiStatus allowed = CheckAddressable(resolved, "path");
    if(!allowed.ok()) {
       name_from_server = false;
@@ -118,7 +141,7 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    GetFileInfo *g = new GetFileInfo(ref, resolved, itself);
    g->DontPrependPath();
    g->Need(need);
-   g->UseCache(!refresh);
+   g->UseCache(!refresh && !for_change);
    if(name_from_server && itself)
       g->NameFromServer();
    name_from_server = false;
@@ -134,6 +157,7 @@ ApiStatus RemoteFsBackend::StartRead(const char *resolved, long long offset)
    body.unset();
    result.unset();
    fa->Close();
+   fa->RefuseLinks(false);
    state = IDLE;
    if(offset < 0)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "offset is negative", "offset");
@@ -175,6 +199,8 @@ ApiStatus RemoteFsBackend::StartMutation(const FsMutation &m)
    if(!allowed.ok())
       return allowed;
    fa->SetCwd(origin);
+   // A server's chmod follows a symbolic link, whatever a listing said before.
+   fa->RefuseLinks(m.kind == FsMutation::CHANGE_MODE);
    switch(m.kind) {
    case FsMutation::MAKE_DIR:
       fa->Mkdir(m.path, m.parents);
@@ -305,6 +331,8 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
          xstring plain(name + 2);
          copy->SetName(plain);
       }
+      if(distrust && entry_is_ambiguous(*copy))
+         copy->SetType(FileInfo::UNKNOWN);
       out->Add(copy);
    }
    result.unset();
@@ -365,6 +393,9 @@ FileAccess *RemoteFsBackend::TakeAccess()
    Abort();
    // A full buffer of an IOBufferFileAccess leaves the connection suspended.
    fa->ResumeSlave();
+   // Whoever gets it next asks for itself.
+   fa->MarkListEnd(false);
+   fa->RefuseLinks(false);
    return fa.borrow();
 }
 

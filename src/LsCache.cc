@@ -86,6 +86,8 @@ void LsCache::Add(const FileAccess *p_loc,const char *a,int m,int e,const char *
 {
    if(!strcmp(p_loc->GetProto(),"file"))
       return;  // don't cache local objects
+   if(p_loc->LinksRefused())
+      return;  // a refused link lists as empty: that is not the content of the path
    if(l == 0 &&
 	 !res_cache_empty_listings.QueryBool(p_loc->GetHostName()))
       return;

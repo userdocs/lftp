@@ -621,6 +621,14 @@ typedef struct lftp_api_fs_cat_params {
    everything in it, also what the server's index does not show; an entry that
    the index shows as a file is asked about before it is removed or moved by mmv.
 
+   Over FISH the server is asked about every directory that such a change walks
+   before it is entered (not those written above the path that was given, or
+   before the first wildcard of a pattern), and before every chmod: a symbolic
+   link is not gone into and its mode is not changed. Over FTP the types come
+   from the server's listing, so a server that sends newlines in names raw can be
+   misled by whoever can create files there; entries that its listing is
+   ambiguous about count as of unknown type and are refused.
+
    In a pattern a backslash makes the next character a plain one: a leading "\~"
    is a name in the current directory, not the home, and it is read as "./~". */
 typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */

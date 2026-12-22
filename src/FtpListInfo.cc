@@ -110,7 +110,7 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 	    if(info && info->name.length()>1)
 	       info->name.chomp('/');
 	    if(info && !strchr(info->name,'/'))
-	       set[i]->Add(info);
+	       set[i]->AddListed(info);
 	    else
 	       delete info;
 
@@ -135,7 +135,7 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 	 if(info && info->name.length()>1)
 	    info->name.chomp('/');
 	 if(info && !strchr(info->name,'/'))
-	    (*the_set)->Add(info);
+	    (*the_set)->AddListed(info);
 	 else
 	    delete info;
       }
@@ -209,7 +209,7 @@ FileSet *FtpListInfo::ParseShortList(const char *buf,int len)
 	 FileInfo *fi=new FileInfo(line);
 	 if(type!=fi->UNKNOWN)
 	    fi->SetType(type);
-	 set->Add(fi);
+	 set->AddListed(fi);
       }
    }
    return set;

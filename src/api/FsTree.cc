@@ -420,6 +420,11 @@ bool FsTreeScan::BeginListing(Frame &f, ApiStatus *st)
    if(left < 1)
       left = 1;   // 0 would mean "no limit"; one entry more than 0 is a cut all the same
    backend.SetScanLimit(left, sink.BudgetBytes(), entry_overhead);
+   if(strict_listing) {
+      // A walk that changes things. Every directory it opens was named by a listing,
+      // except the base of a pattern, which the client typed.
+      backend.SetListForChange(!(pattern_mode && f.is_start));
+   }
    *st = backend.StartList(f.resolved, false, refresh, need);
    return st->ok();
 }

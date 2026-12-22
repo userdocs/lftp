@@ -84,6 +84,11 @@ public:
 
    int rank;
 
+   // A listing read from text holds this name twice, as two kinds of thing: a
+   // line of it may be forged (a name with a line break). Set by AddListed(),
+   // carried by copies and merges; the command line does not look at it.
+   bool ambiguous;
+
    void Init();
    FileInfo() { Init(); }
    FileInfo(const FileInfo &fi);
@@ -173,6 +178,7 @@ public:
    int	 curr_pct() const { return count()==0 ? 100 : ind*100/count(); }
 
    void	 Add(FileInfo *);
+   void	 AddListed(FileInfo *);	 // Add() for a line of a listing, see FileInfo::ambiguous
    void	 Merge(const FileSet *);
    void	 Merge_insert(const FileSet *set);
    void	 SubtractSame(const FileSet *,int ignore);

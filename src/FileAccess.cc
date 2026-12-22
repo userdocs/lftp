@@ -71,6 +71,8 @@ void FileAccess::Init()
    norest_manual=false;
    fragile=false;
    restrict_redirects=false;
+   mark_list_end=false;
+   refuse_links=false;
 
    entity_size=NO_SIZE;
    entity_date=NO_DATE;
@@ -98,6 +100,8 @@ FileAccess::FileAccess(const FileAccess *fa)
    portname.set(fa->portname);
    vproto.set(fa->vproto);
    restrict_redirects=fa->restrict_redirects;
+   mark_list_end=fa->mark_list_end;
+   refuse_links=fa->refuse_links;
 }
 
 FileAccess::~FileAccess()

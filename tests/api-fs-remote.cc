@@ -4346,6 +4346,634 @@ static void test_fish_recursive_hidden_and_indented()
    }
 }
 
+// ---------------------------------------------------------------------------
+// A listing is text that whoever creates files there can forge (a name with a
+// line break is printed raw)
+// ---------------------------------------------------------------------------
+
+// fish-root/precious/keep.txt is what must survive; victim/ is what gets changed.
+static void fish_trap_tree(const Dirs &d)
+{
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/precious"), 0700) == 0);
+   write_file(d.sub("fish-root/precious/keep.txt"), "keep");
+   assert(chmod(d.sub("fish-root/precious/keep.txt"), 0600) == 0);
+   assert(mkdir(d.sub("fish-root/victim"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/victim/real"), 0700) == 0);
+   write_file(d.sub("fish-root/victim/real/x"), "x");
+   assert(mkdir(d.sub("fish-root/dest"), 0700) == 0);
+}
+
+// A link in victim/ with an old date, so that `ls` prints its year.
+static void add_victim_link(const Dirs &d, const char *name, const char *target)
+{
+   xstring path;
+   path.setf("%s/fish-root/victim/%s", d.root.get(), name);
+   assert(symlink(target, path) == 0);
+   struct timespec times[2];
+   times[0].tv_sec = times[1].tv_sec = static_cast<time_t>(MOCK_MTIME);
+   times[0].tv_nsec = times[1].tv_nsec = 0;
+   assert(utimensat(AT_FDCWD, path, times, AT_SYMLINK_NOFOLLOW) == 0);
+}
+
+static void add_victim_file(const Dirs &d, const char *name)
+{
+   xstring path;
+   path.setf("%s/fish-root/victim/%s", d.root.get(), name);
+   write_file(path, "forged");
+}
+
+static bool sentinel_untouched(const Dirs &d)
+{
+   struct stat st;
+   if(lstat(d.sub("fish-root/precious"), &st) != 0 || (st.st_mode & 07777) != 0700)
+      return false;
+   if(lstat(d.sub("fish-root/precious/keep.txt"), &st) != 0 || (st.st_mode & 07777) != 0600)
+      return false;
+   return lstat(d.sub("fish-root/dest/keep.txt"), &st) != 0;
+}
+
+enum trap_op_t { TRAP_RM, TRAP_CHMOD, TRAP_MRM, TRAP_MMV, TRAP_OPS };
+
+// The four operations that walk victim/.
+static void run_trap(RemoteFixture &f, const char *sid, ScanRun &r, int op)
+{
+   switch(op) {
+   case TRAP_RM:
+      s_rm(f, sid, r, "victim", false, true);
+      break;
+   case TRAP_CHMOD:
+      s_chmod(f, sid, r, "victim", "750");
+      break;
+   case TRAP_MRM:
+      s_rm(f, sid, r, "victim/*", true, true);
+      break;
+   default:
+      s_mmv(f, sid, r, "victim/*/*", "dest");
+      break;
+   }
+}
+
+// Every operation ran, reports the entry at `link_path` and left the sentinel alone.
+static void check_trapped(const ScanRun &r, const Dirs &d, const char *link_path, int op, int trap)
+{
+   const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
+                   && has_error(r, link_path, LFTP_API_ERR_REMOTE_PROTOCOL) && sentinel_untouched(d);
+   if(!ok) {
+      (void)fprintf(stderr, "trap %d, operation %d, sentinel %s\n", trap, op,
+                    sentinel_untouched(d) ? "untouched" : "CHANGED");
+      show_run(r);
+   }
+   CHECK(ok);
+}
+
+// An `ls` that puts one space, not two, before a year: lftp's parser then eats the
+// first space of a name that starts with one.
+static const char *const one_space_year_ls = "#!/bin/sh\n/bin/ls \"$@\" | sed 's/\\([0-9]\\)  \\(2020\\) /\\1 \\2 /'\n";
+
+// The forged directory line and the real link it hides behind: the same name, a link
+// whose name is cut at " -> ", and a link whose name loses its first space.
+static void test_fish_forged_directory_line()
+{
+   static const struct {
+      const char *link, *forged;
+      bool odd_ls;
+   } traps[] = {
+      { "link", "a\ndrwxr-xr-x 2 u g 40 Jan  1  2020 link", false },
+      { "a -> b", "0\ndrwxr-xr-x 2 u g 40 Jan  1  2020 a -> b", false },
+      { " link", "a\ndrwxr-xr-x 2 u g 40 Jan  1 10:00  link", true },
+   };
+   for(int t = 0; t < 3; t++) {
+      for(int op = 0; op < TRAP_OPS; op++) {
+         Dirs d;
+         fish_trap_tree(d);
+         add_victim_link(d, traps[t].link, "../precious");
+         add_victim_file(d, traps[t].forged);
+         xstring script;
+         if(traps[t].odd_ls)
+            make_fish_script_with_ls(d, d.sub("fish-root"), one_space_year_ls, script);
+         else
+            make_fish_script(d, d.sub("fish-root"), script);
+         set_fish_program(script);
+         RemoteFixture f;
+         xstring sid;
+         open_mock_verified(f, "fish", sid);
+         ScanRun r;
+         run_trap(f, sid, r, op);
+         xstring link_path;
+         link_path.setf("victim/%s", traps[t].link);
+         check_trapped(r, d, link_path, op, t);
+         close_session(f, sid);
+      }
+   }
+}
+
+// The server itself is asked: here the listing simply lies about a link, so nothing
+// in its text can tell.
+static void test_fish_server_refuses_linked_directories()
+{
+   static const char *const link_as_dir = "#!/bin/sh\n/bin/ls \"$@\" | sed 's/^l\\(.*\\) -> .*$/d\\1/'\n";
+   for(int op = 0; op < TRAP_OPS; op++) {
+      Dirs d;
+      fish_trap_tree(d);
+      add_victim_link(d, "link", "../precious");
+      xstring script;
+      make_fish_script_with_ls(d, d.sub("fish-root"), link_as_dir, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      ScanRun r;
+      run_trap(f, sid, r, op);
+      if(op == TRAP_MRM) {
+         // a directory that a pattern matched and that cannot be read ends the
+         // operation before anything is changed
+         struct stat st;
+         CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 0));
+         CHECK(sentinel_untouched(d) && lstat(d.sub("fish-root/victim/real/x"), &st) == 0);
+      } else {
+         check_trapped(r, d, "victim/link", op, 0);
+      }
+      close_session(f, sid);
+   }
+   // the link itself as the start, after a read that has put its target's listing
+   // into the cache; and a matched directory of a pattern
+   Dirs d;
+   fish_trap_tree(d);
+   add_victim_link(d, "link", "../precious");
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"), link_as_dir, script);
+   set_fish_program(script);
+   assert(ResMgr::Set("cache:cache-empty-listings", 0, "yes") == 0);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   ApiFsOperation listed = run_list(f, sid, list_params("victim/link"), id);
+   CHECK(listed.state == LFTP_API_FS_DONE && listed.entry_count == 1);
+   static const struct {
+      const char *operand;
+      bool pattern;
+   } starts[] = { { "victim/link", false }, { "victim/link/", false }, { "victim/li*", true }, { "victim/li*/*", true } };
+   for(size_t i = 0; i < sizeof(starts) / sizeof(starts[0]); i++) {
+      ScanRun r;
+      s_rm(f, sid, r, starts[i].operand, starts[i].pattern, true);
+      const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && sentinel_untouched(d);
+      if(!ok) {
+         (void)fprintf(stderr, "operand %s\n", starts[i].operand);
+         show_run(r);
+      }
+      CHECK(ok);
+   }
+   // the refusals have not become what a read of the link gives
+   listed = run_list(f, sid, list_params("victim/link"), id);
+   CHECK(listed.state == LFTP_API_FS_DONE && listed.entry_count == 1);
+   close_session(f, sid);
+   assert(ResMgr::Set("cache:cache-empty-listings", 0, "no") == 0);
+}
+
+// A chmod follows a link on the server: it is guarded there, single and recursive.
+static void test_fish_chmod_never_follows()
+{
+   struct stat st;
+   static const char *const link_as_file = "#!/bin/sh\n/bin/ls \"$@\" | sed 's/^l\\(.*\\) -> .*$/-\\1/'\n";
+   // the forged line that makes the link look like a file
+   {
+      Dirs d;
+      fish_trap_tree(d);
+      add_victim_link(d, "link", "../precious/keep.txt");
+      add_victim_file(d, "a\n-rwxr-xr-x 2 u g 40 Jan  1  2020 link");
+      xstring script;
+      make_fish_script(d, d.sub("fish-root"), script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      MutCall c = m_chmod(f, sid, "victim/link", "777");
+      CHECK_CALL("chmod of a forged file line", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      CHECK(sentinel_untouched(d));
+      close_session(f, sid);
+   }
+   // a listing that lies: only the server can tell
+   {
+      Dirs d;
+      fish_trap_tree(d);
+      add_victim_link(d, "link", "../precious/keep.txt");
+      xstring script;
+      make_fish_script_with_ls(d, d.sub("fish-root"), link_as_file, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      static const char *const modes[] = { "777", "go+r" };
+      for(int i = 0; i < 2; i++) {
+         MutCall c = m_chmod(f, sid, "victim/link", modes[i]);
+         CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL) && c.op.items_ok == 0);
+         CHECK(sentinel_untouched(d));
+      }
+      ScanRun r;
+      s_chmod(f, sid, r, "victim", "750");
+      CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED
+                      && has_error(r, "victim/link", LFTP_API_ERR_REMOTE_PROTOCOL));
+      CHECK(sentinel_untouched(d));
+      // what is not a link is changed
+      MutCall c = m_chmod(f, sid, "victim/real/x", "640");
+      CHECK_CALL("chmod of a file", c, c.done());
+      CHECK(stat(d.sub("fish-root/victim/real/x"), &st) == 0 && (st.st_mode & 07777) == 0640);
+      close_session(f, sid);
+   }
+}
+
+// A shell whose input or output goes through `filter`.
+static void make_fish_script_piped(const Dirs &d, const char *dir_arg, const char *pipeline, xstring &script)
+{
+   xstring dir;
+   dir.set(dir_arg);
+   script.set(d.sub("fish-server.sh"));
+   xstring body;
+   body.setf("#!/bin/sh\necho FISH:\ncd '%s' || exit 1\n%s\n", dir.get(), pipeline);
+   write_file(script, body);
+   assert(chmod(script, 0700) == 0);
+}
+
+// --split-marker: copies stdin to stdout, and stops inside every "### 200" line, so
+// that the client reads it in pieces.
+static int split_marker_main()
+{
+   char buf[4096];
+   for(;;) {
+      const ssize_t n = read(0, buf, sizeof(buf) - 1);
+      if(n <= 0)
+         return 0;
+      buf[n] = 0;
+      ssize_t done = 0;
+      const char *mark = buf;
+      while((mark = strstr(mark, "### 200 ")) != 0) {
+         static const int cuts[] = { 2, 20 };
+         for(int i = 0; i < 2; i++) {
+            const ssize_t upto = (mark - buf) + cuts[i];
+            if(upto > n || upto <= done)
+               continue;
+            if(write(1, buf + done, static_cast<size_t>(upto - done)) < 0)
+               return 1;
+            done = upto;
+            usleep(50000);
+         }
+         mark += 8;
+      }
+      if(write(1, buf + done, static_cast<size_t>(n - done)) < 0)
+         return 1;
+   }
+}
+
+static const char *const marker_names[] = { "a.tmp", "b### 200.tmp", "c.tmp", "d.tmp" };
+// names with a whole marker line in them, one that looks like a marker with a token
+static const char *const marker_lines[] = { "b\n### 200", "b\n### 200 0123456789abcdef0123456789abcdef" };
+
+static void fish_marker_tree(const Dirs &d)
+{
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   xstring path;
+   for(size_t i = 0; i < sizeof(marker_names) / sizeof(marker_names[0]); i++) {
+      path.setf("%s/fish-root/%s", d.root.get(), marker_names[i]);
+      write_file(path, "x");
+   }
+   for(size_t i = 0; i < sizeof(marker_lines) / sizeof(marker_lines[0]); i++) {
+      path.setf("%s/fish-root/%s", d.root.get(), marker_lines[i]);
+      write_file(path, "x");
+   }
+}
+
+static void check_whole_listing(RemoteFixture &f, const char *sid, const Dirs &d)
+{
+   xstring id;
+   ApiFsOperation done = run_list(f, sid, list_params(0, false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+   for(size_t i = 0; i < sizeof(marker_names) / sizeof(marker_names[0]); i++)
+      CHECK(find_entry(list, marker_names[i]) != 0);
+   ScanRun r;
+   s_rm(f, sid, r, "*.tmp", true, false);
+   CHECK_RUN(r, run_done(r, 4));
+   struct stat st;
+   xstring path;
+   for(size_t i = 0; i < sizeof(marker_names) / sizeof(marker_names[0]); i++) {
+      path.setf("%s/fish-root/%s", d.root.get(), marker_names[i]);
+      CHECK(lstat(path, &st) != 0);
+   }
+}
+
+static void test_fish_end_marker()
+{
+   for(int split = 0; split < 2; split++) {
+      Dirs d;
+      fish_marker_tree(d);
+      xstring script;
+      if(split) {
+         xstring pipeline;
+         pipeline.setf("/bin/sh | '%s' --split-marker", g_self);
+         make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
+      } else {
+         make_fish_script(d, d.sub("fish-root"), script);
+      }
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      check_whole_listing(f, sid, d);
+      close_session(f, sid);
+   }
+}
+
+// The connection ends in the middle of a listing: what came before is not a listing,
+// also when a second try would go on where the first one stopped.
+static void test_fish_cut_listing_is_an_error()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
+   write_file(d.sub("fish-root/sub/a"), "a");
+   write_file(d.sub("fish-root/sub/b"), "b");
+   write_file(d.sub("fish-root/sub/c"), "c");
+   xstring mark, ls_body, script;
+   mark.set(d.sub("cut-once"));
+   ls_body.setf("#!/bin/sh\ncase \"$PWD\" in */sub) if [ ! -f '%s' ]; then : > '%s'; /bin/ls \"$@\" | head -4; "
+                "sleep 1; kill -9 $PPID; exit; fi;; esac\nexec /bin/ls \"$@\"\n", mark.get(), mark.get());
+   make_fish_script_with_ls(d, d.sub("fish-root"), ls_body, script);
+   set_fish_program(script);
+   (void)ResMgr::Set("net:max-retries", 0, "5");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, "1");
+   {
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      ApiFsOperation done = run_list(f, sid, list_params("sub"), id);
+      CHECK(done.state == LFTP_API_FS_FAILED);
+      done = run_list(f, sid, list_params("sub", false, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+      close_session(f, sid);
+   }
+   // cut before anything of it arrived: the listing is simply asked for again,
+   // and the marker of the first request is forgotten with its connection
+   {
+      assert(unlink(mark) == 0);
+      ls_body.setf("#!/bin/sh\ncase \"$PWD\" in */sub) if [ ! -f '%s' ]; then : > '%s'; kill -9 $PPID; exit; fi;; esac\n"
+                   "exec /bin/ls \"$@\"\n", mark.get(), mark.get());
+      xstring ls_path;
+      ls_path.set(d.sub("fake-bin/ls"));
+      write_file(ls_path, ls_body);
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      ApiFsOperation done = run_list(f, sid, list_params("sub"), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+      CHECK(access(mark, F_OK) == 0);
+      close_session(f, sid);
+   }
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
+}
+
+// What stays as it was: a link typed by the client is followed by reads and on the way
+// to what is changed; an ordinary tree is removed; a session that the API did not
+// open sends the old commands.
+static void test_fish_guard_controls()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/real"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/real/sub"), 0700) == 0);
+   write_file(d.sub("fish-root/real/sub/f"), "f");
+   write_file(d.sub("fish-root/real/x1"), "x");
+   write_file(d.sub("fish-root/real/y"), "y");
+   assert(symlink("real", d.sub("fish-root/dl")) == 0);
+   xstring log_path, pipeline, script;
+   log_path.set(d.sub("commands.log"));
+   pipeline.setf("tee -a '%s' | /bin/sh", log_path.get());
+   make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
+   set_fish_program(script);
+   struct stat st;
+   xstring text;
+   {
+      RemoteFixture f;
+      xstring sid, id, op_id;
+      open_mock_verified(f, "fish", sid);
+      ApiFsOperation done = run_list(f, sid, list_params("dl"), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+      ApiFsOperation walked = run_find(f, sid, "dl", op_id);
+      CHECK(walked.state == LFTP_API_FS_DONE && walked.items_failed == 0);
+      read_text(log_path, text);
+      CHECK(!strstr(text.get(), "[ -h "));   // a read asks nothing about links
+      CHECK(strstr(text.get(), "ls -la ; echo '### 200 ") != 0);
+
+      MutCall c = m_chmod(f, sid, "dl/y", "640");
+      CHECK_CALL("chmod below a link", c, c.done());
+      CHECK(stat(d.sub("fish-root/real/y"), &st) == 0 && (st.st_mode & 07777) == 0640);
+      ScanRun r;
+      s_rm(f, sid, r, "dl/x*", true, false);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(lstat(d.sub("fish-root/real/x1"), &st) != 0);
+      s_rm(f, sid, r, "dl/sub", false, true);
+      CHECK_RUN(r, run_done(r, 2));
+      CHECK(lstat(d.sub("fish-root/real/sub"), &st) != 0);
+      s_rm(f, sid, r, "real", false, true);
+      CHECK_RUN(r, run_done(r, 2));
+      CHECK(lstat(d.sub("fish-root/real"), &st) != 0);
+      close_session(f, sid);
+   }
+   read_text(log_path, text);
+   (void)fprintf(stderr, "commands of the API session:\n%s\n", text.get());
+
+   // the command line's session
+   assert(unlink(log_path) == 0);
+   assert(mkdir(d.sub("fish-root/cli"), 0700) == 0);
+   write_file(d.sub("fish-root/cli/f"), "f");
+   {
+      RemoteFixture f;
+      SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockclihost"));
+      CHECK(fa.get() != 0);
+      fa->Open("cli", FileAccess::LONG_LIST);
+      Buffer got;
+      int res = -1;
+      long total = 0;
+      for(int i = 0; i < PUMP_LIMIT && res != 0; i++) {
+         pump(f);
+         res = fa->Read(&got, 4096);
+         CHECK(res >= 0 || res == FileAccess::DO_AGAIN);
+         if(res > 0)
+            total += res;
+      }
+      CHECK(res == 0 && total > 0);
+      fa->Close();
+      fa->Chmod("cli/f", 0640);
+      res = FileAccess::IN_PROGRESS;
+      for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
+         pump(f);
+         res = fa->Done();
+      }
+      CHECK(res == FileAccess::OK);
+      fa->Close();
+   }
+   read_text(log_path, text);
+   CHECK(strstr(text.get(), "#LIST cli\nls -la cli; echo '### 200'\n") != 0);
+   CHECK(strstr(text.get(), "#CHMOD 0640 cli/f\nchmod 0640 cli/f; echo '### 000'\n") != 0);
+   CHECK(!strstr(text.get(), "[ -h "));
+}
+
+// Reads a whole listing of the session's directory into `text`.
+static void read_listing(RemoteFixture &f, FileAccess *fa, xstring &text)
+{
+   fa->Open("", FileAccess::LONG_LIST);
+   Buffer got;
+   text.set("");
+   int res = -1;
+   for(int i = 0; i < PUMP_LIMIT && res != 0; i++) {
+      pump(f);
+      res = fa->Read(&got, 4096);
+      CHECK(res >= 0 || res == FileAccess::DO_AGAIN);
+      if(res > 0) {
+         got.SpaceAdd(res);
+         const char *b;
+         int len;
+         got.Get(&b, &len);
+         text.append(b, len);
+         got.Skip(len);
+      }
+   }
+   CHECK(res == 0);
+   fa->Close();
+}
+
+// A listing with a marker of its own is sent only when no reply is owed any more:
+// here one is, of a chmod that was given up.
+static void test_fish_marked_listing_waits()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a"), "a");
+   xstring script, chmod_path;
+   make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nexec /bin/ls \"$@\"\n", script);
+   chmod_path.set(d.sub("fake-bin/chmod"));
+   write_file(chmod_path, "#!/bin/sh\nsleep 1\nexec /bin/chmod \"$@\"\n");
+   assert(chmod(chmod_path, 0700) == 0);
+   set_fish_program(script);
+   RemoteFixture f;
+   SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockmarkedhost"));
+   CHECK(fa.get() != 0);
+   fa->MarkListEnd();
+   xstring text;
+   read_listing(f, fa.get_non_const(), text);
+   CHECK(strstr(text.get(), " a\n") != 0);
+   fa->Chmod("a", 0640);
+   for(int i = 0; i < 300; i++) {
+      pump(f);
+      CHECK(fa->Done() == FileAccess::IN_PROGRESS);
+   }
+   fa->Close();
+   read_listing(f, fa.get_non_const(), text);
+   CHECK(strstr(text.get(), " a\n") != 0 && !strstr(text.get(), "###"));
+   fa->Chmod("a", 0600);
+   int res = FileAccess::IN_PROGRESS;
+   for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
+      pump(f);
+      res = fa->Done();
+   }
+   CHECK(res == FileAccess::OK);
+   fa->Close();
+}
+
+// Lines of an `ls` listing that are read as entries: a name that is there twice as
+// two kinds of thing is marked, and the mark survives a copy and a merge; two
+// listings that differ about a name mark nothing.
+static void test_listed_duplicates_are_marked()
+{
+   FileSet one, other;
+   FileInfo *fi = new FileInfo("n");
+   fi->SetType(FileInfo::NORMAL);
+   one.AddListed(fi);
+   fi = new FileInfo("n");
+   fi->SetType(FileInfo::NORMAL);
+   one.AddListed(fi);
+   CHECK(one.count() == 1 && !one[0]->ambiguous);
+   fi = new FileInfo("n");
+   fi->SetType(FileInfo::SYMLINK);
+   other.AddListed(fi);
+   one.Merge(&other);
+   CHECK(!one[0]->ambiguous);
+   one.Merge_insert(&other);
+   CHECK(!one[0]->ambiguous);
+   fi = new FileInfo("n");
+   fi->SetType(FileInfo::DIRECTORY);
+   one.AddListed(fi);
+   CHECK(one.count() == 1 && one[0]->ambiguous);
+   FileInfo copy(*one[0]);
+   CHECK(copy.ambiguous);
+   FileSet merged;
+   merged.Add(new FileInfo("n"));
+   merged.Merge(&one);
+   CHECK(merged[0]->ambiguous);
+}
+
+static void ftp_trap_tree(MockFtpServer &srv, const char *link, const char *target, const char *forged,
+                          bool link_listed = true)
+{
+   srv.tree.AddDir("/home/alice/precious", 0700);
+   srv.tree.AddFile("/home/alice/precious/keep.txt", "keep", 0600);
+   srv.tree.AddFile("/home/alice/victim/real/x", "x");
+   srv.tree.AddDir("/home/alice/dest");
+   xstring path;
+   path.setf("/home/alice/victim/%s", link);
+   srv.tree.AddLink(path, target)->hidden = !link_listed;
+   srv.tree.AddRaw("/home/alice/victim", forged);
+}
+
+// The same over FTP, where only the listing can be judged.
+static void test_ftp_forged_listing_line()
+{
+   // The last one stands for a link whose own line is read as another name: only the
+   // forged line has this one.
+   static const struct {
+      const char *link, *forged;
+      bool listed;
+   } traps[] = {
+      { "link", "a\ndrwxr-xr-x 2 u g 40 Jan  1  2020 link", true },
+      { "a -> b", "0\ndrwxr-xr-x 2 u g 40 Jan  1  2020 a -> b", true },
+      { " link", "a\ndrwxr-xr-x 2 u g 40 Jan  1  2020  link", true },
+      { " link", "a\ndrwxr-xr-x 2 u g 40 Jan  1  2020  link", false },
+   };
+   for(int t = 0; t < 4; t++) {
+      for(int op = 0; op < TRAP_OPS; op++) {
+         MockFtpServer srv;
+         ftp_trap_tree(srv, traps[t].link, "../precious", traps[t].forged, traps[t].listed);
+         RemoteFixture f;
+         xstring sid;
+         open_alice(f, srv, sid);
+         ScanRun r;
+         run_trap(f, sid, r, op);
+         xstring link_path;
+         link_path.setf("victim/%s", traps[t].link);
+         const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
+                         && has_error(r, link_path, LFTP_API_ERR_REMOTE_PROTOCOL) && !srv.Saw("keep.txt")
+                         && exists_in(srv, "/home/alice/precious/keep.txt");
+         if(!ok) {
+            (void)fprintf(stderr, "trap %d, operation %d\n", t, op);
+            show_run(r);
+         }
+         CHECK(ok);
+         close_session(f, sid);
+      }
+   }
+   // a single chmod of a link that a forged line shows as a file
+   MockFtpServer srv;
+   ftp_trap_tree(srv, "link", "../precious/keep.txt", "a\n-rwxr-xr-x 2 u g 40 Jan  1  2020 link");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   MutCall c = m_chmod(f, sid, "victim/link", "777");
+   CHECK_CALL("ftp chmod of a forged file line", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(!srv.Saw("CHMOD"));
+   close_session(f, sid);
+}
+
 static void test_http_recursive()
 {
    MockHttpServer srv;
@@ -6207,6 +6835,8 @@ int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
       return mock_sftp_main(argv[2]);
+   if(argc >= 2 && !strcmp(argv[1], "--split-marker"))
+      return split_marker_main();
    // `api-fs-remote NAME` runs only the test NAME
    if(argc >= 2 && strncmp(argv[1], "--", 2) != 0)
       g_only = argv[1];
@@ -6291,6 +6921,15 @@ int main(int argc, char **argv)
    RUN(test_sftp_pattern_over_a_refused_directory);
    RUN(test_fish_recursive);
    RUN(test_fish_recursive_hidden_and_indented);
+   RUN(test_fish_forged_directory_line);
+   RUN(test_fish_server_refuses_linked_directories);
+   RUN(test_fish_chmod_never_follows);
+   RUN(test_fish_end_marker);
+   RUN(test_fish_cut_listing_is_an_error);
+   RUN(test_fish_guard_controls);
+   RUN(test_fish_marked_listing_waits);
+   RUN(test_listed_duplicates_are_marked);
+   RUN(test_ftp_forged_listing_line);
    RUN(test_http_recursive);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);

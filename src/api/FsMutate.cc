@@ -624,6 +624,7 @@ bool FsMutateOperation::StageChmodParent()
    xstring parent, leaf;
    fs_split(it.m.path, parent, leaf);
    if(!look_started) {
+      Backend()->SetListForChange(false);
       ApiStatus st = StartLook(parent.length() > 0 ? parent.get() : ".", false, FileInfo::MODE);
       if(!st.ok()) {
          ItemFail(st);
@@ -679,6 +680,7 @@ bool FsMutateOperation::StageTargetParent()
    xstring parent, leaf;
    fs_split(it.m.path2, parent, leaf);
    if(!look_started) {
+      Backend()->SetListForChange(false);
       ApiStatus st = StartLook(parent.length() > 0 ? parent.get() : ".", false, 0);
       if(!st.ok()) {
          ItemFail(st);

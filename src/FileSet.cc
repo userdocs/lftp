@@ -84,6 +84,7 @@ void  FileInfo::MergeInfo(const FileInfo& f,unsigned dif)
       SetGroup(f.group);
    if(dif&NLINKS)
       SetNlink(f.nlinks);
+   ambiguous|=f.ambiguous;
 }
 
 void FileInfo::SetUser(const char *u)
@@ -122,6 +123,18 @@ void FileSet::Add(FileInfo *fi)
       return;
    }
    add_before(pos,fi);
+}
+
+void FileSet::AddListed(FileInfo *fi)
+{
+   if(fi->name)
+   {
+      const int pos=FindGEIndByName(fi->name);
+      if(pos<fnum && !strcmp(files[pos]->name,fi->name)
+      && ((files[pos]->defined&fi->TYPE)!=(fi->defined&fi->TYPE) || files[pos]->filetype!=fi->filetype))
+	 fi->ambiguous=true;	// Add() hands the mark to the entry it keeps
+   }
+   Add(fi);
 }
 
 void FileSet::Sub(int i)
@@ -853,12 +866,14 @@ void FileInfo::Init()
    need=0;
    user=0; group=0;
    rank=0;
+   ambiguous=false;
 }
 
 FileInfo::FileInfo(const FileInfo &fi)
 {
    Init();
    name.set(fi.name);
+   ambiguous=fi.ambiguous;
    symlink.set(fi.symlink);
    user=fi.user;
    group=fi.group;

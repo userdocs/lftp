@@ -205,7 +205,8 @@ public:
    // result (for the memory limit) and the FileInfo bits the backend must supply.
    void SetLimits(long depth_cap_value, long max_entries_value, long long entry_overhead_value);
    void SetNeed(unsigned bits) { need = bits; }
-   // For a walk whose names are changed: see fs_check_listing().
+   // For a walk whose names are changed: see fs_check_listing() and
+   // FsBackend::SetListForChange().
    void SetStrictListing() { strict_listing = true; }
    // Visits the start path, then its tree. `resolved` is for the backend, `typed`
    // names the start as an operand ("" for the session's directory).

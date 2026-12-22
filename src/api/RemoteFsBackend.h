@@ -55,6 +55,8 @@ class RemoteFsBackend : public FsBackend {
    Ref<FileSet> result;
    bool was_dir;
    bool name_from_server;   // see SetNameFromServer()
+   bool change_next, enter_next;   // see SetListForChange()
+   bool distrust;                  // of the running listing: TakeList() marks ambiguous entries
 
    RemoteFsBackend(const RemoteFsBackend &);
    RemoteFsBackend &operator=(const RemoteFsBackend &);
@@ -80,6 +82,7 @@ public:
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need);
    void SetNameFromServer() { name_from_server = true; }
+   void SetListForChange(bool entering) { change_next = true; enter_next = entering; }
    ApiStatus StartRead(const char *resolved, long long offset);
    // The change is one FileAccess request in the directory the operation started
    // in. A name that starts with "~" (or is in URL form) goes as "./name". The error

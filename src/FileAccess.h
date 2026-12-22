@@ -161,6 +161,8 @@ protected:
    bool norest_manual;
    bool fragile;
    bool restrict_redirects;
+   bool mark_list_end;	// see MarkListEnd()
+   bool refuse_links;	// see RefuseLinks()
 
    int	priority;   // higher priority can take over other session.
    int	last_priority;
@@ -207,6 +209,15 @@ public:
    // its URL has this object's own protocol, host and port. Copied by Clone().
    void RestrictRedirects(bool y=true) { restrict_redirects=y; }
    bool RedirectsRestricted() const { return restrict_redirects; }
+   // For the API's clones; off for the command line. Only FISH reads them.
+   // MarkListEnd: the line that ends a listing carries a token of its own, new
+   // for each listing, so that no name in the listing can end it.
+   // RefuseLinks: the server is asked before a listing and before a chmod, and a
+   // symbolic link is not listed (the reply is empty) and its mode not changed.
+   // Both are copied by Clone(); LsCache keeps no listing made under RefuseLinks.
+   void MarkListEnd(bool y=true) { mark_list_end=y; }
+   void RefuseLinks(bool y=true) { refuse_links=y; }
+   bool LinksRefused() const { return refuse_links; }
    // Drop credentials this object's site has left in process-wide caches
    // other than LsCache (see HttpAuth). Empty unless a protocol keeps any.
    virtual void ForgetCredentials() {}

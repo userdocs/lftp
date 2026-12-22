@@ -23,6 +23,7 @@
 #include "trio.h"
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <assert.h>
 #include <time.h>
@@ -35,6 +36,9 @@
 #define super SSH_Access
 
 #define max_buf 0x10000
+
+// What the server answers a chmod of a symbolic link under RefuseLinks().
+static const char link_refused[]="lftp: the mode of a symbolic link is not changed";
 
 void Fish::GetBetterConnection(int level)
 {
@@ -232,6 +236,9 @@ int Fish::Do()
 	 if(!RespQueueIsEmpty())
 	    break;
       }
+      // A listing with an end marker of its own is read with no reply ahead of it.
+      if(mark_list_end && (mode==LONG_LIST || mode==LIST) && !RespQueueIsEmpty())
+	 break;
       SendMethod();
       if(mode==LONG_LIST || mode==LIST || mode==QUOTE_CMD)
       {
@@ -293,6 +300,8 @@ void Fish::MoveConnectionHere(Fish *o)
    RespQueue.move_here(o->RespQueue);
    timeout_timer.Reset(o->timeout_timer);
    set_real_cwd(o->real_cwd);
+   list_marker.set(o->list_marker);   // goes with RespQueue
+   list_at_bol=o->list_at_bol;
    state=CONNECTED;
    o->Disconnect();
    if(!home)
@@ -303,6 +312,11 @@ void Fish::MoveConnectionHere(Fish *o)
 void Fish::DisconnectLL()
 {
    super::DisconnectLL();
+   // The end marker has not arrived: what was handed out is not the whole listing,
+   // and a new one cannot go on where it stopped.
+   if(list_marker && (mode==LONG_LIST || mode==LIST) && pos>0)
+      SetError(FATAL,"the connection ended before the listing did");
+   list_marker.set(0);
    EmptyRespQueue();
    EmptyPathQueue();
    state=DISCONNECTED;
@@ -316,6 +330,7 @@ void Fish::Init()
    state=DISCONNECTED;
    max_send=0;
    eof=false;
+   list_at_bol=true;
 }
 
 Fish::Fish() : SSH_Access("FISH:")
@@ -403,20 +418,10 @@ void Fish::SendMethod()
       PushDirectory(file);
       break;
    case LONG_LIST:
-      if(!encode_file)
-	 e=file;
-      Send("#LIST %s\n"
-	   "ls -la %s; echo '### 200'\n",e,e);
-      PushExpect(EXPECT_DIR);
-      real_pos=0;
+      SendList("ls -la",encode_file?e:file.get());
       break;
    case LIST:
-      if(!encode_file)
-	 e=file;
-      Send("#LIST %s\n"
-	   "ls -a %s; echo '### 200'\n",e,e);
-      PushExpect(EXPECT_DIR);
-      real_pos=0;
+      SendList("ls -a",encode_file?e:file.get());
       break;
    case RETRIEVE:
       if(pos>0)
@@ -509,8 +514,14 @@ void Fish::SendMethod()
       PushExpect(EXPECT_DEFAULT);
       break;
    case CHANGE_MODE:
-      Send("#CHMOD %04o %s\n"
-	   "chmod %04o %s; echo '### 000'\n",chmod_mode,e,chmod_mode,e);
+      if(LinksRefused())
+	 // chmod follows a symbolic link: the server is asked first
+	 Send("#CHMOD %04o %s\n"
+	      "if [ -h %s ]; then echo '%s'; else chmod %04o %s; fi; echo '### 000'\n",
+	      chmod_mode,e,e,link_refused,chmod_mode,e);
+      else
+	 Send("#CHMOD %04o %s\n"
+	      "chmod %04o %s; echo '### 000'\n",chmod_mode,e,chmod_mode,e);
       PushExpect(EXPECT_DEFAULT);
       break;
    case LINK:
@@ -537,6 +548,92 @@ void Fish::SendMethod()
    case CLOSED:
       abort();
    }
+}
+
+// Sends a listing command. `e` is the argument as the command line has it.
+void Fish::SendList(const char *ls,const char *e)
+{
+   xstring path,guard("");
+   if(LinksRefused())
+   {
+      // The server is asked about the directory by its own path: a "/" at the
+      // end would follow the link that is asked about.
+      const char *dir=(file && file[0]) ? dir_file(cwd,file) : cwd.path.get();
+      size_t len=strlen(dir);
+      while(len>1 && dir[len-1]=='/')
+	 len--;
+      xstring plain;
+      plain.nset(dir,len);
+      path.set(shell_encode(plain));
+      e=path;
+      guard.vset("[ -h ",e," ] || ",NULL);
+   }
+   // Without mark_list_end nothing is waiting for a marker here: a marked listing
+   // that is still being drained keeps its own.
+   if(mark_list_end)
+   {
+      list_at_bol=true;
+      MakeListMarker();
+   }
+   Send("#LIST %s\n"
+	"%s%s %s; echo '%s'\n",e,guard.get(),ls,e,mark_list_end?list_marker.get():"### 200");
+   PushExpect(EXPECT_DIR);
+   real_pos=0;
+}
+
+// "### 200 " and 32 hex digits that nothing on the server can know beforehand:
+// lftp's random() (seeded with time and pid only) with the system's random
+// bytes, where there are any, on top.
+void Fish::MakeListMarker()
+{
+   unsigned char token[16];
+   random_init();
+   for(unsigned i=0; i<sizeof(token); i++)
+      token[i]=random()/13%256;
+   int fd=open("/dev/urandom",O_RDONLY);
+   if(fd!=-1)
+   {
+      unsigned char more[sizeof(token)];
+      if(read(fd,more,sizeof(more))==(int)sizeof(more))
+      {
+	 for(unsigned i=0; i<sizeof(token); i++)
+	    token[i]^=more[i];
+      }
+      close(fd);
+   }
+   list_marker.set("### 200 ");
+   for(unsigned i=0; i<sizeof(token); i++)
+      list_marker.appendf("%02x",token[i]);
+}
+
+// How many bytes at the front of the buffer are certainly the listing: up to a line
+// that is the end marker (then *full) or may become it when more has arrived.
+int Fish::ListDataSize(const char *b,int len,bool *full) const
+{
+   *full=false;
+   const int mark_len=list_marker.length();
+   const char *p=b;
+   const char *const end=b+len;
+   bool bol=list_at_bol;
+   while(p<end)
+   {
+      if(bol)
+      {
+	 const int have=end-p;
+	 if(!memcmp(p,list_marker,have<mark_len?have:mark_len)
+	 && (have<=mark_len || p[mark_len]=='\n'))
+	 {
+	    *full=(have>mark_len);
+	    return p-b;
+	 }
+      }
+      const char *nl=(const char*)memchr(p,'\n',end-p);
+      if(!nl)
+	 break;
+      p=nl+1;
+      bol=true;
+   }
+   return len;
 }
 
 int Fish::ReplyLogPriority(int code)
@@ -612,7 +709,14 @@ int Fish::HandleReplies()
    recv_buf->Skip(s);
 
    int code=-1;
-   if(s>7 && !memcmp(line,"### ",4)) {
+   if(list_marker) {
+      // The reply being read is a listing with its own marker: every other line is
+      // data, also one that looks like a reply code.
+      if(line.eq(list_marker.get())) {
+	 code=200;
+	 list_marker.set(0);
+      }
+   } else if(s>7 && !memcmp(line,"### ",4)) {
       if(sscanf(line+4,"%3d",&code)!=1)
 	 code=-1;
    }
@@ -729,7 +833,7 @@ int Fish::HandleReplies()
       break;
    case EXPECT_DEFAULT:
       if(message)
-	 SetError(NO_FILE,message);
+	 SetError(message.eq(link_refused)?NO_ACCESS:NO_FILE,message);
       break;
    case EXPECT_STOR_PRELIMINARY:
       if(message)
@@ -831,6 +935,23 @@ int Fish::Read(Buffer *buf,int size)
 	 if(real_pos+size1>entity_size)
 	    size1=entity_size-real_pos;
       }
+      else if(list_marker)
+      {
+	 bool full;
+	 size1=ListDataSize(buf1,size1,&full);
+	 if(size1==0)
+	 {
+	    if(full)
+	    {
+	       state=WAITING;
+	       if(HandleReplies()==MOVED)
+		  current->Timeout(0);
+	    }
+	    else if(recv_buf->Eof())
+	       Disconnect();
+	    return DO_AGAIN;
+	 }
+      }
       else
       {
 	 const char *end=memstr(buf1,size1,"### ");
@@ -870,15 +991,18 @@ int Fish::Read(Buffer *buf,int size)
 	 off_t to_skip=pos-real_pos;
 	 if(to_skip>size1)
 	    to_skip=size1;
+	 list_at_bol=(buf1[to_skip-1]=='\n');
 	 recv_buf->Skip(to_skip);
 	 real_pos+=to_skip;
 	 goto get_again;
       }
       if(size>size1)
 	 size=size1;
+      const bool ends_line=(size>0 && buf1[size-1]=='\n');   // before the buffers move
       size=buf->MoveDataHere(recv_buf,size);
       if(size<=0)
 	 return DO_AGAIN;
+      list_at_bol=ends_line;
       pos+=size;
       real_pos+=size;
       rate_limit->BytesGot(size);
@@ -1183,7 +1307,7 @@ static FileSet *ls_to_FileSet(const char *b,int len)
       if(!f)
 	 continue;
 
-      set->Add(f);
+      set->AddListed(f);
    }
    // Remote shell output must not introduce path components into file names.
    set->ExcludeCompound();
