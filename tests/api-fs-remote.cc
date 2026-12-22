@@ -7741,6 +7741,822 @@ static void test_http_propfind_cd_home_rm()
    assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
 }
 
+// ---------------------------------------------------------------------------
+// A given directory and validate-only
+// ---------------------------------------------------------------------------
+
+enum change_t { C_RM, C_RM_R, C_MRM, C_MRM_R, C_RMDIR, C_CHMOD, C_CHMOD_R, C_MV, C_MMV, C_LN, C_MKDIR, C_COUNT };
+
+// `a`: the path or pattern (MV: from, LN: target); `b`: MV to, MMV dest_dir, LN link_path.
+static ApiStatus start_change(FilesystemService &fs, const char *sid, change_t c, const char *a, const char *b,
+                              const FsStartOptions *opt, ApiFsOperation *out)
+{
+   const char *paths[1] = { a };
+   if(c == C_MKDIR)
+      return fs.StartMkdir(sid, paths_params(paths, 1), out, opt);
+   if(c == C_RMDIR)
+      return fs.StartRmdir(sid, paths_params(paths, 1), out, opt);
+   if(c == C_RM || c == C_RM_R || c == C_MRM || c == C_MRM_R) {
+      lftp_api_fs_rm_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.paths = paths;
+      p.path_count = 1;
+      p.recursive = c == C_RM_R || c == C_MRM_R;
+      p.patterns = c == C_MRM || c == C_MRM_R;
+      return fs.StartRm(sid, p, out, opt);
+   }
+   if(c == C_CHMOD || c == C_CHMOD_R) {
+      lftp_api_fs_chmod_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.paths = paths;
+      p.path_count = 1;
+      p.mode = b ? b : "700";
+      p.recursive = c == C_CHMOD_R;
+      return fs.StartChmod(sid, p, out, opt);
+   }
+   if(c == C_MV) {
+      lftp_api_fs_mv_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.from = a;
+      p.to = b;
+      return fs.StartMv(sid, p, out, opt);
+   }
+   if(c == C_MMV) {
+      lftp_api_fs_mmv_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.patterns = paths;
+      p.pattern_count = 1;
+      p.dest_dir = b;
+      return fs.StartMmv(sid, p, out, opt);
+   }
+   lftp_api_fs_ln_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.target = a;
+   p.link_path = b;
+   p.symbolic = 1;
+   return fs.StartLn(sid, p, out, opt);
+}
+
+static MutCall change(RemoteFixture &f, const char *sid, change_t c, const char *a, const char *b,
+                      const FsStartOptions *opt)
+{
+   MutCall m;
+   ApiFsOperation started;
+   m.st = start_change(f.fs, sid, c, a, b, opt, &started);
+   m.ran = m.st.ok();
+   if(m.ran) {
+      xstring id(S(started.op_id));
+      m.op = wait_op(f, id);
+      assert(f.fs.ReleaseOperation(id).ok());
+   }
+   return m;
+}
+
+static void cd_to(RemoteFixture &f, const char *sid, const char *path)
+{
+   ApiSessionInfo info;
+   ApiStatus st = f.sessions.ChangeRemoteDir(sid, path, false, &info);
+   if(!st.ok())
+      (void)fprintf(stderr, "cd %s: %d %s\n", path, static_cast<int>(st.code), S(st.message));
+   CHECK(st.ok());
+}
+
+static void session_is_at(RemoteFixture &f, const char *sid, const char *dir)
+{
+   ApiSessionInfo info;
+   assert(f.sessions.GetSession(sid, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), dir);
+}
+
+// The same entries below ROOT/a (the given directory) and ROOT/b (the session's).
+static void twin_tree(MockTree &t, const char *root)
+{
+   static const char *const sides[] = { "a", "b" };
+   for(int i = 0; i < 2; i++) {
+      xstring p;
+      p.setf("%s/%s/f1", root, sides[i]);
+      t.AddFile(p, "1", 0644);
+      p.setf("%s/%s/f2", root, sides[i]);
+      t.AddFile(p, "2", 0644);
+      p.setf("%s/%s/d/x", root, sides[i]);
+      t.AddFile(p, "x", 0644);
+      p.setf("%s/%s/e", root, sides[i]);
+      t.AddDir(p);
+      p.setf("%s/%s/dest", root, sides[i]);
+      t.AddDir(p);
+   }
+   xstring p;
+   p.setf("%s/b/only-b", root);
+   t.AddFile(p, "b", 0644);
+}
+
+struct GivenCase {
+   change_t c;
+   int http;                  // HTTP has this change
+   const char *a, *b;
+   const char *gone, *made;   // below the directory the change acts in; 0: none
+};
+
+static const GivenCase given_cases[] = {
+   { C_RM, 1, "f1", 0, "f1", 0 },
+   { C_RM_R, 1, "d", 0, "d", 0 },
+   { C_MRM, 1, "f*", 0, "f1", 0 },
+   { C_MRM_R, 1, "d*", 0, "d", 0 },
+   { C_RMDIR, 0, "e", 0, "e", 0 },
+   { C_MV, 1, "f1", "moved", "f1", "moved" },
+   { C_MMV, 1, "f*", "dest", "f1", "dest/f1" },
+   { C_LN, 0, "f1", "lnk", 0, "lnk" },
+   { C_MKDIR, 1, "new", 0, 0, "new" },
+   { C_CHMOD, 0, "f1", "700", 0, 0 },
+   { C_CHMOD_R, 0, "d", "700", 0, 0 },
+};
+
+static const char *at(const char *root, const char *side, const char *name)
+{
+   xstring &p = xstring::get_tmp(root);
+   return p.append('/').append(side).append('/').append(name).get();
+}
+
+static void check_twin_result(const MockTree &t, const char *root, const GivenCase &g)
+{
+   if(g.gone) {
+      CHECK(!t.Has(at(root, "a", g.gone)));
+      CHECK(t.Has(at(root, "b", g.gone)));
+   }
+   if(g.made) {
+      CHECK(t.Has(at(root, "a", g.made)));
+      CHECK(!t.Has(at(root, "b", g.made)));
+   }
+   if(g.c == C_CHMOD || g.c == C_CHMOD_R) {
+      CHECK(t.Find(at(root, "a", g.a))->mode == 0700);
+      CHECK(t.Find(at(root, "b", g.a))->mode != 0700);
+   }
+}
+
+// After the change the session is where it was, and reads show that directory.
+static void check_session_untouched(RemoteFixture &f, const char *sid, const char *dir)
+{
+   session_is_at(f, sid, dir);
+   xstring id;
+   ApiFsOperation done = run_list(f, sid, list_params(0, false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   CHECK(find_entry(fetch_entries(f, id), "only-b") != 0);
+}
+
+static void test_given_cwd_ftp_and_http()
+{
+   for(int http = 0; http < 2; http++) {
+      const char *root = http ? "/pub" : "/home/alice";
+      for(size_t i = 0; i < sizeof(given_cases) / sizeof(given_cases[0]); i++) {
+         const GivenCase &g = given_cases[i];
+         if(http && !g.http)
+            continue;
+         MockFtpServer ftp;
+         MockHttpServer web;
+         RemoteFixture f;
+         xstring url, sid, dir_a, dir_b;
+         dir_a.setf("%s/a", root);
+         dir_b.setf("%s/b", root);
+         if(http) {
+            twin_tree(web.tree, root);
+            f.servers.http = &web;
+            http_url(web, "", "/pub/a/", url);
+         } else {
+            twin_tree(ftp.tree, root);
+            f.servers.ftp = &ftp;
+            ftp_url(ftp, "alice", "goodpass", url);
+         }
+         open_session(f, url, sid);
+         cd_to(f, sid, dir_a);
+         FileAccess::Path captured;
+         assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+         cd_to(f, sid, dir_b);
+         ApiSessionInfo before;
+         assert(f.sessions.GetSession(sid, &before).ok());
+         FsStartOptions opt;
+         opt.cwd = &captured;
+         MutCall c = change(f, sid, g.c, g.a, g.b, &opt);
+         CHECK_CALL(g.a, c, c.done());
+         check_twin_result(http ? web.tree : ftp.tree, root, g);
+         check_session_untouched(f, sid, S(before.remote_cwd));
+         close_session(f, sid);
+      }
+   }
+}
+
+static void test_given_cwd_fish()
+{
+   for(size_t i = 0; i < sizeof(given_cases) / sizeof(given_cases[0]); i++) {
+      const GivenCase &g = given_cases[i];
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      static const char *const dirs[] = { "a", "a/d", "a/e", "a/dest", "b", "b/d", "b/e", "b/dest" };
+      for(size_t k = 0; k < sizeof(dirs) / sizeof(dirs[0]); k++) {
+         xstring rel;
+         rel.setf("fish-root/%s", dirs[k]);
+         assert(mkdir(d.sub(rel), 0700) == 0);
+         assert(chmod(d.sub(rel), 0755) == 0);
+      }
+      static const char *const files[] = { "a/f1", "a/f2", "a/d/x", "b/f1", "b/f2", "b/d/x", "b/only-b" };
+      for(size_t k = 0; k < sizeof(files) / sizeof(files[0]); k++) {
+         xstring rel;
+         rel.setf("fish-root/%s", files[k]);
+         write_file(d.sub(rel), "x");
+         assert(chmod(d.sub(rel), 0644) == 0);
+      }
+      xstring script, root;
+      root.set(d.sub("fish-root"));
+      make_fish_script(d, root, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid, dir_a, dir_b;
+      open_mock_verified(f, "fish", sid);
+      dir_a.setf("%s/a", root.get());
+      dir_b.setf("%s/b", root.get());
+      cd_to(f, sid, dir_a);
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+      cd_to(f, sid, dir_b);
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      MutCall c = change(f, sid, g.c, g.a, g.b, &opt);
+      CHECK_CALL(g.a, c, c.done());
+      if(g.gone) {
+         CHECK(!file_exists(at(root, "a", g.gone)));
+         CHECK(file_exists(at(root, "b", g.gone)));
+      }
+      if(g.made) {
+         CHECK(file_exists(at(root, "a", g.made)));
+         CHECK(!file_exists(at(root, "b", g.made)));
+      }
+      if(g.c == C_CHMOD || g.c == C_CHMOD_R) {
+         struct stat sb;
+         CHECK(stat(at(root, "a", g.a), &sb) == 0 && (sb.st_mode & 0777) == 0700);
+         CHECK(stat(at(root, "b", g.a), &sb) == 0 && (sb.st_mode & 0777) != 0700);
+      }
+      check_session_untouched(f, sid, dir_b);
+      close_session(f, sid);
+   }
+}
+
+// Every SFTP connection to the mock has a tree of its own: the request log tells.
+static void test_given_cwd_sftp()
+{
+   static const struct {
+      change_t c;
+      const char *a, *b, *request;
+   } cases[] = {
+      { C_RM, "inner.txt", 0, "REMOVE /home/test/sub/inner.txt\n" },
+      { C_RM_R, "inner.txt", 0, "REMOVE /home/test/sub/inner.txt\n" },
+      { C_MRM, "inner*", 0, "REMOVE /home/test/sub/inner.txt\n" },
+      { C_MV, "inner.txt", "moved", "/home/test/sub/moved" },
+      { C_MMV, "inner*", "/home/test", "RENAME /home/test/sub/inner.txt" },
+      { C_LN, "inner.txt", "lnk", "/home/test/sub/lnk" },
+      { C_MKDIR, "new", 0, "MKDIR /home/test/sub/new\n" },
+      { C_CHMOD, "inner.txt", "600", "SETSTAT /home/test/sub/inner.txt\n" },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      Dirs d;
+      set_sftp_program("plain", d.sub("sftp.log"));
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      cd_to(f, sid, "/home/test/sub");
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+      cd_to(f, sid, "/home/test");
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      MutCall c = change(f, sid, cases[i].c, cases[i].a, cases[i].b, &opt);
+      CHECK_CALL(cases[i].a, c, c.done());
+      xstring text;
+      read_text(d.sub("sftp.log"), text);
+      CHECK(strstr(text.get(), cases[i].request) != 0);
+      session_is_at(f, sid, "/home/test");
+      xstring id;
+      ApiFsOperation done = run_list(f, sid, list_params(0, false, true), id);
+      CHECK(done.state == LFTP_API_FS_DONE && find_entry(fetch_entries(f, id), "a.txt") != 0);
+      if(cases[i].c != C_MMV)   // which moves it there
+         CHECK(find_entry(fetch_entries(f, id), "inner.txt") == 0);
+      close_session(f, sid);
+   }
+}
+
+// What may not be changed when the change acts in ".../a" and the session is at ".../a/b".
+// '@' stands for the given directory.
+static const struct ProtectedCase {
+   change_t c;
+   int http;
+   const char *a, *b;
+} protected_cases[] = {
+   { C_RM, 1, "b", 0 },
+   { C_RMDIR, 0, "b", 0 },
+   { C_CHMOD, 0, "b", 0 },
+   { C_CHMOD_R, 0, "b", 0 },
+   { C_RM_R, 1, "b", 0 },
+   { C_RM_R, 1, "b/", 0 },
+   { C_RM_R, 1, "./b", 0 },
+   { C_RM_R, 1, ".//b/.", 0 },
+   { C_RM_R, 1, "@/b", 0 },
+   { C_RM_R, 1, "@//./b/", 0 },
+   { C_RM_R, 1, "../a", 0 },
+   { C_RM_R, 1, "@/b/../b", 0 },
+   { C_MV, 1, "b", "moved" },
+   { C_MRM, 1, "*", 0 },
+   { C_MRM_R, 1, "*", 0 },
+   { C_MRM_R, 1, "@/b*", 0 },
+   { C_MMV, 1, "b*", "dest" },
+};
+
+static void with_given(const char *text, const char *given, xstring &out)
+{
+   if(text[0] == '@') {
+      out.set(given);
+      out.append(text + 1);
+   } else {
+      out.set(text);
+   }
+}
+
+static void protected_tree(MockTree &t, const char *root)
+{
+   xstring p;
+   p.setf("%s/a/b/keep", root);
+   t.AddFile(p, "k");
+   p.setf("%s/a/c/x", root);
+   t.AddFile(p, "x");
+   p.setf("%s/a/f1", root);
+   t.AddFile(p, "1");
+   p.setf("%s/a/dest", root);
+   t.AddDir(p);
+}
+
+static void protected_untouched(const MockTree &t, const char *root)
+{
+   CHECK(t.Has(at(root, "a", "b/keep")) && t.Has(at(root, "a", "f1")) && t.Has(at(root, "a", "c/x")));
+   CHECK(!t.Has(at(root, "a", "dest/b")) && !t.Has(at(root, "a", "moved")));
+}
+
+// `given_text` and `session_text` are what "cd" is told, so that "~/..." can be tried.
+static void protected_run(bool http, bool verified, const char *given_text, const char *session_text,
+                          const ProtectedCase &pc)
+{
+   const char *root = http ? "/pub" : "/home/alice";
+   MockFtpServer ftp;
+   MockHttpServer web;
+   RemoteFixture f;
+   xstring url, sid, a, b;
+   if(http) {
+      protected_tree(web.tree, root);
+      f.servers.http = &web;
+      http_url(web, "", "/pub/a/", url);
+   } else {
+      protected_tree(ftp.tree, root);
+      f.servers.ftp = &ftp;
+      ftp_url(ftp, "alice", "goodpass", url);
+   }
+   if(verified)
+      open_verified(f, url, sid);
+   else
+      open_session(f, url, sid);
+   cd_to(f, sid, given_text);
+   FileAccess::Path captured;
+   assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+   cd_to(f, sid, session_text);
+   FsStartOptions opt;
+   opt.cwd = &captured;
+   with_given(pc.a, given_text, a);
+   with_given(api_nz(pc.b), given_text, b);
+   MutCall c = change(f, sid, pc.c, a, pc.b ? b.get() : 0, &opt);
+   if(!c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT))
+      (void)fprintf(stderr, "http %d verified %d given %s session %s case %d \"%s\"\n", http, verified, given_text,
+                    session_text, static_cast<int>(pc.c), a.get());
+   CHECK_CALL("protected", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   protected_untouched(http ? web.tree : ftp.tree, root);
+   // a sibling of the session's directory is not protected
+   c = change(f, sid, C_RM_R, "c", 0, &opt);
+   CHECK_CALL("sibling", c, c.done());
+   CHECK(!(http ? web.tree : ftp.tree).Has(at(root, "a", "c")));
+   close_session(f, sid);
+}
+
+static void test_given_cwd_protected()
+{
+   for(size_t i = 0; i < sizeof(protected_cases) / sizeof(protected_cases[0]); i++) {
+      const ProtectedCase &pc = protected_cases[i];
+      for(int verified = 0; verified < 2; verified++) {
+         protected_run(false, verified != 0, "/home/alice/a", "/home/alice/a/b", pc);
+         if(pc.http)
+            protected_run(true, verified != 0, "/pub/a", "/pub/a/b", pc);
+      }
+   }
+   // "~" forms on a session that has not connected: compared once the home is known
+   static const ProtectedCase few[] = {
+      { C_RM_R, 0, "b", 0 },
+      { C_MV, 0, "b", "moved" },
+      { C_MRM_R, 0, "*", 0 },
+      { C_MMV, 0, "b*", "dest" },
+      { C_CHMOD_R, 0, "b", 0 },
+   };
+   for(size_t i = 0; i < sizeof(few) / sizeof(few[0]); i++) {
+      for(int verified = 0; verified < 2; verified++) {
+         protected_run(false, verified != 0, "/home/alice/a", "~/a/b", few[i]);
+         protected_run(false, verified != 0, "~/a", "/home/alice/a/b", few[i]);
+         protected_run(false, verified != 0, "~/a", "~/a/b", few[i]);
+      }
+   }
+}
+
+// The home is never told: a directory given by "~" cannot be compared, so nothing is changed.
+// And on an FTP server another case of the session's directory may name it.
+static void test_given_cwd_unknown_and_alias()
+{
+   for(int i = 0; i < 2; i++) {
+      MockFtpServer srv;
+      protected_tree(srv.tree, "/home/alice");
+      srv.no_pwd = i == 0;
+      RemoteFixture f;
+      f.servers.ftp = &srv;
+      xstring url, sid;
+      ftp_url(srv, "alice", "goodpass", url);
+      open_session(f, url, sid);
+      cd_to(f, sid, "/home/alice/a");
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+      cd_to(f, sid, i == 0 ? "~/a/b" : "/home/alice/a/b");
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      static const char *const by_case[] = { "B", "/HOME/alice/a/b", "b." };
+      for(size_t k = 0; k < (i == 0 ? 1 : sizeof(by_case) / sizeof(by_case[0])); k++) {
+         // (a scan of a name the server does not have ends with NOT_FOUND before the check)
+         MutCall c = change(f, sid, i == 0 ? C_RM_R : C_RM, i == 0 ? "b" : by_case[k], 0, &opt);
+         CHECK_CALL("cannot tell", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+         c = change(f, sid, C_MV, i == 0 ? "b" : by_case[k], "moved", &opt);
+         CHECK_CALL("cannot tell, mv", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      }
+      CHECK(!ftp_changed(srv));
+      close_session(f, sid);
+   }
+   // SFTP and FISH: the same rules
+   for(int verified = 0; verified < 2; verified++) {
+      Dirs d;
+      set_sftp_program("plain", d.sub("sftp.log"));
+      RemoteFixture f;
+      xstring sid;
+      if(verified)
+         open_mock_verified(f, "sftp", sid);
+      else
+         open_session(f, "sftp://test:pw@mockgiven", sid);
+      cd_to(f, sid, "/home/test");
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+      cd_to(f, sid, "~/sub");
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      static const change_t ops[] = { C_RM, C_RMDIR, C_CHMOD_R, C_RM_R, C_MV };
+      for(size_t k = 0; k < sizeof(ops) / sizeof(ops[0]); k++) {
+         MutCall c = change(f, sid, ops[k], "sub", ops[k] == C_MV ? "moved" : 0, &opt);
+         CHECK_CALL("sftp protected", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      }
+      MutCall c = change(f, sid, C_MRM_R, "*", 0, &opt);
+      CHECK_CALL("sftp protected match", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      xstring text;
+      read_text(d.sub("sftp.log"), text);
+      CHECK(!strstr(text.get(), "REMOVE ") && !strstr(text.get(), "RMDIR ") && !strstr(text.get(), "RENAME ")
+            && !strstr(text.get(), "SETSTAT "));
+      c = change(f, sid, C_RM, "a.txt", 0, &opt);
+      CHECK_CALL("sftp rm beside", c, c.done());
+      close_session(f, sid);
+   }
+   {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/a"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/a/b"), 0700) == 0);
+      write_file(d.sub("fish-root/a/b/keep"), "k");
+      xstring script, root, a, b;
+      root.set(d.sub("fish-root"));
+      make_fish_script(d, root, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_session(f, "fish://test:pw@mockgivenfish", sid);
+      a.setf("%s/a", root.get());
+      b.setf("%s/a/b", root.get());
+      cd_to(f, sid, a);
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+      cd_to(f, sid, b);
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      MutCall c = change(f, sid, C_RM_R, "b", 0, &opt);
+      CHECK_CALL("fish protected", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      c = change(f, sid, C_MRM_R, "*", 0, &opt);
+      CHECK_CALL("fish protected match", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+      CHECK(file_exists(d.sub("fish-root/a/b/keep")));
+      close_session(f, sid);
+   }
+}
+
+// An HTTP session opened as ".../pub/old" reads names in "/pub" and guards "/pub/old".
+// A captured path keeps both; the session's own such path stays guarded.
+static void test_given_cwd_http_file_form()
+{
+   for(int propfind = 0; propfind < 2; propfind++) {
+      assert(ResMgr::Set("http:use-propfind", 0, propfind ? "yes" : "no") == 0);
+      for(int captured_is_file = 0; captured_is_file < 2; captured_is_file++) {
+         MockHttpServer srv;
+         if(propfind)
+            srv.EnablePropfind();
+         srv.tree.AddFile("/pub/x", "outer");
+         srv.tree.AddFile("/pub/old/x", "inner");
+         srv.tree.AddDir("/other");
+         RemoteFixture f;
+         f.servers.http = &srv;
+         xstring url, sid;
+         http_url(srv, "", "/pub/old", url);
+         open_session(f, url, sid);
+         FileAccess::Path captured;
+         if(captured_is_file) {
+            assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+            CHECK(captured.is_file);
+            cd_to(f, sid, "/other");
+         } else {
+            captured.Set("/pub");   // the session stays at its "file" path
+         }
+         FsStartOptions opt;
+         opt.cwd = &captured;
+         MutCall c = change(f, sid, C_RM_R, "old", 0, &opt);
+         CHECK_CALL("the guarded directory", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         c = change(f, sid, C_RM_R, "/pub/old", 0, &opt);
+         CHECK_CALL("the guarded directory, absolute", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         c = change(f, sid, C_MRM_R, "o*", 0, &opt);
+         CHECK_CALL("the guarded directory, matched", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+         CHECK(srv.tree.Has("/pub/old/x"));
+         c = change(f, sid, C_RM, "x", 0, &opt);
+         CHECK_CALL("rm x", c, c.done());
+         CHECK(!srv.tree.Has("/pub/x") && srv.tree.Has("/pub/old/x"));
+         close_session(f, sid);
+      }
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// A session at "~" (HTTP opened without a path) does not make an unrelated target doubtful
+// for good: the home is known once connected.
+static void test_given_cwd_home_session()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a/f1", "1");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   url.setf("http://127.0.0.1:%d", srv.Port());
+   open_session(f, url, sid);
+   FileAccess::Path given("/pub/a");
+   FsStartOptions opt;
+   opt.cwd = &given;
+   MutCall c = change(f, sid, C_RM, "f1", 0, &opt);
+   CHECK_CALL("rm from a session at ~", c, c.done());
+   CHECK(!srv.tree.Has("/pub/a/f1"));
+   close_session(f, sid);
+}
+
+// a second argument that every change accepts
+static const char *any_second(int op)
+{
+   return op == C_CHMOD || op == C_CHMOD_R ? "700" : "g";
+}
+
+static void expect_status(const ApiStatus &st, lftp_api_err_t code, const char *field)
+{
+   if(st.code != code || strcmp(S(st.field), field) != 0)
+      (void)fprintf(stderr, "status %d \"%s\" field \"%s\", want %d \"%s\"\n", static_cast<int>(st.code),
+                    S(st.message), S(st.field), static_cast<int>(code), field);
+   CHECK(st.code == code && !strcmp(S(st.field), field));
+}
+
+static xarray_p<ApiFsOperation> &operation_scratch()
+{
+   // as entry_scratch()
+   static xarray_p<ApiFsOperation> list;
+   list.truncate();
+   return list;
+}
+
+static void test_given_cwd_bad_path()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   FileAccess::Path bad_path("/home/alice\nDELE x"), bad_url("/home/alice"), empty;
+   bad_url.url.set("ftp://h/home/alice\r\nDELE x");
+   for(int op = 0; op < C_COUNT; op++) {
+      const change_t c = static_cast<change_t>(op);
+      for(int v = 0; v < 2; v++) {
+         FsStartOptions opt;
+         opt.validate_only = v != 0;
+         ApiFsOperation out;
+         opt.cwd = &bad_path;
+         expect_status(start_change(f.fs, sid, c, "f1", any_second(op), &opt, &out), LFTP_API_ERR_INVALID_ARGUMENT, "remote_cwd");
+         opt.cwd = &bad_url;
+         expect_status(start_change(f.fs, sid, c, "f1", any_second(op), &opt, &out), LFTP_API_ERR_INVALID_ARGUMENT, "remote_cwd");
+         opt.cwd = &empty;
+         expect_status(start_change(f.fs, sid, c, "f1", any_second(op), &opt, &out), LFTP_API_ERR_INVALID_ARGUMENT, "cwd");
+         CHECK(!api_has(out.op_id));
+      }
+   }
+   xarray_p<ApiFsOperation> &ops = operation_scratch();
+   assert(f.fs.ListOperations(ops).ok() && ops.count() == 0);
+   CHECK(srv.log.length() == 0);
+   close_session(f, sid);
+}
+
+static void test_given_cwd_verifying()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url;
+   ftp_url(srv, "alice", "goodpass", url);
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   p.verify = true;
+   ApiSessionInfo info;
+   assert(f.sessions.OpenSession(p, &info).ok());
+   CHECK(info.state == LFTP_API_SESSION_VERIFYING);
+   FileAccess::Path captured("/x");
+   expect_status(f.sessions.GetRemoteCwdPath(info.session_id, &captured), LFTP_API_ERR_CONFLICT, "session_id");
+   CHECK(!captured.path);
+   FileAccess::Path given("/home/alice");
+   for(int op = 0; op < C_COUNT; op++) {
+      for(int v = 0; v < 2; v++) {
+         FsStartOptions opt;
+         opt.cwd = &given;
+         opt.validate_only = v != 0;
+         ApiFsOperation out;
+         expect_status(start_change(f.fs, info.session_id, static_cast<change_t>(op), "f1", any_second(op), &opt, &out),
+                       LFTP_API_ERR_CONFLICT, "session_id");
+      }
+   }
+   FileAccess::Path out_path;
+   CHECK(f.sessions.GetRemoteCwdPath("nope", &out_path).code == LFTP_API_ERR_NOT_FOUND);
+   CHECK(f.sessions.GetRemoteCwdPath(info.session_id, 0).code != LFTP_API_OK);
+}
+
+// Every change with every operand: validate-only answers as the start at that moment does.
+static void validate_table(RemoteFixture &f, const char *sid, const FileAccess::Path *cwd, const xstring &server_log)
+{
+   xstring too_long;
+   for(int i = 0; i < 5000; i++)
+      too_long.append('a');
+   const char *const operands[] = { "", "ftp://h/x", "a\nb", "..", "../x", "x/..", "~bob", "~bob/x", ".", "./", "/", "~",
+                                    "~/x", "/home/alice", "/home", "/HOME", "b", "f1", "a b", "*", "~/*", "/*",
+                                    too_long.get() };
+   const int count = static_cast<int>(sizeof(operands) / sizeof(operands[0]));
+   int refused = 0;
+   for(int op = 0; op < C_COUNT; op++) {
+      const change_t c = static_cast<change_t>(op);
+      const bool two = c == C_MV || c == C_MMV || c == C_LN;
+      for(int i = 0; i < count * (two ? 2 : 1); i++) {
+         const char *a = operands[i % count];
+         const char *b = 0;
+         if(two) {
+            b = "other";
+            if(i >= count) {
+               a = "f1";
+               b = operands[i % count];
+            }
+         }
+         FsStartOptions v;
+         v.cwd = cwd;
+         v.validate_only = true;
+         FsStartOptions real;
+         real.cwd = cwd;
+         const size_t logged = server_log.length();
+         ApiFsOperation validated, started;
+         const ApiStatus vs = start_change(f.fs, sid, c, a, b, &v, &validated);
+         CHECK(!api_has(validated.op_id) && server_log.length() == logged);
+         const ApiStatus rs = start_change(f.fs, sid, c, a, b, &real, &started);
+         if(vs.code != rs.code || strcmp(S(vs.field), S(rs.field)) != 0 || strcmp(S(vs.message), S(rs.message)) != 0)
+            (void)fprintf(stderr, "change %d \"%.40s\" \"%.40s\": validate %d \"%s\" \"%s\", start %d \"%s\" \"%s\"\n",
+                          op, a, api_nz(b), static_cast<int>(vs.code), S(vs.field), S(vs.message),
+                          static_cast<int>(rs.code), S(rs.field), S(rs.message));
+         CHECK(vs.code == rs.code);
+         CHECK_EQ(S(vs.field), S(rs.field));
+         CHECK_EQ(S(vs.message), S(rs.message));
+         if(rs.ok()) {
+            xstring id(S(started.op_id));
+            (void)wait_op(f, id);
+            assert(f.fs.ReleaseOperation(id).ok());
+         } else {
+            refused++;
+         }
+      }
+      // chmod with a mode that is none
+      if(c == C_CHMOD || c == C_CHMOD_R) {
+         FsStartOptions v;
+         v.cwd = cwd;
+         v.validate_only = true;
+         ApiFsOperation out;
+         const ApiStatus vs = start_change(f.fs, sid, c, "f1", "nonsense", &v, &out);
+         expect_status(vs, vs.code, "mode");
+         CHECK(!vs.ok());
+      }
+   }
+   CHECK(refused > 100);
+}
+
+static void test_validate_only_matches_start()
+{
+   for(int http = 0; http < 2; http++) {
+      for(int verified = 0; verified < 2; verified++) {
+         MockFtpServer ftp;
+         MockHttpServer web;
+         RemoteFixture f;
+         xstring url, sid;
+         if(http) {
+            protected_tree(web.tree, "/pub");
+            f.servers.http = &web;
+            http_url(web, "", "/pub/a/", url);
+         } else {
+            protected_tree(ftp.tree, "/home/alice");
+            f.servers.ftp = &ftp;
+            ftp_url(ftp, "alice", "goodpass", url);
+         }
+         if(verified)
+            open_verified(f, url, sid);
+         else
+            open_session(f, url, sid);
+         const xstring &log = http ? web.log : ftp.log;
+         validate_table(f, sid, 0, log);
+         cd_to(f, sid, http ? "/pub/a" : "/home/alice/a");
+         FileAccess::Path captured;
+         assert(f.sessions.GetRemoteCwdPath(sid, &captured).ok());
+         cd_to(f, sid, http ? "/pub/a/b" : "/home/alice/a/b");
+         validate_table(f, sid, &captured, log);
+         close_session(f, sid);
+      }
+   }
+}
+
+// An accepted operand: nothing is made, no id is used, nothing is sent, no worker is
+// taken or dropped; a full service is no reason to refuse.
+static void test_validate_only_makes_nothing()
+{
+   MockFtpServer srv;
+   twin_tree(srv.tree, "/home/alice");
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   cd_to(f, sid, "/home/alice/a");
+   ApiFsOperation done = run_list(f, sid, list_params(0), id);
+   CHECK(done.state == LFTP_API_FS_DONE && f.fs.IdleWorkerCount() == 1);
+   assert(f.fs.ReleaseOperation(id).ok());
+   const long long bytes = f.fs.ResultBytesInUse();
+   const size_t logged = srv.log.length();
+   FileAccess::Path given;
+   assert(f.sessions.GetRemoteCwdPath(sid, &given).ok());
+   FsStartOptions v;
+   v.cwd = &given;
+   v.validate_only = true;
+   for(size_t i = 0; i < sizeof(given_cases) / sizeof(given_cases[0]); i++) {
+      const GivenCase &g = given_cases[i];
+      ApiFsOperation out;
+      out.op_id.set("stale");
+      ApiStatus st = start_change(f.fs, sid, g.c, g.a, g.b, &v, &out);
+      CHECK(st.ok() && !api_has(out.op_id));
+   }
+   pump_n(f, 50);
+   xarray_p<ApiFsOperation> &ops = operation_scratch();
+   assert(f.fs.ListOperations(ops).ok() && ops.count() == 0);
+   CHECK(f.fs.IdleWorkerCount() == 1 && f.fs.ResultBytesInUse() == bytes && srv.log.length() == logged);
+   // the next id is the one after the list
+   done = run_list(f, sid, list_params(0), id);
+   CHECK_EQ(id.get(), "f2");
+   assert(f.fs.ReleaseOperation(id).ok());
+   // 16 running operations: a start is refused, a validation is not
+   for(int i = 0; i < 16; i++) {
+      ApiFsOperation op;
+      assert(f.fs.StartList(sid, list_params(0, false, true), &op).ok());
+   }
+   ApiFsOperation out;
+   CHECK(start_change(f.fs, sid, C_RM, "f1", 0, 0, &out).code == LFTP_API_ERR_RATE_LIMITED);
+   for(size_t i = 0; i < sizeof(given_cases) / sizeof(given_cases[0]); i++) {
+      const GivenCase &g = given_cases[i];
+      CHECK(start_change(f.fs, sid, g.c, g.a, g.b, &v, &out).ok());
+   }
+   CHECK(srv.tree.Has("/home/alice/a/f1"));
+   close_session(f, sid);
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -7900,5 +8716,16 @@ int main(int argc, char **argv)
    RUN(test_http_own_dir_controls);
    RUN(test_http_propfind_home_dir);
    RUN(test_http_propfind_cd_home_rm);
+   RUN(test_given_cwd_ftp_and_http);
+   RUN(test_given_cwd_fish);
+   RUN(test_given_cwd_sftp);
+   RUN(test_given_cwd_protected);
+   RUN(test_given_cwd_unknown_and_alias);
+   RUN(test_given_cwd_http_file_form);
+   RUN(test_given_cwd_home_session);
+   RUN(test_given_cwd_bad_path);
+   RUN(test_given_cwd_verifying);
+   RUN(test_validate_only_matches_start);
+   RUN(test_validate_only_makes_nothing);
    return 0;
 }

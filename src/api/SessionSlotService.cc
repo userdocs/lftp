@@ -1000,6 +1000,22 @@ ApiStatus SessionSlotService::GetSessionLocalCwd(const char *session_id, xstring
    return ApiStatus::Ok();
 }
 
+ApiStatus SessionSlotService::GetRemoteCwdPath(const char *session_id, FileAccess::Path *out) const
+{
+   if(out)
+      out->Set(static_cast<const char *>(0));
+   ApiStatus err;
+   SessionEntry *e = FindEntry(session_id, 0, &err);
+   if(!e)
+      return err;
+   if(!out)
+      return api_bad_arg("output pointer is null", "out");
+   if(e->state == LFTP_API_SESSION_VERIFYING)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "session is being verified", "session_id");
+   out->Set(e->fa->GetCwd());
+   return ApiStatus::Ok();
+}
+
 // ---------------------------------------------------------------------------
 // Slot binding
 // ---------------------------------------------------------------------------

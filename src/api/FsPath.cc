@@ -359,6 +359,29 @@ bool is_prefix_of(const StringSet &a, const StringSet &b)
    return true;
 }
 
+// A cwd or home that is neither rooted nor "~"-based ("DISK$USER:[ALICE]").
+bool is_foreign_dir(const char *dir)
+{
+   return *dir && dir[0] != '/' && dir[0] != '~';
+}
+
+// The target against a directory of the session: it may not be that directory or one
+// above it, and where the two cannot be compared it may still be.
+ApiStatus check_against_dir(const Location &target, const Location &dir, path_mode mode, kind_t kind,
+                            const char *field)
+{
+   if(dir.base == target.base && is_prefix_of(target.comps, dir.comps))
+      return api_bad_arg("the current directory and its parents cannot be the target", field);
+
+   // Where the target is counted from another place than the cwd, or where an
+   // absolute path cannot be placed at all, it may still be the cwd.
+   if(target.base != dir.base || (mode == MODE_UNKNOWN && kind == KIND_ROOTED)) {
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+         "cannot tell where this is: change to an absolute directory first", field);
+   }
+   return ApiStatus::Ok();
+}
+
 // Windows mode: spellings of a target that can name something else than their
 // text says.
 ApiStatus check_windows_target(const char *path, const char *field)
@@ -391,7 +414,8 @@ ApiStatus check_windows_target(const char *path, const char *field)
 
 } // namespace
 
-ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field)
+ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field,
+                                   const char *also)
 {
    if(!path || !*path)
       return api_bad_arg("path is empty", field);
@@ -401,6 +425,12 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
    home = api_nz(home);
 
    path_mode mode = choose_mode(path, cwd, home);
+   if(also) {
+      // the stricter of the two ways of writing paths
+      const path_mode other = choose_mode(path, also, home);
+      if(other == MODE_WINDOWS || (other == MODE_UNKNOWN && mode == MODE_UNIX))
+         mode = other;
+   }
    if(mode == MODE_WINDOWS && has_dotdot(path, mode))
       return api_bad_arg("'..' is not allowed in a path that is changed", field);
 
@@ -414,9 +444,11 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
          return st;
    }
 
-   Location home_loc, here, target;
+   Location home_loc, here, held, target;
    home_location(home, mode, home_loc);
    cwd_location(cwd, home, mode, here);
+   if(also)
+      cwd_location(also, home, mode, held);
    if(kind == KIND_OWN_HOME) {
       Location below_home;   // "~" and "~/" name the home directory itself
       descend(below_home, path + 1, mode, false);
@@ -439,7 +471,7 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
    }
 
    if(mode == MODE_UNKNOWN) {
-      if(!strcmp(path, cwd) || !strcmp(path, home))
+      if(!strcmp(path, cwd) || !strcmp(path, home) || (also && !strcmp(path, also)))
          return api_bad_arg("the current and the home directory cannot be the target", field);
       if(kind == KIND_OWN_HOME) {
          return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
@@ -448,13 +480,18 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
       // Only a cwd or home of a form of its own ("DISK$USER:[ALICE]") makes the
       // brackets and colons of a target mean something else than a name: a "~bob"
       // base is a Unix one, and "a[1].txt" there is a plain name.
-      const bool foreign = (*cwd && cwd[0] != '/' && cwd[0] != '~') || (*home && home[0] != '/' && home[0] != '~');
+      const bool foreign = is_foreign_dir(cwd) || is_foreign_dir(home) || (also && is_foreign_dir(also));
+      // Which of two such forms holds the other cannot be seen in them.
+      if(also && strcmp(cwd, also) != 0 && (is_foreign_dir(cwd) || is_foreign_dir(also))) {
+         return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
+            "cannot tell where this is: change to an absolute directory first", field);
+      }
       if(foreign && strpbrk(path, ":[]<>\\")) {
          return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
             "cannot tell where this is: use a plain name in the current directory", field);
       }
    }
-   if(here.lost || home_loc.lost) {
+   if(here.lost || home_loc.lost || held.lost) {
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
          "cannot tell where the current or the home directory is: change to an absolute directory first", field);
    }
@@ -463,16 +500,10 @@ ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char
    // of "/" has no components and adds nothing to the rule for the root.
    if(home_loc.base != BASE_HOME && home_loc.base == target.base && is_prefix_of(target.comps, home_loc.comps))
       return api_bad_arg("the home directory and its parents cannot be the target", field);
-   if(here.base == target.base && is_prefix_of(target.comps, here.comps))
-      return api_bad_arg("the current directory and its parents cannot be the target", field);
-
-   // Where the target is counted from another place than the cwd, or where an
-   // absolute path cannot be placed at all, it may still be the cwd.
-   if(target.base != here.base || (mode == MODE_UNKNOWN && kind == KIND_ROOTED)) {
-      return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
-         "cannot tell where this is: change to an absolute directory first", field);
-   }
-   return ApiStatus::Ok();
+   ApiStatus st = check_against_dir(target, here, mode, kind, field);
+   if(st.ok() && also)
+      st = check_against_dir(target, held, mode, kind, field);
+   return st;
 }
 
 namespace {
@@ -538,7 +569,8 @@ bool fs_ftp_name_is_vms(const char *name)
    return n > 0 && name[n] == ':' && name[n + 1] == '[';
 }
 
-ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field)
+ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field,
+                             const char *also)
 {
    path = api_nz(path);
    cwd = api_nz(cwd);
@@ -584,9 +616,19 @@ ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home
    // A target that cannot be told apart from its parents is not compared at all.
    if(t_lost)
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "cannot tell what this path stands for on this server", field);
+   bool near_also = false;
+   if(also) {
+      xstring held;
+      if(expand_home(*also ? also : "~", home, held) && held.get()[0] == '/') {
+         StringSet a;
+         bool a_lost = false;
+         fold_path(held, a, a_lost);
+         near_also = !a_lost && is_prefix_of(t, a);
+      }
+   }
    const bool near_cwd = !c_lost && is_prefix_of(t, c);
    const bool near_home = !h_lost && is_prefix_of(t, h);
-   if(near_cwd || near_home) {
+   if(near_cwd || near_home || near_also) {
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT,
          "this may be the current or the home directory, spelled in another case: change directory first", field);
    }

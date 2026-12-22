@@ -91,15 +91,21 @@ bool fs_has_dotdot_component(const char *path);
 // '/' nor '~'; a "~bob" base is a Unix one, and "a[1].txt" there is a plain name);
 // in the Windows mode the spellings listed above are refused.
 // Aliases that only the server knows (symlinks, mounts) are not seen here.
-ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field);
+// `also` (0: none) is a second directory, for a change that acts in `cwd` while the
+// session is in `also`: the target, still counted from `cwd`, may not be it or an
+// ancestor of it either. In the unknown mode, when one of the two is of a form of its
+// own and they differ, every target is CONFLICT.
+ApiStatus fs_check_mutation_target(const char *path, const char *cwd, const char *home, const char *field,
+                                   const char *also = 0);
 
 // FTP only, after fs_check_mutation_target() accepted the target: lftp shows the
 // paths of some VMS and Windows servers in Unix form, so "/ALICE" can be the home
 // directory "/alice". CONFLICT for a target that equals the cwd, the home or an
 // ancestor of either when case and trailing dots are ignored, for a target that
 // starts with "[" or "NAME:[", and for one that cannot be reduced (a component
-// of only dots). A cwd or home that is not known is not compared.
-ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field);
+// of only dots). A cwd or home that is not known is not compared. `also`: as above.
+ApiStatus fs_check_ftp_alias(const char *path, const char *cwd, const char *home, const char *field,
+                             const char *also = 0);
 
 // FTP only: a name that a VMS server reads as a directory specification ("[...",
 // "NAME:[..."). fs_check_ftp_alias() refuses it at the start of a target and as its

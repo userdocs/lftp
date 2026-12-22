@@ -754,6 +754,21 @@ lftp_api_err_t start_fs(lftp_api_ctx_t *ctx, const char *session_id, const P *pa
    return return_one(ctx, st, op, out_op);
 }
 
+// The changes also take FsStartOptions, which the C functions do not offer.
+template<typename P>
+lftp_api_err_t start_fs(lftp_api_ctx_t *ctx, const char *session_id, const P *params, lftp_api_fs_op_t **out_op,
+                        lftp_api::ApiStatus (lftp_api::FilesystemService::*start)(const char *, const P &,
+                                                                                  lftp_api::ApiFsOperation *,
+                                                                                  const lftp_api::FsStartOptions *))
+{
+   lftp_api_err_t rc = begin_start(ctx, session_id, params, out_op);
+   if(rc != LFTP_API_OK)
+      return rc;
+   lftp_api::ApiFsOperation op;
+   lftp_api::ApiStatus st = (ctx->impl.Filesystem().*start)(session_id, *params, &op, 0);
+   return return_one(ctx, st, op, out_op);
+}
+
 } // namespace
 
 extern "C" {

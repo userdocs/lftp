@@ -207,17 +207,28 @@ ApiStatus FilesystemService::PrepareBackend(const char *session_id, const char *
 }
 
 ApiStatus FilesystemService::MakeBackend(const char *session_id, const char *remote_text, const char *field,
-                                         Ref<FsBackend> &backend)
+                                         Ref<FsBackend> &backend, const FsStartOptions *opt)
 {
    FileAccess *raw = 0;
    ApiStatus st = sessions.CloneForOperation(session_id, &raw);
    if(!st.ok())
       return st;
    SMTaskRef<FileAccess> clone(raw);
+   const FileAccess::Path *given = opt ? opt->cwd : 0;
+   xstring_c own;       // the session's own directory, when the given one differs from it
+   bool held = false;
+   if(given) {
+      if(!api_has(given->path))
+         return api_bad_arg("the given directory is empty", "cwd");
+      const char *at = api_nz(clone->GetCwd().path.get());   // still the session's
+      held = strcmp(at, given->path) != 0;
+      if(held)
+         own.set(at);
+   }
    if(!strcmp(clone->GetProto(), "file")) {
       // A file: session needs nothing but its directory from the clone.
       xstring_c cwd;
-      cwd.set(api_nz(clone->GetCwd().path.get()));
+      cwd.set(api_nz(given ? given->path.get() : clone->GetCwd().path.get()));
       clone.unset();
       if(!api_has(cwd))
          return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
@@ -227,8 +238,16 @@ ApiStatus FilesystemService::MakeBackend(const char *session_id, const char *rem
       st = fs_check_operand(remote_text, false, field);
       if(!st.ok())
          return st;
+      if(given) {
+         // as CloneForOperation() does for the session's own
+         if(!api_text_is_safe(given->path.get(), false) || !api_text_is_safe(given->url.get(), false))
+            return api_bad_arg("remote working directory contains control characters", "remote_cwd");
+         clone->SetCwd(*given);   // before the backend, which reads is_file
+      }
       backend = new RemoteFsBackend(clone.borrow());
    }
+   if(held)
+      backend->SetAlsoProtected(own);
    return ApiStatus::Ok();
 }
 
@@ -527,14 +546,16 @@ struct ModeGuard {
    }
 };
 
-// What a local target is compared with: the session's directory and $HOME, each
-// as written and in its canonical form (a symlinked home must not be unlinked
-// under its other name), and the allowed directories.
+// What a local target is compared with: the directory it is counted from and $HOME,
+// each as written and in its canonical form (a symlinked home must not be unlinked
+// under its other name), the session's own directory in both forms when another one
+// was given, and the allowed directories.
 struct LocalFacts {
    xstring_c cwd[2];
    xstring_c home[2];
-   int cwd_count, home_count;
-   LocalFacts() : cwd_count(0), home_count(0) {}
+   xstring_c also[2];
+   int cwd_count, home_count, also_count;
+   LocalFacts() : cwd_count(0), home_count(0), also_count(0) {}
    void Load(const FsBackend &be)
    {
       xstring_c c, h;
@@ -543,6 +564,13 @@ struct LocalFacts {
       char *real = c.get() && c.get()[0] ? realpath(c.get(), 0) : 0;
       Add(cwd, cwd_count, real);
       free(real);
+      const char *held = be.AlsoProtected();
+      if(held) {
+         Add(also, also_count, held);
+         char *held_real = held[0] ? realpath(held, 0) : 0;
+         Add(also, also_count, held_real);
+         free(held_real);
+      }
       const char *typed = getenv("HOME");
       if(typed && typed[0] == '/')
          Add(home, home_count, typed);
@@ -558,12 +586,14 @@ struct LocalFacts {
          return;
       list[count++].set(text);
    }
-   // `path` against every cwd and home. The first refusal wins.
+   // `path` against every cwd, home and held directory. The first refusal wins.
    ApiStatus Check(const char *path, const char *field) const
    {
       for(int i = 0; i < cwd_count; i++) {
          for(int j = 0; j < home_count; j++) {
             ApiStatus st = fs_check_mutation_target(path, cwd[i].get(), home[j].get(), field);
+            for(int k = 0; st.ok() && k < also_count; k++)
+               st = fs_check_mutation_target(path, cwd[i].get(), home[j].get(), field, also[k].get());
             if(!st.ok())
                return st;
          }
@@ -633,7 +663,8 @@ ApiStatus check_remote_operand(const char *text, const char *field, bool refuse_
 
 ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char *session_id,
                                           const char *const *paths, size_t count, const lftp_api_fs_limits_t &asked,
-                                          bool parents, const char *mode_text, ApiFsOperation *out)
+                                          bool parents, const char *mode_text, ApiFsOperation *out,
+                                          const FsStartOptions *opt)
 {
    xstring_c sid_copy;
    sid_copy.set(api_nz(session_id));
@@ -669,7 +700,7 @@ ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char
    }
 
    Ref<FsBackend> backend;
-   st = MakeBackend(session_id, paths[0], "paths", backend);
+   st = MakeBackend(session_id, paths[0], "paths", backend, opt);
    if(!st.ok())
       return st;
    const bool local = backend->IsLocal();
@@ -718,7 +749,8 @@ ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char
       }
    }
 
-   st = CheckRoom();
+   const bool validate_only = opt && opt->validate_only;
+   st = validate_only ? ApiStatus::Ok() : CheckRoom();
    if(!st.ok())
       return st;
    xstring id;
@@ -745,7 +777,7 @@ ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char
    if(kind == LFTP_API_FS_CHMOD)
       op->SetModeChange(mode.Take());
    st = op->Begin();
-   if(!st.ok()) {
+   if(!st.ok() || validate_only) {
       delete op;
       return st;
    }
@@ -756,20 +788,22 @@ ApiStatus FilesystemService::StartPathsOp(lftp_api_fs_op_kind_t kind, const char
    return ApiStatus::Ok();
 }
 
-ApiStatus FilesystemService::StartMkdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartMkdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out,
+                                        const FsStartOptions *opt)
 {
-   return StartPathsOp(LFTP_API_FS_MKDIR, session_id, p.paths, p.path_count, p.limits, p.parents != 0, 0, out);
+   return StartPathsOp(LFTP_API_FS_MKDIR, session_id, p.paths, p.path_count, p.limits, p.parents != 0, 0, out, opt);
 }
 
-ApiStatus FilesystemService::StartRmdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartRmdir(const char *session_id, const lftp_api_fs_paths_params_t &p, ApiFsOperation *out,
+                                        const FsStartOptions *opt)
 {
-   return StartPathsOp(LFTP_API_FS_RMDIR, session_id, p.paths, p.path_count, p.limits, false, 0, out);
+   return StartPathsOp(LFTP_API_FS_RMDIR, session_id, p.paths, p.path_count, p.limits, false, 0, out, opt);
 }
 
 ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char *session_id,
                                          const char *const *paths, size_t count, const lftp_api_fs_limits_t &asked,
                                          bool patterns, bool recursive, bool overwrite, const char *mode_text,
-                                         const char *dest_dir, ApiFsOperation *out)
+                                         const char *dest_dir, ApiFsOperation *out, const FsStartOptions *opt)
 {
    xstring_c sid_copy;
    sid_copy.set(api_nz(session_id));
@@ -814,7 +848,7 @@ ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char 
    }
 
    Ref<FsBackend> backend;
-   st = MakeBackend(session_id, paths[0], field, backend);
+   st = MakeBackend(session_id, paths[0], field, backend, opt);
    if(!st.ok())
       return st;
    const bool local = backend->IsLocal();
@@ -905,7 +939,8 @@ ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char 
       o->resolved.set(resolved);
    }
 
-   st = CheckRoom();
+   const bool validate_only = opt && opt->validate_only;
+   st = validate_only ? ApiStatus::Ok() : CheckRoom();
    if(!st.ok())
       return st;
    xstring id;
@@ -940,6 +975,10 @@ ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char 
          }
       }
    }
+   if(validate_only) {
+      delete op;
+      return ApiStatus::Ok();
+   }
    next_id++;
    ops.append(op);
    if(out)
@@ -947,31 +986,35 @@ ApiStatus FilesystemService::StartScanOp(lftp_api_fs_op_kind_t kind, const char 
    return ApiStatus::Ok();
 }
 
-ApiStatus FilesystemService::StartRm(const char *session_id, const lftp_api_fs_rm_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartRm(const char *session_id, const lftp_api_fs_rm_params_t &p, ApiFsOperation *out,
+                                     const FsStartOptions *opt)
 {
    if(p.patterns || p.recursive) {
       return StartScanOp(LFTP_API_FS_RM, session_id, p.paths, p.path_count, p.limits, p.patterns != 0,
-                         p.recursive != 0, false, 0, 0, out);
+                         p.recursive != 0, false, 0, 0, out, opt);
    }
-   return StartPathsOp(LFTP_API_FS_RM, session_id, p.paths, p.path_count, p.limits, false, 0, out);
+   return StartPathsOp(LFTP_API_FS_RM, session_id, p.paths, p.path_count, p.limits, false, 0, out, opt);
 }
 
-ApiStatus FilesystemService::StartChmod(const char *session_id, const lftp_api_fs_chmod_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartChmod(const char *session_id, const lftp_api_fs_chmod_params_t &p, ApiFsOperation *out,
+                                        const FsStartOptions *opt)
 {
    if(p.recursive) {
       return StartScanOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, true, false, p.mode, 0,
-                         out);
+                         out, opt);
    }
-   return StartPathsOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, p.mode, out);
+   return StartPathsOp(LFTP_API_FS_CHMOD, session_id, p.paths, p.path_count, p.limits, false, p.mode, out, opt);
 }
 
-ApiStatus FilesystemService::StartMmv(const char *session_id, const lftp_api_fs_mmv_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartMmv(const char *session_id, const lftp_api_fs_mmv_params_t &p, ApiFsOperation *out,
+                                      const FsStartOptions *opt)
 {
    return StartScanOp(LFTP_API_FS_MMV, session_id, p.patterns, p.pattern_count, p.limits, true, false, p.overwrite != 0,
-                      0, p.dest_dir, out);
+                      0, p.dest_dir, out, opt);
 }
 
-ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_mv_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_mv_params_t &p, ApiFsOperation *out,
+                                     const FsStartOptions *opt)
 {
    xstring_c sid_copy;
    sid_copy.set(api_nz(session_id));
@@ -1014,7 +1057,7 @@ ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_m
 
    Ref<FsBackend> backend;
    xstring from_resolved, to_resolved;
-   st = MakeBackend(session_id, p.from, "from", backend);
+   st = MakeBackend(session_id, p.from, "from", backend, opt);
    if(!st.ok())
       return st;
    const bool local = backend->IsLocal();
@@ -1044,7 +1087,8 @@ ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_m
          return st;
    }
 
-   st = CheckRoom();
+   const bool validate_only = opt && opt->validate_only;
+   st = validate_only ? ApiStatus::Ok() : CheckRoom();
    if(!st.ok())
       return st;
    xstring id;
@@ -1063,7 +1107,7 @@ ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_m
    it->overwrite = p.overwrite != 0;
    it->target_absent = true;
    st = op->Begin();
-   if(!st.ok()) {
+   if(!st.ok() || validate_only) {
       delete op;
       return st;
    }
@@ -1074,7 +1118,8 @@ ApiStatus FilesystemService::StartMv(const char *session_id, const lftp_api_fs_m
    return ApiStatus::Ok();
 }
 
-ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_ln_params_t &p, ApiFsOperation *out)
+ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_ln_params_t &p, ApiFsOperation *out,
+                                     const FsStartOptions *opt)
 {
    xstring_c sid_copy;
    sid_copy.set(api_nz(session_id));
@@ -1107,7 +1152,7 @@ ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_l
    const bool symbolic = p.symbolic != 0;
    Ref<FsBackend> backend;
    xstring target_resolved, link_resolved;
-   st = MakeBackend(session_id, p.link_path, "link_path", backend);
+   st = MakeBackend(session_id, p.link_path, "link_path", backend, opt);
    if(!st.ok())
       return st;
    const bool local = backend->IsLocal();
@@ -1151,7 +1196,8 @@ ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_l
          target_resolved.set(p.target);
    }
 
-   st = CheckRoom();
+   const bool validate_only = opt && opt->validate_only;
+   st = validate_only ? ApiStatus::Ok() : CheckRoom();
    if(!st.ok())
       return st;
    xstring id;
@@ -1167,7 +1213,7 @@ ApiStatus FilesystemService::StartLn(const char *session_id, const lftp_api_fs_l
    it->field.set("link_path");
    it->target_absent = true;
    st = op->Begin();
-   if(!st.ok()) {
+   if(!st.ok() || validate_only) {
       delete op;
       return st;
    }

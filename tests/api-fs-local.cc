@@ -33,6 +33,7 @@
 #include <unistd.h>
 #include "lftp/api.h"
 #include "api/ApiPolicy.h"
+#include "api/ApiText.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/ConfinedDir.h"
 #include "api/FilesystemService.h"
@@ -7076,6 +7077,369 @@ static void test_odd_types_are_never_changed()
    }
 }
 
+// ---------------------------------------------------------------------------
+// A given directory and validate-only
+// ---------------------------------------------------------------------------
+
+enum given_t { G_RM, G_RM_R, G_MRM, G_MRM_R, G_RMDIR, G_CHMOD, G_CHMOD_R, G_MV, G_MMV, G_LN, G_MKDIR, G_COUNT };
+
+// `a`: the path or pattern (MV: from, LN: target); `b`: MV to, MMV dest_dir, LN link_path, CHMOD mode.
+static ApiStatus start_given(FilesystemService &fs, const char *sid, given_t c, const char *a, const char *b,
+                             const FsStartOptions *opt, ApiFsOperation *out)
+{
+   const char *paths[1] = { a };
+   if(c == G_MKDIR)
+      return fs.StartMkdir(sid, paths_params(paths, 1), out, opt);
+   if(c == G_RMDIR)
+      return fs.StartRmdir(sid, paths_params(paths, 1), out, opt);
+   if(c == G_RM || c == G_RM_R || c == G_MRM || c == G_MRM_R) {
+      lftp_api_fs_rm_params_t p = rm_params(paths, 1);
+      p.recursive = c == G_RM_R || c == G_MRM_R;
+      p.patterns = c == G_MRM || c == G_MRM_R;
+      return fs.StartRm(sid, p, out, opt);
+   }
+   if(c == G_CHMOD || c == G_CHMOD_R) {
+      lftp_api_fs_chmod_params_t p = chmod_params(paths, 1, b ? b : "700");
+      p.recursive = c == G_CHMOD_R;
+      return fs.StartChmod(sid, p, out, opt);
+   }
+   if(c == G_MV)
+      return fs.StartMv(sid, mv_params(a, b), out, opt);
+   if(c == G_MMV) {
+      lftp_api_fs_mmv_params_t p;
+      memset(&p, 0, sizeof(p));
+      p.patterns = paths;
+      p.pattern_count = 1;
+      p.dest_dir = b;
+      return fs.StartMmv(sid, p, out, opt);
+   }
+   return fs.StartLn(sid, ln_params(a, b, true), out, opt);
+}
+
+// base/root is allowed; root/a is the given directory, root/b the session's.
+static void given_tree(const xstring &base, xstring &root)
+{
+   join_path(root, base, "root");
+   make_dir(root);
+   static const char *const sides[] = { "a", "b" };
+   for(int i = 0; i < 2; i++) {
+      static const char *const dirs[] = { "", "/d", "/e", "/dest" };
+      for(size_t k = 0; k < sizeof(dirs) / sizeof(dirs[0]); k++) {
+         xstring p;
+         p.setf("%s/%s%s", root.get(), sides[i], dirs[k]);
+         make_dir(p);
+         assert(chmod(p, 0750) == 0);
+      }
+      static const char *const files[] = { "f1", "f2", "d/x" };
+      for(size_t k = 0; k < sizeof(files) / sizeof(files[0]); k++) {
+         xstring p;
+         p.setf("%s/%s/%s", root.get(), sides[i], files[k]);
+         write_text(p, "x");
+      }
+   }
+}
+
+static void local_cd(FsFixture &f, const char *path)
+{
+   ApiSessionInfo info;
+   ApiStatus st = f.sessions.ChangeRemoteDir(f.sid, path, false, &info);
+   if(!st.ok())
+      (void)fprintf(stderr, "cd %s: %d %s\n", path, static_cast<int>(st.code), S(st.message));
+   assert(st.ok());
+}
+
+static unsigned local_mode(const char *path)
+{
+   struct stat sb;
+   int rc = stat(path, &sb);
+   assert(rc == 0);
+   return sb.st_mode & 0777;
+}
+
+static void test_given_cwd_local()
+{
+   static const struct {
+      given_t c;
+      const char *a, *b, *gone, *made;
+   } cases[] = {
+      { G_RM, "f1", 0, "f1", 0 },        { G_RM_R, "d", 0, "d", 0 },          { G_MRM, "f*", 0, "f1", 0 },
+      { G_MRM_R, "d*", 0, "d", 0 },      { G_RMDIR, "e", 0, "e", 0 },         { G_MV, "f1", "moved", "f1", "moved" },
+      { G_MMV, "f*", "dest", "f1", "dest/f1" }, { G_LN, "f1", "lnk", 0, "lnk" }, { G_MKDIR, "new", 0, 0, "new" },
+      { G_CHMOD, "f1", "700", 0, 0 },    { G_CHMOD_R, "d", "700", 0, 0 },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      xstring base, root, a, b;
+      make_base(base);
+      given_tree(base, root);
+      join_path(a, root, "a");
+      join_path(b, root, "b");
+      {
+         FsFixture f(root);
+         local_cd(f, a);
+         FileAccess::Path captured;
+         assert(f.sessions.GetRemoteCwdPath(f.sid, &captured).ok());
+         local_cd(f, b);
+         FsStartOptions opt;
+         opt.cwd = &captured;
+         ApiFsOperation started;
+         const ApiStatus st = start_given(f.fs, f.sid, cases[i].c, cases[i].a, cases[i].b, &opt, &started);
+         captured.Set("/nonexistent");   // the caller's object is not referred to
+         const ApiFsOperation done = finish_start(f.fs, st, started, started.kind);
+         assert(done.state == LFTP_API_FS_DONE && done.items_failed == 0);
+         if(cases[i].gone) {
+            assert(!path_exists(under(a, cases[i].gone)));
+            assert(path_exists(under(b, cases[i].gone)));
+         }
+         if(cases[i].made) {
+            assert(path_exists(under(a, cases[i].made)));
+            assert(!path_exists(under(b, cases[i].made)));
+         }
+         if(cases[i].c == G_CHMOD || cases[i].c == G_CHMOD_R) {
+            assert(local_mode(under(a, cases[i].a)) == 0700);
+            assert(local_mode(under(b, cases[i].a)) != 0700);
+         }
+         ApiSessionInfo info;
+         assert(f.sessions.GetSession(f.sid, &info).ok());
+         assert(!strcmp(S(info.remote_cwd), b));
+      }
+      remove_all(base);
+   }
+}
+
+// The given directory is root/a and the session is at or below root/a/b; also with
+// either of them reached through a symbolic link.
+static void test_given_cwd_local_protected()
+{
+   static const struct {
+      given_t c;
+      const char *a, *b;
+   } rows[] = {
+      { G_RM, "b", 0 },        { G_RMDIR, "b", 0 },     { G_CHMOD, "b", 0 },      { G_CHMOD_R, "b", 0 },
+      { G_RM_R, "b", 0 },      { G_RM_R, "./b/", 0 },   { G_MV, "b", "moved" },   { G_MRM, "*", 0 },
+      { G_MRM_R, "*", 0 },     { G_MMV, "b*", "dest" },
+   };
+   // how the two directories are written: "a" or "la" (a link to a); "a/b" or "lb" (a link to a/b)
+   static const struct {
+      const char *given, *session;
+   } spellings[] = { { "a", "a/b" }, { "la", "a/b" }, { "a", "lb" }, { "la", "lb" }, { "a", "a/b/deep" } };
+   for(size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+      for(size_t k = 0; k < sizeof(spellings) / sizeof(spellings[0]); k++) {
+         xstring base, root, p, given, session;
+         make_base(base);
+         join_path(root, base, "root");
+         make_dir(root);
+         static const char *const dirs[] = { "a", "a/b", "a/b/deep", "a/c", "a/dest" };
+         for(size_t n = 0; n < sizeof(dirs) / sizeof(dirs[0]); n++) {
+            join_path(p, root, dirs[n]);
+            make_dir(p);
+         }
+         join_path(p, root, "la");
+         make_link("a", p);
+         join_path(p, root, "lb");
+         make_link("a/b", p);
+         join_path(given, root, spellings[k].given);
+         join_path(session, root, spellings[k].session);
+         {
+            FsFixture f(root);
+            local_cd(f, session);
+            FileAccess::Path captured(given);
+            FsStartOptions opt;
+            opt.cwd = &captured;
+            for(int v = 0; v < 2; v++) {
+               opt.validate_only = v != 0;
+               ApiFsOperation out;
+               const ApiStatus st = start_given(f.fs, f.sid, rows[i].c, rows[i].a, rows[i].b, &opt, &out);
+               // what a pattern matches is known, and checked, only when the operation has scanned
+               const bool pattern = rows[i].c == G_MRM || rows[i].c == G_MRM_R || rows[i].c == G_MMV;
+               lftp_api_err_t code = st.code;
+               if(pattern) {
+                  assert(st.ok());
+                  if(v != 0)
+                     continue;
+                  code = finish_start(f.fs, st, out, out.kind).error_code;
+               }
+               if(code != LFTP_API_ERR_INVALID_ARGUMENT)
+                  (void)fprintf(stderr, "row %d given %s session %s: %d %s\n", static_cast<int>(i), spellings[k].given,
+                                spellings[k].session, static_cast<int>(code), S(st.message));
+               assert(code == LFTP_API_ERR_INVALID_ARGUMENT);
+            }
+            // a sibling is not protected
+            opt.validate_only = false;
+            ApiFsOperation started;
+            const ApiStatus st = start_given(f.fs, f.sid, G_RM_R, "c", 0, &opt, &started);
+            expect_done(finish_start(f.fs, st, started, LFTP_API_FS_RM), 1);
+            assert(path_is_dir(under(root, "a/b/deep")) && !path_exists(under(root, "a/c"))
+                   && !path_exists(under(root, "a/moved")) && !path_exists(under(root, "a/dest/b")));
+         }
+         remove_all(base);
+      }
+   }
+}
+
+static void test_given_cwd_local_refused()
+{
+   xstring base, root, a, b, out_dir, p;
+   make_base(base);
+   given_tree(base, root);
+   join_path(a, root, "a");
+   join_path(b, root, "b");
+   join_path(out_dir, base, "outside");
+   make_dir(out_dir);
+   join_path(p, out_dir, "f1");
+   write_text(p, "sentinel");
+   {
+      FsFixture f(root);
+      local_cd(f, a);
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(f.sid, &captured).ok());
+      local_cd(f, b);
+      FileAccess::Path outside(out_dir), empty;
+      FsStartOptions opt;
+      for(int v = 0; v < 2; v++) {
+         opt.validate_only = v != 0;
+         ApiFsOperation out;
+         opt.cwd = &outside;
+         assert(start_given(f.fs, f.sid, G_RM, "f1", 0, &opt, &out).code == LFTP_API_ERR_POLICY_DENIED);
+         opt.cwd = &empty;
+         const ApiStatus st = start_given(f.fs, f.sid, G_RM, "f1", 0, &opt, &out);
+         assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && !strcmp(S(st.field), "cwd"));
+      }
+      // swapped for a link out of the roots after it was captured
+      join_path(p, root, "was-a");
+      assert(rename(a, p) == 0);
+      make_link(out_dir, a);
+      opt.cwd = &captured;
+      for(int c = 0; c < G_COUNT; c++) {
+         for(int v = 0; v < 2; v++) {
+            opt.validate_only = v != 0;
+            ApiFsOperation out;
+            const given_t g = static_cast<given_t>(c);
+            const char *second = g == G_MV || g == G_LN ? "g" : g == G_MMV ? "." : 0;
+            const ApiStatus st = start_given(f.fs, f.sid, g, "f1", second, &opt, &out);
+            if(st.code != LFTP_API_ERR_POLICY_DENIED)
+               (void)fprintf(stderr, "change %d: %d %s\n", c, static_cast<int>(st.code), S(st.message));
+            assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+         }
+      }
+      assert(path_exists(under(out_dir, "f1")) && path_exists(under(b, "f1")));
+   }
+   remove_all(base);
+}
+
+// Every change with every operand: validate-only answers as the start at that moment
+// does; an accepted one makes nothing and uses no id.
+static xarray_p<ApiFsOperation> &local_operations(FilesystemService &fs)
+{
+   xarray_p<ApiFsOperation> &list = operation_scratch();
+   assert(fs.ListOperations(list).ok());
+   return list;
+}
+
+static void test_validate_only_local()
+{
+   xstring base, root, a, b;
+   make_base(base);
+   given_tree(base, root);
+   join_path(a, root, "a");
+   join_path(b, root, "b");
+   {
+      FsFixture f(root);
+      local_cd(f, b);
+      FileAccess::Path captured(a);
+      const char *const operands[] = { "", "file:x", "..", "../x", "~bob", ".", "/", "~", "f1", "d", "*", "missing",
+                                       "/etc", "/etc/passwd", root.get(), base.get(), a.get(), b.get() };
+      const int count = static_cast<int>(sizeof(operands) / sizeof(operands[0]));
+      int refused = 0, accepted = 0;
+      for(int with_cwd = 0; with_cwd < 2; with_cwd++) {
+         for(int c = 0; c < G_COUNT; c++) {
+            const given_t g = static_cast<given_t>(c);
+            const bool two = g == G_MV || g == G_MMV || g == G_LN;
+            const bool mode = g == G_CHMOD || g == G_CHMOD_R;
+            const int variants = count * (two ? 2 : 1) + (mode ? 3 : 0);
+            for(int i = 0; i < variants; i++) {
+               const char *x = i < count * 2 ? operands[i % count] : "f1";
+               const char *y = 0;
+               if(two) {
+                  y = "other";
+                  if(i >= count) {
+                     x = "f1";
+                     y = operands[i % count];
+                  }
+               } else if(i >= count) {
+                  static const char *const modes[] = { "nonsense", "u+s", "4755" };
+                  x = "f1";
+                  y = modes[i - count];
+               }
+               FsStartOptions v;
+               v.cwd = with_cwd ? &captured : 0;
+               v.validate_only = true;
+               FsStartOptions real = v;
+               real.validate_only = false;
+               xarray_p<ApiFsOperation> &ops = local_operations(f.fs);
+               assert(ops.count() == 0);
+               ApiFsOperation validated, started;
+               const ApiStatus vs = start_given(f.fs, f.sid, g, x, y, &v, &validated);
+               assert(!api_has(validated.op_id) && local_operations(f.fs).count() == 0);
+               // a start that is accepted here would change the tree: only refused ones are started
+               if(vs.ok()) {
+                  accepted++;
+                  continue;
+               }
+               const ApiStatus rs = start_given(f.fs, f.sid, g, x, y, &real, &started);
+               if(vs.code != rs.code || strcmp(S(vs.field), S(rs.field)) != 0 || strcmp(S(vs.message), S(rs.message)) != 0)
+                  (void)fprintf(stderr, "change %d \"%s\" \"%s\": validate %d \"%s\", start %d \"%s\"\n", c, x,
+                                y ? y : "", static_cast<int>(vs.code), S(vs.message), static_cast<int>(rs.code),
+                                S(rs.message));
+               assert(vs.code == rs.code && !strcmp(S(vs.field), S(rs.field)) && !strcmp(S(vs.message), S(rs.message)));
+               refused++;
+            }
+         }
+      }
+      assert(refused > 100 && accepted > 20);
+      // nothing was changed, and no id was used
+      assert(path_exists(under(a, "f1")) && path_exists(under(b, "f1")) && path_exists(under(a, "d/x")));
+      const char *one[1] = { "f1" };
+      ApiFsOperation started;
+      const ApiStatus st = f.fs.StartRm(f.sid, rm_params(one, 1), &started);
+      assert(st.ok() && !strcmp(S(started.op_id), "f1"));
+      (void)wait_op(f.fs, "f1");
+   }
+   remove_all(base);
+}
+
+// The second directory of the path rules, in the forms no mock server has.
+static void test_given_cwd_rules()
+{
+   static const struct {
+      const char *path, *cwd, *home, *also;
+      lftp_api_err_t code;
+   } rows[] = {
+      { "b", "/a", "/h", "/a/b", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "b", "/a", "/h", "/a/b/deep", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "c", "/a", "/h", "/a/b", LFTP_API_OK },
+      { "/x", "/a", "/h", "/x/y", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "x", "~", "", "/h/u", LFTP_API_ERR_CONFLICT },
+      { "x", "/a", "", "~/b", LFTP_API_ERR_CONFLICT },
+      // Windows: rooted spellings do not count from the cwd
+      { "\\x", "/C:/a", "/C:/h", "/C:/x", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "C:/x/y", "/C:/a", "/C:/h", "/C:/x/y/z", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "B", "/C:/a", "/C:/h", "/C:/a/b", LFTP_API_ERR_INVALID_ARGUMENT },
+      // VMS: which of two directories holds the other cannot be seen
+      { "b", "DISK$U:[A]", "DISK$U:[A]", "DISK$U:[A.B]", LFTP_API_ERR_CONFLICT },
+      { "b", "DISK$U:[A]", "DISK$U:[H]", "DISK$U:[A]", LFTP_API_OK },
+   };
+   for(size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+      const ApiStatus st = fs_check_mutation_target(rows[i].path, rows[i].cwd, rows[i].home, "paths", rows[i].also);
+      if(st.code != rows[i].code)
+         (void)fprintf(stderr, "row %d: %d %s\n", static_cast<int>(i), static_cast<int>(st.code), S(st.message));
+      assert(st.code == rows[i].code);
+   }
+   assert(fs_check_ftp_alias("B", "/a", "/h", "paths").ok());
+   assert(fs_check_ftp_alias("B", "/a", "/h", "paths", "/a/b/c").code == LFTP_API_ERR_CONFLICT);
+   assert(fs_check_ftp_alias("B", "/a", "/h", "paths", "~/b").ok());
+   assert(fs_check_ftp_alias("/H/B", "/a", "/h", "paths", "~/b").code == LFTP_API_ERR_CONFLICT);
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -7168,5 +7532,10 @@ int main(int argc, char **argv)
    RUN(test_mkdir_component_settles_before_timeout);
    RUN(test_quoted_tilde);
    RUN(test_odd_types_are_never_changed);
+   RUN(test_given_cwd_rules);
+   RUN(test_given_cwd_local);
+   RUN(test_given_cwd_local_protected);
+   RUN(test_given_cwd_local_refused);
+   RUN(test_validate_only_local);
    return 0;
 }

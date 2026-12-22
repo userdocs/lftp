@@ -127,7 +127,8 @@ static void root_tilde_name(xstring &path)
 
 // Whether the target may be changed, by the rules of fs_check_mutation_target()
 // (and, on FTP, of fs_check_ftp_alias()); the session's own directory, where it is
-// another one than the cwd, is guarded by the same rules. True: the answer cannot
+// another one than the cwd, is guarded by the same rules, and so is the one of
+// AlsoProtected() when the cwd was given to the operation. True: the answer cannot
 // be given before the cwd and the home are known (a CONFLICT for that reason, or an
 // acceptance with no home); the caller asks again after a listing has connected.
 // With final_pass nothing is deferred: what the check says now stands.
@@ -143,12 +144,21 @@ bool FsMutateOperation::CheckProtect(const char *typed, const char *param, const
       root_tilde_name(own);
       *st = fs_check_mutation_target(target, own, home, param);
    }
+   const char *also = Backend()->AlsoProtected();
+   if(st->ok() && also) {
+      xstring given(cwd), held(also);
+      if(proto_is_http(Backend()->Protocol())) {
+         root_tilde_name(given);
+         root_tilde_name(held);
+      }
+      *st = fs_check_mutation_target(typed, given, home, param, held);
+   }
    if(!final_pass && (st->code == LFTP_API_ERR_CONFLICT || (st->ok() && !api_has(home))))
       return true;
    if(!st->ok())
       return false;
    if(ftp)
-      *st = fs_check_ftp_alias(typed, cwd, home, param);
+      *st = fs_check_ftp_alias(typed, cwd, home, param, also);
    return false;
 }
 

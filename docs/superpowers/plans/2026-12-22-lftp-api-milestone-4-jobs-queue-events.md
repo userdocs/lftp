@@ -205,10 +205,10 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** change `FilesystemService.{h,cc}`, `SessionSlotService.{h,cc}`; tests in `tests/api-fs-local.cc` and `tests/api-fs-remote.cc`.
 
-- [ ] Tests first: a start with a remembered directory after `cd`, on `file:`, FTP, SFTP, FISH and HTTP; the session's own directory is not changed.
-- [ ] Tests first: an HTTP session opened as `/pub/old` without the final `/`, then `cd`: `rm x` acts on `/pub/x`, and `/pub/old` is still refused.
-- [ ] Tests first: `rm -r b` accepted in `/a`, then `cd b`: refused. A control character in the remembered path: refused.
-- [ ] Tests first: validate-only gives the same answer as a real start for every bad operand in the existing tables, and creates no operation, clone or connection.
+- [x] Tests first: a start with a remembered directory after `cd`, on `file:`, FTP, SFTP, FISH and HTTP; the session's own directory is not changed.
+- [x] Tests first: an HTTP session opened as `/pub/old` without the final `/`, then `cd`: `rm x` acts on `/pub/x`, and `/pub/old` is still refused.
+- [x] Tests first: `rm -r b` accepted in `/a`, then `cd b`: refused. A control character in the remembered path: refused.
+- [x] Tests first: validate-only gives the same answer as a real start for every bad operand in the existing tables, and creates no operation, clone or connection.
 - [ ] Implement both. Gates: all. Review with opus/high: this decides what is deleted. Commit.
 
 ### Task 2B: Pause and owned operations

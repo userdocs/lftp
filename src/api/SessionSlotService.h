@@ -202,6 +202,10 @@ public:
    // control character.
    ApiStatus CloneForOperation(const char *session_id, FileAccess **out_fa);
    ApiStatus GetSessionLocalCwd(const char *session_id, xstring_c *out_local_cwd) const;
+   // The session's remote directory with everything that belongs to it (is_file, url,
+   // device_prefix_len), for a change that is to act there later. VERIFYING: CONFLICT.
+   // Does not seal.
+   ApiStatus GetRemoteCwdPath(const char *session_id, FileAccess::Path *out) const;
 
    // Named slots. A name is [A-Za-z0-9._-]{1,64}. A session is bound to at most one slot and
    // a slot to at most one session: binding, SetSlotUrl and DeleteSlot unbind earlier holders.

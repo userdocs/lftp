@@ -47,6 +47,7 @@ struct FsMutation {
 // operation at a time: a Start* call replaces whatever ran before, and Poll
 // advances it a little without blocking.
 class FsBackend {
+   xstring_c also_protected;   // see SetAlsoProtected()
 public:
    virtual ~FsBackend() {}
    virtual bool IsLocal() const = 0;
@@ -132,6 +133,10 @@ public:
    // The directory the session itself has, when GetLocation() gives another one that
    // relative paths are read from (HTTP); no change may remove or move it either. 0: none.
    virtual const char *SessionCwd() const { return 0; }
+   // The session's own directory, when the operation was given another one to act in: no
+   // change may remove or move it either. 0: none.
+   void SetAlsoProtected(const char *dir) { also_protected.set(dir); }
+   const char *AlsoProtected() const { return also_protected.get(); }
    // Aborts and hands the connection to the caller, who owns it; 0 for backends without one.
    virtual FileAccess *TakeAccess() { return 0; }
 };
