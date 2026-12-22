@@ -77,7 +77,8 @@ public:
    long long ParamBytes() const { return param_bytes; }
    long long SleepMs() const { return call.kind == LFTP_API_ACTION_SLEEP ? call.params.sleep.duration_ms : 0; }
    // File system kinds: starts the operation in the remembered directory; every
-   // check runs again. SLEEP is INVALID_ARGUMENT ("kind").
+   // check runs again. The operation is owned (FsStartOptions::owned). SLEEP is
+   // INVALID_ARGUMENT ("kind").
    ApiStatus StartFs(FilesystemService &fs, ApiFsOperation *out) const;
 };
 

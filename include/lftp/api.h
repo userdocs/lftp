@@ -729,6 +729,13 @@ typedef struct lftp_api_action {
    } params;
 } lftp_api_action_t;
 
+/* The state of a job, which is an action that was accepted. DONE, FAILED and
+   CANCELLED are final. */
+typedef enum lftp_api_job_state {
+   LFTP_API_JOB_WAITING = 0, LFTP_API_JOB_RUNNING = 1, LFTP_API_JOB_SUSPENDED = 2,
+   LFTP_API_JOB_DONE = 3, LFTP_API_JOB_FAILED = 4, LFTP_API_JOB_CANCELLED = 5
+} lftp_api_job_state_t;
+
 /* A record of one operation, as it was when it was read. */
 typedef struct lftp_api_fs_op {
    const char *op_id;

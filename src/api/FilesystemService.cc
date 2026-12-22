@@ -1448,6 +1448,19 @@ long long FilesystemService::NextDeadlineMs() const
    return next;
 }
 
+int FilesystemService::StepWaitMs() const
+{
+   int wait = -1;
+   for(int i = 0; i < ops.count(); i++) {
+      if(!ops[i]->IsRunning() || ops[i]->IsPaused())
+         continue;
+      if(ops[i]->IsLocal())
+         return 0;
+      wait = 10;
+   }
+   return wait;
+}
+
 void FilesystemService::ReleaseSession(const char *session_id, bool cancel_running)
 {
    if(!api_has(session_id))

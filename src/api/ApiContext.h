@@ -21,26 +21,34 @@
 #define API_CONTEXT_H
 
 #include "lftp/api.h"
+#include "api/ApiEventBus.h"
 #include "api/ApiPolicy.h"
 #include "api/ApiStatus.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
+#include "api/JobQueueService.h"
 #include "api/SessionSlotService.h"
 #include "api/SettingsService.h"
 
 namespace lftp_api {
 
 class ApiContext {
+   // Members are destroyed from the last to the first: each may use those above it.
    ApiPolicy policy;
+   ApiEventBus events;                          // before every service that publishes to it
    SettingsService settings;
    BookmarkAliasCacheService bookmarks_cache;   // before sessions: SessionSlotService refers to it
    SessionSlotService sessions;
    FilesystemService filesystem;                // after sessions: destroyed (and aborted) first
+   JobQueueService jobs;                        // after filesystem: cancels its operations in it
    ApiStatus last_status;
    int debug_level;
 
    ApiContext(const ApiContext &);
    ApiContext &operator=(const ApiContext &);
+
+   // For a caller that sleeps in SMTask::Block() between steps.
+   void PlanWakeUp() const;
 
 public:
    ApiContext();
@@ -56,6 +64,9 @@ public:
    const SessionSlotService &Sessions() const { return sessions; }
    // Starting an operation does not seal by itself: the caller calls Seal() first.
    FilesystemService &Filesystem() { return filesystem; }
+   // Nor does starting a job.
+   JobQueueService &Jobs() { return jobs; }
+   ApiEventBus &Events() { return events; }
 
    const ApiStatus &LastStatus() const { return last_status; }
    const char *LastErrorMessage() const;
@@ -83,8 +94,8 @@ public:
 
    // Every state-changing session, slot and scache call seals the policy first.
    // Reads go through Sessions() directly and do not seal. After a successful
-   // login, anonymous login or close, the session's filesystem operations are
-   // cancelled; after those and disconnect_idle its idle connection is dropped.
+   // login, anonymous login or close, the session's jobs and filesystem
+   // operations are cancelled; after those and disconnect_idle its idle connection is dropped.
    ApiStatus OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out);
    ApiStatus LoginSession(const char *session_id, const char *user, const char *password, bool verify,
                           ApiSessionInfo *out);

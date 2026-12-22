@@ -237,6 +237,11 @@ public:
    bool IsPaused(const char *op_id) const;
    // The next time (fs_monotonic_ms()) at which a running operation times out; -1: none.
    long long NextDeadlineMs() const;
+   // Operations are no tasks, so a caller that sleeps in SMTask::Block() does not
+   // wake for them by itself. How long it may sleep before the next
+   // TickOperations(): 0 ms while a local operation runs, 10 ms while only remote
+   // ones do; paused ones do not count. -1: no limit from here.
+   int StepWaitMs() const;
    // Drops the idle worker; with cancel_running also cancels the session's operations.
    // Closing a session or logging it in again does not reach the operations or the
    // worker of this service: the owner of the session calls this afterwards, with

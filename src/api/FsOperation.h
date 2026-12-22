@@ -134,6 +134,8 @@ public:
    void Pause(long long now_ms);
    void Resume(long long now_ms);
    bool IsPaused() const { return paused && IsRunning(); }
+   // Of a running operation: whether it acts on this machine's files.
+   bool IsLocal() const { return backend.get() && backend->IsLocal(); }
    // For a paused operation, after Settle(): stops or starts the clock.
    void UpdateClock(long long now_ms);
    // When CheckTimeout() will end the operation; -1: ended, or the clock stands.

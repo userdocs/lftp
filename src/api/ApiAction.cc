@@ -243,6 +243,7 @@ ApiStatus ApiAction::StartCall(FilesystemService &fs, const lftp_api_action_t &a
    FsStartOptions opt;
    opt.cwd = dir;
    opt.validate_only = validate_only;
+   opt.owned = true;        // the operation belongs to the job that starts it
    switch(a.kind) {
    case LFTP_API_ACTION_FS_MKDIR:
       return fs.StartMkdir(a.session_id, a.params.paths, out, &opt);

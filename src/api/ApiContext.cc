@@ -21,6 +21,7 @@
 #include <limits.h>
 #include <string.h>
 #include "api/ApiContext.h"
+#include "api/FsOperation.h"
 #include "FileAccess.h"
 #include "Job.h"
 #include "ResMgr.h"
@@ -345,10 +346,12 @@ void free_array(C *items, size_t count)
 
 ApiContext::ApiContext()
    : policy(),
+     events(),
      settings(policy),
      bookmarks_cache(policy),
      sessions(policy, bookmarks_cache),
      filesystem(policy, sessions),
+     jobs(filesystem, sessions, events),
      last_status(ApiStatus::Ok()),
      debug_level(0)
 {
@@ -413,8 +416,28 @@ int ApiContext::Step()
    SMTask::Schedule();
    sessions.TickVerifications();
    filesystem.TickOperations();
+   jobs.Tick();
    SMTask::CollectGarbage();
+   PlanWakeUp();      // last: Schedule() empties what Block() waits for
    return SMTask::TaskCount();
+}
+
+void ApiContext::PlanWakeUp() const
+{
+   long long wait = jobs.NextWaitMs();
+   const long long deadline = filesystem.NextDeadlineMs();
+   if(deadline >= 0) {
+      const long long now = fs_monotonic_ms();
+      const long long left = deadline > now ? deadline - now : 0;
+      if(wait < 0 || left < wait)
+         wait = left;
+   }
+   const int step = filesystem.StepWaitMs();
+   if(step >= 0 && (wait < 0 || step < wait))
+      wait = step;
+   // Timeout() takes microseconds in an int; a later step plans again.
+   if(wait >= 0)
+      SMTask::Timeout(static_cast<int>(wait > 60000 ? 60000 : wait));
 }
 
 ApiStatus ApiContext::GetSystemInfo(lftp_api_system_info_t *out_info) const
@@ -520,8 +543,10 @@ ApiStatus ApiContext::LoginSession(const char *session_id, const char *user, con
    xstring_c id;
    id.set(session_id);
    ApiStatus st = sessions.LoginSession(id, user, password, verify, out);
-   if(st.ok())
+   if(st.ok()) {
+      jobs.ReleaseSession(id);      // first: it takes what its operations have
       filesystem.ReleaseSession(id, true);
+   }
    return st;
 }
 
@@ -531,8 +556,10 @@ ApiStatus ApiContext::AnonymousLoginSession(const char *session_id, bool verify,
    xstring_c id;
    id.set(session_id);
    ApiStatus st = sessions.AnonymousLoginSession(id, verify, out);
-   if(st.ok())
+   if(st.ok()) {
+      jobs.ReleaseSession(id);      // first: it takes what its operations have
       filesystem.ReleaseSession(id, true);
+   }
    return st;
 }
 
@@ -572,8 +599,10 @@ ApiStatus ApiContext::CloseSession(const char *session_id, bool disconnect)
    xstring_c id;
    id.set(session_id);
    ApiStatus st = sessions.CloseSession(id, disconnect);
-   if(st.ok())
+   if(st.ok()) {
+      jobs.ReleaseSession(id);      // first: it takes what its operations have
       filesystem.ReleaseSession(id, true);
+   }
    return st;
 }
 
