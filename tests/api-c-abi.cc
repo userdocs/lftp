@@ -19,13 +19,19 @@
 
 #include <config.h>
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include "lftp/api.h"
 
 char *program_name;
+
+static char self_path[4096];   // this program, for a test that runs it again
 
 static const lftp_api_setting_schema_t *find_schema_item(
    const lftp_api_setting_schema_t *items, size_t count, const char *name)
@@ -1260,10 +1266,608 @@ static void test_m2_step_ticks_verification_to_error()
    lftp_api_ctx_destroy(ctx);
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 3: filesystem operations
+// ---------------------------------------------------------------------------
+
+static void make_file(const char *path, const char *content)
+{
+   int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+   assert(fd >= 0);
+   const size_t n = strlen(content);
+   assert(write(fd, content, n) == static_cast<ssize_t>(n));
+   assert(close(fd) == 0);
+}
+
+static void make_sandbox(char *root_out, size_t size)
+{
+   char tmpl[] = "/tmp/lftp-c-abi-fs-XXXXXX";
+   assert(mkdtemp(tmpl) != 0);
+   char *resolved = realpath(tmpl, 0);
+   assert(resolved != 0);
+   copy_text(root_out, size, resolved);
+   free(resolved);
+}
+
+static void set_local_root(lftp_api_ctx_t *ctx, const char *root)
+{
+   assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_local_dir(ctx, root) == LFTP_API_OK);
+}
+
+// Opens a session without verifying it: nothing is contacted until a step.
+static void open_url(lftp_api_ctx_t *ctx, const char *url, char *id, size_t size)
+{
+   lftp_api_session_open_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = url;
+   lftp_api_session_info_t *info = 0;
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+   copy_text(id, size, info->session_id);
+   lftp_api_session_info_free(info);
+}
+
+static void open_file_session(lftp_api_ctx_t *ctx, const char *root, char *id, size_t size)
+{
+   char url[320];
+   copy_text(url, sizeof(url), "file://");
+   copy_text(url + 7, sizeof(url) - 7, root);
+   open_url(ctx, url, id, size);
+}
+
+static const char *const ftp_url = "ftp://u:pw@127.0.0.1:1/";   // nothing listens on port 1
+
+// Starts a list with default parameters; the operation id is copied to `op_id`.
+static void start_list(lftp_api_ctx_t *ctx, const char *sid, const char *path, char *op_id, size_t size)
+{
+   lftp_api_fs_list_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.path = path;
+   lftp_api_fs_op_t *op = 0;
+   assert(lftp_api_fs_list(ctx, sid, &p, &op) == LFTP_API_OK);
+   assert(op != 0 && op->state == LFTP_API_FS_RUNNING);
+   copy_text(op_id, size, op->op_id);
+   lftp_api_fs_op_free(op);
+}
+
+static lftp_api_fs_op_state_t fs_state(lftp_api_ctx_t *ctx, const char *op_id)
+{
+   lftp_api_fs_op_t *op = 0;
+   assert(lftp_api_fs_op_get(ctx, op_id, &op) == LFTP_API_OK);
+   const lftp_api_fs_op_state_t state = op->state;
+   lftp_api_fs_op_free(op);
+   return state;
+}
+
+// Steps until the operation has ended; the caller frees the result.
+static lftp_api_fs_op_t *wait_fs_op(lftp_api_ctx_t *ctx, const char *op_id)
+{
+   for(int i = 0; i < 4000; i++) {
+      lftp_api_fs_op_t *op = 0;
+      assert(lftp_api_fs_op_get(ctx, op_id, &op) == LFTP_API_OK);
+      if(op->state != LFTP_API_FS_RUNNING)
+         return op;
+      lftp_api_fs_op_free(op);
+      (void)lftp_api_ctx_step(ctx);
+      usleep(1000);
+   }
+   assert(!"the operation did not end");
+   return 0;
+}
+
+static void test_m3_null_guards_and_free_helpers()
+{
+   lftp_api_fs_list_params_t params;
+   memset(&params, 0, sizeof(params));
+   static lftp_api_fs_op_t dummy_op;
+   static lftp_api_fs_entry_t dummy_entry;
+   static lftp_api_fs_item_error_t dummy_error;
+   lftp_api_fs_op_t *op = &dummy_op;
+   lftp_api_fs_entry_t *entries = &dummy_entry;
+   lftp_api_fs_item_error_t *errors = &dummy_error;
+   size_t count = 7;
+
+   // NULL ctx: refused, and every output is still zeroed
+   assert(lftp_api_fs_list(0, "s1", &params, &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0);
+   op = &dummy_op;
+   assert(lftp_api_fs_op_get(0, "f1", &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0);
+   op = &dummy_op;
+   assert(lftp_api_fs_op_list(0, &op, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_fs_op_entries(0, "f1", 0, 0, &entries, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(entries == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_fs_op_errors(0, "f1", &errors, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0 && count == 0);
+   assert(lftp_api_fs_op_cancel(0, "f1") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_fs_op_release(0, "f1") == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+
+   // NULL params, session id and output: refused before the policy is sealed
+   op = &dummy_op;
+   assert(lftp_api_fs_list(ctx, "s1", 0, &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   op = &dummy_op;
+   assert(lftp_api_fs_list(ctx, 0, &params, &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(lftp_api_fs_list(ctx, "s1", &params, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(!is_sealed(ctx));
+
+   // NULL operation id
+   op = &dummy_op;
+   assert(lftp_api_fs_op_get(ctx, 0, &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0);
+   count = 7;
+   assert(lftp_api_fs_op_entries(ctx, 0, 0, 0, &entries, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(entries == 0 && count == 0);
+   count = 7;
+   assert(lftp_api_fs_op_errors(ctx, 0, &errors, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0 && count == 0);
+   assert(lftp_api_fs_op_cancel(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_fs_op_release(ctx, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // NULL outputs; the other output of a pair is zeroed
+   assert(lftp_api_fs_op_get(ctx, "f1", 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   count = 7;
+   assert(lftp_api_fs_op_list(ctx, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   op = &dummy_op;
+   assert(lftp_api_fs_op_list(ctx, &op, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0);
+   count = 7;
+   assert(lftp_api_fs_op_entries(ctx, "f1", 0, 0, 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   entries = &dummy_entry;
+   assert(lftp_api_fs_op_entries(ctx, "f1", 0, 0, &entries, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(entries == 0);
+   count = 7;
+   assert(lftp_api_fs_op_errors(ctx, "f1", 0, &count) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(count == 0);
+   errors = &dummy_error;
+   assert(lftp_api_fs_op_errors(ctx, "f1", &errors, 0) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(errors == 0);
+
+   lftp_api_fs_op_free(0);
+   lftp_api_fs_op_array_free(0, 0);
+   lftp_api_fs_op_array_free(0, 5);
+   lftp_api_fs_entry_array_free(0, 0);
+   lftp_api_fs_entry_array_free(0, 5);
+   lftp_api_fs_item_error_array_free(0, 0);
+   lftp_api_fs_item_error_array_free(0, 5);
+
+   // reading, cancel and release do not seal
+   op = &dummy_op;
+   assert(lftp_api_fs_op_get(ctx, "f999", &op) == LFTP_API_ERR_NOT_FOUND);
+   assert(op == 0);
+   op = &dummy_op;
+   count = 7;
+   assert(lftp_api_fs_op_list(ctx, &op, &count) == LFTP_API_OK);
+   assert(op == 0 && count == 0);   // an empty list is NULL and 0
+   assert(lftp_api_fs_op_entries(ctx, "f999", 0, 0, &entries, &count) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_fs_op_errors(ctx, "f999", &errors, &count) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_fs_op_cancel(ctx, "f999") == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_fs_op_release(ctx, "f999") == LFTP_API_ERR_NOT_FOUND);
+   assert(!is_sealed(ctx));
+
+   // a start that the service refuses has sealed: an empty session id is not NULL
+   op = &dummy_op;
+   assert(lftp_api_fs_list(ctx, "", &params, &op) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(op == 0 && is_sealed(ctx));
+   lftp_api_ctx_destroy(ctx);
+
+   ctx = lftp_api_ctx_create();
+   assert(!is_sealed(ctx));
+   op = &dummy_op;
+   assert(lftp_api_fs_list(ctx, "s999", &params, &op) == LFTP_API_ERR_NOT_FOUND);
+   assert(op == 0 && strlen(lftp_api_last_error_message(ctx)) > 0);
+   assert(is_sealed(ctx));   // asked last: a successful call clears the message
+   lftp_api_ctx_destroy(ctx);
+}
+
+static const long long big_size = 5LL * 1024 * 1024 * 1024;   // above 32 bits
+static const long long big_mtime = 4294967301LL;              // above 32 bits
+
+static void check_entry_text(const lftp_api_fs_entry_t *e)
+{
+   assert(e->name != 0 && e->path != 0 && e->user != 0 && e->group != 0 && e->link_target != 0);
+}
+
+static void test_m3_read_operations()
+{
+   char root[256];
+   char a_txt[300], big[300], dir[300], inner[320], link_path[300];
+   make_sandbox(root, sizeof(root));
+   join_path(a_txt, sizeof(a_txt), root, "a.txt");
+   join_path(big, sizeof(big), root, "big");
+   join_path(dir, sizeof(dir), root, "dir");
+   join_path(inner, sizeof(inner), dir, "inner");
+   join_path(link_path, sizeof(link_path), root, "link");
+   make_file(a_txt, "hello");
+   assert(chmod(a_txt, 0640) == 0);
+   make_file(big, "");
+   assert(truncate(big, static_cast<off_t>(big_size)) == 0);   // sparse
+   struct timespec times[2];
+   times[0].tv_sec = static_cast<time_t>(big_mtime);
+   times[0].tv_nsec = 0;
+   times[1] = times[0];
+   assert(utimensat(AT_FDCWD, big, times, 0) == 0);
+   assert(mkdir(dir, 0700) == 0);
+   make_file(inner, "xy");
+   assert(symlink("a.txt", link_path) == 0);
+   struct stat st;
+   assert(stat(a_txt, &st) == 0);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   lftp_api_fs_op_t *op = 0;
+   assert(lftp_api_fs_op_get(ctx, "f1", &op) == LFTP_API_ERR_NOT_FOUND);
+   assert(!is_sealed(ctx));   // a getter on a fresh context does not seal
+
+   char sid[64];
+   open_file_session(ctx, root, sid, sizeof(sid));
+
+   // a zeroed params struct: the session's directory, default limits
+   lftp_api_fs_list_params_t params;
+   memset(&params, 0, sizeof(params));
+   assert(lftp_api_fs_list(ctx, sid, &params, &op) == LFTP_API_OK);
+   assert(op != 0 && op->state == LFTP_API_FS_RUNNING && op->kind == LFTP_API_FS_LIST);
+   assert(!strcmp(op->session_id, sid) && op->op_id[0] != '\0');
+   char op_id[64];
+   copy_text(op_id, sizeof(op_id), op->op_id);
+   lftp_api_fs_op_free(op);
+
+   op = wait_fs_op(ctx, op_id);
+   assert(op->state == LFTP_API_FS_DONE && op->kind == LFTP_API_FS_LIST);
+   assert(!strcmp(op->op_id, op_id) && !strcmp(op->session_id, sid));
+   assert(op->error_code == LFTP_API_OK && !strcmp(op->error_message, ""));
+   assert(op->entry_count == 4 && op->byte_count == 0);
+   assert(op->items_ok == 4 && op->items_failed == 0 && op->truncated == 0);
+
+   lftp_api_fs_entry_t *entries = 0;
+   size_t count = 0;
+   assert(lftp_api_fs_op_entries(ctx, op_id, 0, 0, &entries, &count) == LFTP_API_OK);
+   assert(count == 4);
+   for(size_t i = 0; i < count; i++)
+      check_entry_text(&entries[i]);
+   const lftp_api_fs_entry_t *e = &entries[0];
+   assert(!strcmp(e->name, "a.txt") && !strcmp(e->path, "a.txt") && e->operable == 1);
+   assert(e->type == LFTP_API_FS_TYPE_FILE && e->depth == 0);
+   assert(e->has_size == 1 && e->size == 5);
+   assert(e->has_mtime == 1 && e->mtime == static_cast<long long>(st.st_mtime) && e->mtime_precision == 0);
+   assert(e->has_mode == 1 && e->mode == 0640);
+   assert(e->user[0] != '\0' && e->group[0] != '\0' && e->nlinks == 1);
+   assert(!strcmp(e->link_target, "") && e->du_files == 0);
+   e = &entries[1];
+   assert(!strcmp(e->name, "big") && e->size == big_size && e->mtime == big_mtime);
+   assert(!strcmp(entries[2].name, "dir") && entries[2].type == LFTP_API_FS_TYPE_DIRECTORY);
+   assert(!strcmp(entries[3].name, "link") && entries[3].type == LFTP_API_FS_TYPE_SYMLINK);
+   assert(!strcmp(entries[3].link_target, "a.txt"));
+
+   // paging
+   lftp_api_fs_entry_t *page = 0;
+   size_t n = 0;
+   assert(lftp_api_fs_op_entries(ctx, op_id, 0, 2, &page, &n) == LFTP_API_OK);
+   assert(n == 2 && !strcmp(page[0].name, "a.txt") && !strcmp(page[1].name, "big"));
+   lftp_api_fs_entry_array_free(page, n);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 2, 2, &page, &n) == LFTP_API_OK);
+   assert(n == 2 && !strcmp(page[0].name, "dir") && !strcmp(page[1].name, "link"));
+   lftp_api_fs_entry_array_free(page, n);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 3, 100, &page, &n) == LFTP_API_OK);
+   assert(n == 1 && !strcmp(page[0].name, "link"));
+   lftp_api_fs_entry_array_free(page, n);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 4, 0, &page, &n) == LFTP_API_OK);
+   assert(page == 0 && n == 0);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 1000, 0, &page, &n) == LFTP_API_OK);
+   assert(page == 0 && n == 0);
+   assert(lftp_api_fs_op_entries(ctx, op_id, -1, 0, &page, &n) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(page == 0 && n == 0);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 0, -1, &page, &n) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(page == 0 && n == 0);
+
+   lftp_api_fs_item_error_t *errors = 0;
+   assert(lftp_api_fs_op_errors(ctx, op_id, &errors, &n) == LFTP_API_OK);
+   assert(errors == 0 && n == 0);
+
+   lftp_api_fs_op_t *ops = 0;
+   size_t op_count = 0;
+   assert(lftp_api_fs_op_list(ctx, &ops, &op_count) == LFTP_API_OK);
+   assert(op_count == 1 && !strcmp(ops[0].op_id, op_id) && ops[0].state == LFTP_API_FS_DONE);
+
+   assert(lftp_api_fs_op_cancel(ctx, op_id) == LFTP_API_ERR_CONFLICT);   // it has ended
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_OK);
+   lftp_api_fs_op_t *gone = 0;
+   assert(lftp_api_fs_op_get(ctx, op_id, &gone) == LFTP_API_ERR_NOT_FOUND);
+   assert(gone == 0);
+   assert(lftp_api_fs_op_entries(ctx, op_id, 0, 0, &page, &n) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_ERR_NOT_FOUND);
+
+   // the parameter strings are copied during the call
+   char path_text[16], sid_text[64];
+   copy_text(path_text, sizeof(path_text), "dir");
+   copy_text(sid_text, sizeof(sid_text), sid);
+   char copied_id[64];
+   start_list(ctx, sid_text, path_text, copied_id, sizeof(copied_id));
+   memset(path_text, 'x', sizeof(path_text) - 1);
+   memset(sid_text, 'x', sizeof(sid_text) - 1);
+   lftp_api_fs_op_t *copied = wait_fs_op(ctx, copied_id);
+   assert(copied->state == LFTP_API_FS_DONE && !strcmp(copied->session_id, sid));
+   lftp_api_fs_op_free(copied);
+   assert(lftp_api_fs_op_entries(ctx, copied_id, 0, 0, &page, &n) == LFTP_API_OK);
+   assert(n == 1 && !strcmp(page[0].name, "inner") && !strcmp(page[0].path, "dir/inner"));
+   lftp_api_fs_entry_array_free(page, n);
+   assert(lftp_api_fs_op_release(ctx, copied_id) == LFTP_API_OK);
+
+   // limits reach the service
+   memset(&params, 0, sizeof(params));
+   params.limits.max_entries = 2;
+   lftp_api_fs_op_t *limited = 0;
+   assert(lftp_api_fs_list(ctx, sid, &params, &limited) == LFTP_API_OK);
+   char limited_id[64];
+   copy_text(limited_id, sizeof(limited_id), limited->op_id);
+   lftp_api_fs_op_free(limited);
+   limited = wait_fs_op(ctx, limited_id);
+   assert(limited->state == LFTP_API_FS_DONE && limited->entry_count == 2);
+   assert(limited->truncated == LFTP_API_FS_TRUNC_ENTRIES);
+   lftp_api_fs_op_free(limited);
+   assert(lftp_api_fs_op_release(ctx, limited_id) == LFTP_API_OK);
+   params.limits.max_entries = -1;
+   limited = 0;
+   assert(lftp_api_fs_list(ctx, sid, &params, &limited) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(limited == 0);
+
+   // a failed operation carries its code and text
+   char failed_id[64];
+   start_list(ctx, sid, "nope", failed_id, sizeof(failed_id));
+   lftp_api_fs_op_t *failed = wait_fs_op(ctx, failed_id);
+   assert(failed->state == LFTP_API_FS_FAILED && failed->error_code == LFTP_API_ERR_NOT_FOUND);
+   assert(failed->error_message[0] != '\0');
+
+   // closing the session and destroying the context leave the returned copies alone
+   assert(lftp_api_fs_op_release(ctx, failed_id) == LFTP_API_OK);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   assert(!strcmp(op->op_id, op_id) && !strcmp(op->session_id, sid) && !strcmp(op->error_message, ""));
+   assert(!strcmp(ops[0].op_id, op_id) && !strcmp(ops[0].session_id, sid));
+   assert(failed->error_message[0] != '\0' && strlen(failed->error_message) > 0);
+   assert(!strcmp(entries[0].name, "a.txt") && !strcmp(entries[0].path, "a.txt"));
+   assert(entries[0].user[0] != '\0' && entries[0].group[0] != '\0');
+   assert(!strcmp(entries[3].link_target, "a.txt"));
+   lftp_api_fs_op_free(op);
+   lftp_api_fs_op_free(failed);
+   lftp_api_fs_op_array_free(ops, op_count);
+   lftp_api_fs_entry_array_free(entries, count);
+
+   assert(unlink(link_path) == 0 && unlink(inner) == 0 && rmdir(dir) == 0);
+   assert(unlink(big) == 0 && unlink(a_txt) == 0 && rmdir(root) == 0);
+}
+
+// Cancel, release and timeout on an operation that is still running.
+static void test_m3_running_operation_controls()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   char sid[64], op_id[64];
+   open_url(ctx, ftp_url, sid, sizeof(sid));
+
+   start_list(ctx, sid, 0, op_id, sizeof(op_id));
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_fs_op_cancel(ctx, op_id) == LFTP_API_OK);
+   lftp_api_fs_op_t *op = 0;
+   assert(lftp_api_fs_op_get(ctx, op_id, &op) == LFTP_API_OK);
+   assert(op->state == LFTP_API_FS_CANCELLED && op->error_code == LFTP_API_OK);
+   lftp_api_fs_op_free(op);
+   assert(lftp_api_fs_op_cancel(ctx, op_id) == LFTP_API_ERR_CONFLICT);
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_OK);
+
+   lftp_api_fs_list_params_t params;
+   memset(&params, 0, sizeof(params));
+   params.limits.timeout_ms = 1;
+   op = 0;
+   assert(lftp_api_fs_list(ctx, sid, &params, &op) == LFTP_API_OK);
+   copy_text(op_id, sizeof(op_id), op->op_id);
+   lftp_api_fs_op_free(op);
+   usleep(5000);
+   (void)lftp_api_ctx_step(ctx);
+   assert(lftp_api_fs_op_get(ctx, op_id, &op) == LFTP_API_OK);
+   assert(op->state == LFTP_API_FS_FAILED && op->error_code == LFTP_API_ERR_TIMEOUT);
+   lftp_api_fs_op_free(op);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
+// A session that is closed or logged in again cancels its own running operations only.
+static void test_m3_session_calls_release_operations()
+{
+   char root[256];
+   make_sandbox(root, sizeof(root));
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   char a[64], b[64], f[64];
+   open_url(ctx, ftp_url, a, sizeof(a));
+   open_url(ctx, ftp_url, b, sizeof(b));
+   open_file_session(ctx, root, f, sizeof(f));
+
+   // nothing steps, so every operation stays where it is unless a call moves it
+   char op_a[64], op_b[64], op_f[64];
+   start_list(ctx, a, 0, op_a, sizeof(op_a));
+   start_list(ctx, b, 0, op_b, sizeof(op_b));
+   start_list(ctx, f, 0, op_f, sizeof(op_f));
+
+   // a refused call cancels nothing
+   lftp_api_session_info_t *info = 0;
+   assert(lftp_api_session_login(ctx, a, "u", 0, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_login(ctx, f, "u", "pw", 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_anon(ctx, f, 0, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_session_close(ctx, "nosuch", 1) == LFTP_API_ERR_NOT_FOUND);
+   assert(lftp_api_session_disconnect_idle(ctx, "nosuch", 0) == LFTP_API_ERR_NOT_FOUND);
+   assert(fs_state(ctx, op_a) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+
+   // neither disconnect_idle nor cd stops a running operation
+   assert(lftp_api_session_disconnect_idle(ctx, a, 0) == LFTP_API_OK);
+   assert(lftp_api_session_disconnect_idle(ctx, 0, 1) == LFTP_API_OK);
+   assert(lftp_api_session_cd(ctx, a, "/elsewhere", 0, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(fs_state(ctx, op_a) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+
+   // login
+   assert(lftp_api_session_login(ctx, a, "v", "pw2", 0, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(fs_state(ctx, op_a) == LFTP_API_FS_CANCELLED);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+   assert(lftp_api_fs_op_release(ctx, op_a) == LFTP_API_OK);
+
+   // anonymous login
+   start_list(ctx, a, 0, op_a, sizeof(op_a));
+   assert(lftp_api_session_anon(ctx, a, 0, &info) == LFTP_API_OK);
+   lftp_api_session_info_free(info);
+   info = 0;
+   assert(fs_state(ctx, op_a) == LFTP_API_FS_CANCELLED);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+   assert(lftp_api_fs_op_release(ctx, op_a) == LFTP_API_OK);
+
+   // close; the result of the cancelled operation stays until it is released
+   start_list(ctx, a, 0, op_a, sizeof(op_a));
+   assert(lftp_api_session_close(ctx, a, 1) == LFTP_API_OK);
+   assert(fs_state(ctx, op_a) == LFTP_API_FS_CANCELLED);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+   assert(lftp_api_fs_op_release(ctx, op_a) == LFTP_API_OK);
+
+   // close into the connection pool
+   assert(lftp_api_session_close(ctx, b, 0) == LFTP_API_OK);
+   assert(fs_state(ctx, op_b) == LFTP_API_FS_CANCELLED);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_RUNNING);
+   assert(lftp_api_session_close(ctx, f, 0) == LFTP_API_OK);
+   assert(fs_state(ctx, op_f) == LFTP_API_FS_CANCELLED);
+
+   int closed = 0;
+   assert(lftp_api_scache_clear(ctx, &closed) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   assert(rmdir(root) == 0);
+}
+
+// Destroying a context frees a running and a finished operation at once.
+static void test_m3_destroy_with_running_operations()
+{
+   char root[256];
+   make_sandbox(root, sizeof(root));
+   lftp_api_ctx_t *observer = lftp_api_ctx_create();
+   assert(observer != 0);
+   (void)lftp_api_ctx_step(observer);
+   const int before = task_count(observer);
+
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   char f[64], a[64], done_id[64], running_id[64];
+   open_file_session(ctx, root, f, sizeof(f));
+   start_list(ctx, f, 0, done_id, sizeof(done_id));
+   lftp_api_fs_op_t *done = wait_fs_op(ctx, done_id);
+   assert(done->state == LFTP_API_FS_DONE);
+   lftp_api_fs_op_free(done);
+   open_url(ctx, ftp_url, a, sizeof(a));
+   start_list(ctx, a, 0, running_id, sizeof(running_id));
+   (void)lftp_api_ctx_step(ctx);   // the connection is under way
+   assert(fs_state(ctx, running_id) == LFTP_API_FS_RUNNING);
+   assert(fs_state(ctx, done_id) == LFTP_API_FS_DONE);
+   assert(task_count(observer) > before);
+
+   lftp_api_ctx_destroy(ctx);
+   assert(task_count(observer) == before);   // no Step() or Schedule() ran in between
+   (void)lftp_api_ctx_step(observer);
+   lftp_api_ctx_destroy(observer);
+   assert(rmdir(root) == 0);
+}
+
+// Run as a user for whom "ro" can be read but its entries cannot be looked at.
+static int m3_unreadable_child(const char *root)
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   set_local_root(ctx, root);
+   char sid[64], op_id[64];
+   open_file_session(ctx, root, sid, sizeof(sid));
+   start_list(ctx, sid, "ro", op_id, sizeof(op_id));
+   lftp_api_fs_op_t *op = wait_fs_op(ctx, op_id);
+   assert(op->state == LFTP_API_FS_DONE && op->entry_count == 2);
+   assert(op->items_ok == 0 && op->items_failed == 2);
+   lftp_api_fs_op_free(op);
+   lftp_api_fs_item_error_t *errors = 0;
+   size_t count = 0;
+   assert(lftp_api_fs_op_errors(ctx, op_id, &errors, &count) == LFTP_API_OK);
+   assert(count == 2);
+   assert(!strcmp(errors[0].path, "ro/a") && !strcmp(errors[1].path, "ro/b"));
+   assert(errors[0].code == LFTP_API_ERR_POLICY_DENIED && errors[0].sys_errno == EACCES);
+   assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_OK);
+   assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+   for(size_t i = 0; i < count; i++)
+      assert(errors[i].path[0] != '\0' && errors[i].message[0] != '\0');
+   lftp_api_fs_item_error_array_free(errors, count);
+   return 0;
+}
+
+// Item errors through C. The gates run as root, which can read anything, so the
+// listing runs in a second copy of this program under another user.
+static void test_m3_item_errors()
+{
+   char root[256];
+   char ro[300], a[320], b[320];
+   make_sandbox(root, sizeof(root));
+   join_path(ro, sizeof(ro), root, "ro");
+   join_path(a, sizeof(a), ro, "a");
+   join_path(b, sizeof(b), ro, "b");
+   assert(mkdir(ro, 0700) == 0);
+   make_file(a, "");
+   make_file(b, "");
+   assert(chmod(root, 0755) == 0);
+   assert(chmod(ro, 0444) == 0);
+
+   pid_t pid = fork();
+   assert(pid >= 0);
+   if(pid == 0) {
+      if(getuid() == 0 && (setgid(65534) != 0 || setuid(65534) != 0))
+         _exit(3);
+      // a fresh image: the sanitizers check it for leaks when it returns
+      char mode[] = "--unreadable";
+      char *const args[] = { self_path, mode, root, 0 };
+      execv(self_path, args);
+      _exit(2);
+   }
+   int status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+   assert(chmod(ro, 0700) == 0);
+   assert(unlink(a) == 0 && unlink(b) == 0 && rmdir(ro) == 0 && rmdir(root) == 0);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
    program_name = argc > 0 ? argv[0] : fallback_prog;
+   if(argc == 3 && !strcmp(argv[1], "--unreadable"))
+      return m3_unreadable_child(argv[2]);
+   char *self = realpath(program_name, 0);
+   assert(self != 0);
+   copy_text(self_path, sizeof(self_path), self);
+   free(self);
 
    test_null_guards_and_free_helpers();
    test_policy_system_and_crud();
@@ -1275,5 +1879,11 @@ int main(int argc, char **argv)
    test_m2_bookmarks_aliases_cache_c_abi();
    test_m2_ctx_destroy_collects_deleted_tasks();
    test_m2_step_ticks_verification_to_error();
+   test_m3_null_guards_and_free_helpers();
+   test_m3_read_operations();
+   test_m3_running_operation_controls();
+   test_m3_session_calls_release_operations();
+   test_m3_destroy_with_running_operations();
+   test_m3_item_errors();
    return 0;
 }

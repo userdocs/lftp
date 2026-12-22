@@ -868,20 +868,20 @@ Four leaks exist today:
   ```
 - **Ownership:** as for sessions in `api.h`: the caller frees every returned struct or array with the matching function; free functions accept NULL; outputs are zeroed on entry, then NULL arguments are checked; text is never NULL; `lftp_api_fs_op_free` frees the copy, `lftp_api_fs_op_release` drops the operation. Parameter strings are copied during the call.
 
-- [ ] **Step 1: Write the failing tests in `tests/api-c-abi.cc`**
+- [x] **Step 1: Write the failing tests in `tests/api-c-abi.cc`**
 
   - `test_m3_null_guards_and_free_helpers()`: NULL `ctx`, `params`, `op_id` and outputs give `INVALID_ARGUMENT` for every function; outputs are zeroed on refusal; every free function accepts NULL.
   - `test_m3_read_operations()`: in a sandbox, a list to `DONE` with steps; page through entries with `offset`; a zeroed list params struct means "session directory, defaults"; `op_get` after release gives `NOT_FOUND`; the policy is sealed by the first start and not by a getter on a fresh context.
   - `test_m3_session_calls_release_operations()`: `lftp_api_session_close` and `lftp_api_session_login` cancel a running operation of that session and of no other.
   - `test_m3_destroy_with_running_operations()` (Review Focus 5): destroy the context with one running and one finished operation; another context's `active_sm_tasks` returns to its value from before.
 
-- [ ] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_list`.
+- [x] **Step 2: Run `bash tools/dev/verify.sh static`** — expected: FAIL, undefined `lftp_api_fs_list`.
 
-- [ ] **Step 3: Implement**, with the existing `populate_c_*`, `clear_c_*` and `free_one` helpers. Document operations, limits (the D5 table) and the confinement guarantees in a block comment like the one for sessions.
+- [x] **Step 3: Implement**, with the existing `populate_c_*`, `clear_c_*` and `free_one` helpers. Document operations, limits (the D5 table) and the confinement guarantees in a block comment like the one for sessions.
 
-- [ ] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS (`c99` covers the header), totals 14/5, 14/4, 7/5, 14/5.
+- [x] **Step 4: Run `bash tools/dev/verify.sh`** — expected: all gates PASS (`c99` covers the header), totals 14/5, 14/4, 7/5, 14/5.
 
-- [ ] **Step 5: Commit** — `feat(api): expose filesystem operations and listings through the C ABI`
+- [x] **Step 5: Commit** — `feat(api): expose filesystem operations and listings through the C ABI`
 
 ---
 

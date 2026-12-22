@@ -167,6 +167,10 @@ public:
    ApiStatus OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out);
    ApiStatus GetSession(const char *session_id, ApiSessionInfo *out);
    ApiStatus ListSessions(xarray_p<ApiSessionInfo> &out);
+   // The ids alone, for a caller that acts on every session. An id is valid until
+   // its session is closed.
+   int SessionCount() const { return sessions.count(); }
+   const char *SessionIdAt(int i) const { return sessions[i]->id; }
    // user and password are literal text (never URL-decoded); a user needs an explicit
    // password ("" is fine), so ~/.netrc and other sessions' passwords are never consulted.
    // verify=true reconnects and logs in non-blockingly: the call returns state VERIFYING.

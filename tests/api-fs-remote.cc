@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "lftp/api.h"
+#include "api/ApiContext.h"
 #include "api/ApiPolicy.h"
 #include "api/ApiText.h"
 #include "api/BookmarkAliasCacheService.h"
@@ -594,6 +595,149 @@ static void test_connection_reuse()
    CHECK(srv.OpenClients() == 0 && cache_entries() == 0);
    SMTask::CollectGarbage();
    CHECK(SMTask::TaskCount() <= tasks_session);
+   CHECK(SMTask::TaskCount() <= tasks_before + 1);
+}
+
+// ---------------------------------------------------------------------------
+// The context's wiring of the service (design D1)
+// ---------------------------------------------------------------------------
+
+// Lists the session's directory to the end, with the context doing the stepping.
+static void ctx_list(ApiContext &ctx, Servers &servers, const char *sid)
+{
+   ApiFsOperation op;
+   assert(ctx.Filesystem().StartList(sid, list_params(0, false, true), &op).ok());
+   xstring id(S(op.op_id));
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      assert(ctx.Filesystem().GetOperation(id, &op).ok());
+      if(op.state != LFTP_API_FS_RUNNING) {
+         CHECK(op.state == LFTP_API_FS_DONE);
+         assert(ctx.Filesystem().ReleaseOperation(id).ok());
+         return;
+      }
+      servers.Step();
+      (void)ctx.Step();
+      servers.Step();
+      usleep(300);
+   }
+   fail_wait("operation to end");
+}
+
+static void ctx_open(ApiContext &ctx, const char *url, xstring &id)
+{
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   ApiSessionInfo info;
+   assert(ctx.OpenSession(p, &info).ok());
+   id.set(S(info.session_id));
+}
+
+static void quiet(MockFtpServer &srv)
+{
+   for(int i = 0; i < 100; i++) {
+      SMTask::Schedule();
+      SMTask::CollectGarbage();
+      srv.Step();
+      usleep(300);
+   }
+}
+
+// The session calls that end an identity, and disconnect_idle, drop the idle
+// connection that the operations of a session left; a refused call does not.
+static void test_context_releases_workers()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   Servers servers;
+   servers.ftp = &srv;
+   xstring url, one, two;
+   ftp_url(srv, "alice", "goodpass", url);
+   const int tasks_before = SMTask::TaskCount();
+   const int pooled = pool_count();
+   {
+      ApiContext ctx;
+      FilesystemService &fs = ctx.Filesystem();
+      ctx_open(ctx, url, one);
+      ctx_open(ctx, url, two);
+      ctx_list(ctx, servers, one);
+      CHECK(fs.IdleWorkerCount() == 1);
+      ctx_list(ctx, servers, two);
+      CHECK(fs.IdleWorkerCount() == 2);
+
+      // refused calls
+      ApiSessionInfo info;
+      CHECK(!ctx.LoginSession(one, "alice", 0, false, &info).ok());
+      CHECK(!ctx.DisconnectIdleSession("nosuch", false).ok());
+      CHECK(!ctx.CloseSession("nosuch", true).ok());
+      CHECK(fs.IdleWorkerCount() == 2);
+
+      assert(ctx.DisconnectIdleSession(one, false).ok());
+      CHECK(fs.IdleWorkerCount() == 1);
+      ctx_list(ctx, servers, one);
+      CHECK(fs.IdleWorkerCount() == 2);
+      assert(ctx.DisconnectIdleSession(0, true).ok());
+      CHECK(fs.IdleWorkerCount() == 0);
+
+      ctx_list(ctx, servers, one);
+      ctx_list(ctx, servers, two);
+      CHECK(fs.IdleWorkerCount() == 2);
+      // the id may be a field of the record the call rewrites
+      assert(ctx.Sessions().GetSession(one, &info).ok());
+      assert(ctx.LoginSession(info.session_id, "alice", "goodpass", false, &info).ok());
+      CHECK(fs.IdleWorkerCount() == 1);
+      ctx_list(ctx, servers, one);
+      CHECK(fs.IdleWorkerCount() == 2);
+      assert(ctx.AnonymousLoginSession(one, false, &info).ok());
+      CHECK(fs.IdleWorkerCount() == 1);
+      assert(ctx.CloseSession(two, true).ok());
+      CHECK(fs.IdleWorkerCount() == 0);
+      CHECK(pool_count() == pooled);
+      quiet(srv);
+      CHECK(srv.OpenClients() == 0);
+
+      // the context goes with an idle connection and a running operation (Review Focus 5)
+      xstring three, four;
+      ctx_open(ctx, url, three);
+      ctx_open(ctx, url, four);
+      ctx_list(ctx, servers, three);
+      CHECK(fs.IdleWorkerCount() == 1);
+      ApiFsOperation op;
+      assert(fs.StartList(four, list_params(0, false, true), &op).ok());
+      (void)ctx.Step();
+   }
+   while(SMTask::CollectGarbage() > 0) {}
+   quiet(srv);
+   CHECK(srv.OpenClients() == 0);
+   CHECK(SMTask::TaskCount() <= tasks_before + 1);
+   FileAccess::cache->Flush();
+}
+
+// A session closed without ReleaseSession(): the operation ends on its own
+// clone, and its connection is not kept for a session that is gone.
+static void test_no_worker_for_a_closed_session()
+{
+   MockFtpServer srv;
+   ftp_tree(srv);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   const int tasks_before = SMTask::TaskCount();
+   const int pooled = pool_count();
+   open_session(f, url, sid);
+   ApiFsOperation op;
+   assert(f.fs.StartList(sid, list_params(0, false, true), &op).ok());
+   xstring id(S(op.op_id));
+   assert(f.sessions.CloseSession(sid, true).ok());
+   op = wait_op(f, id);
+   CHECK(op.state == LFTP_API_FS_DONE && op.entry_count == 5);
+   CHECK(f.fs.IdleWorkerCount() == 0);
+   CHECK(pool_count() == pooled);
+   pump_n(f, 50);
+   CHECK(srv.OpenClients() == 0);
+   assert(f.fs.ReleaseOperation(id).ok());
+   FileAccess::cache->Flush();   // the listing was stored after the session had gone
+   SMTask::CollectGarbage();
    CHECK(SMTask::TaskCount() <= tasks_before + 1);
 }
 
@@ -6051,6 +6195,8 @@ int main(int argc, char **argv)
    RUN(test_ftp_list);
    RUN(test_ftp_error_hides_the_password);
    RUN(test_connection_reuse);
+   RUN(test_context_releases_workers);
+   RUN(test_no_worker_for_a_closed_session);
    RUN(test_remove_tags_length);
    RUN(test_http_list);
    RUN(test_http_redirect_stays_data);

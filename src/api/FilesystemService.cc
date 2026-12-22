@@ -182,8 +182,16 @@ void FilesystemService::TickOperations()
          op->Tick();
       if(!op->IsRunning()) {
          FileAccess *w = op->TakeWorker();
-         if(w)
+         if(!w)
+            continue;
+         xstring_c unused;
+         if(sessions.GetSessionLocalCwd(op->SessionId(), &unused).ok()) {
             StoreWorker(op->SessionId(), w);
+         } else {
+            // The session is gone: nobody will use this connection, and it holds the
+            // password. An SMTaskRef deletes it; it never goes to SessionPool.
+            SMTaskRef<FileAccess> gone(w);
+         }
       }
    }
 }

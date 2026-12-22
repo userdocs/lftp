@@ -225,6 +225,72 @@ void clear_c(lftp_api_cache_status_t *item)
    free_text(item->expire_negative);
 }
 
+void fill_c(const ApiFsOperation &src, lftp_api_fs_op_t *dst)
+{
+   dst->op_id = dup_text(src.op_id);
+   dst->session_id = dup_text(src.session_id);
+   dst->kind = src.kind;
+   dst->state = src.state;
+   dst->error_code = src.error_code;
+   dst->error_message = dup_text(src.error_message);
+   dst->entry_count = src.entry_count;
+   dst->byte_count = src.byte_count;
+   dst->items_ok = src.items_ok;
+   dst->items_failed = src.items_failed;
+   dst->truncated = src.truncated;
+}
+
+void clear_c(lftp_api_fs_op_t *item)
+{
+   free_text(item->op_id);
+   free_text(item->session_id);
+   free_text(item->error_message);
+}
+
+void fill_c(const ApiFsEntry &src, lftp_api_fs_entry_t *dst)
+{
+   dst->name = dup_text(src.name);
+   dst->path = dup_text(src.path);
+   dst->operable = src.operable ? 1 : 0;
+   dst->type = src.type;
+   dst->depth = src.depth;
+   dst->has_size = src.has_size ? 1 : 0;
+   dst->size = src.size;
+   dst->has_mtime = src.has_mtime ? 1 : 0;
+   dst->mtime = src.mtime;
+   dst->mtime_precision = src.mtime_precision;
+   dst->has_mode = src.has_mode ? 1 : 0;
+   dst->mode = src.mode;
+   dst->user = dup_text(src.user);
+   dst->group = dup_text(src.group);
+   dst->nlinks = src.nlinks;
+   dst->link_target = dup_text(src.link_target);
+   dst->du_files = src.du_files;
+}
+
+void clear_c(lftp_api_fs_entry_t *item)
+{
+   free_text(item->name);
+   free_text(item->path);
+   free_text(item->user);
+   free_text(item->group);
+   free_text(item->link_target);
+}
+
+void fill_c(const ApiFsItemError &src, lftp_api_fs_item_error_t *dst)
+{
+   dst->path = dup_text(src.path);
+   dst->code = src.code;
+   dst->message = dup_text(src.message);
+   dst->sys_errno = src.sys_errno;
+}
+
+void clear_c(lftp_api_fs_item_error_t *item)
+{
+   free_text(item->path);
+   free_text(item->message);
+}
+
 // Shared marshalling of one object or one array into a caller-owned C copy.
 template<typename C, typename Cpp>
 void export_one(const Cpp &src, C **out)
@@ -282,6 +348,7 @@ ApiContext::ApiContext()
      settings(policy),
      bookmarks_cache(policy),
      sessions(policy, bookmarks_cache),
+     filesystem(policy, sessions),
      last_status(ApiStatus::Ok()),
      debug_level(0)
 {
@@ -345,6 +412,7 @@ int ApiContext::Step()
 {
    SMTask::Schedule();
    sessions.TickVerifications();
+   filesystem.TickOperations();
    SMTask::CollectGarbage();
    return SMTask::TaskCount();
 }
@@ -443,17 +511,29 @@ ApiStatus ApiContext::OpenSession(const ApiSessionOpenParams &params, ApiSession
    return sessions.OpenSession(params, out);
 }
 
+// A session call may rewrite or free the text `session_id` points to (it can be
+// a field of `out`), so the calls below that use it afterwards work on a copy.
 ApiStatus ApiContext::LoginSession(const char *session_id, const char *user, const char *password,
                                    bool verify, ApiSessionInfo *out)
 {
    API_SEAL_FIRST();
-   return sessions.LoginSession(session_id, user, password, verify, out);
+   xstring_c id;
+   id.set(session_id);
+   ApiStatus st = sessions.LoginSession(id, user, password, verify, out);
+   if(st.ok())
+      filesystem.ReleaseSession(id, true);
+   return st;
 }
 
 ApiStatus ApiContext::AnonymousLoginSession(const char *session_id, bool verify, ApiSessionInfo *out)
 {
    API_SEAL_FIRST();
-   return sessions.AnonymousLoginSession(session_id, verify, out);
+   xstring_c id;
+   id.set(session_id);
+   ApiStatus st = sessions.AnonymousLoginSession(id, verify, out);
+   if(st.ok())
+      filesystem.ReleaseSession(id, true);
+   return st;
 }
 
 ApiStatus ApiContext::ChangeRemoteDir(const char *session_id, const char *remote_path, bool verify,
@@ -472,13 +552,29 @@ ApiStatus ApiContext::SetLocalDir(const char *session_id, const char *local_path
 ApiStatus ApiContext::DisconnectIdleSession(const char *session_id, bool all_sessions)
 {
    API_SEAL_FIRST();
-   return sessions.DisconnectIdleSession(session_id, all_sessions);
+   xstring_c id;
+   id.set(session_id);
+   ApiStatus st = sessions.DisconnectIdleSession(id, all_sessions);
+   if(!st.ok())
+      return st;
+   if(!all_sessions) {
+      filesystem.ReleaseSession(id, false);
+      return st;
+   }
+   for(int i = 0; i < sessions.SessionCount(); i++)
+      filesystem.ReleaseSession(sessions.SessionIdAt(i), false);
+   return st;
 }
 
 ApiStatus ApiContext::CloseSession(const char *session_id, bool disconnect)
 {
    API_SEAL_FIRST();
-   return sessions.CloseSession(session_id, disconnect);
+   xstring_c id;
+   id.set(session_id);
+   ApiStatus st = sessions.CloseSession(id, disconnect);
+   if(st.ok())
+      filesystem.ReleaseSession(id, true);
+   return st;
 }
 
 ApiStatus ApiContext::AssignSlotFromSession(const char *slot_name, const char *session_id, ApiSlotEntry *out)
@@ -1300,6 +1396,108 @@ lftp_api_err_t lftp_api_cache_configure(
    return ctx->impl.RecordStatus(ctx->impl.ConfigureCache(
       config->enable_tri, config->max_bytes, config->expire, config->expire_negative,
       config->cache_empty_tri));
+}
+
+// Filesystem operations. Only a start seals; reading, cancel and release do not.
+lftp_api_err_t lftp_api_fs_list(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_list_params_t *params, lftp_api_fs_op_t **out_op)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_op, "out_op");
+   if(rc != LFTP_API_OK)
+      return rc;
+   if(!params) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "params pointer is null", "params"));
+   }
+   if(!session_id) {
+      return ctx->impl.RecordStatus(
+         lftp_api::ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "session id is required", "session_id"));
+   }
+   ctx->impl.Seal();
+   lftp_api::ApiFsOperation op;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().StartList(session_id, *params, &op);
+   return return_one(ctx, st, op, out_op);
+}
+
+lftp_api_err_t lftp_api_fs_op_get(
+   lftp_api_ctx_t *ctx, const char *op_id, lftp_api_fs_op_t **out_op)
+{
+   lftp_api_err_t rc = begin_one(ctx, out_op, "out_op");
+   if(rc != LFTP_API_OK)
+      return rc;
+   lftp_api::ApiFsOperation op;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().GetOperation(op_id, &op);
+   return return_one(ctx, st, op, out_op);
+}
+
+lftp_api_err_t lftp_api_fs_op_list(
+   lftp_api_ctx_t *ctx, lftp_api_fs_op_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiFsOperation> items;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().ListOperations(items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_fs_op_entries(
+   lftp_api_ctx_t *ctx, const char *op_id, long offset, long max_count,
+   lftp_api_fs_entry_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiFsEntry> items;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().GetEntries(op_id, offset, max_count, items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_fs_op_errors(
+   lftp_api_ctx_t *ctx, const char *op_id,
+   lftp_api_fs_item_error_t **out_items, size_t *out_count)
+{
+   lftp_api_err_t rc = begin_list(ctx, out_items, out_count);
+   if(rc != LFTP_API_OK)
+      return rc;
+   xarray_p<lftp_api::ApiFsItemError> items;
+   lftp_api::ApiStatus st = ctx->impl.Filesystem().GetItemErrors(op_id, items);
+   return return_array(ctx, st, items, out_items, out_count);
+}
+
+lftp_api_err_t lftp_api_fs_op_cancel(lftp_api_ctx_t *ctx, const char *op_id)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.Filesystem().CancelOperation(op_id));
+}
+
+lftp_api_err_t lftp_api_fs_op_release(lftp_api_ctx_t *ctx, const char *op_id)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.Filesystem().ReleaseOperation(op_id));
+}
+
+void lftp_api_fs_op_free(lftp_api_fs_op_t *op)
+{
+   lftp_api::free_one(op);
+}
+
+void lftp_api_fs_op_array_free(lftp_api_fs_op_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+void lftp_api_fs_entry_array_free(lftp_api_fs_entry_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
+}
+
+void lftp_api_fs_item_error_array_free(lftp_api_fs_item_error_t *items, size_t count)
+{
+   lftp_api::free_array(items, count);
 }
 
 } // extern "C"

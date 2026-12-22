@@ -374,9 +374,112 @@ lftp_api_err_t lftp_api_cache_flush(lftp_api_ctx_t *ctx);
 lftp_api_err_t lftp_api_cache_configure(
    lftp_api_ctx_t *ctx, const lftp_api_cache_config_t *config);
 
-/* Filesystem operations (types only so far; the C functions come with the
-   context wiring). Every call starts an operation that lftp_api_ctx_step()
-   advances and the caller polls. */
+/*
+ * Filesystem operations.
+ *
+ * Life cycle: a start call checks its arguments and returns at once with a
+ * record of the new operation. The operation advances only inside
+ * lftp_api_ctx_step(). Poll it with lftp_api_fs_op_get(), read what it found
+ * with lftp_api_fs_op_entries() and lftp_api_fs_op_errors(), and drop it with
+ * lftp_api_fs_op_release(). lftp_api_fs_op_list() returns every operation the
+ * context holds. lftp_api_fs_list() is the only start call so far; the other
+ * parameter types below have no C function yet.
+ *
+ * States: LFTP_API_FS_RUNNING, then exactly one of DONE, FAILED or CANCELLED;
+ * an ended operation never changes again. A FAILED one says why in error_code
+ * and error_message. lftp_api_fs_op_cancel() takes effect inside the call and
+ * leaves the operation CANCELLED with error_code LFTP_API_OK; a request
+ * already sent may still be applied by the server, and items_ok counts
+ * confirmed work only. An operation that runs longer than its timeout is
+ * FAILED with LFTP_API_ERR_TIMEOUT; lftp_api_ctx_step() checks the time.
+ * Cancel and timeout keep the entries and item errors received so far.
+ * Cancelling an ended operation and releasing a running one are
+ * LFTP_API_ERR_CONFLICT.
+ *
+ * Results: entries may be read while the operation runs: their number grows,
+ * and an entry can still be completed until the operation has ended. offset
+ * and max_count page through them: max_count 0 means up to 1000, one call
+ * returns at most 10000, and an offset past the end gives an empty array. An
+ * empty array is LFTP_API_OK with *out_items NULL and *out_count 0. A listing
+ * is sorted by name. name is as received; path can be used as an operand and
+ * is "" when operable is 0. link_target is the target of a symbolic link, or
+ * of a redirect with passwords shown as "***". A read that could not look at
+ * some entries still ends DONE, with items_failed and one item error for each.
+ *
+ * Limits (0 selects the default; a negative value or one above the maximum is
+ * LFTP_API_ERR_INVALID_ARGUMENT, but a cat max_bytes above its maximum is
+ * LFTP_API_ERR_PAYLOAD_TOO_LARGE). "Changes that scan" are rm with patterns or
+ * recursive, mmv and chmod with recursive.
+ *
+ *   limit                        default   maximum    when reached
+ *   max_entries (returned or     10000     1000000    reads: DONE, TRUNC_ENTRIES;
+ *     scanned)                                        changes that scan: FAILED,
+ *                                                     PAYLOAD_TOO_LARGE, nothing changed
+ *   depth_cap (recursion)        64        256        reads: DONE, TRUNC_DEPTH;
+ *                                                     changes that scan: as above
+ *   max_result_bytes (result     16 MiB    64 MiB     reads: DONE, TRUNC_MEMORY;
+ *     memory of one operation)                        changes that scan: as above
+ *   result memory of one         128 MiB   fixed      as the operation limit; a new
+ *     context                                         start: RATE_LIMITED
+ *   cat bytes (max_bytes)        1 MiB     16 MiB     FAILED, PAYLOAD_TOO_LARGE; with
+ *                                                     allow_truncate: DONE, TRUNC_BYTES
+ *   operands per call            -         1000       INVALID_ARGUMENT
+ *   bytes per operand            -         4096       INVALID_ARGUMENT
+ *   stored item errors           1000      fixed      counting goes on; only the first
+ *                                                     1000 are stored
+ *   running / held operations    16 / 64   fixed      RATE_LIMITED
+ *     per context
+ *   timeout (timeout_ms)         300000    86400000   FAILED, TIMEOUT
+ *
+ * Ownership: as described for sessions above. Every returned struct or array
+ * belongs to the caller and goes to the matching *_free function, which
+ * accepts NULL. It is a copy that stays valid after lftp_api_fs_op_release(),
+ * the closing of the session and lftp_api_ctx_destroy(). Text is never NULL.
+ * Out parameters are mandatory and set to 0 on entry. Parameter strings are
+ * copied during the call. lftp_api_fs_op_free() frees a returned record;
+ * lftp_api_fs_op_release() drops the operation and its results in the context.
+ *
+ * Sealing: a start call seals the policy, also when it is then refused (an
+ * unknown session, a bad path). A call refused for a NULL ctx, params,
+ * session_id or out parameter does not seal. lftp_api_fs_op_get, _list,
+ * _entries, _errors, _cancel and _release never seal.
+ *
+ * Sessions: an operation works on its own copy of the session, with the site,
+ * login and working directory the session had when it started.
+ *   - A session that is VERIFYING starts no operation (CONFLICT).
+ *   - lftp_api_session_cd() and changes to slots do not reach operations.
+ *   - lftp_api_session_login(), _anon() and _close() (pooled or not) make the
+ *     session's running operations CANCELLED and drop the idle connection
+ *     kept for its next operation: nothing goes on under the old identity.
+ *   - lftp_api_session_disconnect_idle() drops that idle connection only (of
+ *     every session with all_sessions). Running operations continue, and one
+ *     that ends later may leave a connection again.
+ *   - A refused session call changes none of this. Results stay until they
+ *     are released. lftp_api_ctx_destroy() aborts and frees every operation
+ *     before the sessions.
+ *
+ * Confinement on file: sessions. The path is resolved once, at the start,
+ * against the allowed local directories (symbolic links inside them may be
+ * followed here; for a change, and for a list with itself, the last component
+ * is kept as typed). Every later access walks down from an allowed directory
+ * one component at a time:
+ *   - no system call after the check follows a symbolic link below the allowed
+ *     directory; a component that was swapped for one is
+ *     LFTP_API_ERR_POLICY_DENIED, even if the link points inside;
+ *   - a recursive walk never enters a symbolic link;
+ *   - cat reads regular files only;
+ *   - rm, rmdir, mv, ln and chmod never touch an allowed directory itself.
+ * Not guaranteed:
+ *   - if another process moves a directory that is already open out of the
+ *     allowed directory, the one call using it acts on the moved directory
+ *     (the next access walks again and fails);
+ *   - hard links and mount points inside an allowed directory count as inside;
+ *   - the allowed directories and those above them are trusted after startup;
+ *   - that the target of mv and ln does not exist is checked before the call,
+ *     not atomically with it;
+ *   - a remote server is sent path text, so a race on the server is out of
+ *     reach.
+ */
 typedef enum lftp_api_fs_op_kind {
    LFTP_API_FS_LIST = 0, LFTP_API_FS_FIND = 1, LFTP_API_FS_DU = 2, LFTP_API_FS_GLOB = 3, LFTP_API_FS_CAT = 4,
    LFTP_API_FS_MKDIR = 5, LFTP_API_FS_RM = 6, LFTP_API_FS_RMDIR = 7, LFTP_API_FS_MV = 8, LFTP_API_FS_MMV = 9,
@@ -552,6 +655,70 @@ typedef struct lftp_api_fs_chmod_params {
    int recursive;           /* 1: the contents too; links below a path are skipped */
    lftp_api_fs_limits_t limits;
 } lftp_api_fs_chmod_params_t;
+
+/* A record of one operation, as it was when it was read. */
+typedef struct lftp_api_fs_op {
+   const char *op_id;
+   const char *session_id;
+   lftp_api_fs_op_kind_t kind;
+   lftp_api_fs_op_state_t state;
+   lftp_api_err_t error_code;     /* LFTP_API_OK unless FAILED */
+   const char *error_message;     /* redacted; "" unless FAILED */
+   long entry_count;
+   long long byte_count;          /* cat: bytes held; du: total size */
+   long items_ok;
+   long items_failed;
+   int truncated;                 /* LFTP_API_FS_TRUNC_* bits */
+} lftp_api_fs_op_t;
+
+typedef struct lftp_api_fs_entry {
+   const char *name;              /* as received */
+   const char *path;              /* usable as an operand; "" when operable is 0 */
+   int operable;
+   lftp_api_fs_type_t type;
+   int depth;                     /* 0: the start path or a direct child of a listed directory */
+   int has_size;
+   long long size;
+   int has_mtime;
+   long long mtime;               /* seconds since the Epoch */
+   int mtime_precision;           /* seconds of uncertainty; 0: exact */
+   int has_mode;
+   unsigned mode;                 /* permission bits, 07777 */
+   const char *user;              /* "" when unknown */
+   const char *group;             /* "" when unknown */
+   int nlinks;                    /* 0 when unknown */
+   const char *link_target;       /* "" unless a symbolic link or a redirect */
+   long long du_files;            /* du: files counted below the entry */
+} lftp_api_fs_entry_t;
+
+typedef struct lftp_api_fs_item_error {
+   const char *path;
+   lftp_api_err_t code;
+   const char *message;           /* redacted */
+   int sys_errno;                 /* 0 when no system call failed */
+} lftp_api_fs_item_error_t;
+
+/* Lists a directory, or describes one path with params->itself. */
+lftp_api_err_t lftp_api_fs_list(
+   lftp_api_ctx_t *ctx, const char *session_id,
+   const lftp_api_fs_list_params_t *params, lftp_api_fs_op_t **out_op);
+lftp_api_err_t lftp_api_fs_op_get(
+   lftp_api_ctx_t *ctx, const char *op_id, lftp_api_fs_op_t **out_op);
+lftp_api_err_t lftp_api_fs_op_list(
+   lftp_api_ctx_t *ctx, lftp_api_fs_op_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_fs_op_entries(
+   lftp_api_ctx_t *ctx, const char *op_id, long offset, long max_count,
+   lftp_api_fs_entry_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_fs_op_errors(
+   lftp_api_ctx_t *ctx, const char *op_id,
+   lftp_api_fs_item_error_t **out_items, size_t *out_count);
+lftp_api_err_t lftp_api_fs_op_cancel(lftp_api_ctx_t *ctx, const char *op_id);
+lftp_api_err_t lftp_api_fs_op_release(lftp_api_ctx_t *ctx, const char *op_id);
+
+void lftp_api_fs_op_free(lftp_api_fs_op_t *op);
+void lftp_api_fs_op_array_free(lftp_api_fs_op_t *items, size_t count);
+void lftp_api_fs_entry_array_free(lftp_api_fs_entry_t *items, size_t count);
+void lftp_api_fs_item_error_array_free(lftp_api_fs_item_error_t *items, size_t count);
 
 #ifdef __cplusplus
 }

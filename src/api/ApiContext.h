@@ -24,6 +24,7 @@
 #include "api/ApiPolicy.h"
 #include "api/ApiStatus.h"
 #include "api/BookmarkAliasCacheService.h"
+#include "api/FilesystemService.h"
 #include "api/SessionSlotService.h"
 #include "api/SettingsService.h"
 
@@ -34,6 +35,7 @@ class ApiContext {
    SettingsService settings;
    BookmarkAliasCacheService bookmarks_cache;   // before sessions: SessionSlotService refers to it
    SessionSlotService sessions;
+   FilesystemService filesystem;                // after sessions: destroyed (and aborted) first
    ApiStatus last_status;
    int debug_level;
 
@@ -52,6 +54,8 @@ public:
    const BookmarkAliasCacheService &BookmarksAliasesCache() const { return bookmarks_cache; }
    SessionSlotService &Sessions() { return sessions; }
    const SessionSlotService &Sessions() const { return sessions; }
+   // Starting an operation does not seal by itself: the caller calls Seal() first.
+   FilesystemService &Filesystem() { return filesystem; }
 
    const ApiStatus &LastStatus() const { return last_status; }
    const char *LastErrorMessage() const;
@@ -78,7 +82,9 @@ public:
    ApiStatus ApplySettingsBatch(const ApiSettingMutation *items, int count);
 
    // Every state-changing session, slot and scache call seals the policy first.
-   // Reads go through Sessions() directly and do not seal.
+   // Reads go through Sessions() directly and do not seal. After a successful
+   // login, anonymous login or close, the session's filesystem operations are
+   // cancelled; after those and disconnect_idle its idle connection is dropped.
    ApiStatus OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out);
    ApiStatus LoginSession(const char *session_id, const char *user, const char *password, bool verify,
                           ApiSessionInfo *out);
