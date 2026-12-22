@@ -265,9 +265,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiObservers.{h,cc}`.
 
-- [ ] Tests first: a change through the API and through `ResMgr::Set`; a secret setting shows its name only; `Reconfig` with a null name; connect, a failed login and disconnect on the FTP and HTTP mocks; no false disconnect when an operation takes over the connection; nothing runs while events are off.
-- [ ] Implement the two observers.
-- [ ] Gates: all. Commit.
+- [x] Tests first: a change through the API and through `ResMgr::Set`; a secret setting shows its name only; `Reconfig` with a null name; connect, a failed login and disconnect on the FTP and HTTP mocks; no false disconnect when an operation takes over the connection; nothing runs while events are off.
+- [x] Implement the two observers.
+- [x] Gates: all. Commit.
 
 ### Task 7A: C ABI — jobs and actions
 
