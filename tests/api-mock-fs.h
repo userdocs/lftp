@@ -572,10 +572,6 @@ class MockHttpServer {
       xstring esc, href;
       Escape(path, esc);
       href.set(esc.get());
-      // For an href that starts with "/~" core copies from a null pointer (HttpDirXML.cc,
-      // a sanitizer error); written "/./~" the entry is listed under the same name.
-      if(href.begins_with("/~"))
-         href.set_substr(0, 1, "/./");
       if(n->IsDir() && href.last_char() != '/')
          href.append('/');
       xml.appendf("<D:response><D:href>%s</D:href><D:propstat><D:prop>", href.get());

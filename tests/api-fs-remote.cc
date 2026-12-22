@@ -3279,12 +3279,18 @@ static void test_fish_no_command_injection()
       xstring p;
       p.setf("%s/fish-root/%s", d.root.get(), names[i]);
       write_file(p, "x");
+      if(i == 0) {   // `ls` prints the year, not the time, for a date in the future
+         const time_t later = time(0) + 86400;
+         const struct timespec ts[2] = { { later, 0 }, { later, 0 } };
+         assert(utimensat(AT_FDCWD, p, ts, 0) == 0);
+      }
    }
    xstring script;
    // The listing is read for the type of a name. An `ls` (uutils) indents every name but the ones
-   // that have a quote when one of them has: take the indent away.
+   // that have a quote when one of them has: take the indent away, after a time and after a year.
    make_fish_script_with_ls(d, d.sub("fish-root"),
-      "#!/bin/sh\n/bin/ls \"$@\" | sed 's/\\([0-9][0-9]:[0-9][0-9]\\)  /\\1 /'\n", script);
+      "#!/bin/sh\n/bin/ls \"$@\" | sed -e 's/\\([0-9][0-9]:[0-9][0-9]\\)  /\\1 /'"
+      " -e 's/\\([A-Z][a-z][a-z] [ 0-9][0-9]  [0-9][0-9][0-9][0-9]\\)  /\\1 /'\n", script);
    set_fish_program(script);
    RemoteFixture f;
    xstring sid;
@@ -6807,8 +6813,7 @@ static void test_http_tilde_root_message()
 
 // A walk or a pattern that finds "~" at the root: an item error, its siblings are processed.
 // PROPFIND lists such a name; lftp's parser of an HTML index leaves every "~" name out.
-// A PROPFIND listing of the root also has the root itself under an empty name (core), which
-// is an item error of its own; "~bob" is left out here, as core lists the root for it.
+// The root itself is not one of its entries. "~bob" is left out here: it has tests of its own.
 static void test_http_tilde_root_walk()
 {
    assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
@@ -6840,11 +6845,11 @@ static void test_http_tilde_root_walk()
                   refused++;
                }
             }
-            CHECK(refused == 1 && found.items_failed == errors.count() && errors.count() <= 2);
+            CHECK(refused == 1 && found.items_failed == 1 && errors.count() == 1);
          }
          ScanRun r;
          s_rm(f, sid, r, "/*", true, true);
-         CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed <= 2);
+         CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed == 1);
          CHECK_RUN(r, has_error(r, "/~", LFTP_API_ERR_INVALID_ARGUMENT));
          CHECK(srv.tree.Has(dir ? "/~/inner" : "/~"));
          CHECK(!srv.tree.Has("/keep") && !srv.tree.Has("/pub"));
@@ -6896,6 +6901,46 @@ static void test_http_tilde_root_walk()
       CHECK(!srv.Saw("DELETE / ") && !srv.Saw("DELETE /~ ") && !srv.Saw("DELETE /~/"));
       close_session(f, sid);
    }
+}
+
+// A PROPFIND reply names the directory that was asked for too: it is not one of its entries,
+// at the root and for "/~name" either, so a pattern there can remove everything.
+static void test_http_propfind_no_self_entry()
+{
+   static const char *const dirs[] = { "/", "/~bob", "/~bob/", "/pub" };
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      const bool root = !strcmp(dirs[i], "/");
+      const char *base = root ? "" : i == 3 ? "/pub" : "/~bob";
+      xstring f1, sub, pattern;
+      f1.setf("%s/f", base);
+      sub.setf("%s/sub/g", base);
+      pattern.setf("%s/*", base);
+      srv.tree.AddFile(f1, "f");
+      srv.tree.AddFile(sub, "g");
+      srv.tree.AddFile("/zz/keep", "keep");
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/zz/", url);
+      open_session(f, url, sid);
+      const ApiFsOperation listed = run_list(f, sid, list_params(dirs[i], false, true), id);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      (void)fprintf(stderr, "^propfind %s: state %d, %d entries, %d failed\n", dirs[i], static_cast<int>(listed.state),
+                    list.count(), static_cast<int>(listed.items_failed));
+      CHECK(listed.state == LFTP_API_FS_DONE && listed.items_failed == 0 && list.count() == (root ? 3 : 2));
+      CHECK(find_entry(list, "f") && find_entry(list, "sub"));
+      if(!root) {
+         ScanRun r;
+         s_rm(f, sid, r, pattern, true, true);
+         CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_DONE && r.op.items_failed == 0);
+         CHECK(!srv.tree.Has(f1) && !srv.tree.Has(sub) && srv.tree.IsDir(base) && srv.tree.Has("/zz/keep"));
+      }
+      close_session(f, sid);
+   }
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
 }
 
 // A rename target that mmv composes: the "~" of a directory, moved into the root.
@@ -7839,6 +7884,7 @@ int main(int argc, char **argv)
    RUN(test_http_tilde_root_read);
    RUN(test_http_tilde_root_message);
    RUN(test_http_tilde_root_walk);
+   RUN(test_http_propfind_no_self_entry);
    RUN(test_http_tilde_root_mmv_target);
    RUN(test_http_tilde_root_file_cwd);
    RUN(test_http_tilde_allowed);
