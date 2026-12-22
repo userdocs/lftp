@@ -296,8 +296,21 @@ public:
       Split(to, dir, name);
       if(!IsDir(dir))
          return false;
+      xstring old_path, new_dir;
+      n->Path(old_path);
       n->dir.set(dir.get());
       n->name.set(name.get());
+      // what was below a directory goes with it
+      xstring new_path;
+      n->Path(new_path);
+      const size_t len = old_path.length();
+      for(int i = 1; i < nodes.count(); i++) {
+         const char *d = nodes[i]->dir.get();
+         if(!strncmp(d, old_path, len) && (!d[len] || d[len] == '/')) {
+            new_dir.setf("%s%s", new_path.get(), d + len);
+            nodes[i]->dir.set(new_dir.get());
+         }
+      }
       return true;
    }
 };

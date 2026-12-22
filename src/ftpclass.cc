@@ -1284,8 +1284,10 @@ const char *Ftp::path_to_send()
     */
    if(prefix.last_char()!='/')
       prefix.append('/');
-   /* cwd//file or cwd/ are not converted */
-   if(file.begins_with(prefix) && file.length()>prefix.length() && file[prefix.length()]!='/')
+   /* cwd//file or cwd/ are not converted; nor is cwd/~file: a server reads a
+      leading "~" or "~user" as a home directory */
+   if(file.begins_with(prefix) && file.length()>prefix.length() && file[prefix.length()]!='/'
+   && file[prefix.length()]!='~')
       return file+prefix.length();
 
    return file;

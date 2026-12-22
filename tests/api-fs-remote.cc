@@ -4703,6 +4703,304 @@ static const char *g_only = 0;
          t(); \
    } while(0)
 
+// A server reads a leading "~" or "~bob" of any argument as a home directory. An entry of such
+// a name, given by an absolute path below the session's directory, must never be sent bare:
+// core shortens such a path to what follows the directory.
+enum TildeOp {
+   TILDE_MV_SOURCE,
+   TILDE_MV_SOURCE_BELOW,
+   TILDE_MV_TARGET,
+   TILDE_MMV,
+   TILDE_LN_SOURCE,
+   TILDE_LN_PATH,
+   TILDE_MKDIR,
+   TILDE_MKDIR_PARENTS,
+   TILDE_MKDIR_EXISTING,
+   TILDE_RM,
+   TILDE_RM_TREE,
+   TILDE_CHMOD,
+   TILDE_CHMOD_TREE,
+   TILDE_CAT,
+   TILDE_LIST,
+   TILDE_FIND,
+   TILDE_OPS
+};
+
+// The session starts in `url_path`, and `dir` is that directory without its trailing slash.
+static void check_ftp_bare_tilde(TildeOp op, const char *url_path, const char *dir, const char *name)
+{
+   MockFtpServer srv;
+   srv.tree.AddFile("/home/alice/lit", "home");
+   srv.tree.AddFile("/home/bob/lit", "home");
+   srv.tree.AddFile("/arch/src", "source");
+   xstring work, entry, below, sent;
+   work.set(dir);
+   entry.setf("%s/%s", dir, name);
+   below.setf("%s/lit", entry.get());
+   if(op == TILDE_MV_SOURCE || op == TILDE_MV_SOURCE_BELOW || op == TILDE_MMV || op == TILDE_MKDIR_EXISTING
+      || op == TILDE_RM_TREE || op == TILDE_CHMOD_TREE || op == TILDE_LIST || op == TILDE_FIND)
+      srv.tree.AddFile(below, "literal");
+   else if(op == TILDE_LN_SOURCE || op == TILDE_RM || op == TILDE_CHMOD || op == TILDE_CAT)
+      srv.tree.AddFile(entry, "literal");
+   else if(*dir)
+      srv.tree.AddDir(dir);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid, id;
+   ftp_url(srv, "alice", "goodpass", url);
+   url.append(url_path);
+   open_session(f, url, sid);
+   srv.log.set("");
+   ScanRun r;
+   MutCall c;
+   switch(op) {
+   case TILDE_MV_SOURCE:
+      c = m_mv(f, sid, entry, "/arch/got");
+      sent.setf(" RNFR %s\n", entry.get());
+      CHECK(c.done() && exists_in(srv, "/arch/got/lit") && !exists_in(srv, entry));
+      break;
+   case TILDE_MV_SOURCE_BELOW:
+      c = m_mv(f, sid, below, "/arch/got");
+      sent.setf(" RNFR %s\n", below.get());
+      CHECK(c.done() && exists_in(srv, "/arch/got") && !exists_in(srv, below));
+      CHECK_EQ(srv.tree.Find("/arch/got")->content.get(), "literal");
+      break;
+   case TILDE_MV_TARGET:
+      c = m_mv(f, sid, "/arch/src", entry);
+      sent.setf(" RNTO %s\n", entry.get());
+      CHECK(c.done() && exists_in(srv, entry) && !exists_in(srv, "/arch/src"));
+      break;
+   case TILDE_MMV: {
+      xstring pattern, moved;
+      pattern.setf("%s/%s", dir, !strcmp(url_path, "work/") ? "*" : "~*");
+      s_mmv(f, sid, r, pattern, "/arch");
+      sent.setf(" RNFR %s\n", entry.get());
+      moved.setf("/arch/%s/lit", name);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(exists_in(srv, moved) && !exists_in(srv, entry));
+      break;
+   }
+   case TILDE_LN_SOURCE:
+      c = m_ln(f, sid, entry, "/arch/hl", false);
+      sent.setf(" SITE LINK %s /arch/hl\n", entry.get());
+      CHECK(c.done() && exists_in(srv, "/arch/hl"));
+      CHECK_EQ(srv.tree.Find("/arch/hl")->content.get(), "literal");
+      break;
+   case TILDE_LN_PATH:
+      c = m_ln(f, sid, "/arch/src", entry, false);
+      // below a session in "/" the source is sent without the "/"
+      sent.setf(" SITE LINK %s %s\n", *dir ? "/arch/src" : "arch/src", entry.get());
+      CHECK(c.done() && exists_in(srv, entry));
+      break;
+   case TILDE_MKDIR:
+      c = m_mkdir(f, sid, entry);
+      sent.setf(" MKD %s\n", entry.get());
+      CHECK(c.done() && srv.tree.IsDir(entry));
+      break;
+   case TILDE_MKDIR_PARENTS: {
+      xstring deep;
+      deep.setf("%s/p/q", entry.get());
+      c = m_mkdir(f, sid, deep, true);
+      sent.setf(" MKD %s\n", deep.get());
+      CHECK(c.done() && srv.tree.IsDir(deep));
+      break;
+   }
+   case TILDE_MKDIR_EXISTING:
+      c = m_mkdir(f, sid, entry, true);
+      sent.setf(" MKD %s\n", entry.get());
+      CHECK(c.done() && exists_in(srv, below));
+      break;
+   case TILDE_RM:
+      c = m_rm(f, sid, entry);
+      sent.setf(" DELE ./%s\n", name);
+      CHECK(c.done() && !exists_in(srv, entry));
+      break;
+   case TILDE_RM_TREE:
+      s_rm(f, sid, r, entry, false, true);
+      sent.setf(" RMD ./%s\n", name);
+      CHECK_RUN(r, run_done(r, 2));
+      CHECK(!exists_in(srv, entry));
+      break;
+   case TILDE_CHMOD:
+      c = m_chmod(f, sid, entry, "700");
+      sent.setf(" SITE CHMOD 700 ./%s\n", name);
+      CHECK(c.done() && srv.tree.Find(entry)->mode == 0700);
+      break;
+   case TILDE_CHMOD_TREE:
+      s_chmod(f, sid, r, entry, "700");
+      sent.setf(" SITE CHMOD 700 ./%s\n", name);
+      CHECK_RUN(r, run_done(r, 2));
+      CHECK(srv.tree.Find(entry)->mode == 0700 && srv.tree.Find(below)->mode == 0700);
+      break;
+   case TILDE_CAT: {
+      xstring text;
+      text.set("literal");
+      check_cat(f, sid, cat_params(entry), text);
+      sent.setf(" RETR ./%s\n", name);
+      break;
+   }
+   case TILDE_LIST:
+      CHECK(run_list(f, sid, list_params(entry, false, true), id).state == LFTP_API_FS_DONE);
+      sent.setf(" CWD ./%s\n", name);
+      CHECK(find_entry(fetch_entries(f, id), "lit") != 0);
+      CHECK(fetch_entries(f, id).count() == 1);
+      break;
+   case TILDE_FIND:
+      CHECK(run_find(f, sid, entry, id, 0, true).state == LFTP_API_FS_DONE);
+      sent.setf(" CWD ./%s\n", name);
+      CHECK(find_entry(fetch_entries(f, id), "lit") != 0);
+      CHECK(fetch_entries(f, id).count() <= 2);
+      break;
+   case TILDE_OPS:
+      break;
+   }
+   // from "/", a directory is entered by its absolute path, which is as good as "./"
+   xstring from_root;
+   if(!*dir && (op == TILDE_LIST || op == TILDE_FIND))
+      from_root.setf(" CWD %s\n", entry.get());
+   CHECK(srv.Saw(sent) || (from_root.length() > 0 && srv.Saw(from_root)));
+   CHECK(!srv.Saw(" ~"));      // nothing is named by a bare "~"
+   CHECK(exists_in(srv, "/home/alice/lit") && exists_in(srv, "/home/bob/lit"));
+   CHECK(srv.tree.Find("/home/alice")->mode == 0755 && srv.tree.Find("/home/bob")->mode == 0755);
+   close_session(f, sid);
+}
+
+static void check_ftp_bare_tilde_everywhere(TildeOp op)
+{
+   static const struct {
+      const char *url_path, *dir;
+   } places[] = { { "work/", "/home/alice/work" }, { "%2F", "" }, { "", "/home/alice" } };
+   static const char *const names[] = { "~", "~bob" };
+   for(size_t p = 0; p < sizeof(places) / sizeof(places[0]); p++) {
+      for(size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++)
+         check_ftp_bare_tilde(op, places[p].url_path, places[p].dir, names[n]);
+   }
+}
+
+static void test_ftp_bare_tilde_mv_source()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MV_SOURCE);
+}
+
+static void test_ftp_bare_tilde_mv_source_below()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MV_SOURCE_BELOW);
+}
+
+static void test_ftp_bare_tilde_mv_target()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MV_TARGET);
+}
+
+static void test_ftp_bare_tilde_mmv()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MMV);
+}
+
+static void test_ftp_bare_tilde_ln_source()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_LN_SOURCE);
+}
+
+static void test_ftp_bare_tilde_ln_path()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_LN_PATH);
+}
+
+static void test_ftp_bare_tilde_mkdir()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MKDIR);
+}
+
+static void test_ftp_bare_tilde_mkdir_parents()
+{
+   check_ftp_bare_tilde_everywhere(TILDE_MKDIR_PARENTS);
+   check_ftp_bare_tilde_everywhere(TILDE_MKDIR_EXISTING);
+}
+
+// These reach the server by entering the directory and naming "./~": pinned.
+static void test_ftp_bare_tilde_others()
+{
+   for(int op = TILDE_RM; op < TILDE_OPS; op++)
+      check_ftp_bare_tilde_everywhere(static_cast<TildeOp>(op));
+}
+
+// SFTP sends absolute paths as they are. With sftp:use-full-path off it sends a path below the
+// home as what follows the home, "~" included: SFTP has no home notation, so that is the
+// entry of this name.
+static void test_sftp_absolute_tilde_operands()
+{
+   for(int full = 1; full >= 0; full--) {
+      Dirs d;
+      set_sftp_program("tilde", d.sub("sftp.log"));
+      assert(ResMgr::Set("sftp:use-full-path", 0, full ? "yes" : "no") == 0);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "sftp", sid);
+      MutCall c = m_mv(f, sid, "/home/test/~", "/home/test/moved");
+      CHECK_CALL("mv", c, c.done());
+      CHECK(count_lines(d.sub("sftp.log"), full ? "RENAME /home/test/~" : "RENAME ~") == 1);
+      CHECK(has_entry(f, sid, "moved", "x1") && has_entry(f, sid, ".", "x1"));
+      c = m_ln(f, sid, "x1", "/home/test/~", true);
+      CHECK_CALL("ln -s", c, c.done());
+      c = m_mkdir(f, sid, "/home/test/~bob");
+      CHECK_CALL("mkdir", c, c.done());
+      CHECK(count_lines(d.sub("sftp.log"), full ? "MKDIR /home/test/~bob" : "MKDIR ~bob") == 1);
+      CHECK(has_entry(f, sid, ".", "~") && has_entry(f, sid, ".", "~bob") && has_entry(f, sid, ".", "x1"));
+      close_session(f, sid);
+   }
+   assert(ResMgr::Set("sftp:use-full-path", 0, "yes") == 0);
+}
+
+// FISH quotes every name for the shell, with "./" before a leading "~".
+static void test_fish_absolute_tilde_operands()
+{
+   Dirs d;
+   xstring root, lit, moved, link, made;
+   root.set(d.sub("fish-root"));
+   assert(mkdir(root, 0700) == 0);
+   lit.setf("%s/~", root.get());
+   moved.setf("%s/moved", root.get());
+   link.setf("%s/~", root.get());
+   made.setf("%s/~bob", root.get());
+   write_file(lit, "literal");
+   xstring script;
+   make_fish_script(d, root, script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   struct stat st;
+   MutCall c = m_mv(f, sid, lit, moved);
+   CHECK_CALL("mv", c, c.done());
+   CHECK(lstat(lit, &st) != 0 && lstat(moved, &st) == 0 && S_ISREG(st.st_mode));
+   c = m_ln(f, sid, moved, link, false);
+   CHECK_CALL("ln", c, c.done());
+   CHECK(lstat(link, &st) == 0 && S_ISREG(st.st_mode) && st.st_nlink == 2);
+   c = m_mkdir(f, sid, made);
+   CHECK_CALL("mkdir", c, c.done());
+   CHECK(lstat(made, &st) == 0 && S_ISDIR(st.st_mode));
+   close_session(f, sid);
+}
+
+static void test_http_absolute_tilde_operands()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/~", "literal");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   MutCall c = m_mv(f, sid, "/pub/~", "/pub/moved");
+   CHECK_CALL("mv", c, c.done());
+   CHECK(srv.Saw("MOVE /pub/~ ") && srv.tree.Has("/pub/moved") && !srv.tree.Has("/pub/~"));
+   c = m_mkdir(f, sid, "/pub/~bob");
+   CHECK_CALL("mkdir", c, c.done());
+   CHECK(srv.Saw("MKCOL /pub/~bob") && srv.tree.IsDir("/pub/~bob"));
+   close_session(f, sid);
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -4800,5 +5098,17 @@ int main(int argc, char **argv)
    RUN(test_sftp_directories_named_tilde);
    RUN(test_fish_directories_named_tilde);
    RUN(test_http_mmv_redirect);
+   RUN(test_ftp_bare_tilde_mv_source);
+   RUN(test_ftp_bare_tilde_mv_source_below);
+   RUN(test_ftp_bare_tilde_mv_target);
+   RUN(test_ftp_bare_tilde_mmv);
+   RUN(test_ftp_bare_tilde_ln_source);
+   RUN(test_ftp_bare_tilde_ln_path);
+   RUN(test_ftp_bare_tilde_mkdir);
+   RUN(test_ftp_bare_tilde_mkdir_parents);
+   RUN(test_ftp_bare_tilde_others);
+   RUN(test_sftp_absolute_tilde_operands);
+   RUN(test_fish_absolute_tilde_operands);
+   RUN(test_http_absolute_tilde_operands);
    return 0;
 }
