@@ -209,7 +209,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 - [x] Tests first: an HTTP session opened as `/pub/old` without the final `/`, then `cd`: `rm x` acts on `/pub/x`, and `/pub/old` is still refused.
 - [x] Tests first: `rm -r b` accepted in `/a`, then `cd b`: refused. A control character in the remembered path: refused.
 - [x] Tests first: validate-only gives the same answer as a real start for every bad operand in the existing tables, and creates no operation, clone or connection.
-- [ ] Implement both. Gates: all. Review with opus/high: this decides what is deleted. Commit.
+- [x] Implement both. Gates: all. Review with opus/high: this decides what is deleted. Commit.
 
 ### Task 2B: Pause and owned operations
 

@@ -12,9 +12,9 @@
 ## Current State
 
 - **Priority (set by the user):** The API and the CMake build come first. Alpine (Milestone 2b, Task 6) stays open but must not delay Milestone 3. The fully static binary comes after both.
-- **Last Completed Task:** Milestone 4, Task 1 (`b1b98b18`): `ApiEventBus` and the `api-jobs` test program; review clean, four Minors in the ledger `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
+- **Last Completed Task:** Milestone 4, Task 2A (`3cba25f1`, fixes `dce135e4`): changes can start in a remembered directory and be validated without starting; review clean. Rulings and Minors: `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
 - **After Milestone 3:** a cleanup round fixed the flaky `test_fish_no_command_injection`, PROPFIND listings that held the directory itself, and two gaps in `api.h` (`9c401be2`).
-- **Next Task Up:** finish Milestone 4, Task 2A (`3cba25f1`, fixes `dce135e4`): the re-review (opus/high) of `3cba25f1..dce135e4` was cut off by the usage limit and must be repeated. Then Task 2B, once the user says go.
+- **Next Task Up:** Milestone 4, Task 2B. The user approved Tasks 2B to 8 without a stop between them (2026-12-22), at most two at once; no push.
 - **Open, Not Blocking:** Milestone 2b, Task 6 (native Alpine builds) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
 - **Queued After the API and CMake Work:** Fully static musl binary (no dynamic dependencies), built on Alpine. Wanted by the user; no plan yet.
 - **Carry Forward (Milestone 3 review):**
@@ -52,7 +52,7 @@
 | **Milestone 2** | Sessions, Slots, Connection Cache (`SessionSlotService`) & Bookmarks/Aliases/Cache (`BookmarkAliasCacheService`) | **Complete** (4/4 tasks) |
 | **Milestone 2b** | CMake build alongside Autotools: presets, `find_package(lftp)`, drift gates, native Alpine (musl) builds | In progress (5/6 tasks) |
 | **Milestone 3** | Structured Filesystem & Directory Listings (`FilesystemService`: `cls`, `find`, `du`, `glob`, bounded `cat`, mutations) | **Complete** (12/12 tasks) |
-| **Milestone 4** | Jobs, Typed Queues (`ApiQueue`, separate from `QueueFeeder`), Scheduling & `ApiEventBus` | In progress (1/12 tasks) |
+| **Milestone 4** | Jobs, Typed Queues (`ApiQueue`, separate from `QueueFeeder`), Scheduling & `ApiEventBus` | In progress (2/12 tasks) |
 | **Milestone 5** | Transfers & Recursive Mirror Sync (`TransferSyncService`: `get`, `put`, `mget`, `mput`, `pget`, `MirrorJob`) | Planned |
 | **Milestone 6** | BitTorrent & DHT Parity (`TorrentService`) | Planned |
 | **Milestone 7** | Hardened HTTP/1.1 + JSON + SSE Daemon Transport (`cmd-api` / `--api`, `llhttp`, `yyjson`, OpenAPI 3.1 + Postman CI) | Planned |
