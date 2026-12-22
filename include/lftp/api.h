@@ -508,6 +508,10 @@ typedef enum lftp_api_fs_type {
    LFTP_API_FS_TYPE_UNKNOWN = 0, LFTP_API_FS_TYPE_FILE = 1, LFTP_API_FS_TYPE_DIRECTORY = 2,
    LFTP_API_FS_TYPE_SYMLINK = 3, LFTP_API_FS_TYPE_REDIRECT = 4, LFTP_API_FS_TYPE_OTHER = 5
 } lftp_api_fs_type_t;
+/* OTHER is a FIFO, a socket, a device or a door (file:, ftp, ftps, fish and sftp
+   sessions; an HTTP index does not tell). On a remote session it has no size, and
+   du counts none for it. In a change it is a leaf, as a file is, and it is never
+   the target that overwrite replaces. */
 
 #define LFTP_API_FS_TRUNC_ENTRIES 1
 #define LFTP_API_FS_TRUNC_DEPTH   2
@@ -624,7 +628,9 @@ typedef struct lftp_api_fs_cat_params {
    Over FISH the server is asked about every directory that such a change walks
    before it is entered (not those written above the path that was given, or
    before the first wildcard of a pattern), and before every chmod: a symbolic
-   link is not gone into and its mode is not changed. Over FTP the types come
+   link is not gone into and its mode is not changed. Every mv, mmv and ln asks
+   about its target in the same command: one that exists by then in any form, or
+   with overwrite one that is not a plain file, is CONFLICT. Over FTP the types come
    from the server's listing, so a server that sends newlines in names raw can be
    misled by whoever can create files there; entries that its listing is
    ambiguous about count as of unknown type and are refused.
@@ -746,8 +752,8 @@ lftp_api_err_t lftp_api_fs_du(
 /* glob: the entries whose path matches params->pattern, component by component.
  * A "/" at the end of the pattern selects LFTP_API_FS_GLOB_DIRS when type is ANY;
  * a type that was given wins over it. A type leaves out only what is known to be
- * of the other kind: symbolic links, also links to files, and entries of unknown
- * type are returned with FILES and with DIRS, so look at the type of an entry
+ * of the other kind: symbolic links, also links to files, OTHER and entries of
+ * unknown type are returned with FILES and with DIRS, so look at the type of an entry
  * before changing it. A type that is not one of lftp_api_fs_glob_type_t is
  * LFTP_API_ERR_INVALID_ARGUMENT. */
 lftp_api_err_t lftp_api_fs_glob(

@@ -61,6 +61,8 @@ class GetFileInfo : public ListInfo
    bool was_directory;
    /* if true, prepend the appropriate relative path to the result */
    bool prepend_path;
+   /* see SeeSpecial() */
+   bool see_special;
 
    xstring_c saved_error_text;
    // FileAccess::status values behind saved_error_text and the final error.
@@ -82,6 +84,11 @@ public:
    const char *Status();
    bool WasDirectory() const { return was_directory; }
    void DontPrependPath() { prepend_path=false; }
+   /* For the API: a name may be a special entry of the listing (FileSet::
+    * GetSpecial), which the command line does not find; and the server is asked
+    * for the size as well as the date, and any answer says that the name is
+    * there. Before the first Do(). */
+   void SeeSpecial() { see_special=true; }
    /* Do not take the name from the index of its parent directory: ask the server
     * about the name itself, as for a name the index does not hold (a directory
     * first, then a file). Only for showdir, and before the first Do(). */

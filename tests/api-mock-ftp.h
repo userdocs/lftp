@@ -178,7 +178,8 @@ class MockFtpServer {
    // One `ls -l` line.
    static void ListLine(const MockNode *n, xstring &out)
    {
-      char kind = n->kind == MockNode::DIR_NODE ? 'd' : n->kind == MockNode::LINK_NODE ? 'l' : '-';
+      char kind = n->kind == MockNode::DIR_NODE ? 'd' : n->kind == MockNode::LINK_NODE ? 'l'
+                  : n->kind == MockNode::SPECIAL_NODE ? n->special : '-';
       char perm[10];
       static const char bits[] = "rwxrwxrwx";
       for(int i = 0; i < 9; i++)
@@ -343,7 +344,7 @@ class MockFtpServer {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
-         if(!n || n->IsDir()) {
+         if(!n || n->IsDir() || n->kind == MockNode::SPECIAL_NODE) {
             Refuse(c, "No such file");
          } else {
             xstring data;
@@ -358,7 +359,7 @@ class MockFtpServer {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
-         if(!n || n->IsDir()) {
+         if(!n || n->IsDir() || n->kind == MockNode::SPECIAL_NODE) {
             Refuse(c, "not a plain file");
          } else {
             xstring msg;
@@ -369,7 +370,9 @@ class MockFtpServer {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
-         if(!n || n->IsDir()) {
+         if(no_mdtm) {
+            Reply(c, "502 MDTM is not implemented");
+         } else if(!n || n->IsDir() || n->kind == MockNode::SPECIAL_NODE) {
             Refuse(c, "not a plain file");
          } else {
             time_t t = static_cast<time_t>(n->mtime);
@@ -545,13 +548,15 @@ public:
    bool echo_password;     // refusals (550) name the login, password included
    bool drop_data;         // both connections are closed as soon as the data connection is there
    bool no_pwd;            // PWD is not implemented: the home directory cannot be learned
+   bool no_mdtm;           // MDTM is not implemented
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
    xstring deny_path;      // LIST of this one directory is refused
    xstring stall_verb;     // a command that starts like this is never answered
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
-        stall_data(false), echo_password(false), drop_data(false), no_pwd(false), deny_dir_list(false)
+        stall_data(false), echo_password(false), drop_data(false), no_pwd(false), no_mdtm(false),
+        deny_dir_list(false)
    {
       log.set("");
       g_mock_log = &log;

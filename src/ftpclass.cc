@@ -960,6 +960,8 @@ void Ftp::CatchSIZE(int act)
 
    if(size>=1)
       fi->SetSize(size);
+   if(is2XX(act))
+      fi->answered=true;	// also for a size of 0: the name is there
    fi->NoNeed(fi->SIZE);
    if(!(fi->need&fi->DATE))
       fileset_for_info->next();

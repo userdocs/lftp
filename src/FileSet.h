@@ -89,6 +89,13 @@ public:
    // carried by copies and merges; the command line does not look at it.
    bool ambiguous;
 
+   // A FIFO, a socket, a device or a door. A listing keeps such an entry beside
+   // its files (see FileSet::GetSpecial), where only the API looks at it.
+   bool special;
+   // The server answered for this name and told nothing else about it (FTP SIZE
+   // of an empty file): the name exists. Only the API looks at it.
+   bool answered;
+
    void Init();
    FileInfo() { Init(); }
    FileInfo(const FileInfo &fi);
@@ -103,6 +110,9 @@ public:
    void LocalFile(const char *name, bool follow_symlinks);
    static FileInfo *parse_ls_line(const char *line,int line_len,const char *tz);
    static FileInfo *parse_ls_line(const char *line,const char *tz) { return parse_ls_line(line,strlen(line),tz); }
+   // The entry of a line that parse_ls_line() drops for its kind (b, c, p, s, D),
+   // with `special` set and neither type nor size; null for any other line.
+   static FileInfo *parse_ls_special(const char *line,int line_len,const char *tz);
 
    void SetMode(mode_t m) { mode=m; def(MODE); }
    void SetDate(time_t t,int prec) { date.set(t,prec); def(DATE); }
@@ -152,6 +162,9 @@ public:
 
 private:
    RefArray<FileInfo> files;
+   // The special entries of a listing (FileInfo::special). Not part of the set:
+   // nothing but GetSpecial() and FindSpecial() shows them.
+   Ref<FileSet> specials;
 
    /* indexes when sort != NAME: */
    xarray<int> sorted;
@@ -163,6 +176,7 @@ private:
    FileInfo *Borrow(int);
 
    void add_before(int pos,FileInfo *fi);
+   void merge_specials(const FileSet *set);
    void assert_sorted() const;
 
 public:
@@ -178,7 +192,15 @@ public:
    int	 curr_pct() const { return count()==0 ? 100 : ind*100/count(); }
 
    void	 Add(FileInfo *);
-   void	 AddListed(FileInfo *);	 // Add() for a line of a listing, see FileInfo::ambiguous
+   // Add() for a line of a listing, see FileInfo::ambiguous. A special entry
+   // goes to AddSpecial().
+   void	 AddListed(FileInfo *);
+   void	 AddSpecial(FileInfo *);
+   // Null when there is none. Copies, merges, PrependPath, ExcludeCompound and
+   // Empty carry them along.
+   const FileSet *GetSpecial() const { return specials.get(); }
+   const FileInfo *FindSpecial(const char *name) const
+      { return specials ? specials->FindByName(name) : 0; }
    void	 Merge(const FileSet *);
    void	 Merge_insert(const FileSet *set);
    void	 SubtractSame(const FileSet *,int ignore);

@@ -63,7 +63,7 @@ inline void mock_pattern(xstring &out, size_t n)
 // One entry of a MockTree. A raw entry is listed under `dir` with exactly the
 // name given, whatever it contains; it has no children.
 struct MockNode {
-   enum kind_t { FILE_NODE, DIR_NODE, LINK_NODE };
+   enum kind_t { FILE_NODE, DIR_NODE, LINK_NODE, SPECIAL_NODE };
    kind_t kind;
    xstring_c dir;       // "" for the root, else the absolute parent path
    xstring_c name;      // "" for the root
@@ -72,7 +72,11 @@ struct MockNode {
    long long mtime;
    bool hidden;         // left out of HTTP index pages
    bool noslash;        // a directory that HTTP index pages list as a plain name, without the "/"
-   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false) { content.set(""); }
+   char special;        // SPECIAL_NODE: the letter of `ls -l`: 'p' FIFO, 's' socket, 'c', 'b' device
+   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false), special(0)
+   {
+      content.set("");
+   }
    void Path(xstring &out) const
    {
       if(!dir.get() || !dir.get()[0])
@@ -155,6 +159,13 @@ public:
       MockNode *n = Add(MockNode::LINK_NODE, path);
       n->content.set(target);
       n->mode = 0777;
+      return n;
+   }
+   // A FIFO, a socket or a device (see MockNode::special).
+   MockNode *AddSpecial(const char *path, char letter)
+   {
+      MockNode *n = Add(MockNode::SPECIAL_NODE, path);
+      n->special = letter;
       return n;
    }
    // A file listed under `dir` with exactly this name ("../evil", "a\nDELE x").
@@ -1083,6 +1094,8 @@ inline bool write_exact(int fd, const char *src, size_t n)
 inline void put_attrs(Writer &w, const MockNode *n)
 {
    unsigned type_bits = n->kind == MockNode::DIR_NODE ? 0040000u : n->kind == MockNode::LINK_NODE ? 0120000u : 0100000u;
+   if(n->kind == MockNode::SPECIAL_NODE)
+      type_bits = n->special == 'p' ? 0010000u : n->special == 's' ? 0140000u : n->special == 'c' ? 0020000u : 0060000u;
    w.U32(1 | 2 | 4 | 8);   // size, uid/gid, permissions, times
    w.U64(n->kind == MockNode::DIR_NODE ? 4096 : n->content.length());
    w.U32(1000);
@@ -1094,7 +1107,9 @@ inline void put_attrs(Writer &w, const MockNode *n)
 
 inline void long_name(const MockNode *n, const char *name, xstring &out)
 {
-   const char *kind = n->kind == MockNode::DIR_NODE ? "d" : n->kind == MockNode::LINK_NODE ? "l" : "-";
+   const char letter[2] = { n->special, 0 };
+   const char *kind = n->kind == MockNode::DIR_NODE ? "d" : n->kind == MockNode::LINK_NODE ? "l"
+                      : n->kind == MockNode::SPECIAL_NODE ? letter : "-";
    out.setf("%srw-r--r--    1 test     test     %8d Jan  1  2020 %s", kind,
             static_cast<int>(n->content.length()), name);
 }
@@ -1298,6 +1313,17 @@ class Server {
          tree.AddDir("/home/test/locked");
          tree.AddFile("/home/test/locked/secret.txt", "s");
          deny_locked = true;
+      }
+      if(!strcmp(mode, "special")) {
+         // FIFOs, sockets and devices beside files, also below a directory
+         tree.AddSpecial("/home/test/pipe", 'p');
+         tree.AddSpecial("/home/test/s.sock", 's');
+         tree.AddSpecial("/home/test/tty", 'c');
+         tree.AddSpecial("/home/test/disk", 'b');
+         tree.AddSpecial("/home/test/dest/a.txt", 'p');
+         tree.AddFile("/home/test/tree/f", "1");
+         tree.AddSpecial("/home/test/tree/p", 'p');
+         tree.AddSpecial("/home/test/tree/q.sock", 's');
       }
       if(!strcmp(mode, "hidden")) {
          // a link that READDIR does not show, whose STAT follows it to a file
@@ -1568,7 +1594,7 @@ public:
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
 // `locked` that refuses everything), "tree" (trees to remove and move, links to directories),
 // "stallremove" (the same, and REMOVE is never answered), "hidden" (the plain tree and a link `hl` to a.txt that
-// a listing leaves out), "stall" (OPENDIR is never answered) or "data" (the
+// a listing leaves out), "special" (the plain tree with FIFOs, sockets and devices), "stall" (OPENDIR is never answered) or "data" (the
 // plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
 // optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control

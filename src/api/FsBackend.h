@@ -38,8 +38,9 @@ struct FsMutation {
    xstring_c path;    // resolved; for links the target (text as given for SYM_LINK)
    xstring_c path2;   // resolved; RENAME, HARD_LINK and SYM_LINK: the new name
    bool parents;
+   bool replace;       // RENAME: a plain file at path2 may be replaced
    mode_t mode;
-   FsMutation() : kind(MAKE_DIR), parents(false), mode(0) {}
+   FsMutation() : kind(MAKE_DIR), parents(false), replace(false), mode(0) {}
 };
 
 // What the filesystem operations need from a file system, local or remote. One
@@ -117,7 +118,8 @@ public:
    // path itself is a directory (a symlink is not one when listed as itself).
    // A FileInfo with neither TYPE nor MODE is an entry that could not be
    // inspected: only its name is known. The reason (the errno) comes from listing
-   // that path with `itself`. A FIFO or device has MODE but no TYPE.
+   // that path with `itself`. A FIFO, socket or device has no TYPE: a local one
+   // has a MODE, a remote one has FileInfo::special set.
    virtual FileSet *TakeList(bool *was_directory) = 0;
    // Bytes copied to buf (at most size); 0 with *eof false means "nothing yet", 0
    // with *eof true the end of the file. -1: the read failed, and Poll() says why.

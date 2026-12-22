@@ -85,6 +85,8 @@ void  FileInfo::MergeInfo(const FileInfo& f,unsigned dif)
    if(dif&NLINKS)
       SetNlink(f.nlinks);
    ambiguous|=f.ambiguous;
+   special|=f.special;
+   answered|=f.answered;
 }
 
 void FileInfo::SetUser(const char *u)
@@ -125,8 +127,29 @@ void FileSet::Add(FileInfo *fi)
    add_before(pos,fi);
 }
 
+void FileSet::AddSpecial(FileInfo *fi)
+{
+   if(!specials)
+      specials=new FileSet;
+   specials->Add(fi);
+}
+
+void FileSet::merge_specials(const FileSet *set)
+{
+   if(!set->specials)
+      return;
+   if(!specials)
+      specials=new FileSet;
+   specials->Merge_insert(set->specials.get());
+}
+
 void FileSet::AddListed(FileInfo *fi)
 {
+   if(fi->special)
+   {
+      AddSpecial(fi);
+      return;
+   }
    if(fi->name)
    {
       const int pos=FindGEIndByName(fi->name);
@@ -161,6 +184,7 @@ void FileSet::Merge_insert(const FileSet *set)
 {
    if(!set)
       return;
+   merge_specials(set);
    for(int i=0; i<set->fnum; i++)
    {
       const Ref<FileInfo>& fi=set->files[i];
@@ -174,7 +198,10 @@ void FileSet::Merge_insert(const FileSet *set)
 void FileSet::Merge(const FileSet *set)
 {
    assert(!sorted);
-   if(!set || !set->fnum)
+   if(!set)
+      return;
+   merge_specials(set);
+   if(!set->fnum)
       return;
 
    // estimate work to be done by Merge_insert
@@ -222,6 +249,8 @@ void FileSet::PrependPath(const char *path)
 {
    for(int i=0; i<fnum; i++)
       files[i]->SetName(dir_file(path, files[i]->name));
+   if(specials)
+      specials->PrependPath(path);
 }
 
 FileSet::FileSet()
@@ -244,6 +273,8 @@ FileSet::FileSet(FileSet const *set)
    ind=set->ind;
    for(int i=0; i<set->fnum; i++)
       files.append(new FileInfo(*(set->files[i])));
+   if(set->specials)
+      specials=new FileSet(set->specials.get());
 }
 
 static int files_sort_name(const Ref<FileInfo> *s1, const Ref<FileInfo> *s2)
@@ -384,6 +415,7 @@ void FileSet::Empty()
 {
    Unsort();
    files.unset();
+   specials.unset();
    ind=0;
 }
 
@@ -525,6 +557,8 @@ void FileSet::ExcludeDots()
 }
 void FileSet::ExcludeCompound()
 {
+   if(specials)
+      specials->ExcludeCompound();
    for(int i=0; i<fnum; i++)
    {
       const char *name=files[i]->name;
@@ -867,6 +901,8 @@ void FileInfo::Init()
    user=0; group=0;
    rank=0;
    ambiguous=false;
+   special=false;
+   answered=false;
 }
 
 FileInfo::FileInfo(const FileInfo &fi)
@@ -874,6 +910,8 @@ FileInfo::FileInfo(const FileInfo &fi)
    Init();
    name.set(fi.name);
    ambiguous=fi.ambiguous;
+   special=fi.special;
+   answered=fi.answered;
    symlink.set(fi.symlink);
    user=fi.user;
    group=fi.group;
@@ -956,7 +994,7 @@ drwxr-xr-x   4 lav      root         1024 Feb 22 15:32 lib
 lrwxrwxrwx   1 lav      root           33 Feb 14 17:45 ltconfig -> /usr/share/libtool/ltconfig
 NOTE: group may be missing.
 */
-FileInfo *FileInfo::parse_ls_line(const char *line_c,int line_len,const char *tz)
+static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool special)
 {
    char *line=string_alloca(line_len+1);
    memcpy(line,line_c,line_len);
@@ -973,27 +1011,45 @@ FileInfo *FileInfo::parse_ls_line(const char *line_c,int line_len,const char *tz
       ERR;
 
    fi = new FileInfo;
-   switch(t[0])
+   mode_t mode;
+   if(special)
    {
-   case('l'):  // symlink
-      fi->SetType(fi->SYMLINK);
-      break;
-   case('d'):  // directory
-      fi->SetType(fi->DIRECTORY);
-      break;
-   case('-'):  // plain file
-      fi->SetType(fi->NORMAL);
-      break;
-   case('b'): // block
-   case('c'): // char
-   case('p'): // pipe
-   case('s'): // sock
-   case('D'): // Door
-      // ignore them
-   default:
-      ERR;
+      // Only a line that can be nothing but `ls -l`: the permissions have to
+      // be there ("sh: ls: not found" also starts with 's').
+      if(!strchr("bcpsD",t[0]) || strlen(t)<10)
+	 ERR;
+      char perms[10];
+      memcpy(perms,t+1,9);
+      perms[9]=0;
+      mode=parse_perms(perms);
+      if(mode==(mode_t)-1)
+	 ERR;
+      fi->special=true;
    }
-   mode_t mode=parse_perms(t+1);
+   else
+   {
+      switch(t[0])
+      {
+      case('l'):  // symlink
+	 fi->SetType(fi->SYMLINK);
+	 break;
+      case('d'):  // directory
+	 fi->SetType(fi->DIRECTORY);
+	 break;
+      case('-'):  // plain file
+	 fi->SetType(fi->NORMAL);
+	 break;
+      case('b'): // block
+      case('c'): // char
+      case('p'): // pipe
+      case('s'): // sock
+      case('D'): // Door
+	 // not files of the set, see parse_ls_special()
+      default:
+	 ERR;
+      }
+      mode=parse_perms(t+1);
+   }
    if(mode!=(mode_t)-1)
       fi->SetMode(mode);
 
@@ -1019,10 +1075,18 @@ FileInfo *FileInfo::parse_ls_line(const char *line_c,int line_len,const char *tz
    if(isdigit((unsigned char)*t))
    {
       // it's size, so the previous was group:
-      fi->SetGroup(group_or_size);
+      // (a device listed without a group has the major number there)
+      if(!special || group_or_size[strlen(group_or_size)-1]!=',')
+	 fi->SetGroup(group_or_size);
       long long size;
       int n;
-      if(sscanf(t,"%lld%n",&size,&n)==1 && t[n]==0)
+      if(special)
+      {
+	 // a device has "major, minor" here, and no special entry has a size
+	 if(t[strlen(t)-1]==',' && !NEXT_TOKEN)
+	    ERR;
+      }
+      else if(sscanf(t,"%lld%n",&size,&n)==1 && t[n]==0)
 	 fi->SetSize(size);
       t = NEXT_TOKEN;
       if(!t)
@@ -1033,7 +1097,7 @@ FileInfo *FileInfo::parse_ls_line(const char *line_c,int line_len,const char *tz
       // it was month, so the previous was size:
       long long size;
       int n;
-      if(sscanf(group_or_size,"%lld%n",&size,&n)==1 && group_or_size[n]==0)
+      if(!special && sscanf(group_or_size,"%lld%n",&size,&n)==1 && group_or_size[n]==0)
 	 fi->SetSize(size);
    }
 
@@ -1103,6 +1167,16 @@ FileInfo *FileInfo::parse_ls_line(const char *line_c,int line_len,const char *tz
    fi->SetLongName(line_c);
 
    return fi;
+}
+
+FileInfo *FileInfo::parse_ls_line(const char *line,int line_len,const char *tz)
+{
+   return parse_ls(line,line_len,tz,false);
+}
+
+FileInfo *FileInfo::parse_ls_special(const char *line,int line_len,const char *tz)
+{
+   return parse_ls(line,line_len,tz,true);
 }
 
 
@@ -1197,6 +1271,7 @@ void FileInfo::MakeLongName()
 size_t FileSet::EstimateMemory() const
 {
    size_t size=sizeof(FileSet)
+      +(specials?specials->EstimateMemory():0)
       +files.count()*files.get_element_size()
       +sorted.count()*sorted.get_element_size();
    for(int i=0; i<fnum; i++)

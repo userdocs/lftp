@@ -749,6 +749,7 @@ private:
 
    void MergeAttrs(FileInfo *fi,const FileAttrs *a);
    FileInfo *MakeFileInfo(const NameAttrs *a);
+   FileInfo *MakeSpecialInfo(const NameAttrs *a);
 
    int max_packets_in_flight;
    int max_packets_in_flight_slow_start;

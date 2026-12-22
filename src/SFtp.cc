@@ -942,6 +942,12 @@ void SFtp::HandleExpect(Expect *e)
 		  file_set=new FileSet;
 	       file_set->Add(info);
 	    }
+	    else if(FileInfo *other=MakeSpecialInfo(a))
+	    {
+	       if(!file_set)
+		  file_set=new FileSet;
+	       file_set->AddSpecial(other);
+	    }
 	 }
 	 if(r->Eof() || eof)
 	    goto eof;
@@ -2022,6 +2028,16 @@ void SFtp::MergeAttrs(FileInfo *fi,const FileAttrs *a)
    case SSH_FILEXFER_TYPE_REGULAR:  fi->SetType(fi->NORMAL);    break;
    case SSH_FILEXFER_TYPE_DIRECTORY:fi->SetType(fi->DIRECTORY); break;
    case SSH_FILEXFER_TYPE_SYMLINK:  fi->SetType(fi->SYMLINK);   break;
+   case SSH_FILEXFER_TYPE_SPECIAL:
+   case SSH_FILEXFER_TYPE_SOCKET:
+   case SSH_FILEXFER_TYPE_CHAR_DEVICE:
+   case SSH_FILEXFER_TYPE_BLOCK_DEVICE:
+   case SSH_FILEXFER_TYPE_FIFO:     fi->special=true;	       break;
+   case SSH_FILEXFER_TYPE_UNKNOWN:
+      // below version 4 a socket is of unknown type, and only its bits tell
+      if((a->flags&SSH_FILEXFER_ATTR_PERMISSIONS) && S_ISSOCK(a->permissions))
+	 fi->special=true;
+      break;
    default: break;
    }
    if(a->flags&SSH_FILEXFER_ATTR_SIZE)
@@ -2073,6 +2089,36 @@ FileInfo *SFtp::MakeFileInfo(const NameAttrs *na)
    {
       // try to extract owner/group from long name.
       Ref<FileInfo> ls(FileInfo::parse_ls_line(fi->longname,0));
+      if(ls)
+      {
+	 if(ls->user)
+	    fi->SetUser(ls->user);
+	 if(ls->group)
+	    fi->SetGroup(ls->group);
+	 if(ls->nlinks>0)
+	    fi->SetNlink(ls->nlinks);
+      }
+   }
+   return fi.borrow();
+}
+
+// The entry of a name that MakeFileInfo() drops for its kind; null for any other.
+FileInfo *SFtp::MakeSpecialInfo(const NameAttrs *na)
+{
+   const FileAttrs *a=&na->attrs;
+   const char *name=utf8_to_lc(na->name);
+   if(!name || !name[0])
+      return 0;
+   Ref<FileInfo> fi(new FileInfo(name));
+   const char *longname=utf8_to_lc(na->longname);
+   if(longname)
+      fi->SetLongName(longname);
+   MergeAttrs(fi.get_non_const(),a);
+   if(!fi->special)
+      return 0;
+   if(fi->longname && !a->owner)
+   {
+      Ref<FileInfo> ls(FileInfo::parse_ls_special(fi->longname,strlen(fi->longname),0));
       if(ls)
       {
 	 if(ls->user)

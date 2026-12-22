@@ -93,6 +93,7 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    was_directory=false;
    verify_in_dir=false;
    prepend_path=true;
+   see_special=false;
    saved_error_code=FA::OK;
 
    const char *bn=basename_ptr(dir);
@@ -389,6 +390,16 @@ int GetFileInfo::Do()
 	     * would mean a home directory): look for it that way too. */
 	    file = result->FindByName(TildeName(verify_fn));
 	 }
+	 bool clash=false;
+	 if(see_special) {
+	    const FileInfo *other = result->FindSpecial(verify_fn);
+	    if(!other && verify_fn[0]=='~')
+	       other = result->FindSpecial(TildeName(verify_fn));
+	    if(!file)
+	       file = other;
+	    else if(other)
+	       clash = true;  /* one name twice: see FileInfo::ambiguous */
+	 }
 
 	 if(!file) {
 	    /* It doesn't exist, or we have no result (failed). */
@@ -416,6 +427,7 @@ int GetFileInfo::Do()
 	 }
 
 	 FileInfo *copy = new FileInfo(*file);
+	 copy->ambiguous|=clash;
 	 if(verify_fn[0]=='~' && copy->name.begins_with("./~"))
 	    copy->SetName(verify_fn); // as before: the name that was asked for
 	 result=new FileSet();
@@ -445,6 +457,8 @@ int GetFileInfo::Do()
 	 /* We need to do at least one. */
 	 if(!fi->need)
 	    fi->need=fi->DATE;
+	 if(see_special)
+	    fi->need|=fi->SIZE|fi->DATE;
 	 get_info.Empty();
 	 get_info.Add(fi);
 	 session->GetInfoArray(&get_info);
@@ -477,7 +491,8 @@ int GetFileInfo::Do()
 	    if(bare && bare!=fi)
 	       fi=bare;
 	 }
-	 if(!fi->HasAny(fi->SIZE|fi->DATE))
+	 if(!fi->HasAny(fi->SIZE|fi->DATE)
+	 && !(see_special && (fi->special || fi->answered)))
 	 {
 	    /* We didn't get any information.  The file probably doesn't
 	     * exist.  Not necessarily: it might have been a directory

@@ -224,7 +224,7 @@ FileInfo *ParseFtpLongList_UNIX(char *line,int *err,const char *tz)
    if(!strncasecmp(line,"Status of ",10))
       return 0;	  // STAT output.
    if(strchr("bcpsD",line[0])) // block, char, pipe, socket, Door.
-      return 0;
+      return FileInfo::parse_ls_special(line,strlen(line),tz); // beside the files
 
    FileInfo *fi=FileInfo::parse_ls_line(line,tz);
    if(!fi)
@@ -606,6 +606,7 @@ FileInfo *ParseFtpLongList_MacWebStar(char *line,int *err,const char *tz)
    case('c'): // char
    case('p'): // pipe
    case('s'): // sock
+      delete fi;
       return 0;  // ignore
    default:
       ERR;
@@ -730,6 +731,7 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
    const char *group=0;
    FileInfo::type type=FileInfo::UNKNOWN;
    int perms=-1;
+   bool special=false;
 
    char *space=strstr(line,"; ");
    if(space) {
@@ -761,6 +763,14 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
       if(!strcasecmp(tok,"Type=OS.unix=symlink"))
       {
 	 type=FileInfo::SYMLINK;
+	 continue;
+      }
+      if(!strncasecmp(tok,"Type=OS.unix=",13))
+      {
+	 static const char *const kinds[]={"fifo","pipe","sock","chr","blk","door","chardev","blockdev"};
+	 for(unsigned i=0; i<sizeof(kinds)/sizeof(kinds[0]); i++)
+	    if(!strncasecmp(tok+13,kinds[i],strlen(kinds[i])))
+	       special=true;
 	 continue;
       }
       if(!strncasecmp(tok,"Modify=",7))
@@ -820,15 +830,26 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
 	 continue;
       }
    }
-   if(name==0 || !*name || type==FileInfo::UNKNOWN)
+   if(name==0 || !*name)
       ERR;
+   if(type==FileInfo::UNKNOWN)
+   {
+      if(!special)
+	 ERR;
+      (*err)++;	// as before: it is not a file of the listing
+   }
 
    fi=new FileInfo(name);
-   if(size!=NO_SIZE)
-      fi->SetSize(size);
+   if(type==FileInfo::UNKNOWN)
+      fi->special=true;
+   else
+   {
+      if(size!=NO_SIZE)
+	 fi->SetSize(size);
+      fi->SetType(type);
+   }
    if(date!=NO_DATE)
       fi->SetDate(date,0);
-   fi->SetType(type);
    if(perms!=-1)
       fi->SetMode(perms);
    if(owner)

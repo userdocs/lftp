@@ -579,7 +579,8 @@ bool FsMutateOperation::StagePrelist()
 bool FsMutateOperation::PlanChmod(const FileInfo &fi)
 {
    FsMutateItem &it = Cur();
-   if(!Backend()->IsLocal()) {
+   // A FIFO, socket or device is changed like a file: it has no type of lftp's.
+   if(!Backend()->IsLocal() && fs_entry_type(fi, false) != LFTP_API_FS_TYPE_OTHER) {
       if(!fi.Has(FileInfo::TYPE) || fi.filetype == FileInfo::UNKNOWN) {
          ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL, "the server does not report the type of the path",
                                    "path"));
@@ -761,6 +762,7 @@ bool FsMutateOperation::StageRun()
    FsMutateItem &it = Cur();
    if(!run_started) {
       // Everything has been checked: this is the first thing that is sent.
+      it.m.replace = it.overwrite;
       ApiStatus st = Backend()->StartMutation(it.m);
       if(!st.ok()) {
          ItemFail(st);

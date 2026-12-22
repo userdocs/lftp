@@ -509,9 +509,7 @@ void Fish::SendMethod()
       PushExpect(EXPECT_DEFAULT);
       break;
    case RENAME:
-      Send("#RENAME %s %s\n"
-	   "mv %s %s; echo '### 000'\n",e,e1,e,e1);
-      PushExpect(EXPECT_DEFAULT);
+      SendTargetCommand("RENAME","mv",e,e1);
       break;
    case CHANGE_MODE:
       if(LinksRefused())
@@ -525,14 +523,10 @@ void Fish::SendMethod()
       PushExpect(EXPECT_DEFAULT);
       break;
    case LINK:
-      Send("#LINK %s %s\n"
-	   "ln %s %s; echo '### 000'\n",e,e1,e,e1);
-      PushExpect(EXPECT_DEFAULT);
+      SendTargetCommand("LINK","ln",e,e1);
       break;
    case SYMLINK:
-      Send("#SYMLINK %s %s\n"
-	   "ln -s %s %s; echo '### 000'\n",e,e1,e,e1);
-      PushExpect(EXPECT_DEFAULT);
+      SendTargetCommand("SYMLINK","ln -s",e,e1);
       break;
    case QUOTE_CMD:
       // non-standard extension
@@ -548,6 +542,40 @@ void Fish::SendMethod()
    case CLOSED:
       abort();
    }
+}
+
+// Sends "command e e1", which makes or replaces `file1`; e and e1 are encoded.
+void Fish::SendTargetCommand(const char *name,const char *command,const char *e,const char *e1)
+{
+   if(TargetGuard()==GUARD_NONE)
+   {
+      Send("#%s %s %s\n"
+	   "%s %s %s; echo '### 000'\n",name,e,e1,command,e,e1);
+      PushExpect(EXPECT_DEFAULT);
+      return;
+   }
+   // mv and ln put their entry inside a directory, and inside what a link to one
+   // points at: the server is asked about the target in the same command. A "/"
+   // at its end would follow the link that is asked about.
+   xstring first,second,target;
+   first.set(e);
+   second.set(e1);
+   size_t len=strlen(file1);
+   while(len>1 && file1[len-1]=='/')
+      len--;
+   xstring plain;
+   plain.nset(file1,len);
+   target.set(shell_encode(plain));
+   xstring test;
+   if(TargetGuard()==GUARD_ABSENT)
+      test.vset("[ -e ",target.get()," ] || [ -h ",target.get()," ]",NULL);
+   else  // only a plain file may be replaced
+      test.vset("[ -h ",target.get()," ] || { [ -e ",target.get()," ] && [ ! -f ",
+		target.get()," ]; }",NULL);
+   Send("#%s %s %s\n"
+	"if %s; then echo '%s'; else %s %s %s; fi; echo '### 000'\n",
+	name,first.get(),second.get(),test.get(),LFTP_TARGET_REFUSED,command,first.get(),second.get());
+   PushExpect(EXPECT_DEFAULT);
 }
 
 // Sends a listing command. `e` is the argument as the command line has it.
@@ -821,6 +849,13 @@ int Fish::HandleReplies()
       if(fi) {
 	 if(new_info)
 	    fi->Merge(*new_info);
+	 else if(message)
+	 {
+	    // A line for a kind of entry that the parser drops: it exists.
+	    Ref<FileInfo> other(FileInfo::parse_ls_special(message,message.length(),"GMT"));
+	    if(other)
+	       fi->special=true;
+	 }
 	 fi->need=0;
       }
       break;
@@ -833,7 +868,8 @@ int Fish::HandleReplies()
       break;
    case EXPECT_DEFAULT:
       if(message)
-	 SetError(message.eq(link_refused)?NO_ACCESS:NO_FILE,message);
+	 SetError(message.eq(link_refused) || message.eq(LFTP_TARGET_REFUSED)
+		  ?NO_ACCESS:NO_FILE,message);
       break;
    case EXPECT_STOR_PRELIMINARY:
       if(message)
@@ -1303,6 +1339,8 @@ static FileSet *ls_to_FileSet(const char *b,int len)
 	 continue;
 
       FileInfo *f=FileInfo::parse_ls_line(line,ll,"GMT");
+      if(!f)
+	 f=FileInfo::parse_ls_special(line,ll,"GMT");
 
       if(!f)
 	 continue;

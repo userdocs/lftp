@@ -73,6 +73,7 @@ void FileAccess::Init()
    restrict_redirects=false;
    mark_list_end=false;
    refuse_links=false;
+   target_guard=GUARD_NONE;
 
    entity_size=NO_SIZE;
    entity_date=NO_DATE;
@@ -102,6 +103,7 @@ FileAccess::FileAccess(const FileAccess *fa)
    restrict_redirects=fa->restrict_redirects;
    mark_list_end=fa->mark_list_end;
    refuse_links=fa->refuse_links;
+   target_guard=fa->target_guard;
 }
 
 FileAccess::~FileAccess()

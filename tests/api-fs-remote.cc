@@ -4736,6 +4736,27 @@ static void test_fish_cut_listing_is_an_error()
 // What stays as it was: a link typed by the client is followed by reads and on the way
 // to what is changed; an ordinary tree is removed; a session that the API did not
 // open sends the old commands.
+static int finish_change(RemoteFixture &f, FileAccess *fa, const char *from, const char *to, FileAccess::open_mode mode)
+{
+   fa->Open2(from, to, mode);
+   int res = FileAccess::IN_PROGRESS;
+   for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
+      pump(f);
+      res = fa->Done();
+   }
+   fa->Close();
+   return res;
+}
+
+static void finish_list(RemoteFixture &f, ListInfo *li)
+{
+   for(int i = 0; i < PUMP_LIMIT && !li->Done(); i++)
+      pump(f);
+   CHECK(li->Done());
+}
+
+static bool is_fifo(const char *path);
+
 static void test_fish_guard_controls()
 {
    Dirs d;
@@ -4787,6 +4808,10 @@ static void test_fish_guard_controls()
    assert(unlink(log_path) == 0);
    assert(mkdir(d.sub("fish-root/cli"), 0700) == 0);
    write_file(d.sub("fish-root/cli/f"), "f");
+   write_file(d.sub("fish-root/cli/g"), "g");
+   assert(mkfifo(d.sub("fish-root/cli/p"), 0644) == 0);
+   assert(mkdir(d.sub("fish-root/cli/dir"), 0700) == 0);
+   assert(symlink("dir", d.sub("fish-root/cli/ld")) == 0);
    {
       RemoteFixture f;
       SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockclihost"));
@@ -4812,11 +4837,57 @@ static void test_fish_guard_controls()
       }
       CHECK(res == FileAccess::OK);
       fa->Close();
+      // rename and link
+      CHECK(finish_change(f, fa.get_non_const(), "cli/g", "cli/g2", FileAccess::RENAME) == FileAccess::OK);
+      CHECK(finish_change(f, fa.get_non_const(), "cli/g2", "cli/h", FileAccess::LINK) == FileAccess::OK);
+      CHECK(finish_change(f, fa.get_non_const(), "g2", "cli/s", FileAccess::SYMLINK) == FileAccess::OK);
+      // the command line's look at a listing: the FIFO is not in it
+      FileAccessRef ref(FileAccess::New("fish", "mockclihost"));
+      GetFileInfo *plain = new GetFileInfo(ref, "cli", false);
+      plain->DontPrependPath();
+      SMTaskRef<ListInfo> all(plain);
+      finish_list(f, all.get_non_const());
+      CHECK(!all->Error());
+      Ref<FileSet> files(all.Cast<GetFileInfo>()->GetResult());
+      CHECK(files.get() && files->FindByName("f") && !files->FindByName("p"));
+      all.unset();
+      SMTaskRef<ListInfo> one(new GetFileInfo(ref, "cli/p", true));
+      finish_list(f, one.get_non_const());
+      CHECK(one->Error());
    }
    read_text(log_path, text);
    CHECK(strstr(text.get(), "#LIST cli\nls -la cli; echo '### 200'\n") != 0);
    CHECK(strstr(text.get(), "#CHMOD 0640 cli/f\nchmod 0640 cli/f; echo '### 000'\n") != 0);
-   CHECK(!strstr(text.get(), "[ -h "));
+   CHECK(strstr(text.get(), "#RENAME cli/g cli/g2\nmv cli/g cli/g2; echo '### 000'\n") != 0);
+   CHECK(strstr(text.get(), "#LINK cli/g2 cli/h\nln cli/g2 cli/h; echo '### 000'\n") != 0);
+   CHECK(strstr(text.get(), "#SYMLINK g2 cli/s\nln -s g2 cli/s; echo '### 000'\n") != 0);
+   CHECK(!strstr(text.get(), "[ -h ") && !strstr(text.get(), "if "));
+
+   // a guarded session: a "/" at the end of the target does not pass the guard
+   assert(unlink(log_path) == 0);
+   {
+      RemoteFixture f;
+      SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockguardhost"));
+      CHECK(fa.get() != 0);
+      fa->GuardTarget(FileAccess::GUARD_PLAIN_FILE);
+      static const char *const refused[] = { "cli/dir", "cli/dir/", "cli/ld//", "cli/p/" };
+      for(size_t i = 0; i < 4; i++)
+         CHECK(finish_change(f, fa.get_non_const(), "cli/f", refused[i], FileAccess::RENAME) == FileAccess::NO_ACCESS);
+      CHECK(finish_change(f, fa.get_non_const(), "cli/f", "cli/h", FileAccess::RENAME) == FileAccess::OK);
+      fa->GuardTarget(FileAccess::GUARD_ABSENT);
+      static const char *const taken[] = { "cli/h", "cli/h/", "cli/ld/", "cli/p" };
+      for(size_t i = 0; i < 4; i++)
+         CHECK(finish_change(f, fa.get_non_const(), "cli/g2", taken[i], FileAccess::SYMLINK) == FileAccess::NO_ACCESS);
+      SMTaskRef<FileAccess> clone(fa->Clone());
+      CHECK(clone->TargetGuard() == FileAccess::GUARD_ABSENT);
+   }
+   CHECK(lstat(d.sub("fish-root/cli/h"), &st) == 0 && S_ISREG(st.st_mode));
+   CHECK(lstat(d.sub("fish-root/cli/dir/f"), &st) != 0 && lstat(d.sub("fish-root/cli/dir/g2"), &st) != 0);
+   CHECK(is_fifo(d.sub("fish-root/cli/p")));
+   read_text(log_path, text);
+   CHECK(strstr(text.get(), "if [ -h cli/ld ] || { [ -e cli/ld ] && [ ! -f cli/ld ]; }; then echo '") != 0);
+   CHECK(strstr(text.get(), "else mv cli/f cli/ld//; fi; echo '### 000'\n") != 0);
+   CHECK(strstr(text.get(), "if [ -e cli/h ] || [ -h cli/h ]; then echo '") != 0);
 }
 
 // Reads a whole listing of the session's directory into `text`.
@@ -4881,9 +4952,464 @@ static void test_fish_marked_listing_waits()
    fa->Close();
 }
 
+// The listing parsers keep FIFOs, sockets, devices and doors beside the files: the
+// set as the command line reads it holds none of them.
+static void check_beside(const FileSet &set, const char *const *names, size_t n)
+{
+   const FileSet *other = set.GetSpecial();
+   CHECK(other && other->count() == static_cast<int>(n));
+   for(size_t i = 0; i < n; i++) {
+      const FileInfo *fi = set.FindSpecial(names[i]);
+      if(!fi)
+         (void)fprintf(stderr, "no special entry %s\n", names[i]);
+      CHECK(fi && fi->special && !fi->Has(FileInfo::TYPE) && !fi->Has(FileInfo::SIZE) && fi->Has(FileInfo::MODE));
+      CHECK(!set.FindByName(names[i]));
+   }
+}
+
+static void test_special_lines_stay_beside()
+{
+   static const char lines[] =
+      "prw-r--r--  1 u g 0 Jan  1  2020 pipe\n"
+      "srwxr-xr-x. 1 u g 0 Jan  1 10:00 sock\n"
+      "crw-rw----  1 root disk 8,   0 Jan  1  2020 sda\n"
+      "brw-rw----+ 1 root 259, 1 Jan  1 10:00 nv me\n"
+      "Drw-r--r--  1 u g 0 Jan  1  2020 door\n"
+      "-rw-r--r--  1 u g 5 Jan  1  2020 a.txt\n"
+      "sh: 1: ls: not found\n"
+      "prw-r--r--  1 u g 0 Jan  1  2020 a/b\n";
+   static const char *const names[] = { "door", "nv me", "pipe", "sda", "sock" };
+   static const char *const protos[] = { "fish", "ftp" };
+   for(size_t p = 0; p < 2; p++) {
+      SMTaskRef<FileAccess> fa(FileAccess::New(protos[p], "mocklineshost"));
+      CHECK(fa.get() != 0);
+      int err = 0;
+      Ref<FileSet> set(fa->ParseLongList(lines, static_cast<int>(strlen(lines)), &err));
+      CHECK(set.get() && set->count() == 1 && set->FindByName("a.txt"));
+      check_beside(*set, names, 5);
+      CHECK(!strcmp(set->FindSpecial("sda")->group, "disk"));
+      CHECK(!set->FindSpecial("nv me")->Has(FileInfo::GROUP));
+      FileSet copy(set.get());
+      check_beside(copy, names, 5);
+      FileSet merged;
+      merged.Merge(set.get());
+      check_beside(merged, names, 5);
+      FileSet inserted;
+      inserted.Add(new FileInfo("z"));
+      inserted.Merge_insert(set.get());
+      check_beside(inserted, names, 5);
+      copy.PrependPath("d");
+      CHECK(copy.FindSpecial("d/pipe") && !copy.FindSpecial("pipe"));
+      copy.Empty();
+      CHECK(!copy.GetSpecial() && copy.count() == 0);
+   }
+   static const char mlsd[] =
+      "type=file;size=5; a.txt\r\n"
+      "type=OS.unix=fifo;modify=20200101000000;UNIX.mode=0644; pipe\r\n"
+      "type=OS.unix=chr-4/1;modify=20200101000000;UNIX.mode=0600; tty\r\n";
+   static const char *const mlsd_names[] = { "pipe", "tty" };
+   SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "mocklineshost"));
+   int err = 0;
+   Ref<FileSet> set(fa->ParseLongList(mlsd, static_cast<int>(strlen(mlsd)), &err));
+   CHECK(set.get() && set->count() == 1);
+   check_beside(*set, mlsd_names, 2);
+   CHECK(err > 0);   // as before: the command line also asks for a LIST
+}
+
 // Lines of an `ls` listing that are read as entries: a name that is there twice as
 // two kinds of thing is marked, and the mark survives a copy and a merge; two
 // listings that differ about a name mark nothing.
+// ---------------------------------------------------------------------------
+// FIFOs, sockets and devices on remote sessions
+// ---------------------------------------------------------------------------
+
+// The entry named `name` is there and is OTHER, without a size.
+static bool is_other(xarray_p<ApiFsEntry> &list, const char *name)
+{
+   const ApiFsEntry *e = find_entry(list, name);
+   const bool ok = e && e->type == LFTP_API_FS_TYPE_OTHER && !e->has_size && e->operable;
+   if(!ok)
+      (void)fprintf(stderr, "entry %s: %s, type %d\n", name, e ? "listed" : "not listed",
+                    e ? static_cast<int>(e->type) : -1);
+   return ok;
+}
+
+static bool path_is_other(xarray_p<ApiFsEntry> &list, const char *path)
+{
+   for(int i = 0; i < list.count(); i++) {
+      if(!strcmp(S(list[i]->path), path))
+         return list[i]->type == LFTP_API_FS_TYPE_OTHER && !list[i]->has_size;
+   }
+   (void)fprintf(stderr, "no path %s\n", path);
+   return false;
+}
+
+// The session's directory holds a.txt, the FIFO `pipe`, the socket `s.sock`, the
+// directory dest with a FIFO dest/a.txt, and tree/ with the file f, the FIFO p and
+// the socket q.sock. Every protocol is asked the same.
+static void check_special_reads(RemoteFixture &f, const char *sid)
+{
+   xstring id;
+   // twice: the second listing may come from the cache
+   for(int i = 0; i < 3; i++) {
+      ApiFsOperation done = run_list(f, sid, list_params(0, false, i == 2), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.items_failed == 0);
+      xarray_p<ApiFsEntry> &list = fetch_entries(f, id);
+      CHECK(is_other(list, "pipe"));
+      CHECK(is_other(list, "s.sock"));
+      CHECK(find_entry(list, "a.txt")->type == LFTP_API_FS_TYPE_FILE);
+   }
+   ApiFsOperation done = run_list(f, sid, list_params("pipe"), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   CHECK(is_other(fetch_entries(f, id), "pipe"));
+   done = run_list(f, sid, list_params("tree/p", true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   CHECK(fetch_entries(f, id)[0]->type == LFTP_API_FS_TYPE_OTHER);
+   done = run_find(f, sid, "tree", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.items_failed == 0);
+   xarray_p<ApiFsEntry> &found = fetch_entries(f, id);
+   CHECK(path_is_other(found, "tree/p"));
+   CHECK(path_is_other(found, "tree/q.sock"));
+   done = run_glob(f, sid, "*.sock", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   CHECK(path_is_other(fetch_entries(f, id), "s.sock"));
+   done = run_glob(f, sid, "tree/*", id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+   CHECK(path_is_other(fetch_entries(f, id), "tree/p"));
+
+   lftp_api_fs_du_params_t du;
+   memset(&du, 0, sizeof(du));
+   du.path = "tree";
+   du.all_files = 1;
+   ApiFsOperation started;
+   ApiStatus st = f.fs.StartDu(sid, du, &started);
+   done = wait_started(f, st, started, LFTP_API_FS_DU, id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.items_failed == 0);
+   xarray_p<ApiFsEntry> &sizes = fetch_entries(f, id);
+   int special = 0;
+   for(int i = 0; i < sizes.count(); i++) {
+      if(!strcmp(S(sizes[i]->path), "tree/p") || !strcmp(S(sizes[i]->path), "tree/q.sock")) {
+         CHECK(sizes[i]->size == 0);
+         special++;
+      }
+   }
+   CHECK(special == 2);
+}
+
+// Still a FIFO or a socket for a fresh listing.
+static void check_still_other(RemoteFixture &f, const char *sid, const char *dir, const char *name)
+{
+   xstring id;
+   ApiFsOperation done = run_list(f, sid, list_params(dir, false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   CHECK(is_other(fetch_entries(f, id), name));
+}
+
+static void check_gone(RemoteFixture &f, const char *sid, const char *dir, const char *name)
+{
+   xstring id;
+   ApiFsOperation done = run_list(f, sid, list_params(dir, false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   CHECK(!find_entry(fetch_entries(f, id), name));
+}
+
+// Nothing replaces one of them, with overwrite or without.
+static void check_special_targets(RemoteFixture &f, const char *sid)
+{
+   static const char *const targets[] = { "pipe", "s.sock" };
+   for(size_t i = 0; i < 2; i++) {
+      for(int overwrite = 0; overwrite < 2; overwrite++) {
+         MutCall c = m_mv(f, sid, "a.txt", targets[i], overwrite != 0);
+         CHECK_CALL("mv onto a special file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      }
+      MutCall c = m_ln(f, sid, "a.txt", targets[i], true);
+      CHECK_CALL("ln -s onto a special file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      c = m_ln(f, sid, "a.txt", targets[i], false);
+      CHECK_CALL("ln onto a special file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      check_still_other(f, sid, 0, targets[i]);
+   }
+   ScanRun r;
+   s_mmv(f, sid, r, "a.txt", "dest", true);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 0, 1));
+   check_still_other(f, sid, "dest", "a.txt");
+}
+
+// In a change one of them is a leaf, like a file.
+static void check_special_changes(RemoteFixture &f, const char *sid)
+{
+   xstring id;
+   MutCall c = m_chmod(f, sid, "pipe", "600");
+   CHECK_CALL("chmod of a FIFO", c, c.done());
+   ApiFsOperation done = run_list(f, sid, list_params("pipe", false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && fetch_entries(f, id)[0]->mode == 0600);
+   ScanRun r;
+   s_chmod(f, sid, r, "tree", "750");
+   CHECK_RUN(r, run_done(r, 4));
+   done = run_list(f, sid, list_params("tree", false, true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 3);
+   CHECK(find_entry(fetch_entries(f, id), "p")->mode == 0750);
+   // a socket that a pattern matches
+   s_rm(f, sid, r, "*.sock", true, false);
+   CHECK_RUN(r, run_done(r, 1));
+   check_gone(f, sid, 0, "s.sock");
+   s_mmv(f, sid, r, "tree/q.so*", "dest");
+   CHECK_RUN(r, run_done(r, 1));
+   check_still_other(f, sid, "dest", "q.sock");
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_done(r, 3));
+   check_gone(f, sid, 0, "tree");
+   c = m_mv(f, sid, "pipe", "pipe2");
+   CHECK_CALL("mv of a FIFO", c, c.done());
+   check_still_other(f, sid, 0, "pipe2");
+   c = m_rm(f, sid, "pipe2");
+   CHECK_CALL("rm of a FIFO", c, c.done());
+   check_gone(f, sid, 0, "pipe2");
+}
+
+static void make_socket(const char *path)
+{
+   assert(mknod(path, S_IFSOCK | 0600, 0) == 0);
+}
+
+static void fish_special_tree(const Dirs &d)
+{
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.txt"), "hello");
+   assert(mkfifo(d.sub("fish-root/pipe"), 0644) == 0);
+   make_socket(d.sub("fish-root/s.sock"));
+   assert(mkdir(d.sub("fish-root/dest"), 0700) == 0);
+   assert(mkfifo(d.sub("fish-root/dest/a.txt"), 0644) == 0);
+   assert(mkdir(d.sub("fish-root/tree"), 0700) == 0);
+   write_file(d.sub("fish-root/tree/f"), "1");
+   assert(mkfifo(d.sub("fish-root/tree/p"), 0644) == 0);
+   make_socket(d.sub("fish-root/tree/q.sock"));
+}
+
+static bool is_fifo(const char *path)
+{
+   struct stat st;
+   return lstat(path, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+
+// A listing that leaves a FIFO out, while the look-up's `ls -lLd` shows it: the line
+// is one for a kind of entry that the parser drops, and it says that the name exists.
+static void test_fish_special_reply()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/a.txt"), "hello");
+   assert(mkfifo(d.sub("fish-root/unlisted"), 0644) == 0);
+   xstring script;
+   make_fish_script_with_ls(d, d.sub("fish-root"),
+      "#!/bin/sh\nif [ \"$1\" = -la ]; then /bin/ls \"$@\" | grep -v ' unlisted$'; else exec /bin/ls \"$@\"; fi\n", script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   ApiFsOperation done = run_list(f, sid, list_params("unlisted", true), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   CHECK(fetch_entries(f, id)[0]->type == LFTP_API_FS_TYPE_OTHER);
+   done = run_list(f, sid, list_params("nope", true), id);
+   CHECK(done.state == LFTP_API_FS_FAILED && done.error_code == LFTP_API_ERR_NOT_FOUND);
+   close_session(f, sid);
+}
+
+static void test_fish_special_files()
+{
+   Dirs d;
+   fish_special_tree(d);
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "fish", sid);
+   check_special_reads(f, sid);
+   // a listing from the cache holds them too
+   ApiFsOperation done = run_list(f, sid, list_params("dest"), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   assert(unlink(d.sub("fish-root/dest/a.txt")) == 0);
+   done = run_list(f, sid, list_params("dest"), id);
+   CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+   CHECK(is_other(fetch_entries(f, id), "a.txt"));
+   assert(mkfifo(d.sub("fish-root/dest/a.txt"), 0644) == 0);
+
+   check_special_targets(f, sid);
+   CHECK(is_fifo(d.sub("fish-root/pipe")) && file_exists(d.sub("fish-root/a.txt")));
+   check_special_changes(f, sid);
+   CHECK(!file_exists(d.sub("fish-root/tree")) && !file_exists(d.sub("fish-root/s.sock")));
+   close_session(f, sid);
+}
+
+static void test_sftp_special_files()
+{
+   Dirs d;
+   set_sftp_program("special", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid, id;
+   open_mock_verified(f, "sftp", sid);
+   check_special_reads(f, sid);
+   // devices
+   ApiFsOperation done = run_list(f, sid, list_params(0), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   CHECK(is_other(fetch_entries(f, id), "tty"));
+   CHECK(is_other(fetch_entries(f, id), "disk"));
+   check_special_targets(f, sid);
+   xstring log;
+   read_text(d.sub("sftp.log"), log);
+   CHECK(!strstr(log.get(), "RENAME") && !strstr(log.get(), "SYMLINK"));
+   check_special_changes(f, sid);
+   close_session(f, sid);
+}
+
+static void ftp_special_tree(MockFtpServer &srv)
+{
+   srv.tree.AddFile("/home/alice/a.txt", "hello");
+   srv.tree.AddSpecial("/home/alice/pipe", 'p');
+   srv.tree.AddSpecial("/home/alice/s.sock", 's');
+   srv.tree.AddDir("/home/alice/dest");
+   srv.tree.AddSpecial("/home/alice/dest/a.txt", 'p');
+   srv.tree.AddFile("/home/alice/tree/f", "1");
+   srv.tree.AddSpecial("/home/alice/tree/p", 'p');
+   srv.tree.AddSpecial("/home/alice/tree/q.sock", 's');
+}
+
+static void test_ftp_special_files()
+{
+   MockFtpServer srv;
+   ftp_special_tree(srv);
+   srv.tree.AddSpecial("/home/alice/tty", 'c');
+   RemoteFixture f;
+   xstring sid, id;
+   open_alice(f, srv, sid);
+   check_special_reads(f, sid);
+   ApiFsOperation done = run_list(f, sid, list_params(0), id);
+   CHECK(done.state == LFTP_API_FS_DONE);
+   CHECK(is_other(fetch_entries(f, id), "tty"));
+   check_special_targets(f, sid);
+   CHECK(!srv.Saw("RNFR") && !srv.Saw("SITE SYMLINK") && !srv.Saw("SITE LINK"));
+   check_special_changes(f, sid);
+   close_session(f, sid);
+}
+
+// A name that LIST hides is found by asking about it: the date, and the size for a
+// server that has no MDTM. An empty file is there as much as any other.
+static void test_ftp_hidden_target_without_mdtm()
+{
+   MockFtpServer srv;
+   srv.no_mdtm = true;
+   srv.tree.AddFile("/home/alice/a.txt", "hello");
+   srv.tree.AddFile("/home/alice/.full", "x")->hidden = true;
+   srv.tree.AddFile("/home/alice/.empty", "")->hidden = true;
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   static const char *const targets[] = { ".full", ".empty" };
+   for(size_t i = 0; i < 2; i++) {
+      for(int overwrite = 0; overwrite < 2; overwrite++) {
+         MutCall c = m_mv(f, sid, "a.txt", targets[i], overwrite != 0);
+         CHECK_CALL(targets[i], c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      }
+      MutCall c = m_ln(f, sid, "a.txt", targets[i], true);
+      CHECK_CALL(targets[i], c, c.failed_with(LFTP_API_ERR_CONFLICT));
+   }
+   CHECK(!srv.Saw("RNFR") && !srv.Saw("SITE SYMLINK"));
+   // and what is not there still is not
+   MutCall c = m_mv(f, sid, "a.txt", ".other");
+   CHECK_CALL("mv to a name that is not there", c, c.done());
+   close_session(f, sid);
+}
+
+// `mv` into a directory, and `ln` into one, put the entry inside it: the server is
+// asked about the target in the same command. Here it appears after the look-up.
+static void test_fish_target_appears()
+{
+   static const char *const late_ls =
+      "#!/bin/sh\n/bin/ls \"$@\"\nrc=$?\n"
+      "if [ \"$1\" = -lLd ]; then case \"$2\" in\n"
+      " *late-dir) mkdir -p late-dir ;;\n"
+      " *late-link) ln -sfn precious late-link ;;\n"
+      " *late-file) echo new > late-file ;;\n"
+      " *late-fifo) mkfifo late-fifo 2>/dev/null ;;\n"
+      "esac; fi\nexit $rc\n";
+   static const char *const targets[] = { "late-dir", "late-link", "late-file", "late-fifo" };
+   // how: 0 mv, 1 mv with overwrite, 2 ln -s, 3 ln
+   for(int how = 0; how < 4; how++) {
+      for(int t = 0; t < 4; t++) {
+         Dirs d;
+         assert(mkdir(d.sub("fish-root"), 0700) == 0);
+         assert(mkdir(d.sub("fish-root/precious"), 0700) == 0);
+         write_file(d.sub("fish-root/f"), "moved");
+         xstring script;
+         make_fish_script_with_ls(d, d.sub("fish-root"), late_ls, script);
+         set_fish_program(script);
+         RemoteFixture f;
+         xstring sid;
+         open_mock_verified(f, "fish", sid);
+         MutCall c = how < 2 ? m_mv(f, sid, "f", targets[t], how == 1) : m_ln(f, sid, "f", targets[t], how == 2);
+         // a plain file may be replaced with overwrite
+         if(how == 1 && t == 2) {
+            CHECK_CALL("mv with overwrite onto a file that appears", c, c.done());
+            xstring text;
+            read_text(d.sub("fish-root/late-file"), text);
+            CHECK(!strcmp(text.get(), "moved"));
+         } else {
+            CHECK_CALL(targets[t], c, c.failed_with(LFTP_API_ERR_CONFLICT));
+            CHECK(file_exists(d.sub("fish-root/f")));
+            CHECK(!file_exists(d.sub("fish-root/precious/f")) && !file_exists(d.sub("fish-root/late-dir/f")));
+         }
+         close_session(f, sid);
+      }
+   }
+}
+
+// A forged plain-file line " x" beside the real link " x" to a directory, which this
+// `ls` makes lftp read as "x": the look-up and the listing both take " x" for a file.
+static void test_fish_forged_target_line()
+{
+   for(int overwrite = 0; overwrite < 2; overwrite++) {
+      Dirs d;
+      fish_trap_tree(d);
+      add_victim_link(d, " x", "../precious");
+      struct timespec old[2];
+      memset(old, 0, sizeof(old));
+      old[0].tv_sec = old[1].tv_sec = 1577880000;   // 2020: `ls` prints the year
+      assert(utimensat(AT_FDCWD, d.sub("fish-root/victim/ x"), old, AT_SYMLINK_NOFOLLOW) == 0);
+      add_victim_file(d, "a\n-rwxr-xr-x 2 u g 40 Jan  1 10:00  x");
+      write_file(d.sub("fish-root/victim/f"), "moved");
+      xstring script;
+      make_fish_script_with_ls(d, d.sub("fish-root"), one_space_year_ls, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid;
+      open_mock_verified(f, "fish", sid);
+      MutCall c = m_mv(f, sid, "victim/f", "victim/ x", overwrite != 0);
+      CHECK_CALL("mv onto a forged file line", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(file_exists(d.sub("fish-root/victim/f")) && !file_exists(d.sub("fish-root/precious/f")));
+      close_session(f, sid);
+   }
+}
+
+// A forged FIFO line beside a real entry of the same name: the listing is ambiguous.
+static void test_fish_forged_special_line()
+{
+   Dirs d;
+   fish_trap_tree(d);
+   add_victim_file(d, "x");
+   add_victim_file(d, "a\nprw-r--r-- 1 u g 0 Jan  1  2020 x");
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   ScanRun r;
+   s_rm(f, sid, r, "victim/x*", true, false);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 1));
+   CHECK(file_exists(d.sub("fish-root/victim/x")));
+   close_session(f, sid);
+}
+
 static void test_listed_duplicates_are_marked()
 {
    FileSet one, other;
@@ -6929,6 +7455,15 @@ int main(int argc, char **argv)
    RUN(test_fish_guard_controls);
    RUN(test_fish_marked_listing_waits);
    RUN(test_listed_duplicates_are_marked);
+   RUN(test_special_lines_stay_beside);
+   RUN(test_fish_special_files);
+   RUN(test_fish_special_reply);
+   RUN(test_sftp_special_files);
+   RUN(test_ftp_special_files);
+   RUN(test_ftp_hidden_target_without_mdtm);
+   RUN(test_fish_target_appears);
+   RUN(test_fish_forged_target_line);
+   RUN(test_fish_forged_special_line);
    RUN(test_ftp_forged_listing_line);
    RUN(test_http_recursive);
    RUN(test_recursive_lifecycle);

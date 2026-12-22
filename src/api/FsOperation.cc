@@ -293,6 +293,9 @@ void FsListOperation::EntryPath(const char *name, bool operable, xstring &out) c
 
 lftp_api_fs_type_t fs_entry_type(const FileInfo &fi, bool local)
 {
+   // A FIFO, socket or device of a remote listing; an UNKNOWN type stays so.
+   if(fi.special && !fi.Has(FileInfo::TYPE))
+      return LFTP_API_FS_TYPE_OTHER;
    if(fi.Has(FileInfo::TYPE)) {
       switch(fi.filetype) {
       case FileInfo::NORMAL:

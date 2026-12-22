@@ -103,6 +103,7 @@ class Fish : public SSH_Access
    xstring list_marker;
    bool list_at_bol;	// the listing data handed out so far ends a line
    void SendList(const char *ls,const char *e);
+   void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
    void MakeListMarker();
    int ListDataSize(const char *b,int len,bool *full) const;
 

@@ -69,6 +69,19 @@ static bool entry_is_ambiguous(const FileInfo &fi)
    return fi.TypeIs(FileInfo::DIRECTORY) && name[0] == ' ';
 }
 
+// lftp puts "./" before a name that starts with "~". Changing the name in place
+// would break the order of the set, so the set is rebuilt from copies.
+static FileInfo *plain_copy(const FileInfo &fi)
+{
+   FileInfo *copy = new FileInfo(fi);
+   const char *name = copy->name;
+   if(name && !strncmp(name, "./~", 3) && !strchr(name + 2, '/')) {
+      xstring plain(name + 2);
+      copy->SetName(plain);
+   }
+   return copy;
+}
+
 static bool is_http_family(const char *proto)
 {
    return !strcmp(proto, "http") || !strcmp(proto, "https") || !strcmp(proto, "hftp");
@@ -140,6 +153,7 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    fa->SetCwd(origin);
    GetFileInfo *g = new GetFileInfo(ref, resolved, itself);
    g->DontPrependPath();
+   g->SeeSpecial();
    g->Need(need);
    g->UseCache(!refresh && !for_change);
    if(name_from_server && itself)
@@ -201,6 +215,12 @@ ApiStatus RemoteFsBackend::StartMutation(const FsMutation &m)
    fa->SetCwd(origin);
    // A server's chmod follows a symbolic link, whatever a listing said before.
    fa->RefuseLinks(m.kind == FsMutation::CHANGE_MODE);
+   // mv and ln put the entry inside a target that is a directory or a link to one.
+   const bool makes_target = m.kind == FsMutation::RENAME || m.kind == FsMutation::HARD_LINK
+                             || m.kind == FsMutation::SYM_LINK;
+   fa->GuardTarget(!makes_target ? FileAccess::GUARD_NONE
+                   : m.kind == FsMutation::RENAME && m.replace ? FileAccess::GUARD_PLAIN_FILE
+                   : FileAccess::GUARD_ABSENT);
    switch(m.kind) {
    case FsMutation::MAKE_DIR:
       fa->Mkdir(m.path, m.parents);
@@ -266,8 +286,11 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
       if(res < 0) {
          // The text first: Close() clears it.
          xstring_c text;
+         // Only the guard on a target answers with this. Read before the text is redacted: a
+         // password may be a part of it.
+         const bool exists = res == FileAccess::NO_ACCESS && strstr(fa->StrError(res), LFTP_TARGET_REFUSED);
          api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
-         last_error = ApiStatus::Error(api_map_access_error(res),
+         last_error = ApiStatus::Error(exists ? LFTP_API_ERR_CONFLICT : api_map_access_error(res),
                                        text.get() && *text.get() ? text.get() : "the change failed");
          fa->Close();
          state = FAILED;
@@ -321,19 +344,29 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
       *was_directory = was_dir;
    if(state != READY || !result.get())
       return 0;
-   // lftp puts "./" before a name that starts with "~". Changing the name in
-   // place would break the order of the set, so the set is rebuilt.
    FileSet *out = new FileSet;
-   for(int i = 0; i < result->count(); i++) {
-      FileInfo *copy = new FileInfo(*(*result)[i]);
-      const char *name = copy->name;
-      if(name && !strncmp(name, "./~", 3) && !strchr(name + 2, '/')) {
-         xstring plain(name + 2);
-         copy->SetName(plain);
+   for(int i = 0; i < result->count(); i++)
+      out->Add(plain_copy(*(*result)[i]));
+   // The FIFOs, sockets and devices of the listing, which lftp keeps beside it.
+   const FileSet *special = result->GetSpecial();
+   for(int i = 0; special && i < special->count(); i++) {
+      FileInfo *copy = plain_copy(*(*special)[i]);
+      FileInfo *other = out->FindByName(copy->name);
+      if(other) {
+         other->ambiguous = true;   // one name twice
+         delete copy;
+      } else if(!strcmp(copy->name, ".") || !strcmp(copy->name, "..")) {
+         delete copy;   // never such a thing, and "." says that a listing was read
+      } else {
+         out->Add(copy);
       }
-      if(distrust && entry_is_ambiguous(*copy))
-         copy->SetType(FileInfo::UNKNOWN);
-      out->Add(copy);
+   }
+   for(int i = 0; i < out->count(); i++) {
+      FileInfo *fi = (*out)[i];
+      if(fi->special && !fi->Has(FileInfo::TYPE))
+         fi->defined &= ~FileInfo::SIZE;   // nothing that could be read or counted
+      if(distrust && entry_is_ambiguous(*fi))
+         fi->SetType(FileInfo::UNKNOWN);
    }
    result.unset();
    return out;
@@ -396,6 +429,7 @@ FileAccess *RemoteFsBackend::TakeAccess()
    // Whoever gets it next asks for itself.
    fa->MarkListEnd(false);
    fa->RefuseLinks(false);
+   fa->GuardTarget(FileAccess::GUARD_NONE);
    return fa.borrow();
 }
 
