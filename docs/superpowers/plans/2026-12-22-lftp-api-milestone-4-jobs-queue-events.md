@@ -1,6 +1,6 @@
 # Native `lftp` API — Milestone 4 (Jobs, Typed Queues, Scheduling & Events) Implementation Plan
 
-> **DRAFT, under review. Do not implement yet.** The user has made the three decisions below; the reviewed plan still needs their approval. Task steps are at brief level; exact test code is written per task.
+> **Reviewed once (opus/high, 2026-12-22), findings worked in. Do not implement before the user approves it.** Task steps are at brief level; exact test code is written per task.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
@@ -72,7 +72,7 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 | `SLEEP` | Milestone 4 | Ends after a time |
 | transfers and mirrors, torrents | Milestones 5 and 6 | New kinds; the queue, schedule and event code does not change |
 
-- `Validate()` runs every check that needs no connection when the action is accepted, so a bad path is refused at once and not when the queue reaches it.
+- `Validate()` runs every check that needs no connection when the action is accepted, so a bad path is refused at once and not when the queue reaches it. Those checks are part of `StartPathsOp`, `StartScanOp`, `StartMv` and `StartLn` today. Task 2A gives these functions a validate-only mode; the rules that protect files from deletion are never copied.
 - `Label()` is text for people (`rm -r "old"`), with passwords masked. It is never parsed.
 - The struct is copied when it is accepted. Nothing refers to the caller's memory afterwards.
 
@@ -80,27 +80,41 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 
 **Decision: an action remembers the directory that its session had when it was accepted.** The command line's queue does the same (`QueueJob::pwd`). Without this, a `cd` between queuing and starting would make `rm "*"` act somewhere else.
 
+**The directory is the whole `FileAccess::Path`, not its text.** `Path` also holds `is_file`, `url` and `device_prefix_len` (`src/FileAccess.h:76`). An HTTP session opened as `/pub/old` without the final `/` reads relative paths in `/pub` and guards `/pub/old` (`src/api/RemoteFsBackend.cc:128`). With the text alone, `rm x` would delete `/pub/old/x` instead of `/pub/x`, and the guard would be gone.
+
 | Event before the action starts | Result |
 | :--- | :--- |
-| `cd` | No effect; the remembered directory is used |
+| `cd` | The remembered directory is used. The session's current directory is protected as well |
+| Session is verifying (`cd`, login) | The start waits and tries again. Accepting a new action meanwhile is `CONFLICT` |
 | Login or anonymous login accepted | Waiting actions and schedules of the session become `CANCELLED`: nothing goes on under the old identity |
 | Session closed | The same |
 | Context destroyed | Everything is aborted before the services it uses (member order in `ApiContext`) |
 
-`FilesystemService` needs one addition: a start with a given directory instead of the session's current one. The directory is applied to the operation's clone, never to the session, and every check on targets (cwd, home, ancestors) uses it.
+What `FilesystemService` needs (Task 2A):
+
+- A start with a given `Path`. `MakeBackend` calls `SetCwd()` on the clone *before* it constructs the backend. `SetCwd()` only assigns, so no protocol sends a request for it; `LocalFsBackend` takes the directory as an argument and checks the policy again in `Resolve`. The session itself is not changed.
+- The control character check of `CloneForOperation` (`src/api/SessionSlotService.cc:976`) runs on the remembered path too.
+- Targets are checked against both the remembered directory and the session's directory at the time of the start. Otherwise `rm -r b` queued in `/a`, followed by `cd b`, would delete the current directory, which a direct call refuses.
+
+`ApiContext` calls `jobs.ReleaseSession()` wherever it calls `filesystem.ReleaseSession()` with `cancel_running`.
 
 ### D4. Jobs, ids and records
 
 - API job ids are `job-<n>` and are never reused. `Job::jobno` cannot be used: `AllocJobno()` takes the highest number plus one (`src/Job.cc`), so a number comes back once its job is gone.
-- States: `WAITING` (in a queue), `RUNNING`, `SUSPENDED`, then exactly one of `DONE`, `FAILED`, `CANCELLED`. A final state never changes.
-- A record holds: id, kind, label, session id, queue or schedule id, state, error, start and end time, `items_ok`, `items_failed`, `bytes_done`, `bytes_total`, `rate_bps`, `eta_sec`, and the operation id for file system actions. Unknown numbers are -1, never 0.
-- Finished records stay until released. When the record limit is reached, the oldest finished ones go first; a waiting or running job is never dropped.
-- Core jobs of the same process (`Job::all_jobs`) are listed as `core-<jobno>`, read-only.
+- States: `WAITING` (in a queue, or for a free operation), `RUNNING`, `SUSPENDED`, then exactly one of `DONE`, `FAILED`, `CANCELLED`. A final state never changes.
+- A record holds: id, parent id, kind, label, session id, queue or schedule id, state, error, start and end time, `items_ok`, `items_failed`, `bytes_done`, `bytes_total`, `rate_bps`, `eta_sec`, and the operation id for file system actions. Unknown numbers are -1, never 0.
+- Finished records stay until released. When the record limit is reached, the oldest finished ones go first; a waiting, running or suspended job is never dropped.
+- A schedule keeps the records of its last 10 runs only, so a fast `repeat` cannot push out results that another caller has not read yet.
+- Item errors move from the operation into the job record, count toward the record memory in D8, and are read with `lftp_api_job_errors()`.
+- An operation that belongs to a job is owned by the job: `lftp_api_fs_op_cancel()` and `lftp_api_fs_op_release()` on it are `CONFLICT`.
+- Core jobs of the same process are listed read-only as `core-<jobno>`, with their parent. `api.h` says that these ids can come back for another job, and child jobs without a number have an empty id. This needs a small core change: `Job::all_jobs` is private and `Job` has no type name, so `Job` gets a read-only iterator and a virtual `TypeName()` (Task 3C).
 
 ### D5. Kill, suspend, resume, wait
 
 - **Kill** takes effect inside the call: `CANCELLED`. A request already sent may still be applied by the server, as with a cancelled operation.
-- **Suspend** stops new requests. `FsOperation` is not an `SMTask`, so `SMTask::Suspend()` does not reach it: the service gets a pause flag that skips `Tick()` and stops the timeout clock. The answer to a request in flight is still taken (`Settle()`), so a confirmed change is not lost. A long pause can lose the connection; the job then fails with the protocol's error.
+- **Suspend** takes effect between requests. The service gets a pause flag that skips `Tick()`. `SMTask::Schedule()` still runs the operation's `FileAccess`, so a request in flight goes on, and core sends it again after a lost connection (`net:max-retries` is 1000). Therefore the timeout keeps running while a request is in flight, and its clock stops only when the backend is idle. The answer is still taken (`Settle()`), so a confirmed change is not lost.
+- FTP, HTTP, SFTP and FISH close an idle connection after `net:idle` (3 minutes). The next request after a resume connects again, so the job normally goes on.
+- Only a `RUNNING` job can be suspended; a `WAITING` one is `CONFLICT` (freeze its queue or remove it). A suspended job keeps its place in the queue's parallel count. It does not count toward the 16 running operations, but resume is `RATE_LIMITED` while 16 others run.
 - **Wait** never blocks. The caller steps the context and polls the job or reads its event. `api.h` shows this as an example.
 - Killing or suspending a job in its final state is `CONFLICT`; an unknown id is `NOT_FOUND`.
 
@@ -108,16 +122,18 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 
 **Decision: a ring that the caller reads, no callbacks.** A callback could call back into the API in the middle of `SMTask::Schedule()`.
 
-- `lftp_api_events_read(ctx, after_seq, mask, max, ...)` returns copies in order. Sequence numbers start at 1 and are never reused. When events after `after_seq` have already been overwritten, `lost` says how many.
-- Recording is off until `lftp_api_events_enable()` is called with a mask. While it is off, no hook does any work and no ticker runs.
+- `lftp_api_events_read(ctx, after_seq, mask, max, ...)` returns copies in order. Sequence numbers start at 1 and are never reused. When events after `after_seq` have already been overwritten, `lost` says how many; progress events that a newer one replaced are not counted. The call also returns the next cursor, so a reader whose mask matches nothing still moves on.
+- Recording is off until `lftp_api_events_enable()` is called with a mask. That mask belongs to the context: several readers must enable the union of what they need and filter with the mask of `read`. While it is off, no hook does any work and no ticker runs.
 - `job.progress` is sampled at an interval (default 500 ms, 250 to 10 000) and only written when a number changed. At most one progress event per job is kept in the ring: a newer one replaces it, so progress cannot push out state changes.
 
 | Event | Source | Core change |
 | :--- | :--- | :--- |
 | `job.created`, `job.state_changed`, `job.progress`, `job.completed`, `job.failed` | `JobQueueService` | none |
 | `queue.updated` | `ApiQueue` | none |
-| `setting.changed` | a `ResClient` whose `Reconfig(name)` stores the name; the value is not in the event | none |
-| `session.connected`, `session.disconnected` | the ticker compares `FileAccess::IsConnected()` of each session | none |
+| `setting.changed` | a `ResClient` whose `Reconfig(name)` stores the name; value and closure are not in the event. A settings batch that fails also reports the changes it takes back | none |
+| `session.connected`, `session.disconnected` | the ticker, see below | none |
+
+**Session events** cannot look at the session's own `FileAccess` only. Operations run on clones that take over its idle connection, so the first job would report a false disconnect. A session counts as connected when it, its idle worker or one of its running operations is connected *and logged in*; `IsConnected()` is already non-zero while a connection is being made, so Task 6 determines the level per protocol. Connections shorter than one tick can be missed, and `api.h` says so.
 
 `log.entry` is not part of this milestone. Notes for Milestone 7: core masks `PASS` (`src/ftpclass.cc:3406`), but HTTP writes its request headers to the log as they are sent (`src/Http.cc:329`), and by reading `ACCT` is not masked either. The filter must fail closed: lines that a protocol sends are reduced to their first word unless they match a list of harmless commands.
 
@@ -127,21 +143,25 @@ An action is a tagged C struct at the ABI and a small class inside: `Validate()`
 - `repeat` takes a maximum count (0: no limit) and a stop rule: never, on success (`--until-ok`) or on failure (`--while-ok`).
 - Runs of one schedule never overlap: the delay counts from the end of the last run, as in `SleepJob`.
 - The smallest delay is 100 ms, so a schedule cannot fill the event loop.
+- A run that was killed ends the schedule. A run that meets the operation limit waits and counts as one run.
+- Deleting a queue or schedule cancels what is waiting; a job that is already running goes on.
+- **Waking up:** `jobs.Tick()` is not a task, so a caller that sleeps in `SMTask::Block()` would miss a deadline. After `Schedule()`, `Step()` passes the time to the next deadline (schedule, `SLEEP`, retry, operation timeout, progress sample) to `SMTask::Timeout()`.
 - `SleepJob` is not used. It runs command text through a `CmdExec` (`src/SleepJob.cc:75-90`), and in modular builds it is in a separate module.
 
 ### D8. Limits (per context)
 
 | Limit | Default | Error |
 | :--- | :--- | :--- |
-| Queues | 64 | `CONFLICT` |
-| Waiting items over all queues | 10 000 | `CONFLICT` |
+| Queues | 64 | `RATE_LIMITED` |
+| Waiting items over all queues | 10 000 | `RATE_LIMITED` |
+| Running and suspended jobs, `SLEEP` included | 256 | `RATE_LIMITED`; queues and schedules wait |
 | Jobs of one queue at the same time | 1 (1 to 16) | `INVALID_ARGUMENT` |
-| Schedules | 256 | `CONFLICT` |
-| Finished job records | 1 000 | the oldest go |
+| Schedules | 256 | `RATE_LIMITED` |
+| Finished job records | 1 000, and 16 MiB with their item errors | the oldest go |
 | Memory for accepted action parameters | 16 MiB | `PAYLOAD_TOO_LARGE` |
 | Event ring | 4 096 events and 4 MiB | the oldest go, counted in `lost` |
 
-The limits on running operations and result memory from Milestone 3 still apply. A queue that meets the operation limit waits and tries again; it does not fail the item. An action's operation is released by its job, not by the caller; its item errors move into the job record first.
+The limits on running operations and result memory from Milestone 3 still apply. A queue that meets the operation limit waits and tries again; it does not fail the item. The job releases its operation after moving the item errors into its record.
 
 ---
 
@@ -181,22 +201,47 @@ The limits on running operations and result memory from Milestone 3 still apply.
 - [ ] Implement `Enable`, `Disable`, `Publish`, `Read`.
 - [ ] Gates: all. Commit.
 
-### Task 2: Pause and a given directory in `FilesystemService`
+### Task 2A: A given directory and validate-only in `FilesystemService`
 
-**Files:** change `FilesystemService.{h,cc}`, `FsOperation.{h,cc}`; tests in `tests/api-fs-local.cc` and `tests/api-fs-remote.cc`.
+**Files:** change `FilesystemService.{h,cc}`, `SessionSlotService.{h,cc}`; tests in `tests/api-fs-local.cc` and `tests/api-fs-remote.cc`.
 
-- [ ] Tests first: a paused `rm -r` deletes nothing more and goes on after resume; the timeout stands still; a change confirmed during the pause is counted; cancel while paused.
-- [ ] Tests first: a start with a remembered directory after `cd`, on `file:`, FTP, SFTP, FISH and HTTP; the target checks use the remembered directory; the session's own directory is not changed.
-- [ ] Implement `PauseOperation`, `ResumeOperation` and the directory parameter of the start methods.
-- [ ] Gates: all. Review with opus/high: this decides what is deleted. Commit.
+- [ ] Tests first: a start with a remembered directory after `cd`, on `file:`, FTP, SFTP, FISH and HTTP; the session's own directory is not changed.
+- [ ] Tests first: an HTTP session opened as `/pub/old` without the final `/`, then `cd`: `rm x` acts on `/pub/x`, and `/pub/old` is still refused.
+- [ ] Tests first: `rm -r b` accepted in `/a`, then `cd b`: refused. A control character in the remembered path: refused.
+- [ ] Tests first: validate-only gives the same answer as a real start for every bad operand in the existing tables, and creates no operation, clone or connection.
+- [ ] Implement both. Gates: all. Review with opus/high: this decides what is deleted. Commit.
 
-### Task 3: Actions and job records
+### Task 2B: Pause and owned operations
 
-**Files:** create `ApiAction.{h,cc}`, `JobQueueService.{h,cc}`; change `ApiContext.{h,cc}`.
+**Files:** change `FilesystemService.{h,cc}`, `FsOperation.{h,cc}`; tests as in Task 2A.
 
-- [ ] Tests first: each action kind from start to `DONE`, `FAILED` and `CANCELLED`; the parameters are copied; labels hold no password and no raw control characters; ids are not reused; the record limit; kill, suspend and resume in every state; login and close cancel; core jobs are listed read-only.
-- [ ] Implement `StartJob`, `GetJob`, `ListJobs`, `KillJob`, `SuspendJob`, `ResumeJob`, `ReleaseJob`, `Tick`, `ReleaseSession`.
-- [ ] Publish the `job.*` events.
+- [ ] Tests first: a paused `rm -r` deletes nothing more and goes on after resume; a change confirmed during the pause is counted; cancel while paused.
+- [ ] Tests first: the connection drops while a paused change is in flight: the timeout still ends it. The clock stands still once the backend is idle.
+- [ ] Tests first: 16 paused operations do not block a new one; resume with 16 running is `RATE_LIMITED`; cancel and release of an owned operation from outside are `CONFLICT`.
+- [ ] Implement `PauseOperation`, `ResumeOperation` and the owner mark. Gates: all. Review with opus/high. Commit.
+
+### Task 3A: Actions
+
+**Files:** create `ApiAction.{h,cc}`.
+
+- [ ] Tests first: each kind is validated, copied and started; labels hold no password and no raw control characters; parameter memory is counted and given back.
+- [ ] Implement the action classes. Gates: all. Commit.
+
+### Task 3B: Jobs and their events
+
+**Files:** create `JobQueueService.{h,cc}`; change `ApiContext.{h,cc}`.
+
+- [ ] Tests first: each kind from start to `DONE`, `FAILED` and `CANCELLED`; ids are not reused; record count and record memory; the limit on active jobs; kill, suspend and resume in every state; login and close cancel; a start waits for a verifying session.
+- [ ] Implement `StartJob`, `GetJob`, `ListJobs`, `GetJobErrors`, `KillJob`, `SuspendJob`, `ResumeJob`, `ReleaseJob`, `Tick`, `ReleaseSession`.
+- [ ] Publish the `job.*` events; pass the next deadline to `SMTask::Timeout()`.
+- [ ] Gates: all. Commit.
+
+### Task 3C: Listing core jobs
+
+**Files:** change `src/Job.h`, `src/Job.cc` and the job classes that get a type name; `JobQueueService.{h,cc}`.
+
+- [ ] Tests first: a core job and its child are listed with type, parent and progress and without their command line; every change is `POLICY_DENIED`; the output of the command line's `jobs` is unchanged.
+- [ ] Implement the iterator and `TypeName()`. Name every class touched in the report.
 - [ ] Gates: all. Commit.
 
 ### Task 4: Queues
@@ -212,7 +257,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiSchedule.{h,cc}`; change `JobQueueService.{h,cc}`.
 
-- [ ] Tests first, with an injected clock: past and future times; the wall clock set forward and back; repeat count and both stop rules; no overlap; the smallest delay; delete while a run is going on; login and close cancel; policy checked again at each run.
+- [ ] Tests first, with an injected clock: past and future times; the wall clock set forward and back; repeat count and both stop rules; no overlap; the smallest delay; delete while a run is going on; login and close cancel; policy checked again at each run; a killed run ends the schedule; only the last 10 records are kept; a loop that blocks in `SMTask::Block()` wakes up in time.
 - [ ] Implement `CreateSchedule`, `DeleteSchedule`, `ListSchedules`.
 - [ ] Gates: all. Commit.
 
@@ -220,7 +265,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** create `ApiObservers.{h,cc}`.
 
-- [ ] Tests first: a change through the API and through `ResMgr::Set`; a secret setting shows its name only; `Reconfig` with a null name; connect and disconnect on the FTP and HTTP mocks; nothing runs while events are off.
+- [ ] Tests first: a change through the API and through `ResMgr::Set`; a secret setting shows its name only; `Reconfig` with a null name; connect, a failed login and disconnect on the FTP and HTTP mocks; no false disconnect when an operation takes over the connection; nothing runs while events are off.
 - [ ] Implement the two observers.
 - [ ] Gates: all. Commit.
 
@@ -228,7 +273,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** change `include/lftp/api.h`, `ApiContext.{h,cc}`, `tests/api-c-abi.cc`.
 
-- [ ] Functions: `lftp_api_job_start`, `_get`, `_list`, `_kill`, `_suspend`, `_resume`, `_release`, and the `_free` functions.
+- [ ] Functions: `lftp_api_job_start`, `_get`, `_list`, `_errors`, `_kill`, `_suspend`, `_resume`, `_release`, and the `_free` functions.
 - [ ] Tests first: null arguments, zeroed outputs, sealing, ownership, an unknown action kind, the C99 build of `api.h`.
 - [ ] Gates: all. Commit.
 
@@ -248,8 +293,7 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 ---
 
-## To Check Before Approval
+## Carry Forward
 
-- [ ] D3: whether a directory can be set on a clone without a request to the server on every protocol, most of all HTTP, where Milestone 3 found special rules for a session opened without the final `/`.
-- [ ] D5: how long each protocol keeps a paused connection before its own timeout ends it.
-- [ ] The spec's `lftp_api_poll_fds()` (5.1) is still in no plan. Without it a caller must step on a timer, which matters more once schedules and events exist.
+- The spec's `lftp_api_poll_fds()` (5.1) is not in this milestone. It needs access to core's private poll sets (`SMTask::block`, `PollVec`). Plan it with Milestone 7; until then a caller steps the context on a timer.
+- Not determined by the review: how each server behaves when core sends a change a second time after a lost connection, and the takeover of an FTP connection between a paused operation and another session (`src/ftpclass.cc:1187`). Task 2B looks at the second one.
