@@ -215,10 +215,10 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** change `FilesystemService.{h,cc}`, `FsOperation.{h,cc}`; tests as in Task 2A.
 
-- [ ] Tests first: a paused `rm -r` deletes nothing more and goes on after resume; a change confirmed during the pause is counted; cancel while paused.
-- [ ] Tests first: the connection drops while a paused change is in flight: the timeout still ends it. The clock stands still once the backend is idle.
-- [ ] Tests first: 16 paused operations do not block a new one; resume with 16 running is `RATE_LIMITED`; cancel and release of an owned operation from outside are `CONFLICT`.
-- [ ] Implement `PauseOperation`, `ResumeOperation` and the owner mark. Gates: all. Review with opus/high. Commit.
+- [x] Tests first: a paused `rm -r` deletes nothing more and goes on after resume; a change confirmed during the pause is counted; cancel while paused.
+- [x] Tests first: the connection drops while a paused change is in flight: the timeout still ends it. The clock stands still once the backend is idle.
+- [x] Tests first: 16 paused operations do not block a new one; resume with 16 running is `RATE_LIMITED`; cancel and release of an owned operation from outside are `CONFLICT`.
+- [x] Implement `PauseOperation`, `ResumeOperation` and the owner mark. Gates: all. Review with opus/high. Commit.
 
 ### Task 3A: Actions
 
