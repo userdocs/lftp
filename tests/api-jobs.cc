@@ -41,6 +41,7 @@
 #include "Ref.h"
 #include "ResMgr.h"
 #include "SMTask.h"
+#include "Timer.h"
 #include "xarray.h"
 #include "xstring.h"
 #include "api-mock-ftp.h"
@@ -1824,6 +1825,22 @@ static void test_waiting_jobs_run_in_order()
    CHECK(f.State(third) == LFTP_API_JOB_SUSPENDED);
 }
 
+static void test_a_new_job_does_not_overtake_waiting_ones()
+{
+   JobFx f;
+   xstring ops[16], first, second, sleep;
+   f.Fill(ops);
+   f.Rm("f1", first);
+   CHECK(f.fs.CancelOperation(ops[0]).ok());      // a place is free before the next step
+   f.Rm("f2", second);
+   f.Sleep(5000, sleep);
+   CHECK(f.State(first) == LFTP_API_JOB_WAITING && f.State(second) == LFTP_API_JOB_WAITING);
+   CHECK(f.State(sleep) == LFTP_API_JOB_RUNNING);      // needs no operation
+   f.jobs.Tick();
+   CHECK(f.State(first) == LFTP_API_JOB_RUNNING && f.State(second) == LFTP_API_JOB_WAITING);
+   CHECK(f.Wait(first).state == LFTP_API_JOB_DONE && f.Wait(second).state == LFTP_API_JOB_DONE);
+}
+
 static void test_active_job_limit()
 {
    JobFx f;
@@ -1938,6 +1955,54 @@ static void test_finished_record_limits()
    }
 }
 
+static void check_only_job_left(JobFx &f, const xstring *ids, int count, const char *left)
+{
+   ApiJobInfo info;
+   for(int i = 0; i < count; i++) {
+      if(strcmp(ids[i], left) != 0)
+         CHECK(f.jobs.GetJob(ids[i], &info).code == LFTP_API_ERR_NOT_FOUND);
+   }
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 1 && !strcmp(S(list[0]->id), left));
+}
+
+static void test_several_records_go_in_one_walk()
+{
+   JobQueueService::Limits limits;
+   limits.finished_records = 1;
+   {
+      JobFx f(limits);
+      xstring ids[5];
+      for(int i = 0; i < 5; i++)
+         f.Sleep(100, ids[i]);
+      f.clock.mono += 100;
+      f.Step();
+      check_only_job_left(f, ids, 5, ids[4]);
+      CHECK(f.State(ids[4]) == LFTP_API_JOB_DONE);
+   }
+   JobFx f(limits);
+   xstring ids[6];
+   f.Rm("f1", ids[0]);
+   f.Sleep(0, ids[1]);      // the oldest record is just ahead of the walk
+   for(int i = 2; i < 6; i++)
+      f.Rm("f1", ids[i]);
+   f.jobs.ReleaseSession(f.sid);
+   check_only_job_left(f, ids, 6, ids[5]);
+   CHECK(f.State(ids[5]) == LFTP_API_JOB_CANCELLED && exists(f.a, "f1"));
+}
+
+static void open_job_ftp(JobFx &f, xstring &sid, bool verify = false)
+{
+   ApiSessionOpenParams p;
+   xstring url;
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d", f.server->Port());
+   p.url_or_host.set(url);
+   p.verify = verify;
+   ApiSessionInfo info;
+   CHECK(f.sessions.OpenSession(p, &info).ok());
+   sid.set(S(info.session_id));
+}
+
 static void test_a_later_start_checks_again()
 {
    {
@@ -1948,6 +2013,9 @@ static void test_a_later_start_checks_again()
       f.Rm("f1", id);
       join_path(moved, f.root, "moved");
       CHECK(rename(f.a, moved) == 0 && symlink("b", f.a) == 0);
+      // while there is no room no start is tried: one would be refused for good here
+      f.jobs.Tick();
+      CHECK(f.State(id) == LFTP_API_JOB_WAITING);
       CHECK(f.fs.CancelOperation(ops[0]).ok());
       CHECK(f.events.Enable(API_EVENT_ALL).ok());
       f.jobs.Tick();
@@ -1959,21 +2027,38 @@ static void test_a_later_start_checks_again()
       expect_events(f, want);
    }
    {
-      // a CONFLICT that has nothing to do with a verification is final
+      // a CONFLICT that has nothing to do with a verification is final: accepted in the
+      // home directory, "DIR" can be the current one once the session is in "dir"
+      MockFtpServer srv;
+      srv.tree.AddDir("/home/alice/dir");
+      srv.tree.AddFile("/home/alice/dir/x", "1");
       JobFx f;
-      xstring ops[16], id;
+      f.server = &srv;
+      xstring sid, id, ops[16];
+      open_job_ftp(f, sid, true);
+      ApiSessionInfo info;
+      for(int i = 0; i < 20000; i++) {
+         CHECK(f.sessions.GetSession(sid, &info).ok());
+         if(info.state != LFTP_API_SESSION_VERIFYING)
+            break;
+         f.Step();
+      }
+      CHECK(info.state == LFTP_API_SESSION_READY);
       f.Fill(ops);
-      lftp_api_action_t a;
-      memset(&a, 0, sizeof(a));
-      a.kind = LFTP_API_ACTION_FS_MV;
-      a.session_id = f.sid;
-      a.params.mv.from = "f1";
-      a.params.mv.to = "new";
-      f.Start(&a, id);
-      write_file(f.a, "new");
+      f.Rm("DIR", 0, id, sid);
+      CHECK(f.State(id) == LFTP_API_JOB_WAITING);
+      CHECK(f.sessions.ChangeRemoteDir(sid, "dir", false, &info).ok());
+      CHECK(f.events.Enable(API_EVENT_ALL).ok());
       CHECK(f.fs.CancelOperation(ops[0]).ok());
-      const ApiJobInfo &j = f.Wait(id);
-      CHECK(j.state == LFTP_API_JOB_FAILED && j.error_code == LFTP_API_ERR_CONFLICT && exists(f.a, "f1"));
+      f.jobs.Tick();
+      const ApiJobInfo &j = f.Job(id);
+      CHECK(j.state == LFTP_API_JOB_FAILED && j.error_code == LFTP_API_ERR_CONFLICT);
+      CHECK(j.start_ms == -1 && j.end_ms >= 0);
+      xstring want;
+      want.setf("state %s failed;failed %s %s;", id.get(), id.get(), S(j.error_message));
+      expect_events(f, want);
+      f.Pump(100);
+      CHECK(srv.Count(" DELE ") == 0 && f.State(id) == LFTP_API_JOB_FAILED);
    }
 }
 
@@ -2049,18 +2134,6 @@ static void test_job_events()
    CHECK(r.ev[0]->items_done == -1 && r.ev[0]->items_total == -1 && r.ev[0]->bytes_done == -1);
    CHECK(r.ev[3]->items_done == 1 && r.ev[3]->items_total == -1 && r.ev[3]->bytes_done == -1);
    CHECK(r.ev[3]->bytes_total == -1 && r.ev[3]->rate_bps == -1 && r.ev[3]->eta_sec == -1);
-}
-
-static void open_job_ftp(JobFx &f, xstring &sid, bool verify = false)
-{
-   ApiSessionOpenParams p;
-   xstring url;
-   url.setf("ftp://alice:goodpass@127.0.0.1:%d", f.server->Port());
-   p.url_or_host.set(url);
-   p.verify = verify;
-   ApiSessionInfo info;
-   CHECK(f.sessions.OpenSession(p, &info).ok());
-   sid.set(S(info.session_id));
 }
 
 static void add_remote_files(MockFtpServer &srv)
@@ -2196,6 +2269,32 @@ static void test_progress_events()
    const ApiJobInfo &j = f.Wait(id);
    CHECK(j.state == LFTP_API_JOB_DONE && j.items_ok == 3);
    expect_events(f, "state job-1 done;");
+}
+
+static void test_a_new_progress_interval_counts_at_once()
+{
+   MockFtpServer srv;
+   add_remote_files(srv);
+   JobFx f;
+   f.server = &srv;
+   xstring sid, id;
+   open_job_ftp(f, sid);
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   CHECK(f.jobs.SetProgressInterval(10000).ok());
+   srv.hold_verb.set("DELE");
+   start_remote_rm(f, sid, id);
+   wait_requests(f, " DELE ", 1);
+   srv.Release();
+   srv.hold_verb.set("DELE");
+   wait_items(f, id, 1);
+   (void)f.Events();
+   CHECK(f.jobs.NextWaitMs() == 10000);
+   CHECK(f.jobs.SetProgressInterval(250).ok());
+   CHECK(f.jobs.NextWaitMs() == 250);
+   f.clock.mono += 250;
+   f.Step();
+   expect_events(f, "progress job-1 ;");
+   CHECK(f.jobs.KillJob(id).ok());
 }
 
 static void test_operation_wait_helper()
@@ -2355,6 +2454,41 @@ static void test_records_and_events_hold_no_password()
    CHECK(!strcmp(S(errors[0]->path), "y-***") && !holds(errors[0]->message, "goodpass"));
 }
 
+// Through the operation of a job, its id being known, no more is seen than through the job.
+static void test_item_errors_of_a_jobs_operation_are_masked()
+{
+   MockFtpServer srv;
+   srv.echo_password = true;
+   JobFx f;
+   f.server = &srv;
+   xstring sid, id;
+   open_job_ftp(f, sid);
+   srv.hold_verb.set("DELE x");
+   f.Rm("y-goodpass", "x", id, sid);
+   wait_requests(f, " DELE x\n", 1);
+   xarray_p<ApiFsItemError> &errors = job_errors();
+   CHECK(f.fs.GetItemErrors(f.Job(id).op_id, errors).ok() && errors.count() == 1);
+   CHECK(!strcmp(S(errors[0]->path), "y-***") && !holds(errors[0]->message, "goodpass"));
+   CHECK(f.jobs.KillJob(id).ok());
+   // an operation of the caller's own gives its operands as they are
+   srv.Release();
+   const char *paths[] = { "z-goodpass" };
+   lftp_api_fs_rm_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.paths = paths;
+   p.path_count = 1;
+   ApiFsOperation op;
+   CHECK(f.fs.StartRm(sid, p, &op).ok());
+   xstring op_id;
+   op_id.set(S(op.op_id));
+   for(int i = 0; i < 20000 && op.state == LFTP_API_FS_RUNNING; i++) {
+      f.Step();
+      CHECK(f.fs.GetOperation(op_id, &op).ok());
+   }
+   CHECK(f.fs.GetItemErrors(op_id, errors).ok() && errors.count() == 1);
+   CHECK(!strcmp(S(errors[0]->path), "z-goodpass"));
+}
+
 // ---- jobs in an ApiContext ---------------------------------------------------
 
 struct ContextFx {
@@ -2457,6 +2591,44 @@ static void test_context_session_changes_cancel_jobs()
    CHECK(f.State(id) == LFTP_API_JOB_DONE);
 }
 
+static void test_a_verifying_login_cancels_jobs()
+{
+   MockFtpServer srv;
+   srv.tree.AddFile("/home/alice/x", "1");
+   ContextFx f;
+   xstring url, sid, running, waiting;
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d", srv.Port());
+   f.Open(url, sid);
+   f.Rm(sid, "x", running);
+   f.Fill(f.file_sid);
+   f.Rm(sid, "x", waiting);
+   CHECK(f.State(running) == LFTP_API_JOB_RUNNING && f.State(waiting) == LFTP_API_JOB_WAITING);
+   ApiSessionInfo info;
+   CHECK(f.ctx.LoginSession(sid, "alice", "wrong", true, &info).ok());
+   CHECK(info.state == LFTP_API_SESSION_VERIFYING);
+   CHECK(f.State(running) == LFTP_API_JOB_CANCELLED && f.State(waiting) == LFTP_API_JOB_CANCELLED);
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   const char *path = "x";
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.session_id = sid;
+   a.params.rm.paths = &path;
+   a.params.rm.path_count = 1;
+   ApiJobInfo job;
+   CHECK(f.ctx.Jobs().StartJob(&a, &job).code == LFTP_API_ERR_CONFLICT && !*S(job.id));
+   for(int i = 0; i < 20000 && info.state == LFTP_API_SESSION_VERIFYING; i++) {
+      srv.Step();
+      f.ctx.Step();
+      srv.Step();
+      usleep(300);
+      CHECK(f.ctx.Sessions().GetSession(sid, &info).ok());
+   }
+   // the login failed; the jobs of before it do not come back
+   CHECK(info.state == LFTP_API_SESSION_ERROR);
+   CHECK(f.State(running) == LFTP_API_JOB_CANCELLED && f.State(waiting) == LFTP_API_JOB_CANCELLED);
+   CHECK(srv.Count(" DELE ") == 0);
+}
+
 static void test_context_destroyed_with_jobs()
 {
    ContextFx f;
@@ -2496,6 +2668,10 @@ static int block_until_done(ContextFx &f, const char *id)
 static void test_context_wakes_a_blocking_caller()
 {
    ContextFx f;
+   // With no timer at all Block() gives up after a second by itself. With this one a
+   // Block() that was given no wake-up sleeps far beyond the bounds below, which
+   // are wide so that a loaded machine stays under them.
+   Timer far_timer(30);
    lftp_api_action_t a;
    memset(&a, 0, sizeof(a));
    a.kind = LFTP_API_ACTION_SLEEP;
@@ -2505,7 +2681,7 @@ static void test_context_wakes_a_blocking_caller()
    CHECK(f.ctx.Jobs().StartJob(&a, &info).ok());
    const int steps = block_until_done(f, info.id);
    long long took = real_ms() - t0;
-   CHECK(took >= 200 && took < 900 && steps < 20);
+   CHECK(took >= 200 && took < 20000 && steps < 20);
    CHECK(f.State(info.id) == LFTP_API_JOB_DONE);
 
    // a tree that takes many steps
@@ -2532,7 +2708,7 @@ static void test_context_wakes_a_blocking_caller()
    CHECK(f.ctx.Jobs().StartJob(&a, &info).ok());
    const int rm_steps = block_until_done(f, info.id);
    took = real_ms() - t0;
-   CHECK(rm_steps > 3 && took < 900);
+   CHECK(rm_steps > 3 && took < 20000);
    CHECK(f.State(info.id) == LFTP_API_JOB_DONE && !exists(f.files.a, "big"));
 }
 
@@ -2570,20 +2746,25 @@ int main(int argc, char **argv)
    test_ids_bounds_and_refusals();
    test_kill_suspend_resume_release_in_every_state();
    test_waiting_jobs_run_in_order();
+   test_a_new_job_does_not_overtake_waiting_ones();
    test_active_job_limit();
    test_parameter_budget();
    test_finished_record_limits();
+   test_several_records_go_in_one_walk();
    test_a_later_start_checks_again();
    test_the_end_wins_over_kill_and_suspend();
    test_job_events();
    test_suspend_and_kill_with_a_request_in_flight();
    test_progress_events();
+   test_a_new_progress_interval_counts_at_once();
    test_operation_wait_helper();
    test_a_verifying_session_makes_jobs_wait();
    test_release_session();
    test_destroyed_with_jobs_in_every_state();
    test_records_and_events_hold_no_password();
+   test_item_errors_of_a_jobs_operation_are_masked();
    test_context_session_changes_cancel_jobs();
+   test_a_verifying_login_cancels_jobs();
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
    return 0;

@@ -416,6 +416,8 @@ int ApiContext::Step()
    SMTask::Schedule();
    sessions.TickVerifications();
    filesystem.TickOperations();
+   // Right after TickOperations(), with no call in between: item errors are masked
+   // with the password that their session has when the job takes them.
    jobs.Tick();
    SMTask::CollectGarbage();
    PlanWakeUp();      // last: Schedule() empties what Block() waits for

@@ -212,11 +212,16 @@ public:
    ApiStatus ListOperations(xarray_p<ApiFsOperation> &out) const;
    // max_count 0: up to 1000. At most 10 000 per call. An offset past the end gives an empty array.
    ApiStatus GetEntries(const char *op_id, long offset, long max_count, xarray_p<ApiFsEntry> &out) const;
+   // The paths are the operands and names as they are, for the caller who gave them.
+   // Those of an owned operation are masked for its session, as a job's record is.
    ApiStatus GetItemErrors(const char *op_id, xarray_p<ApiFsItemError> &out) const;
    // An owned operation: CONFLICT, here and in ReleaseOperation().
    ApiStatus CancelOperation(const char *op_id);
    // RUNNING: CONFLICT. Gives the result memory back.
    ApiStatus ReleaseOperation(const char *op_id);
+
+   // Whether a start would find room now: otherwise it is refused with RATE_LIMITED.
+   bool HasRoom() const;
 
    // For the owner (the job service) only; no C function calls these four.
    //

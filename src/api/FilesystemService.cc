@@ -273,6 +273,11 @@ ApiStatus FilesystemService::CheckRoom() const
    return ApiStatus::Ok();
 }
 
+bool FilesystemService::HasRoom() const
+{
+   return CheckRoom().ok();
+}
+
 void FilesystemService::NextId(xstring &id) const
 {
    id.setf("f%lu", next_id + 1);
@@ -1325,7 +1330,10 @@ ApiStatus FilesystemService::GetItemErrors(const char *op_id, xarray_p<ApiFsItem
    for(int i = 0; i < op->ItemErrorCount(); i++) {
       const ApiFsItemError *src = op->ItemErrorAt(i);
       ApiFsItemError *copy = new ApiFsItemError;
-      copy->path.set(api_nz(src->path.get()));
+      if(!op->IsOwned())
+         copy->path.set(api_nz(src->path.get()));
+      else if(!sessions.RedactForSession(op->SessionId(), api_nz(src->path.get()), copy->path).ok())
+         copy->path.set("***");   // the session is gone: its password cannot be looked for
       copy->code = src->code;
       copy->message.set(api_nz(src->message.get()));
       copy->sys_errno = src->sys_errno;

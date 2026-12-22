@@ -774,7 +774,7 @@ typedef struct lftp_api_fs_entry {
 } lftp_api_fs_entry_t;
 
 typedef struct lftp_api_fs_item_error {
-   const char *path;
+   const char *path;              /* as given; masked for the operation of a job */
    lftp_api_err_t code;
    const char *message;           /* redacted */
    int sys_errno;                 /* 0 when no system call failed */

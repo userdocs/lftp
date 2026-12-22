@@ -117,6 +117,14 @@ struct JobQueueService::Rec {
    bool IsSleep() const { return info.kind == LFTP_API_ACTION_SLEEP; }
 };
 
+static void copy_error(const ApiFsItemError &src, ApiFsItemError &dst)
+{
+   dst.path.set(src.path);
+   dst.code = src.code;
+   dst.message.set(src.message);
+   dst.sys_errno = src.sys_errno;
+}
+
 static const char *type_name(lftp_api_action_kind_t kind)
 {
    switch(kind) {
@@ -247,6 +255,10 @@ bool JobQueueService::Start(Rec *r)
       (void)Collect(r);      // a sleep of 0 ms is over at once
       return true;
    }
+   // Asked first: without room a start would still clone the session and look at
+   // the operands, at every Tick().
+   if(!fs.HasRoom())
+      return false;
    // Its operation would be refused now, and for good: it waits instead.
    ApiSessionInfo session;
    if(sessions.GetSession(r->info.session_id, &session).ok() && session.state == LFTP_API_SESSION_VERIFYING)
@@ -266,18 +278,9 @@ bool JobQueueService::Start(Rec *r)
    return true;
 }
 
-// The path of an item is an operand or a name, so it can hold the password.
-void JobQueueService::CopyError(const Rec *r, const ApiFsItemError &src, ApiFsItemError &dst) const
-{
-   if(!sessions.RedactForSession(r->info.session_id, src.path, dst.path).ok())
-      api_redact_error_text(src.path, 0, dst.path);
-   dst.code = src.code;
-   dst.message.set(api_nz(src.message.get()));     // redacted by the operation
-   dst.sys_errno = src.sys_errno;
-}
-
-// The errors are copied (and masked) as they appear: when the session logs in
-// again or is closed, its password can no longer be looked for.
+// The errors are taken as they appear, their paths masked by the operation's
+// service: when the session logs in again or is closed, its password can no
+// longer be looked for.
 void JobQueueService::TakeErrors(Rec *r)
 {
    if(r->errors.count() >= max_taken_errors)
@@ -289,7 +292,7 @@ void JobQueueService::TakeErrors(Rec *r)
       return;
    for(int i = r->errors.count(); i < found.count(); i++) {
       ApiFsItemError *e = new ApiFsItemError;
-      CopyError(r, *found[i], *e);
+      copy_error(*found[i], *e);
       r->errors.append(e);
    }
    found.truncate();
@@ -350,6 +353,7 @@ void JobQueueService::Cancel(Rec *r)
 
 void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &st)
 {
+   // No Trim() here (see the declaration): the callers do it after their walk.
    ApiJobInfo &i = r->info;
    if(r->node.listed())
       r->node.remove();
@@ -409,6 +413,15 @@ void JobQueueService::Trim()
       Delete(finished.first_obj());
 }
 
+bool JobQueueService::FsJobPending() const
+{
+   xlist_for_each(Rec, pending, node, r) {
+      if(!r->IsSleep())
+         return true;
+   }
+   return false;
+}
+
 ApiStatus JobQueueService::StartJob(const lftp_api_action_t *a, ApiJobInfo *out)
 {
    if(!out)
@@ -425,8 +438,12 @@ ApiStatus JobQueueService::StartJob(const lftp_api_action_t *a, ApiJobInfo *out)
       return ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE,
                               "the parameters of the jobs that have not ended are too large", "params");
    Rec *r = Add(action, "", "");
+   // Older jobs that wait go first, also when a place got free just now: Tick()
+   // starts them in order. A sleep takes no place.
+   const bool behind = !r->IsSleep() && FsJobPending();
    pending.add_tail(r->node);
-   (void)Start(r);
+   if(!behind)
+      (void)Start(r);
    *out = r->info;
    Trim();
    return ApiStatus::Ok();
@@ -473,12 +490,8 @@ ApiStatus JobQueueService::GetJobErrors(const char *id, xarray_p<ApiFsItemError>
    if(!r)
       return st;
    for(int i = 0; i < r->errors.count(); i++) {
-      const ApiFsItemError &src = *r->errors[i];
       ApiFsItemError *copy = new ApiFsItemError;
-      copy->path.set(src.path);
-      copy->code = src.code;
-      copy->message.set(src.message);
-      copy->sys_errno = src.sys_errno;
+      copy_error(*r->errors[i], *copy);
       out.append(copy);
    }
    return ApiStatus::Ok();
@@ -562,6 +575,11 @@ ApiStatus JobQueueService::SetProgressInterval(long ms)
    if(ms < 250 || ms > 10000)
       return api_bad_arg("the interval is not 250 to 10000 ms", "ms");
    progress_ms = ms;
+   const long long latest = clock.MonotonicMs() + ms;
+   xlist_for_each(Rec, active, node, r) {
+      if(r->sample_ms > latest)
+         r->sample_ms = latest;
+   }
    return ApiStatus::Ok();
 }
 

@@ -104,15 +104,17 @@ private:
    Rec *Add(Ref<ApiAction> &action, const char *queue_id, const char *schedule_id);
    // Starts a pending job if it can. False: no room for its operation now.
    bool Start(Rec *r);
+   bool FsJobPending() const;
    void Running(Rec *r);
    // Takes the numbers and new item errors of the job's operation and returns it.
    ApiFsOperation Refresh(Rec *r);
    void TakeErrors(Rec *r);
-   void CopyError(const Rec *r, const ApiFsItemError &src, ApiFsItemError &dst) const;
    // Ends the job if its operation or time is over in a way not taken yet.
    bool Collect(Rec *r);
    void Cancel(Rec *r);
-   // To a final state. Does not drop other records: see Trim().
+   // To a final state. It never calls Trim(): it runs inside walks over the record
+   // lists, and its callers go on using records, so none may be deleted under them.
+   // Every call that ends jobs trims once, when it is done with them.
    void End(Rec *r, lftp_api_job_state_t state, const ApiStatus &st);
    void Delete(Rec *r);
    // Drops the oldest finished records over the limits.
@@ -129,7 +131,9 @@ public:
    ~JobQueueService();
 
    // Accepts `a` as a job and starts it at once where it can: the job is then
-   // RUNNING or already final, else WAITING. A refusal (those of
+   // RUNNING or already final, else WAITING: there is no room, its session is being
+   // verified, or older file system jobs are still waiting, which it does not
+   // overtake (a SLEEP starts at once). A refusal (those of
    // ApiAction::Create(); RATE_LIMITED and PAYLOAD_TOO_LARGE for Limits) makes no
    // job. `a` may refer to *out.
    ApiStatus StartJob(const lftp_api_action_t *a, ApiJobInfo *out);
@@ -142,7 +146,8 @@ public:
    ApiStatus SuspendJob(const char *id);        // RUNNING only
    ApiStatus ResumeJob(const char *id);         // SUSPENDED only; RATE_LIMITED: still suspended
    ApiStatus ReleaseJob(const char *id);        // final only
-   ApiStatus SetProgressInterval(long ms);      // 250 to 10 000, default 500
+   // 250 to 10 000, default 500; active jobs are sampled at most `ms` from now on.
+   ApiStatus SetProgressInterval(long ms);
    void Tick();
    // The session logged in (again) or was closed: its jobs that have not ended
    // are CANCELLED; those whose operation is over keep that result. The only

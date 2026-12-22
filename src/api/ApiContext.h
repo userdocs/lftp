@@ -80,6 +80,12 @@ public:
    ApiStatus AddAllowedProtocol(const char *proto);
 
    void Seal();
+   // One turn of the scheduler and of the services. A caller that sleeps in
+   // SMTask::Block() between steps:
+   //  - after any call that starts or resumes something (a job, an operation, a
+   //    verification) steps once more before it blocks: only Step() plans the wake-up;
+   //  - with several contexts in one process gets only the wake-up of the one that
+   //    was stepped last, as each Step() empties what Block() waits for.
    int Step();
 
    ApiStatus GetSystemInfo(lftp_api_system_info_t *out_info) const;
