@@ -126,6 +126,14 @@ void fs_glob_split(const char *pattern, xstring &base, xstring &rest, bool *dirs
          base.append(plain);
       }
    }
+   // "\~" is a name. Without its quoting it would be read as the home directory, so it
+   // gets "./" in front, before the base is checked or resolved.
+   if(s[0] == '\\' && s[1] == '~' && base.length() > 0) {
+      xstring named;
+      named.set("./");
+      named.append(base);
+      base.set(named);
+   }
 }
 
 // ---------------------------------------------------------------------------

@@ -242,6 +242,17 @@ public:
       }
       out.set(cur.get());
    }
+   // The same, but the last component stays: what a change of an entry acts on.
+   void FollowParent(const char *path, xstring &out) const
+   {
+      xstring dir, name, real;
+      Split(path, dir, name);
+      Follow(dir, real);
+      out.set(real);
+      if(!out.ends_with("/"))
+         out.append('/');
+      out.append(name);
+   }
    bool Has(const char *path) const { return Find(path) != 0; }
    bool IsDir(const char *path) const
    {
@@ -1257,6 +1268,13 @@ class Server {
          bad->mode = 0755;
          tree.AddFile("/home/test/x\nDELE y/inside", "z");
       }
+      if(!strcmp(mode, "tilde")) {
+         // directories whose names a client might take for a home directory
+         tree.AddFile("/home/test/x1", "home");
+         tree.AddFile("/home/test/~/x1", "literal");
+         tree.AddFile("/home/test/tree/~/x1", "literal");
+         tree.AddFile("/home/test/tree/~bob/x1", "literal");
+      }
       if(!strcmp(mode, "denied")) {
          tree.AddDir("/home/test/locked");
          tree.AddFile("/home/test/locked/secret.txt", "s");
@@ -1439,6 +1457,7 @@ public:
          Log(type == FXP_REMOVE ? "REMOVE" : type == FXP_RMDIR ? "RMDIR" : "MKDIR", a.get());
          xstring p;
          Resolve(a.get(), p);
+         tree.FollowParent(p, p);
          if(type == FXP_MKDIR) {
             if(tree.Has(p))
                Status(id, FAILURE, "exists");
@@ -1469,6 +1488,8 @@ public:
          xstring p, q;
          Resolve(a.get(), p);
          Resolve(b.get(), q);
+         tree.FollowParent(p, p);
+         tree.FollowParent(q, q);
          Status(id, tree.Rename(p, q) ? OK : FAILURE, "rename");
          break;
       }
@@ -1495,6 +1516,7 @@ public:
          Log("SETSTAT", a.get());
          xstring p;
          Resolve(a.get(), p);
+         tree.FollowParent(p, p);
          MockNode *n = tree.Find(p);
          if(!n) {
             Status(id, NO_SUCH_FILE, "No such file");
@@ -1523,7 +1545,7 @@ public:
 } // namespace mock_sftp
 
 // Runs an SFTP server (protocol version 3) on stdin and stdout until the client
-// closes the connection. `mode` is "plain", "hostile" (names that are data, among them
+// closes the connection. `mode` is "plain", "tilde" (directories named "~"), "hostile" (names that are data, among them
 // a directory "x\nDELE y" that holds a file "inside"), "denied" (a directory
 // `locked` that refuses everything), "tree" (trees to remove and move, links to directories),
 // "stallremove" (the same, and REMOVE is never answered), "hidden" (the plain tree and a link `hl` to a.txt that

@@ -193,6 +193,7 @@ class FsMutateOperation : public FsOperation, private FsScanSink {
    bool StagePrelist();
    bool StageChmodParent();
    bool StageChmodLook();
+   bool ParentIsNoDirectory(const char *param);
    bool ParentListingRefused();
    bool PlanChmod(const FileInfo &fi);
    bool PlanMode(bool is_directory, bool mode_known, unsigned old_mode);

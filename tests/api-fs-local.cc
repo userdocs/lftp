@@ -6789,6 +6789,293 @@ static void test_mkdir_component_settles_before_timeout()
    }
 }
 
+// "\~" is a directory named "~" in the working directory, never the home.
+static void test_quoted_tilde()
+{
+   xstring base, root, home;
+   make_base(base);
+   at(root, base, "root");
+   make_dir(root);
+   mk_dir(root, "home");
+   mk_file(root, "home/x1", "home");
+   mk_dir(root, "~");
+   mk_dir(root, "~bob");
+   mk_file(root, "~bob/x1");
+   mk_dir(root, "dest");
+   at(home, root, "home");
+   const char *old = getenv("HOME");
+   xstring_c saved;
+   saved.set(old);
+   assert(setenv("HOME", home, 1) == 0);
+   {
+      FsFixture f(root);
+      static const char *const globs[] = { "\\~/x*", "\\~/x1" };
+      for(int i = 0; i < 2; i++) {
+         xstring paths;
+         mk_file(root, "~/x1", "literal");
+         glob_paths(f, glob_params(globs[i]), paths);
+         if(strcmp(paths, "./~/x1") != 0)
+            (void)fprintf(stderr, "glob %s gave \"%s\"\n", globs[i], paths.get());
+         assert(!strcmp(paths, "./~/x1"));
+         expect_done(run_rm1(f.fs, f.sid, globs[i], true, false), 1);
+         assert(has(root, "home/x1") && !has(root, "~/x1"));
+         mk_file(root, "~/x1", "literal");
+         expect_done(run_mmv1(f.fs, f.sid, globs[i], "dest"), 1);
+         assert(has(root, "home/x1") && !has(root, "~/x1") && content_is(root, "dest/x1", "literal"));
+         xstring moved;
+         assert(unlink(at(moved, root, "dest/x1")) == 0);
+      }
+      expect_done(run_rm1(f.fs, f.sid, "\\~bob/x*", true, false), 1);
+      assert(!has(root, "~bob/x1") && has(root, "home/x1"));
+      static const char *const refused[] = { "\\.\\./x*", "a/\\.\\./x*", "bm\\:x/*", "bm\\:x" };
+      for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+         const char *one[1] = { refused[i] };
+         ApiFsOperation started;
+         assert(f.fs.StartRm(f.sid, scan_params(one, 1, true, false), &started).code != LFTP_API_OK);
+         assert(f.fs.StartMmv(f.sid, mmv_params(one, 1, "dest", false), &started).code != LFTP_API_OK);
+      }
+      // unquoted, "~" is the home as before
+      expect_done(run_rm1(f.fs, f.sid, "~/x*", true, false), 1);
+      assert(!has(root, "home/x1"));
+   }
+   if(saved)
+      assert(setenv("HOME", saved, 1) == 0);
+   else
+      assert(unsetenv("HOME") == 0);
+   remove_all(base);
+}
+
+// A tree that holds entries that no local or mock server gives: a redirect, an entry whose type the
+// server does not report, and (local) one that cannot be inspected.
+//    /pub/t/ok, /pub/t/sub/{s, red, unk}, /pub/dest
+class OddTreeBackend : public FsBackend {
+public:
+   enum { NO_ATTRIBUTES = -1 };
+   bool local;
+   bool inspect_fails;
+   xstring *sent;      // "kind path\n" for every change
+   xstring path;
+   bool itself;
+   bool mutating;
+   OddTreeBackend(bool is_local, bool fails, xstring *log)
+      : local(is_local), inspect_fails(fails), sent(log), itself(false), mutating(false) {}
+
+   struct Entry {
+      const char *dir, *name;
+      int type;
+   };
+   // The entry `i` of this tree: 0 when there is none.
+   const Entry *At(int i) const
+   {
+      static const Entry remote_tree[] = {
+         { "", "t", FileInfo::DIRECTORY }, { "", "dest", FileInfo::DIRECTORY },
+         { "t", "ok", FileInfo::NORMAL }, { "t", "sub", FileInfo::DIRECTORY },
+         { "t/sub", "s", FileInfo::NORMAL }, { "t/sub", "red", FileInfo::REDIRECT },
+         { "t/sub", "unk", FileInfo::UNKNOWN }, { 0, 0, 0 }
+      };
+      static const Entry local_tree[] = {
+         { "", "t", FileInfo::DIRECTORY }, { "", "dest", FileInfo::DIRECTORY },
+         { "t", "ok", FileInfo::NORMAL }, { "t", "sub", FileInfo::DIRECTORY },
+         { "t/sub", "s", FileInfo::NORMAL }, { "t/sub", "unk", NO_ATTRIBUTES }, { 0, 0, 0 }
+      };
+      const Entry *e = (local ? local_tree : remote_tree) + i;
+      return e->name ? e : 0;
+   }
+   // "" for the session's directory.
+   const char *Relative() const
+   {
+      const char *p = path.get();
+      if(!strncmp(p, "/pub/", 5))
+         return p + 5;
+      return strcmp(p, ".") != 0 && strcmp(p, "/pub") != 0 ? p : "";
+   }
+   const Entry *Self() const
+   {
+      for(int i = 0; At(i); i++) {
+         xstring full;
+         full.setf("%s%s%s", At(i)->dir, *At(i)->dir ? "/" : "", At(i)->name);
+         if(!strcmp(full, Relative()))
+            return At(i);
+      }
+      return 0;
+   }
+   static FileInfo *Info(const char *name, int type)
+   {
+      FileInfo *fi = new FileInfo(name);
+      if(type != NO_ATTRIBUTES)
+         fi->SetType(static_cast<FileInfo::type>(type));
+      return fi;
+   }
+   bool IsLocal() const { return local; }
+   const char *Protocol() const { return local ? "file" : "sftp"; }
+   ApiStatus Resolve(const char *, bool, xstring *) { return ApiStatus::Ok(); }
+   ApiStatus StartList(const char *resolved, bool only_itself, bool, unsigned)
+   {
+      path.set(resolved);
+      itself = only_itself;
+      mutating = false;
+      return ApiStatus::Ok();
+   }
+   ApiStatus StartRead(const char *, long long) { return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "no"); }
+   ApiStatus StartMutation(const FsMutation &m)
+   {
+      sent->appendf("%d %s\n", static_cast<int>(m.kind), m.path.get());
+      mutating = true;
+      return ApiStatus::Ok();
+   }
+   fs_poll_t Poll(ApiStatus *error)
+   {
+      if(mutating || !itself)
+         return FS_READY;
+      const Entry *e = Self();
+      if(!e) {
+         *error = ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file");
+         return FS_FAILED;
+      }
+      if(e->type == NO_ATTRIBUTES && inspect_fails) {
+         *error = ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot be inspected");
+         return FS_FAILED;
+      }
+      return FS_READY;
+   }
+   FileSet *TakeList(bool *was_directory)
+   {
+      FileSet *set = new FileSet;
+      if(itself) {
+         const Entry *e = Self();
+         if(was_directory)
+            *was_directory = e && e->type == FileInfo::DIRECTORY;
+         if(e)
+            set->Add(Info(e->name, e->type));
+         return set;
+      }
+      if(was_directory)
+         *was_directory = true;
+      for(int i = 0; At(i); i++) {
+         if(!strcmp(At(i)->dir, Relative()))
+            set->Add(Info(At(i)->name, At(i)->type));
+      }
+      return set;
+   }
+   int Read(char *, int, bool *) { return -1; }
+   void Abort() {}
+   void GetLocation(xstring_c *cwd, xstring_c *home) const
+   {
+      if(cwd)
+         cwd->set("/pub");
+      if(home)
+         home->set("/home");
+   }
+};
+
+class AllowAll : public FsTargetRules {
+public:
+   ApiStatus Check(const char *, const char *, const char *) const { return ApiStatus::Ok(); }
+};
+
+// One change over that tree: what was sent, and the result.
+struct OddRun {
+   const char *typed;
+   const char *rest;      // 0: a plain name
+   lftp_api_fs_op_kind_t kind;
+   bool recursive;
+   long ok, failed;
+   const char *sent;      // FsMutation kinds: 1 REMOVE_FILE, 2 REMOVE_DIR, 3 RENAME, 6 CHANGE_MODE
+   const char *errors;    // "path code\n" in the order of the item errors
+};
+
+static void odd_case(bool local, bool inspect_fails, const OddRun &c)
+{
+   const FsLimits lim = default_limits(0);
+   long long ctx = 0;
+   xstring log, errors;
+   log.set("");
+   errors.set("");
+   FsMutateOperation op(new OddTreeBackend(local, inspect_fails, &log), c.kind, "t1", "s1", lim, &ctx, 1LL << 30);
+   op.SetScan(c.recursive, false, local ? new AllowAll : 0, "paths");
+   if(c.kind == LFTP_API_FS_CHMOD)
+      op.SetScanMode(false, 0700);
+   if(c.kind == LFTP_API_FS_MMV)
+      op.SetDestination("dest", local ? "/pub/dest" : "dest");
+   FsScanOperand o;
+   o.typed.set(c.typed);
+   xstring resolved;
+   resolved.setf("%s%s", local ? "/pub/" : "", c.typed);
+   o.resolved.set(resolved);
+   o.rest.set(c.rest);
+   op.AddOperand(o);
+   assert(op.Begin().ok());
+   for(int i = 0; i < 1000 && op.IsRunning(); i++)
+      op.Tick();
+   assert(!op.IsRunning());
+   for(int i = 0; i < op.ItemErrorCount(); i++)
+      errors.appendf("%s %d\n", S(op.ItemErrorAt(i)->path), static_cast<int>(op.ItemErrorAt(i)->code));
+   xstring want_sent;
+   want_sent.set("");
+   for(const char *p = c.sent; *p;) {
+      const char *end = strchr(p, '\n');
+      // "kind name": a local path is absolute
+      want_sent.append(p, 2);
+      if(local)
+         want_sent.append("/pub/");
+      want_sent.append(p + 2, static_cast<size_t>(end - p - 1));
+      p = end + 1;
+   }
+   if(strcmp(log, want_sent) != 0 || strcmp(errors, c.errors) != 0 || op.Info().items_ok != c.ok
+      || op.Info().items_failed != c.failed) {
+      (void)fprintf(stderr, "%s kind %d %s %s: ok %ld failed %ld\nsent:\n%sitems:\n%s", local ? "local" : "remote",
+                    static_cast<int>(c.kind), c.typed, c.rest ? c.rest : "", op.Info().items_ok,
+                    op.Info().items_failed, log.get(), errors.get());
+   }
+   assert(!strcmp(log, want_sent));
+   assert(op.Info().items_ok == c.ok && op.Info().items_failed == c.failed);
+   assert(!strcmp(errors, c.errors));
+   assert(op.ItemErrorCount() == op.Info().items_failed);
+}
+
+// A redirect and an entry of unknown type are never sent, each counts once, their siblings are
+// changed and the directories above them are left.
+static void test_odd_types_are_never_changed()
+{
+   xstring red, unk, up;
+   red.setf("%d", static_cast<int>(LFTP_API_ERR_INVALID_ARGUMENT));
+   unk.setf("%d", static_cast<int>(LFTP_API_ERR_REMOTE_PROTOCOL));
+   up.setf("%d", static_cast<int>(LFTP_API_ERR_CONFLICT));
+   xstring e_tree, e_match, e_flat, e_one;
+   e_tree.setf("t/sub/red %s\nt/sub/unk %s\nt/sub %s\nt %s\n", red.get(), unk.get(), up.get(), up.get());
+   e_match.setf("t/sub/red %s\nt/sub/unk %s\nt/sub %s\n", red.get(), unk.get(), up.get());
+   e_flat.setf("t/sub/red %s\nt/sub/unk %s\n", red.get(), unk.get());
+   e_one.setf("t/sub/red %s\n", red.get());
+   const OddRun remote[] = {
+      { "t", 0, LFTP_API_FS_RM, true, 2, 4, "1 t/ok\n1 t/sub/s\n", e_tree },
+      { "t", "*", LFTP_API_FS_RM, true, 2, 3, "1 t/ok\n1 t/sub/s\n", e_match },
+      { "t/sub", "*", LFTP_API_FS_RM, false, 1, 2, "1 t/sub/s\n", e_flat },
+      { "t/sub", "*", LFTP_API_FS_MMV, false, 1, 2, "3 t/sub/s\n", e_flat },
+      { "t", 0, LFTP_API_FS_CHMOD, true, 2, 4, "6 t/ok\n6 t/sub/s\n", e_tree },
+      { "t/sub/red", 0, LFTP_API_FS_RM, true, 0, 1, "", e_one },
+   };
+   for(size_t i = 0; i < sizeof(remote) / sizeof(remote[0]); i++)
+      odd_case(false, false, remote[i]);
+   // local: an entry with neither type nor mode, whose reason is asked for
+   for(int fails = 0; fails < 2; fails++) {
+      xstring why, l_tree, l_match, l_flat;
+      why.setf("%d", static_cast<int>(fails ? LFTP_API_ERR_POLICY_DENIED : LFTP_API_ERR_REMOTE_PROTOCOL));
+      l_tree.setf("t/sub/unk %s\nt/sub %s\nt %s\n", why.get(), up.get(), up.get());
+      l_match.setf("t/sub/unk %s\nt/sub %s\n", why.get(), up.get());
+      l_flat.setf("t/sub/unk %s\n", why.get());
+      const OddRun here[] = {
+         { "t", 0, LFTP_API_FS_RM, true, 2, 3, "1 t/ok\n1 t/sub/s\n", l_tree },
+         { "t", "*", LFTP_API_FS_RM, true, 2, 2, "1 t/ok\n1 t/sub/s\n", l_match },
+         { "t/sub", "*", LFTP_API_FS_RM, false, 1, 1, "1 t/sub/s\n", l_flat },
+         { "t/sub", "*", LFTP_API_FS_MMV, false, 1, 1, "3 t/sub/s\n", l_flat },
+      };
+      for(size_t i = 0; i < sizeof(here) / sizeof(here[0]); i++) {
+         // a local walk names its entries below "/pub", as typed below "t"
+         odd_case(true, fails != 0, here[i]);
+      }
+   }
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -6879,5 +7166,7 @@ int main(int argc, char **argv)
    RUN(test_duplicate_operands);
    RUN(test_ftp_alias_leaf);
    RUN(test_mkdir_component_settles_before_timeout);
+   RUN(test_quoted_tilde);
+   RUN(test_odd_types_are_never_changed);
    return 0;
 }

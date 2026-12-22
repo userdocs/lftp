@@ -3809,13 +3809,14 @@ static void s_rm(RemoteFixture &f, const char *sid, ScanRun &r, const char *path
    finish_run(f, r, started, LFTP_API_FS_RM);
 }
 
-static void s_chmod(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, const char *mode)
+static void s_chmod(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, const char *mode,
+                    const char *path2 = 0)
 {
-   const char *paths[1] = { path };
+   const char *paths[2] = { path, path2 };
    lftp_api_fs_chmod_params_t p;
    memset(&p, 0, sizeof(p));
    p.paths = paths;
-   p.path_count = 1;
+   p.path_count = path2 ? 2 : 1;
    p.mode = mode;
    p.recursive = 1;
    ApiFsOperation started;
@@ -4352,6 +4353,349 @@ static void test_recursive_lifecycle()
    }
 }
 
+// ---------------------------------------------------------------------------
+// A parent that is a file, a quoted "~", a redirect given to mmv
+// ---------------------------------------------------------------------------
+
+// A server answers the listing of a file with the file itself: it is no directory that could hold
+// "file/file". Every scan puts a good operand first: nothing at all is changed.
+static void test_ftp_file_as_parent()
+{
+   MockFtpServer srv;
+   change_tree(srv);
+   srv.tree.AddFile("/home/alice/b.txt", "b");
+   srv.tree.AddLink("/home/alice/dlink", "keep");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   s_rm(f, sid, r, "tree", false, true, 0, "b.txt/b.txt");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_chmod(f, sid, r, "tree", "700", "b.txt/b.txt");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_rm(f, sid, r, "tree/a", true, false, 0, "b.txt/b.txt");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_mmv(f, sid, r, "tree/a", "keep", false, "b.txt/b.txt");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   MutCall c = m_chmod(f, sid, "b.txt/b.txt", "700");
+   CHECK(c.failed_with(LFTP_API_ERR_NOT_FOUND) && c.op.items_ok == 0);
+   c = m_mv(f, sid, "tree/a", "b.txt/new");
+   CHECK(c.failed_with(LFTP_API_ERR_NOT_FOUND) && c.op.items_ok == 0);
+   CHECK(!ftp_changed(srv));
+   CHECK(exists_in(srv, "/home/alice/tree/a") && exists_in(srv, "/home/alice/b.txt"));
+   // a link to a directory is a parent all the same, also once the listing that shows it as a
+   // link is in the cache
+   xstring id;
+   CHECK(run_list(f, sid, list_params("", false, true), id).state == LFTP_API_FS_DONE);
+   c = m_chmod(f, sid, "dlink/precious", "640");
+   CHECK(c.done());
+   c = m_mv(f, sid, "tree/a", "dlink/a");
+   CHECK(c.done() && exists_in(srv, "/home/alice/keep/a"));
+   s_chmod(f, sid, r, "dlink/precious", "600");
+   CHECK_RUN(r, run_done(r, 1));
+   s_mmv(f, sid, r, "dlink/a", "tree");
+   CHECK_RUN(r, run_done(r, 1));
+   s_rm(f, sid, r, "dlink/precious", true, true);
+   CHECK_RUN(r, run_done(r, 1));
+   CHECK(exists_in(srv, "/home/alice/tree/a") && !exists_in(srv, "/home/alice/keep/precious"));
+   close_session(f, sid);
+}
+
+static void test_sftp_file_as_parent()
+{
+   Dirs d;
+   set_sftp_program("tree", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "sftp", sid);
+   ScanRun r;
+   s_rm(f, sid, r, "clean", false, true, 0, "mv/m1/m1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_chmod(f, sid, r, "clean", "700", "mv/m1/m1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_rm(f, sid, r, "clean/c1", true, false, 0, "mv/m1/m1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_mmv(f, sid, r, "clean/c1", "dest", false, "mv/m1/m1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   MutCall c = m_chmod(f, sid, "mv/m1/m1", "700");
+   CHECK(c.failed_with(LFTP_API_ERR_NOT_FOUND) && c.op.items_ok == 0);
+   c = m_mv(f, sid, "clean/c1", "mv/m1/new");
+   CHECK(c.failed_with(LFTP_API_ERR_NOT_FOUND) && c.op.items_ok == 0);
+   static const char *const changing[] = { "REMOVE ", "RMDIR ", "RENAME ", "SETSTAT " };
+   for(size_t i = 0; i < sizeof(changing) / sizeof(changing[0]); i++)
+      CHECK(count_lines(d.sub("sftp.log"), changing[i]) == 0);
+   // "dlink" is a link to "keep": a parent all the same
+   xstring id;
+   CHECK(run_list(f, sid, list_params("", false, true), id).state == LFTP_API_FS_DONE);
+   c = m_chmod(f, sid, "dlink/precious", "640");
+   CHECK(c.done());
+   c = m_mv(f, sid, "clean/c1", "dlink/c1");
+   CHECK(c.done());
+   s_chmod(f, sid, r, "dlink/precious", "600");
+   CHECK_RUN(r, run_done(r, 1));
+   s_mmv(f, sid, r, "dlink/c1", "clean");
+   CHECK_RUN(r, run_done(r, 1));
+   s_rm(f, sid, r, "dlink/precious", true, true);
+   CHECK_RUN(r, run_done(r, 1));
+   close_session(f, sid);
+}
+
+static void test_fish_file_as_parent()
+{
+   Dirs d;
+   fish_change_tree(d);
+   assert(symlink("keep", d.sub("fish-root/dlink")) == 0);
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   ScanRun r;
+   struct stat st;
+   s_rm(f, sid, r, "tree", false, true, 0, "x1/x1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   s_mmv(f, sid, r, "tree/a", "keep", false, "x1/x1");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   MutCall c = m_chmod(f, sid, "x1/x1", "700");
+   CHECK(c.failed_with(LFTP_API_ERR_NOT_FOUND) && c.op.items_ok == 0);
+   CHECK(lstat(d.sub("fish-root/tree/a"), &st) == 0);
+   xstring id;
+   CHECK(run_list(f, sid, list_params("", false, true), id).state == LFTP_API_FS_DONE);
+   c = m_chmod(f, sid, "dlink/precious", "640");
+   CHECK(c.done());
+   c = m_mv(f, sid, "tree/a", "dlink/a");
+   CHECK(c.done());
+   s_mmv(f, sid, r, "dlink/a", "tree");
+   CHECK_RUN(r, run_done(r, 1));
+   s_rm(f, sid, r, "dlink/precious", true, true);
+   CHECK_RUN(r, run_done(r, 1));
+   CHECK(lstat(d.sub("fish-root/tree/a"), &st) == 0 && lstat(d.sub("fish-root/keep/precious"), &st) != 0);
+   close_session(f, sid);
+}
+
+// "\~" is a directory named "~" in the working directory, never the home.
+static void test_ftp_quoted_tilde()
+{
+   MockFtpServer srv;
+   srv.tree.AddFile("/home/alice/x1", "home");
+   srv.tree.AddFile("/home/alice/~/x1", "literal");
+   srv.tree.AddFile("/home/alice/~bob/x1", "bob");
+   srv.tree.AddDir("/home/alice/dest");
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   xstring id, paths;
+   static const char *const globs[] = { "\\~/x*", "\\~/x1" };
+   for(int i = 0; i < 2; i++) {
+      CHECK(run_glob(f, sid, globs[i], id).state == LFTP_API_FS_DONE);
+      paths_of(fetch_entries(f, id), paths);
+      CHECK_EQ(paths, "./~/x1");
+   }
+   ScanRun r;
+   for(int i = 0; i < 2; i++) {
+      if(i > 0)
+         srv.tree.AddFile("/home/alice/~/x1", "literal");
+      s_rm(f, sid, r, globs[i], true, false);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(exists_in(srv, "/home/alice/x1") && !exists_in(srv, "/home/alice/~/x1"));
+      srv.tree.AddFile("/home/alice/~/x1", "literal");
+      s_mmv(f, sid, r, globs[i], "dest");
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(exists_in(srv, "/home/alice/x1") && !exists_in(srv, "/home/alice/~/x1"));
+      CHECK(exists_in(srv, "/home/alice/dest/x1"));
+      srv.tree.Remove("/home/alice/dest/x1");
+   }
+   s_rm(f, sid, r, "\\~bob/x*", true, false);
+   CHECK_RUN(r, run_done(r, 1));
+   CHECK(!exists_in(srv, "/home/alice/~bob/x1") && exists_in(srv, "/home/alice/x1"));
+   // every other quoting is checked as it reads, too
+   srv.log.set("");
+   static const char *const refused[] = { "\\.\\./x*", "a/\\.\\./x*", "bm\\:x/*", "bm\\:x" };
+   for(size_t i = 0; i < sizeof(refused) / sizeof(refused[0]); i++) {
+      s_rm(f, sid, r, refused[i], true, false);
+      CHECK_RUN(r, !r.st.ok() && r.st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      s_mmv(f, sid, r, refused[i], "dest");
+      CHECK_RUN(r, !r.st.ok() && r.st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   }
+   lftp_api_fs_glob_params_t gp;
+   memset(&gp, 0, sizeof(gp));
+   gp.pattern = "bm\\:x/*";
+   ApiFsOperation started;
+   CHECK(f.fs.StartGlob(sid, gp, &started).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(!ftp_changed(srv));
+   // unquoted, "~" is the home as before
+   s_rm(f, sid, r, "~/x*", true, false);
+   CHECK_RUN(r, run_done(r, 1));
+   CHECK(!exists_in(srv, "/home/alice/x1"));
+   close_session(f, sid);
+}
+
+// A directory whose name starts with "~" is entered by that name: a server reads "CWD ~" as the home
+// directory, and "CWD ~bob" as bob's.
+static void test_ftp_directories_named_tilde()
+{
+   MockFtpServer srv;
+   static const char *const kept[] = { "/home/alice/x1", "/home/bob/x1" };
+   for(int i = 0; i < 2; i++)
+      srv.tree.AddFile(kept[i], "home");
+   srv.tree.AddFile("/home/alice/work/~/x1", "literal");
+   srv.tree.AddFile("/home/alice/work/tree/~/x1", "literal");
+   srv.tree.AddFile("/home/alice/work/tree/~bob/x1", "literal");
+   srv.tree.AddFile("/home/alice/work/tree/sub/~/x1", "literal");
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   url.append("work/");
+   open_session(f, url, sid);
+   ScanRun r;
+   s_chmod(f, sid, r, "tree", "700");
+   CHECK_RUN(r, run_done(r, 8));
+   CHECK(srv.tree.Find("/home/alice/x1")->mode != 0700 && srv.tree.Find("/home/bob/x1")->mode != 0700);
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_done(r, 8));
+   CHECK(exists_in(srv, kept[0]) && exists_in(srv, kept[1]) && !exists_in(srv, "/home/alice/work/tree"));
+   MutCall c = m_rm(f, sid, "./~/x1");
+   CHECK(c.done());
+   CHECK(exists_in(srv, kept[0]) && !exists_in(srv, "/home/alice/work/~/x1"));
+   // "~bob" at the start of a path is still bob's home
+   srv.tree.AddFile("/home/bob/only_bob", "b");
+   xstring id, paths;
+   CHECK(run_list(f, sid, list_params("~bob"), id).state == LFTP_API_FS_DONE);
+   CHECK(find_entry(fetch_entries(f, id), "only_bob") != 0);
+   close_session(f, sid);
+   // the path of a session's URL: its first "~bob" is a home, a later "~" is a name
+   static const char *const paths_of_url[] = { "~bob/", "work/~/", "~/work/~/" };
+   for(int i = 0; i < 3; i++) {
+      if(i > 0)
+         srv.tree.AddFile("/home/alice/work/~/only_literal", "l");
+      ftp_url(srv, "alice", "goodpass", url);
+      url.append(paths_of_url[i]);
+      srv.log.set("");
+      open_session(f, url, sid);
+      c = m_rm(f, sid, i == 0 ? "only_bob" : "only_literal");
+      CHECK(c.done());
+      CHECK(!exists_in(srv, i == 0 ? "/home/bob/only_bob" : "/home/alice/work/~/only_literal"));
+      CHECK(exists_in(srv, kept[0]) && exists_in(srv, kept[1]));
+      close_session(f, sid);
+   }
+}
+
+// A directory that core keeps as a URL (the command line's "open ftp://...") is entered component by
+// component of that URL: the same rule holds there.
+static void test_ftp_url_cwd_names_tilde()
+{
+   static const struct {
+      const char *path, *url_path, *removed;
+   } cases[] = {
+      { "~/work/~", "work/~", "/home/alice/work/~/gone" },
+      { "~bob", "~bob", "/home/bob/gone" },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      MockFtpServer srv;
+      srv.tree.AddFile("/home/alice/gone", "home");
+      srv.tree.AddFile(cases[i].removed, "x");
+      char port[16];
+      (void)snprintf(port, sizeof(port), "%d", srv.Port());
+      SMTaskRef<FileAccess> fa(FileAccess::New("ftp", "127.0.0.1", port));
+      fa->Login("alice", "goodpass");
+      xstring url;
+      url.setf("ftp://127.0.0.1:%s/%s", port, cases[i].url_path);
+      fa->SetCwd(FileAccess::Path(cases[i].path, false, url));
+      fa->Remove("gone");
+      for(int k = 0; k < PUMP_LIMIT && fa->Done() == FileAccess::IN_PROGRESS; k++) {
+         srv.Step();
+         SMTask::Schedule();
+         usleep(300);
+      }
+      CHECK(fa->Done() == FileAccess::OK);
+      CHECK(!exists_in(srv, cases[i].removed) && exists_in(srv, "/home/alice/gone"));
+      fa->Close();
+   }
+}
+
+static void test_sftp_directories_named_tilde()
+{
+   Dirs d;
+   set_sftp_program("tilde", d.sub("sftp.log"));
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "sftp", sid);
+   ScanRun r;
+   s_rm(f, sid, r, "\\~/x*", true, false);
+   CHECK_RUN(r, run_done(r, 1));
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_done(r, 5));
+   CHECK(count_lines(d.sub("sftp.log"), "REMOVE /home/test/x1") == 0);
+   CHECK(count_lines(d.sub("sftp.log"), "REMOVE ") == 3);
+   close_session(f, sid);
+}
+
+static void test_fish_directories_named_tilde()
+{
+   Dirs d;
+   assert(mkdir(d.sub("fish-root"), 0700) == 0);
+   write_file(d.sub("fish-root/x1"), "home");
+   assert(mkdir(d.sub("fish-root/~"), 0700) == 0);
+   write_file(d.sub("fish-root/~/x1"), "literal");
+   assert(mkdir(d.sub("fish-root/tree"), 0700) == 0);
+   assert(mkdir(d.sub("fish-root/tree/~"), 0700) == 0);
+   write_file(d.sub("fish-root/tree/~/x1"), "literal");
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   RemoteFixture f;
+   xstring sid;
+   open_mock_verified(f, "fish", sid);
+   ScanRun r;
+   struct stat st;
+   s_rm(f, sid, r, "\\~/x*", true, false);
+   CHECK_RUN(r, run_done(r, 1));
+   CHECK(lstat(d.sub("fish-root/x1"), &st) == 0 && lstat(d.sub("fish-root/~/x1"), &st) != 0);
+   s_rm(f, sid, r, "tree", false, true);
+   CHECK_RUN(r, run_done(r, 3));
+   CHECK(lstat(d.sub("fish-root/x1"), &st) == 0 && lstat(d.sub("fish-root/tree"), &st) != 0);
+   close_session(f, sid);
+}
+
+// An index shows a redirect as a plain name: mmv asks the server before a MOVE.
+static void test_http_mmv_redirect()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/t/a", "a");
+   srv.tree.AddFile("/pub/m/lcoll/k", "k");
+   srv.ListWithoutSlash("/pub/m/lcoll");
+   srv.tree.AddFile("/pub/m/ldir/k", "k");
+   srv.tree.AddFile("/pub/m/lfile", "f");
+   srv.tree.AddFile("/pub/m/lforeign", "listed as a file");
+   srv.AddRedirect("/pub/m/lforeign", 302, "http://other.test/x");
+   srv.tree.AddFile("/pub/m/lgone", "listed, and not there when asked");
+   srv.Fail("/pub/m/lgone", 404);
+   srv.tree.AddFile("/pub/m/lown", "listed as a file");
+   srv.AddRedirect("/pub/m/lown", 302, "/pub/t/a");
+   srv.tree.AddDir("/pub/dest");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   ScanRun r;
+   // the parent of a named path is a file
+   s_rm(f, sid, r, "t", false, true, 0, "t/a/a");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_NOT_FOUND, 0, 0));
+   CHECK(!srv.Saw("DELETE "));
+   s_mmv(f, sid, r, "m/l*", "dest");
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 3, 3));
+   CHECK(has_error(r, "m/lforeign", LFTP_API_ERR_INVALID_ARGUMENT)
+         && has_error(r, "m/lown", LFTP_API_ERR_INVALID_ARGUMENT) && has_error(r, "m/lgone", LFTP_API_ERR_NOT_FOUND));
+   CHECK(!srv.Saw("MOVE /pub/m/lown") && !srv.Saw("MOVE /pub/m/lforeign") && !srv.Saw("MOVE /pub/m/lgone"));
+   CHECK(srv.tree.Has("/pub/m/lown") && srv.tree.Has("/pub/t/a"));
+   // collections are moved whole (the mock moves the entry, not what is below it)
+   CHECK(srv.tree.Has("/pub/dest/lfile") && srv.tree.Has("/pub/dest/lcoll") && srv.tree.Has("/pub/dest/ldir"));
+   close_session(f, sid);
+}
+
 static const char *g_only = 0;
 #define RUN(t) \
    do { \
@@ -4447,5 +4791,14 @@ int main(int argc, char **argv)
    RUN(test_fish_recursive_hidden_and_indented);
    RUN(test_http_recursive);
    RUN(test_recursive_lifecycle);
+   RUN(test_ftp_file_as_parent);
+   RUN(test_sftp_file_as_parent);
+   RUN(test_fish_file_as_parent);
+   RUN(test_ftp_quoted_tilde);
+   RUN(test_ftp_directories_named_tilde);
+   RUN(test_ftp_url_cwd_names_tilde);
+   RUN(test_sftp_directories_named_tilde);
+   RUN(test_fish_directories_named_tilde);
+   RUN(test_http_mmv_redirect);
    return 0;
 }

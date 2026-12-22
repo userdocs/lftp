@@ -486,12 +486,16 @@ typedef struct lftp_api_fs_cat_params {
    Inside a tree a failed entry does not stop the others, but every directory
    above it, up to the path that was given, is left as it is (CONFLICT, "not
    attempted"). Failed entries are: a directory that cannot be listed, a name
-   that cannot be sent, a redirect (INVALID_ARGUMENT: never removed, moved or
-   changed), an entry of unknown type (REMOTE_PROTOCOL, or the reason why it
+   that cannot be sent, a redirect (INVALID_ARGUMENT: never removed, never moved
+   by mmv and never changed; mv and ln do not ask the server about their source),
+   an entry of unknown type (REMOTE_PROTOCOL, or the reason why it
    could not be read), and a change that the server or system refuses. An entry
    that is reached twice is handled once. On HTTP, removing a directory removes
    everything in it, also what the server's index does not show; an entry that
-   the index shows as a file is asked about before it is removed. */
+   the index shows as a file is asked about before it is removed or moved by mmv.
+
+   In a pattern a backslash makes the next character a plain one: a leading "\~"
+   is a name in the current directory, not the home, and it is read as "./~". */
 typedef struct lftp_api_fs_paths_params {      /* mkdir, rmdir */
    const char *const *paths;
    size_t path_count;

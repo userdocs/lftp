@@ -63,6 +63,27 @@ inline const char *mock_home(const char *user)
    return "/srv/ftp";
 }
 
+// A path as a client gives it, made absolute. A leading "~" or "~user" is a home directory, as
+// vsftpd and proftpd read it: a client that means a directory of that name has to send "./~".
+inline void mock_ftp_path(const char *arg, const char *user, const char *cwd, xstring &out)
+{
+   xstring text;
+   text.set(arg);
+   if(arg[0] == '~') {
+      const size_t n = strcspn(arg + 1, "/");
+      xstring name;
+      name.nset(arg + 1, static_cast<int>(n));
+      const char *home = 0;
+      if(n == 0)
+         home = mock_home(user);
+      else if(!strcmp(name, "alice") || !strcmp(name, "bob") || !strcmp(name, "carol") || !strcmp(name, "olga"))
+         home = mock_home(name);
+      if(home)
+         text.setf("%s%s", home, arg + 1 + n);
+   }
+   mock_resolve_path(text, cwd, out);
+}
+
 inline bool mock_credentials_ok(const char *user, const char *pass)
 {
    if(!strcmp(user, "alice"))
@@ -175,14 +196,14 @@ class MockFtpServer {
       out.append("\r\n");
    }
    // The text of a LIST: a directory's entries, or the one entry of a file.
-   bool ListText(const char *arg, const char *cwd, xstring &out)
+   bool ListText(const char *arg, const char *user, const char *cwd, xstring &out)
    {
       while(*arg == '-') {                // options such as -a
          arg += strcspn(arg, " ");
          arg += strspn(arg, " ");
       }
       xstring path;
-      mock_resolve_path(*arg ? arg : ".", cwd, path);
+      mock_ftp_path(*arg ? arg : ".", user, cwd, path);
       const MockNode *n = tree.Find(path);
       if(!n)
          return false;
@@ -291,7 +312,7 @@ class MockFtpServer {
          // lftp walks into a directory one component at a time, relative to the cwd;
          // a bare CWD means the home directory
          xstring target;
-         mock_resolve_path(line[3] == 0 ? mock_home(c.user.get()) : arg, c.cwd.get(), target);
+         mock_ftp_path(line[3] == 0 ? mock_home(c.user.get()) : arg, c.user.get(), c.cwd.get(), target);
          tree.Follow(target, target);   // a link to a directory is entered, as servers do
          if(c.logged_in && tree.IsDir(target.get())) {
             c.cwd.set(target.get());
@@ -311,7 +332,7 @@ class MockFtpServer {
          Pasv(c);
       } else if(c.logged_in && (!strncasecmp(line, "LIST", 4) || !strncasecmp(line, "NLST", 4))) {
          xstring text;
-         if(!ListText(line[4] == ' ' ? line + 5 : "", c.cwd.get(), text))
+         if(!ListText(line[4] == ' ' ? line + 5 : "", c.user.get(), c.cwd.get(), text))
             Refuse(c, "No such file or directory");
          else
             (void)StartTransfer(c, text);
@@ -320,7 +341,7 @@ class MockFtpServer {
          Reply(c, "350 restarting");
       } else if(c.logged_in && !strncasecmp(line, "RETR ", 5)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
          if(!n || n->IsDir()) {
             Refuse(c, "No such file");
@@ -335,7 +356,7 @@ class MockFtpServer {
          }
       } else if(c.logged_in && !strncasecmp(line, "SIZE ", 5)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
          if(!n || n->IsDir()) {
             Refuse(c, "not a plain file");
@@ -346,7 +367,7 @@ class MockFtpServer {
          }
       } else if(c.logged_in && !strncasecmp(line, "MDTM ", 5)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
          if(!n || n->IsDir()) {
             Refuse(c, "not a plain file");
@@ -362,7 +383,7 @@ class MockFtpServer {
          }
       } else if(c.logged_in && !strncasecmp(line, "DELE ", 5)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
          if(n && !n->IsDir() && tree.Remove(path))
             Reply(c, "250 deleted");
@@ -370,7 +391,7 @@ class MockFtpServer {
             Refuse(c, "cannot delete");
       } else if(c.logged_in && !strncasecmp(line, "RMD ", 4)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          xarray<MockNode *> kids;
          if(tree.IsDir(path) && tree.Children(path, kids) == 0 && tree.Remove(path))
             Reply(c, "250 removed");
@@ -378,7 +399,7 @@ class MockFtpServer {
             Refuse(c, "cannot remove");
       } else if(c.logged_in && !strncasecmp(line, "MKD ", 4)) {
          xstring path;
-         mock_resolve_path(arg, c.cwd.get(), path);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          if(tree.Has(path)) {
             Refuse(c, "exists");
          } else {
@@ -386,14 +407,16 @@ class MockFtpServer {
             Reply(c, "257 created");
          }
       } else if(c.logged_in && !strncasecmp(line, "RNFR ", 5)) {
-         mock_resolve_path(arg, c.cwd.get(), c.rnfr);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), c.rnfr);
+         tree.FollowParent(c.rnfr, c.rnfr);
          if(tree.Has(c.rnfr))
             Reply(c, "350 ready for RNTO");
          else
             Refuse(c, "no such file");
       } else if(c.logged_in && !strncasecmp(line, "RNTO ", 5)) {
          xstring to;
-         mock_resolve_path(arg, c.cwd.get(), to);
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), to);
+         tree.FollowParent(to, to);
          if(c.rnfr.length() > 0 && tree.Rename(c.rnfr, to))
             Reply(c, "250 renamed");
          else
@@ -403,7 +426,7 @@ class MockFtpServer {
          char *end = 0;
          unsigned long mode = strtoul(arg + 6, &end, 8);
          xstring path;
-         mock_resolve_path(end && *end ? end + 1 : "", c.cwd.get(), path);
+         mock_ftp_path(end && *end ? end + 1 : "", c.user.get(), c.cwd.get(), path);
          MockNode *n = tree.Find(path);
          if(n) {
             n->mode = static_cast<unsigned>(mode & 07777);
@@ -421,7 +444,7 @@ class MockFtpServer {
          }
          xstring target, name, path;
          target.nset(rest, static_cast<int>(sp - rest));
-         mock_resolve_path(sp + 1, c.cwd.get(), name);
+         mock_ftp_path(sp + 1, c.user.get(), c.cwd.get(), name);
          if(tree.Has(name)) {
             Refuse(c, "exists");
             return;
@@ -429,7 +452,7 @@ class MockFtpServer {
          if(sym) {
             tree.AddLink(name, target);
          } else {
-            mock_resolve_path(target, c.cwd.get(), path);
+            mock_ftp_path(target, c.user.get(), c.cwd.get(), path);
             const MockNode *src = tree.Find(path);
             if(!src || src->IsDir()) {
                Refuse(c, "no such file");

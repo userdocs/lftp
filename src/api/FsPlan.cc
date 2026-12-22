@@ -513,6 +513,11 @@ bool FsMutateOperation::StageScanParent()
       Stop(look_err);
       return false;
    }
+   if(!look_was_directory) {
+      // A server answers the listing of a file with the file: it holds no entry of this name.
+      Stop(ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file", field));
+      return false;
+   }
    ApiStatus st = fs_check_listing(Backend()->Protocol(), *look_set, true);
    if(!st.ok()) {
       Stop(st);

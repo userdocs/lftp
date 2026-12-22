@@ -57,6 +57,16 @@ bool FsMutateOperation::ParentListingRefused()
    return true;
 }
 
+// A server answers the listing of a file with the file itself: what was to be the parent of
+// the path is none, and holds no entry. True: the item has failed.
+bool FsMutateOperation::ParentIsNoDirectory(const char *param)
+{
+   if(look_was_directory)
+      return false;
+   ItemFail(ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no such file", param));
+   return true;
+}
+
 // Protocols whose mkdir takes a "create the parents too" flag that works.
 static bool proto_makes_parents(const char *p)
 {
@@ -478,7 +488,8 @@ bool FsMutateOperation::StageRename()
    const int there = static_cast<unsigned char>(dest_names.lookup(leaf));
    in_listing = there != 0;
    in_listing_file = there == 2;
-   stage = ST_TGT_LOOK;
+   // On HTTP an index lists a redirect as a plain name: the source is asked about first.
+   stage = proto_is_http(Backend()->Protocol()) ? ST_PRELIST : ST_TGT_LOOK;
    return true;
 }
 
@@ -487,8 +498,10 @@ bool FsMutateOperation::StagePrelist()
    FsMutateItem &it = Cur();
    if(!look_started) {
       // On HTTP an index lists a collection or a redirect as a plain name: the item is
-      // asked about before a DELETE (which takes a collection with all below it).
-      const bool from_server = it.m.kind == FsMutation::REMOVE_FILE && proto_is_http(Backend()->Protocol());
+      // asked about before a DELETE (which takes a collection with all below it) and
+      // before the MOVE of a planned rename.
+      const bool from_server = (it.m.kind == FsMutation::REMOVE_FILE || it.m.kind == FsMutation::RENAME)
+                               && proto_is_http(Backend()->Protocol());
       const unsigned need = it.m.kind == FsMutation::CHANGE_MODE ? static_cast<unsigned>(FileInfo::MODE) : 0u;
       ApiStatus st = StartLook(it.m.path, true, need, from_server);
       if(!st.ok()) {
@@ -499,8 +512,8 @@ bool FsMutateOperation::StagePrelist()
    if(!PollLook())
       return false;
    if(!look_ok) {
-      if(it.m.kind == FsMutation::REMOVE_FILE && proto_is_http(Backend()->Protocol())
-         && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+      if((it.m.kind == FsMutation::REMOVE_FILE || it.m.kind == FsMutation::RENAME)
+         && proto_is_http(Backend()->Protocol()) && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
          // A redirect is no plain file (a link, or a collection under another name).
          ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the server redirects this path: it is not a plain file",
                                    "path"));
@@ -527,6 +540,16 @@ bool FsMutateOperation::StagePrelist()
          return true;
       }
       stage = ST_RUN;
+      return true;
+   }
+   if(it.m.kind == FsMutation::RENAME) {
+      // A file, or a collection, which is moved whole.
+      if(!entry_is(*fi, FileInfo::NORMAL) && !entry_is(*fi, FileInfo::DIRECTORY)) {
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+                                   "the path is not a plain file or a directory", "path"));
+         return true;
+      }
+      stage = ST_TGT_LOOK;
       return true;
    }
    // CHANGE_MODE, local with a relative mode: the old mode is needed.
@@ -596,7 +619,7 @@ bool FsMutateOperation::StageChmodParent()
       ItemFail(look_err);   // the parent is not listed: the type of the name is not known
       return true;
    }
-   if(ParentListingRefused())
+   if(ParentIsNoDirectory("path") || ParentListingRefused())
       return true;
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
@@ -651,7 +674,7 @@ bool FsMutateOperation::StageTargetParent()
       ItemFail(look_err);   // not listed: nothing proves that the target is not there
       return true;
    }
-   if(ParentListingRefused())
+   if(ParentIsNoDirectory("to") || ParentListingRefused())
       return true;
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];

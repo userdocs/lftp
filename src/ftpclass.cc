@@ -618,6 +618,13 @@ char *Ftp::ExtractPWD()
    return xstrdup(pwd);
 }
 
+// The argument of a CWD that enters the directory `dir` from the current one. A server
+// reads a leading "~" or "~user" as a home directory: a directory of such a name needs "./".
+static const char *cwd_argument(const char *dir)
+{
+   return dir[0]=='~' ? xstring::cat("./",dir,(const char*)NULL).get() : dir;
+}
+
 int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 {
    int cwd_count=0;
@@ -629,11 +636,14 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
       path_url=url::path_ptr(path_url);
       if(path_url[0]=='/')
 	 path_url++;
+      bool home_user=(path_url[0]=='~');  // "~user" as the first component
       if(path_url[0]=='~') {
 	 if(path_url[1]==0)
 	    path_url++;
-	 else if(path_url[1]=='/')
+	 else if(path_url[1]=='/') {
 	    path_url+=2;
+	    home_user=false;
+	 }
       }
       LogNote(9,"using URL path `%s'",path_url);
       char *path_url1=alloca_strdup(path_url); // to split it
@@ -645,13 +655,15 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 	 if(path2.length()>0 && path2.last_char()!='/')
 	    path2.append('/');
 	 path2.append(dir);
-	 conn->SendCmd2("CWD",dir);
+	 conn->SendCmd2("CWD",home_user?dir:cwd_argument(dir));
+	 home_user=false;
 	 expect->Push(new Expect(Expect::CWD_CURR,path2));
 	 cwd_count++;
       }
    } else {
       char *path1=alloca_strdup(path); // to split it
       char *path2=alloca_strdup2(path, 2); // to re-assemble + add space for potential ~/ prefix
+      bool home_user=false;  // the first component is "~user": it names a home directory
       if(AbsolutePath(path)) {
 	 if(real_cwd && !strncmp(real_cwd,path,real_cwd.length())
 	 && path[real_cwd.length()]=='/') {
@@ -670,6 +682,7 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 	    }
 	    path2[dev_len]=0;
 	    path1+=dev_len;
+	    home_user=(dev_len==0 && path[0]=='~');
 	    if(!path2[0]) {
 	       if(real_cwd && strcmp(real_cwd,"~")
 	       && (!home.path || strcmp(real_cwd,home.path))) {
@@ -706,7 +719,8 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 	 }
 	 strcpy(path2+path2_len,dir);
 	 path2_len+=strlen(dir);
-	 conn->SendCmd2("CWD",dir);
+	 conn->SendCmd2("CWD",home_user?dir:cwd_argument(dir));
+	 home_user=false;
 	 expect->Push(new Expect(Expect::CWD_CURR,path2));
 	 cwd_count++;
       }
