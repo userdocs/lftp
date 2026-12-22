@@ -58,11 +58,13 @@ class LocalFsBackend : public FsBackend {
    long long scan_bytes;     // what they add up to, as SetScanLimit() counts
    bool scan_cut;            // the last listing stopped at its limit
    bool scan_cut_bytes;      // ... at the byte limit
+   bool canonical_cwd;       // see RequireCanonicalCwd()
 
    LocalFsBackend(const LocalFsBackend &);
    LocalFsBackend &operator=(const LocalFsBackend &);
 
    void Reset();
+   ApiStatus ResolveOperand(const char *operand, bool follow_leaf, xstring *resolved) const;
    bool ScanFull() const;
    fs_poll_t Fail(const ApiStatus &st);
    fs_poll_t OpenList();
@@ -77,6 +79,11 @@ public:
    LocalFsBackend(const ApiPolicy &pol, const char *session_cwd);
    ~LocalFsBackend();
 
+   // For a directory that the caller remembered: it must still be its own canonical form.
+   // CheckCwd() then refuses one that is relative, holds "." or "..", or is reached through a
+   // link, and Resolve() checks it again after each resolution. A directory that is gone passes.
+   void RequireCanonicalCwd() { canonical_cwd = true; }
+   ApiStatus CheckCwd() const;
    bool IsLocal() const { return true; }
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool only_itself, bool refresh, unsigned need);

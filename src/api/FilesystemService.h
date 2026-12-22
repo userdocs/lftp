@@ -76,7 +76,9 @@ class FsBackend;
 
 // How a change is started when it was accepted earlier, or is only to be checked.
 struct FsStartOptions {
-   const FileAccess::Path *cwd;   // 0: the session's current directory
+   // 0: the session's current directory. On a file: session a given one that is not its own
+   // canonical form any more (now reached through a link) is POLICY_DENIED, field "cwd".
+   const FileAccess::Path *cwd;
    bool validate_only;            // every check of a start, but nothing is started
    FsStartOptions() : cwd(0), validate_only(false) {}
 };

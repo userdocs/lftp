@@ -7206,8 +7206,8 @@ static void test_given_cwd_local()
    }
 }
 
-// The given directory is root/a and the session is at or below root/a/b; also with
-// either of them reached through a symbolic link.
+// The given directory is root/a and the session is at or below root/a/b. A given directory
+// that is reached through a link is refused whatever the change is.
 static void test_given_cwd_local_protected()
 {
    static const struct {
@@ -7218,10 +7218,15 @@ static void test_given_cwd_local_protected()
       { G_RM_R, "b", 0 },      { G_RM_R, "./b/", 0 },   { G_MV, "b", "moved" },   { G_MRM, "*", 0 },
       { G_MRM_R, "*", 0 },     { G_MMV, "b*", "dest" },
    };
-   // how the two directories are written: "a" or "la" (a link to a); "a/b" or "lb" (a link to a/b)
+   // "la" is a link to a
    static const struct {
       const char *given, *session;
-   } spellings[] = { { "a", "a/b" }, { "la", "a/b" }, { "a", "lb" }, { "la", "lb" }, { "a", "a/b/deep" } };
+      lftp_api_err_t code;
+   } spellings[] = {
+      { "a", "a/b", LFTP_API_ERR_INVALID_ARGUMENT },
+      { "la", "a/b", LFTP_API_ERR_POLICY_DENIED },
+      { "a", "a/b/deep", LFTP_API_ERR_INVALID_ARGUMENT },
+   };
    for(size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
       for(size_t k = 0; k < sizeof(spellings) / sizeof(spellings[0]); k++) {
          xstring base, root, p, given, session;
@@ -7235,8 +7240,6 @@ static void test_given_cwd_local_protected()
          }
          join_path(p, root, "la");
          make_link("a", p);
-         join_path(p, root, "lb");
-         make_link("a/b", p);
          join_path(given, root, spellings[k].given);
          join_path(session, root, spellings[k].session);
          {
@@ -7252,23 +7255,28 @@ static void test_given_cwd_local_protected()
                // what a pattern matches is known, and checked, only when the operation has scanned
                const bool pattern = rows[i].c == G_MRM || rows[i].c == G_MRM_R || rows[i].c == G_MMV;
                lftp_api_err_t code = st.code;
-               if(pattern) {
+               const bool linked = spellings[k].code == LFTP_API_ERR_POLICY_DENIED;
+               if(pattern && !linked) {
                   assert(st.ok());
                   if(v != 0)
                      continue;
                   code = finish_start(f.fs, st, out, out.kind).error_code;
                }
-               if(code != LFTP_API_ERR_INVALID_ARGUMENT)
+               if(code != spellings[k].code)
                   (void)fprintf(stderr, "row %d given %s session %s: %d %s\n", static_cast<int>(i), spellings[k].given,
                                 spellings[k].session, static_cast<int>(code), S(st.message));
-               assert(code == LFTP_API_ERR_INVALID_ARGUMENT);
+               assert(code == spellings[k].code);
             }
             // a sibling is not protected
             opt.validate_only = false;
             ApiFsOperation started;
             const ApiStatus st = start_given(f.fs, f.sid, G_RM_R, "c", 0, &opt, &started);
-            expect_done(finish_start(f.fs, st, started, LFTP_API_FS_RM), 1);
-            assert(path_is_dir(under(root, "a/b/deep")) && !path_exists(under(root, "a/c"))
+            const bool linked = spellings[k].code == LFTP_API_ERR_POLICY_DENIED;
+            if(linked)
+               assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+            else
+               expect_done(finish_start(f.fs, st, started, LFTP_API_FS_RM), 1);
+            assert(path_is_dir(under(root, "a/b/deep")) && path_exists(under(root, "a/c")) == linked
                    && !path_exists(under(root, "a/moved")) && !path_exists(under(root, "a/dest/b")));
          }
          remove_all(base);
@@ -7276,9 +7284,38 @@ static void test_given_cwd_local_protected()
    }
 }
 
+static xarray_p<ApiFsOperation> &local_operations(FilesystemService &fs)
+{
+   xarray_p<ApiFsOperation> &list = operation_scratch();
+   assert(fs.ListOperations(list).ok());
+   return list;
+}
+
+// Every change, started and validated, with a given directory that is not canonical.
+static void expect_given_refused(FsFixture &f, const char *given)
+{
+   const FileAccess::Path path(given);
+   FsStartOptions opt;
+   opt.cwd = &path;
+   for(int c = 0; c < G_COUNT; c++) {
+      for(int v = 0; v < 2; v++) {
+         opt.validate_only = v != 0;
+         const given_t g = static_cast<given_t>(c);
+         const char *second = g == G_MV || g == G_LN ? "g" : g == G_MMV ? "." : 0;
+         ApiFsOperation out;
+         const ApiStatus st = start_given(f.fs, f.sid, g, "f1", second, &opt, &out);
+         if(st.code != LFTP_API_ERR_POLICY_DENIED || strcmp(S(st.field), "cwd") != 0)
+            (void)fprintf(stderr, "given %s, change %d: %d %s %s\n", given, c, static_cast<int>(st.code),
+                          S(st.field), S(st.message));
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED && !strcmp(S(st.field), "cwd"));
+         assert(local_operations(f.fs).count() == 0);
+      }
+   }
+}
+
 static void test_given_cwd_local_refused()
 {
-   xstring base, root, a, b, out_dir, p;
+   xstring base, root, a, b, out_dir, p, q;
    make_base(base);
    given_tree(base, root);
    join_path(a, root, "a");
@@ -7287,6 +7324,15 @@ static void test_given_cwd_local_refused()
    make_dir(out_dir);
    join_path(p, out_dir, "f1");
    write_text(p, "sentinel");
+   static const char *const dirs[] = { "p", "p/a", "q", "q/a" };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      join_path(p, root, dirs[i]);
+      make_dir(p);
+   }
+   join_path(p, root, "p/a/f1");
+   write_text(p, "x");
+   join_path(p, root, "q/a/f1");
+   write_text(p, "x");
    {
       FsFixture f(root);
       local_cd(f, a);
@@ -7304,107 +7350,246 @@ static void test_given_cwd_local_refused()
          const ApiStatus st = start_given(f.fs, f.sid, G_RM, "f1", 0, &opt, &out);
          assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && !strcmp(S(st.field), "cwd"));
       }
-      // swapped for a link out of the roots after it was captured
+
+      // not canonical as written; the first would otherwise be found from the process cwd
+      char *process_cwd = getcwd(0, 0);
+      assert(process_cwd != 0);
+      assert(chdir(root) == 0);
+      expect_given_refused(f, "a");
+      assert(chdir(process_cwd) == 0);
+      free(process_cwd);
+      static const char *const spelled[] = { "a/", "./a", "b/../a" };
+      for(size_t i = 0; i < sizeof(spelled) / sizeof(spelled[0]); i++)
+         expect_given_refused(f, under(root, spelled[i]));
+      p.setf("/%s", a.get());
+      expect_given_refused(f, p);
+
+      // the captured directory swapped for a link, inside and then outside the roots
       join_path(p, root, "was-a");
       assert(rename(a, p) == 0);
+      make_link("b", a);
+      expect_given_refused(f, a);
+      remove_name(a);
       make_link(out_dir, a);
-      opt.cwd = &captured;
-      for(int c = 0; c < G_COUNT; c++) {
-         for(int v = 0; v < 2; v++) {
-            opt.validate_only = v != 0;
-            ApiFsOperation out;
-            const given_t g = static_cast<given_t>(c);
-            const char *second = g == G_MV || g == G_LN ? "g" : g == G_MMV ? "." : 0;
-            const ApiStatus st = start_given(f.fs, f.sid, g, "f1", second, &opt, &out);
-            if(st.code != LFTP_API_ERR_POLICY_DENIED)
-               (void)fprintf(stderr, "change %d: %d %s\n", c, static_cast<int>(st.code), S(st.message));
-            assert(st.code == LFTP_API_ERR_POLICY_DENIED);
-         }
-      }
+      expect_given_refused(f, a);
       assert(path_exists(under(out_dir, "f1")) && path_exists(under(b, "f1")));
+
+      // a parent component swapped, then also without the directory below it
+      join_path(p, root, "p");
+      join_path(q, root, "was-p");
+      assert(rename(p, q) == 0);
+      make_link("q", p);
+      expect_given_refused(f, under(root, "p/a"));
+      assert(path_exists(under(root, "q/a/f1")));
+      expect_given_refused(f, under(root, "p/gone"));
+      assert(!path_exists(under(root, "q/gone")));
+
+      // a directory that is gone: the start is accepted and the item fails, as before
+      remove_name(a);
+      assert(!path_exists(a));
+      for(int v = 0; v < 2; v++) {
+         opt.cwd = &captured;
+         opt.validate_only = v != 0;
+         ApiFsOperation out;
+         const ApiStatus st = start_given(f.fs, f.sid, G_RM, "f1", 0, &opt, &out);
+         if(v != 0) {
+            assert(st.ok());
+            continue;
+         }
+         const ApiFsOperation done = finish_start(f.fs, st, out, LFTP_API_FS_RM);
+         assert(done.items_ok == 0 && done.items_failed == 1);
+         assert(path_exists(under(b, "f1")));
+      }
    }
    remove_all(base);
 }
 
-// Every change with every operand: validate-only answers as the start at that moment
-// does; an accepted one makes nothing and uses no id.
-static xarray_p<ApiFsOperation> &local_operations(FilesystemService &fs)
+// A directory that was only ever reached by its own name passes, also when the session
+// was given it through a link: cd stores the canonical one.
+static void test_given_cwd_local_unswapped()
 {
-   xarray_p<ApiFsOperation> &list = operation_scratch();
-   assert(fs.ListOperations(list).ok());
-   return list;
+   xstring base, root, a, b, la;
+   make_base(base);
+   given_tree(base, root);
+   join_path(a, root, "a");
+   join_path(b, root, "b");
+   join_path(la, root, "la");
+   make_link("a", la);
+   {
+      FsFixture f(root);
+      local_cd(f, la);
+      FileAccess::Path captured;
+      assert(f.sessions.GetRemoteCwdPath(f.sid, &captured).ok());
+      assert(!strcmp(captured.path, a));
+      local_cd(f, b);
+      FsStartOptions opt;
+      opt.cwd = &captured;
+      ApiFsOperation started;
+      const ApiStatus st = start_given(f.fs, f.sid, G_RM, "f1", 0, &opt, &started);
+      expect_done(finish_start(f.fs, st, started, LFTP_API_FS_RM), 1);
+      assert(!path_exists(under(a, "f1")) && path_exists(under(b, "f1")));
+   }
+   remove_all(base);
 }
 
-static void test_validate_only_local()
+// The check that is made after each resolution, so that a directory swapped between the
+// start of the call and the resolution of the operand is still seen.
+static void test_given_cwd_backend()
 {
-   xstring base, root, a, b;
+   xstring base, root, a, b, p, resolved;
    make_base(base);
    given_tree(base, root);
    join_path(a, root, "a");
    join_path(b, root, "b");
    {
-      FsFixture f(root);
-      local_cd(f, b);
-      FileAccess::Path captured(a);
-      const char *const operands[] = { "", "file:x", "..", "../x", "~bob", ".", "/", "~", "f1", "d", "*", "missing",
-                                       "/etc", "/etc/passwd", root.get(), base.get(), a.get(), b.get() };
-      const int count = static_cast<int>(sizeof(operands) / sizeof(operands[0]));
-      int refused = 0, accepted = 0;
-      for(int with_cwd = 0; with_cwd < 2; with_cwd++) {
-         for(int c = 0; c < G_COUNT; c++) {
-            const given_t g = static_cast<given_t>(c);
-            const bool two = g == G_MV || g == G_MMV || g == G_LN;
-            const bool mode = g == G_CHMOD || g == G_CHMOD_R;
-            const int variants = count * (two ? 2 : 1) + (mode ? 3 : 0);
-            for(int i = 0; i < variants; i++) {
-               const char *x = i < count * 2 ? operands[i % count] : "f1";
-               const char *y = 0;
-               if(two) {
-                  y = "other";
-                  if(i >= count) {
-                     x = "f1";
-                     y = operands[i % count];
-                  }
-               } else if(i >= count) {
-                  static const char *const modes[] = { "nonsense", "u+s", "4755" };
+      ApiPolicy policy;
+      assert(policy.ClearAllowedLocalDirs().ok());
+      assert(policy.AddAllowedLocalDir(root).ok());
+      policy.Seal();
+      LocalFsBackend plain(policy, a), checked(policy, a);
+      checked.RequireCanonicalCwd();
+      assert(checked.CheckCwd().ok() && checked.Resolve("f1", false, &resolved).ok());
+      join_path(p, root, "was-a");
+      assert(rename(a, p) == 0);
+      make_link("b", a);
+      assert(plain.CheckCwd().ok() && plain.Resolve("f1", false, &resolved).ok());
+      join_path(p, b, "f1");
+      const char *const operands[] = { "f1", ".", p.get(), "/etc" };
+      for(size_t i = 0; i < sizeof(operands) / sizeof(operands[0]); i++) {
+         const ApiStatus st = checked.Resolve(operands[i], false, &resolved);
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED && !strcmp(S(st.field), "cwd"));
+      }
+   }
+   remove_all(base);
+}
+
+// The session's own directory was replaced by a link after its cd. Both what the link leads
+// to and the name itself stay protected.
+static void test_given_cwd_local_swapped_session()
+{
+   static const struct {
+      const char *session, *moved, *link_to, *given, *victim;
+   } cases[] = {
+      // only the resolved form of the session's directory (a/b) refuses "b"
+      { "s", "was-s", "a/b", "a", "b" },
+      // only its text form (x/y) refuses "x": the resolved one is other/y
+      { "x/y", "x", "other", "", "x" },
+   };
+   static const given_t changes[] = { G_RM, G_RM_R, G_MV };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      xstring base, root, p, q, given;
+      make_base(base);
+      join_path(root, base, "root");
+      make_dir(root);
+      static const char *const dirs[] = { "s", "a", "a/b", "x", "x/y", "other", "other/y" };
+      for(size_t n = 0; n < sizeof(dirs) / sizeof(dirs[0]); n++) {
+         join_path(p, root, dirs[n]);
+         make_dir(p);
+      }
+      given.set(cases[i].given[0] ? under(root, cases[i].given) : root.get());
+      {
+         FsFixture f(root);
+         join_path(p, root, cases[i].session);
+         local_cd(f, p);
+         // "s" goes to "was-s"; for "x/y" its parent goes away
+         join_path(p, root, i == 0 ? "s" : "x");
+         join_path(q, root, i == 0 ? "was-s" : "was-x");
+         assert(rename(p, q) == 0);
+         make_link(cases[i].link_to, p);
+         const FileAccess::Path path(given);
+         FsStartOptions opt;
+         opt.cwd = &path;
+         for(size_t c = 0; c < sizeof(changes) / sizeof(changes[0]); c++) {
+            for(int v = 0; v < 2; v++) {
+               opt.validate_only = v != 0;
+               ApiFsOperation out;
+               const ApiStatus st = start_given(f.fs, f.sid, changes[c], cases[i].victim, "moved", &opt, &out);
+               if(st.code != LFTP_API_ERR_INVALID_ARGUMENT)
+                  (void)fprintf(stderr, "case %d change %d: %d %s\n", static_cast<int>(i), static_cast<int>(c),
+                                static_cast<int>(st.code), S(st.message));
+               assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+            }
+         }
+         assert(path_exists(under(given, cases[i].victim)));
+      }
+      remove_all(base);
+   }
+}
+
+// Every change with every operand, each on a tree of its own: validate-only answers as the
+// start at that moment does. What it accepts starts; what it refuses is refused alike.
+static void test_validate_only_local()
+{
+   enum { operand_count = 23 };
+   int refused = 0, accepted = 0;
+   for(int with_cwd = 0; with_cwd < 2; with_cwd++) {
+      for(int c = 0; c < G_COUNT; c++) {
+         const given_t g = static_cast<given_t>(c);
+         const bool two = g == G_MV || g == G_MMV || g == G_LN;
+         const bool mode = g == G_CHMOD || g == G_CHMOD_R;
+         const int variants = operand_count * (two ? 2 : 1) + (mode ? 3 : 0);
+         for(int i = 0; i < variants; i++) {
+            xstring base, root, a, b, other, p;
+            make_base(base);
+            given_tree(base, root);
+            join_path(a, root, "a");
+            join_path(b, root, "b");
+            join_path(other, base, "other");   // allowed, and above neither a nor b
+            make_dir(other);
+            // by "up" a name leads to a protected directory although its text does not say so
+            join_path(p, a, "up");
+            make_link("..", p);
+            join_path(p, b, "up");
+            make_link("..", p);
+            const char *const operands[] = { "", "file:x", "..", "../x", "~bob", ".", "/", "~", "f1", "d", "*",
+                                             "missing", "/etc", "/etc/passwd", root.get(), base.get(), a.get(),
+                                             b.get(), other.get(), "up", "up/a", "up/b", "up/b/f1" };
+            typedef char count_matches[sizeof(operands) / sizeof(operands[0]) == operand_count ? 1 : -1];
+            (void)sizeof(count_matches);
+            const char *x = i < operand_count * 2 ? operands[i % operand_count] : "f1";
+            const char *y = 0;
+            if(two) {
+               y = "other";
+               if(i >= operand_count) {
                   x = "f1";
-                  y = modes[i - count];
+                  y = operands[i % operand_count];
                }
+            } else if(i >= operand_count) {
+               static const char *const modes[] = { "nonsense", "u+s", "4755" };
+               x = "f1";
+               y = modes[i - operand_count];
+            }
+            {
+               const char *const roots[] = { root.get(), other.get() };
+               RootsFixture f(roots, 2, b);
+               const FileAccess::Path captured(a);
                FsStartOptions v;
                v.cwd = with_cwd ? &captured : 0;
                v.validate_only = true;
                FsStartOptions real = v;
                real.validate_only = false;
-               xarray_p<ApiFsOperation> &ops = local_operations(f.fs);
-               assert(ops.count() == 0);
                ApiFsOperation validated, started;
                const ApiStatus vs = start_given(f.fs, f.sid, g, x, y, &v, &validated);
                assert(!api_has(validated.op_id) && local_operations(f.fs).count() == 0);
-               // a start that is accepted here would change the tree: only refused ones are started
-               if(vs.ok()) {
-                  accepted++;
-                  continue;
-               }
                const ApiStatus rs = start_given(f.fs, f.sid, g, x, y, &real, &started);
                if(vs.code != rs.code || strcmp(S(vs.field), S(rs.field)) != 0 || strcmp(S(vs.message), S(rs.message)) != 0)
-                  (void)fprintf(stderr, "change %d \"%s\" \"%s\": validate %d \"%s\", start %d \"%s\"\n", c, x,
-                                y ? y : "", static_cast<int>(vs.code), S(vs.message), static_cast<int>(rs.code),
-                                S(rs.message));
+                  (void)fprintf(stderr, "cwd %d change %d \"%s\" \"%s\": validate %d \"%s\", start %d \"%s\"\n",
+                                with_cwd, c, x, y ? y : "", static_cast<int>(vs.code), S(vs.message),
+                                static_cast<int>(rs.code), S(rs.message));
                assert(vs.code == rs.code && !strcmp(S(vs.field), S(rs.field)) && !strcmp(S(vs.message), S(rs.message)));
-               refused++;
+               if(rs.ok()) {
+                  accepted++;
+                  assert(!strcmp(S(started.op_id), "f1"));   // the validation used no id
+                  (void)wait_op(f.fs, "f1");
+               } else {
+                  refused++;
+               }
             }
+            remove_all(base);
          }
       }
-      assert(refused > 100 && accepted > 20);
-      // nothing was changed, and no id was used
-      assert(path_exists(under(a, "f1")) && path_exists(under(b, "f1")) && path_exists(under(a, "d/x")));
-      const char *one[1] = { "f1" };
-      ApiFsOperation started;
-      const ApiStatus st = f.fs.StartRm(f.sid, rm_params(one, 1), &started);
-      assert(st.ok() && !strcmp(S(started.op_id), "f1"));
-      (void)wait_op(f.fs, "f1");
    }
-   remove_all(base);
+   assert(refused > 100 && accepted > 100);
 }
 
 // The second directory of the path rules, in the forms no mock server has.
@@ -7424,6 +7609,10 @@ static void test_given_cwd_rules()
       { "\\x", "/C:/a", "/C:/h", "/C:/x", LFTP_API_ERR_INVALID_ARGUMENT },
       { "C:/x/y", "/C:/a", "/C:/h", "/C:/x/y/z", LFTP_API_ERR_INVALID_ARGUMENT },
       { "B", "/C:/a", "/C:/h", "/C:/a/b", LFTP_API_ERR_INVALID_ARGUMENT },
+      // only the held directory is a Windows one: that mode applies, and "\\x" is rooted
+      { "\\x", "/a", "/h", "/C:/x/y", LFTP_API_ERR_INVALID_ARGUMENT },
+      // where the held directory is cannot be told
+      { "b", "/C:/a", "/C:/h", "/C:/x/y:z", LFTP_API_ERR_CONFLICT },
       // VMS: which of two directories holds the other cannot be seen
       { "b", "DISK$U:[A]", "DISK$U:[A]", "DISK$U:[A.B]", LFTP_API_ERR_CONFLICT },
       { "b", "DISK$U:[A]", "DISK$U:[H]", "DISK$U:[A]", LFTP_API_OK },
@@ -7536,6 +7725,9 @@ int main(int argc, char **argv)
    RUN(test_given_cwd_local);
    RUN(test_given_cwd_local_protected);
    RUN(test_given_cwd_local_refused);
+   RUN(test_given_cwd_local_unswapped);
+   RUN(test_given_cwd_backend);
+   RUN(test_given_cwd_local_swapped_session);
    RUN(test_validate_only_local);
    return 0;
 }

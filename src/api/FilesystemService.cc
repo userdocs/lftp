@@ -232,7 +232,15 @@ ApiStatus FilesystemService::MakeBackend(const char *session_id, const char *rem
       clone.unset();
       if(!api_has(cwd))
          return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "session has no working directory", "session_id");
-      backend = new LocalFsBackend(policy, cwd);
+      LocalFsBackend *local = new LocalFsBackend(policy, cwd);
+      backend = local;
+      if(given) {
+         // Here, so that no other rule answers first; Resolve() checks it again.
+         local->RequireCanonicalCwd();
+         st = local->CheckCwd();
+         if(!st.ok())
+            return st;
+      }
    } else {
       // A remote name may not carry a control character: the server would take it for a command.
       st = fs_check_operand(remote_text, false, field);

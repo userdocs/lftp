@@ -80,7 +80,7 @@ LocalFsBackend::LocalFsBackend(const ApiPolicy &pol, const char *session_cwd)
    : policy(pol), cwd(session_cwd), state(IDLE), list_itself(false), is_directory(false), dir(0), read_fd(-1), read_pos(0), set(0),
      next_max_entries(0), next_max_bytes(0), next_overhead(0),
      scan_max_entries(0), scan_max_bytes(0), scan_overhead(0), scan_count(0), scan_bytes(0),
-     scan_cut(false), scan_cut_bytes(false)
+     scan_cut(false), scan_cut_bytes(false), canonical_cwd(false)
 {
 }
 
@@ -158,7 +158,50 @@ void LocalFsBackend::GetLocation(xstring_c *cwd_out, xstring_c *home) const
    }
 }
 
+ApiStatus LocalFsBackend::CheckCwd() const
+{
+   if(!canonical_cwd)
+      return ApiStatus::Ok();
+   const ApiStatus denied = ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED,
+      "the given directory is not a canonical path: it is relative or reached through a link", "cwd");
+   const char *dir_text = api_nz(cwd.get());
+   if(dir_text[0] != '/')
+      return denied;
+   bool gone = false;
+   // `p` is at the "/" before each component; "/" itself has none
+   for(const char *p = dir_text; p[0] && dir_text[1];) {
+      const char *name = p + 1;
+      const size_t len = strcspn(name, "/");
+      if(len == 0 || (len <= 2 && strspn(name, ".") >= len))
+         return denied;
+      p = name + len;
+      if(gone)
+         continue;
+      xstring prefix;
+      prefix.nset(dir_text, static_cast<int>(p - dir_text));
+      struct stat sb;
+      if(lstat(prefix, &sb) != 0) {
+         // only a directory that is not there is left to the operand
+         if(errno != ENOENT && errno != ENOTDIR)
+            return denied;
+         gone = true;
+      } else if(S_ISLNK(sb.st_mode)) {
+         return denied;
+      }
+   }
+   return ApiStatus::Ok();
+}
+
 ApiStatus LocalFsBackend::Resolve(const char *operand, bool follow_leaf, xstring *resolved)
+{
+   const ApiStatus st = ResolveOperand(operand, follow_leaf, resolved);
+   // Checked after the resolution has read the directory, so that a link put in its place
+   // before that is seen. What is resolved by then is walked later without following links.
+   const ApiStatus given = CheckCwd();
+   return given.ok() ? st : given;
+}
+
+ApiStatus LocalFsBackend::ResolveOperand(const char *operand, bool follow_leaf, xstring *resolved) const
 {
    ApiStatus st = fs_check_operand(operand, true, "path");
    if(!st.ok())
