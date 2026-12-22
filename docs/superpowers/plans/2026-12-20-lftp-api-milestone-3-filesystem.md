@@ -965,7 +965,7 @@ Four leaks exist today:
 
 - [x] **Step 5: Commit** — `feat(api): expose cat and filesystem mutations through the C ABI`
 
-- [ ] **Step 6: Milestone review.** Fix Critical and Important findings in fresh fix rounds, then set Milestone 3 to complete in `STATUS.md` and add the carry-forwards below.
+- [x] **Step 6: Milestone review.** Fix Critical and Important findings in fresh fix rounds, then set Milestone 3 to complete in `STATUS.md` and add the carry-forwards below.
 
 ---
 
