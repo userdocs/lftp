@@ -2547,6 +2547,1082 @@ static void test_a_job_behind_a_verifying_one_starts_at_the_next_tick()
    CHECK(f.Wait(first).state == LFTP_API_JOB_DONE && f.Wait(second).state == LFTP_API_JOB_DONE);
 }
 
+// ---- typed queues ------------------------------------------------------------
+
+static xarray_p<ApiQueueInfo> &queue_list()
+{
+   static xarray_p<ApiQueueInfo> pool[4];
+   static unsigned used;
+   return pool[used++ % 4];
+}
+
+static void new_queue(JobFx &f, xstring &qid, int parallel = 0, bool frozen = false)
+{
+   ApiQueueInfo info;
+   CHECK(f.jobs.CreateQueue("", parallel, frozen, &info).ok());
+   qid.set(S(info.id));
+}
+
+static void sleep_action(lftp_api_action_t &a, long long ms)
+{
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_SLEEP;
+   a.params.sleep.duration_ms = ms;
+}
+
+static void add_item(JobFx &f, const char *qid, const lftp_api_action_t &a, xstring &id, long position)
+{
+   ApiJobInfo info;
+   const ApiStatus st = f.jobs.AddItem(qid, &a, position, &info);
+   if(!st.ok())
+      (void)fprintf(stderr, "AddItem: %d %s\n", static_cast<int>(st.code), S(st.message));
+   CHECK(st.ok() && info.state == LFTP_API_JOB_WAITING && !strcmp(S(info.queue_id), qid));
+   id.set(S(info.id));
+}
+
+static void add_sleep(JobFx &f, const char *qid, long long ms, xstring &id, long position = -1)
+{
+   lftp_api_action_t a;
+   sleep_action(a, ms);
+   add_item(f, qid, a, id, position);
+}
+
+// mkdir of one path in the file: session's directory.
+static void add_mkdir(JobFx &f, const char *qid, const char *path, xstring &id, long position = -1)
+{
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_MKDIR;
+   a.session_id = f.sid;
+   a.params.paths.paths = &path;
+   a.params.paths.path_count = 1;
+   add_item(f, qid, a, id, position);
+}
+
+// rm of one path on `session` (0: the file: session in "a").
+static void add_rm(JobFx &f, const char *qid, const char *path, xstring &id, const char *session = 0)
+{
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.session_id = session ? session : f.sid.get();
+   a.params.rm.paths = &path;
+   a.params.rm.path_count = 1;
+   add_item(f, qid, a, id, -1);
+}
+
+// The ids of the waiting items, in order.
+static void expect_items(JobFx &f, const char *qid, const char *want)
+{
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListItems(qid, 0, 10000, list).ok());
+   xstring got;
+   got.set("");
+   for(int i = 0; i < list.count(); i++) {
+      CHECK(list[i]->state == LFTP_API_JOB_WAITING && !strcmp(S(list[i]->queue_id), qid));
+      got.appendf("%s%s", i ? " " : "", S(list[i]->id));
+   }
+   if(strcmp(got, want) != 0) {
+      (void)fprintf(stderr, "items of %s \"%s\"\nwanted \"%s\"\n", qid, got.get(), want);
+      exit(1);
+   }
+}
+
+static void expect_queue(JobFx &f, const char *qid, long waiting, long active)
+{
+   ApiQueueInfo info;
+   CHECK(f.jobs.GetQueue(qid, &info).ok());
+   if(info.waiting != waiting || info.active != active) {
+      (void)fprintf(stderr, "%s: waiting %ld active %ld, wanted %ld %ld\n", qid, info.waiting, info.active,
+                    waiting, active);
+      exit(1);
+   }
+}
+
+// The queue.updated events after `cursor`, as "id text items_total;".
+static void expect_queue_events(JobFx &f, unsigned long long &cursor, const char *want)
+{
+   ReadResult r(f.events, cursor, API_EVENT_QUEUE_UPDATED, 10000);
+   CHECK(r.code == LFTP_API_OK && r.lost == 0);
+   cursor = r.next;
+   xstring got;
+   got.set("");
+   for(int i = 0; i < r.ev.count(); i++)
+      got.appendf("%s %s %lld;", S(r.ev[i]->subject_id), S(r.ev[i]->text), r.ev[i]->items_total);
+   if(strcmp(got, want) != 0) {
+      (void)fprintf(stderr, "queue events \"%s\"\nwanted \"%s\"\n", got.get(), want);
+      exit(1);
+   }
+}
+
+static void test_queues_are_created_listed_and_deleted()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   unsigned long long cursor = 0;
+   ApiQueueInfo info;
+   CHECK(f.jobs.CreateQueue("first", 0, false, &info).ok());
+   CHECK(!strcmp(S(info.id), "queue-1") && !strcmp(S(info.name), "first"));
+   CHECK(info.parallel == 1 && !info.frozen && info.waiting == 0 && info.active == 0);
+   CHECK(f.jobs.CreateQueue(info.name, 16, true, &info).ok());     // the name points into *out
+   CHECK(!strcmp(S(info.id), "queue-2") && !strcmp(S(info.name), "first") && info.parallel == 16 && info.frozen);
+   CHECK(f.jobs.GetQueue(info.id, &info).ok() && !strcmp(S(info.id), "queue-2") && info.frozen);
+   xarray_p<ApiQueueInfo> &list = queue_list();
+   CHECK(f.jobs.ListQueues(list).ok() && list.count() == 2);
+   CHECK(!strcmp(S(list[0]->id), "queue-1") && !strcmp(S(list[1]->id), "queue-2"));
+   expect_queue_events(f, cursor, "queue-1 created 0;queue-2 created 0;");
+
+   expect_error(f.jobs.CreateQueue("x", 17, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "parallel");
+   expect_error(f.jobs.CreateQueue("x", -1, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "parallel");
+   CHECK(!*S(info.id));
+   xstring name;
+   append_times(name, "n", 256);
+   CHECK(f.jobs.CreateQueue(name, 1, false, &info).ok() && !strcmp(S(info.name), name));
+   name.append('n');
+   expect_error(f.jobs.CreateQueue(name, 1, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "name");
+   expect_error(f.jobs.CreateQueue("a\nb", 1, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "name");
+   expect_error(f.jobs.CreateQueue("a\x7f", 1, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "name");
+   CHECK(f.jobs.CreateQueue(0, 1, false, &info).ok() && !*S(info.name));
+   CHECK(!strcmp(S(info.id), "queue-4"));
+
+   expect_error(f.jobs.GetQueue(0, &info), LFTP_API_ERR_INVALID_ARGUMENT, "queue_id");
+   expect_error(f.jobs.GetQueue("queue-99", &info), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.FreezeQueue("queue-99"), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.StartQueue("queue-99"), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.SetParallel("queue-99", 1), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.SetParallel("queue-1", 0), LFTP_API_ERR_INVALID_ARGUMENT, "parallel");
+   expect_error(f.jobs.SetParallel("queue-1", 17), LFTP_API_ERR_INVALID_ARGUMENT, "parallel");
+   (void)f.Events();
+   cursor = f.events.LastSeq();
+   CHECK(f.jobs.FreezeQueue("queue-1").ok());
+   CHECK(f.jobs.GetQueue("queue-1", &info).ok() && info.frozen);
+   CHECK(f.jobs.StartQueue("queue-1").ok());
+   CHECK(f.jobs.SetParallel("queue-1", 2).ok());
+   CHECK(f.jobs.GetQueue("queue-1", &info).ok() && !info.frozen && info.parallel == 2);
+   CHECK(f.jobs.DeleteQueue("queue-1").ok());
+   expect_queue_events(f, cursor,
+                       "queue-1 frozen 0;queue-1 started 0;queue-1 parallel 0;queue-1 deleted 0;");
+   expect_error(f.jobs.DeleteQueue("queue-1"), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.GetQueue("queue-1", &info), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   CHECK(f.jobs.CreateQueue("", 0, false, &info).ok() && !strcmp(S(info.id), "queue-5"));
+
+   for(int i = 4; i < 64; i++)
+      CHECK(f.jobs.CreateQueue("", 0, false, &info).ok());
+   expect_error(f.jobs.CreateQueue("", 0, false, &info), LFTP_API_ERR_RATE_LIMITED, "name");
+   CHECK(f.jobs.ListQueues(list).ok() && list.count() == 64);
+   CHECK(f.jobs.DeleteQueue("queue-2").ok());
+   CHECK(f.jobs.CreateQueue("", 0, false, &info).ok());
+}
+
+// The ids of the jobs that went to RUNNING since `cursor`, in order.
+static void add_started(JobFx &f, unsigned long long &cursor, xstring &out)
+{
+   ReadResult r(f.events, cursor, API_EVENT_JOB_STATE_CHANGED, 10000);
+   CHECK(r.code == LFTP_API_OK && r.lost == 0);
+   cursor = r.next;
+   for(int i = 0; i < r.ev.count(); i++) {
+      if(!strcmp(S(r.ev[i]->text), "running"))
+         out.appendf("%s ", S(r.ev[i]->subject_id));
+   }
+}
+
+static void test_queue_items_run_in_order()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   unsigned long long cursor = 0, started_cursor = 0;
+   xstring q, n1, n2, n3, n4, n5;
+   new_queue(f, q);
+   add_mkdir(f, q, "n1", n1);
+   add_mkdir(f, q, "n2", n2);
+   add_mkdir(f, q, "n3", n3, 0);
+   add_mkdir(f, q, "n4", n4, 1);
+   add_mkdir(f, q, "n5", n5, 99);
+   expect_items(f, q, "job-3 job-4 job-1 job-2 job-5");
+   expect_queue(f, q, 5, 0);
+   // adding starts nothing
+   CHECK(f.Operations() == 0 && !exists(f.a, "n3") && f.jobs.NextWaitMs() > 0 && f.jobs.NextWaitMs() <= 100);
+   expect_queue_events(f, cursor,
+                       "queue-1 created 0;queue-1 item_added 1;queue-1 item_added 2;queue-1 item_added 3;"
+                       "queue-1 item_added 4;queue-1 item_added 5;");
+
+   xarray_p<ApiJobInfo> &list = job_list();
+   CHECK(f.jobs.ListItems(q, 1, 2, list).ok() && list.count() == 2);
+   CHECK(!strcmp(S(list[0]->id), "job-4") && !strcmp(S(list[1]->id), "job-1"));
+   CHECK(f.jobs.ListItems(q, 0, 0, list).ok() && list.count() == 5);
+   CHECK(f.jobs.ListItems(q, 10, 0, list).ok() && list.count() == 0);
+   expect_error(f.jobs.ListItems(q, -1, 0, list), LFTP_API_ERR_INVALID_ARGUMENT, "offset");
+   expect_error(f.jobs.ListItems(q, 0, -1, list), LFTP_API_ERR_INVALID_ARGUMENT, "max_count");
+   expect_error(f.jobs.ListItems("queue-9", 0, 0, list), LFTP_API_ERR_NOT_FOUND, "queue_id");
+
+   lftp_api_action_t a;
+   sleep_action(a, 0);
+   ApiJobInfo info;
+   expect_error(f.jobs.AddItem(q, &a, -2, &info), LFTP_API_ERR_INVALID_ARGUMENT, "position");
+   expect_error(f.jobs.AddItem("queue-9", &a, -1, &info), LFTP_API_ERR_NOT_FOUND, "queue_id");
+   expect_error(f.jobs.AddItem(0, &a, -1, &info), LFTP_API_ERR_INVALID_ARGUMENT, "queue_id");
+   expect_error(f.jobs.AddItem(q, 0, -1, &info), LFTP_API_ERR_INVALID_ARGUMENT, "action");
+   const char *url = "ftp://host/x";
+   a.kind = LFTP_API_ACTION_FS_MKDIR;
+   a.session_id = f.sid;
+   a.params.paths.paths = &url;
+   a.params.paths.path_count = 1;
+   a.params.paths.parents = 0;
+   CHECK(!f.jobs.AddItem(q, &a, -1, &info).ok() && !*S(info.id));
+   CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 5);
+   expect_queue_events(f, cursor, "");
+
+   xstring order;
+   order.set("");
+   for(int i = 0; i < 10000 && !is_final(f.State(n5)); i++) {
+      f.Step();
+      ApiQueueInfo qi;
+      CHECK(f.jobs.GetQueue(q, &qi).ok() && qi.active <= 1);
+      add_started(f, started_cursor, order);
+   }
+   CHECK(!strcmp(order, "job-3 job-4 job-1 job-2 job-5 "));
+   expect_queue(f, q, 0, 0);
+   const xstring *const ids[] = { &n1, &n2, &n3, &n4, &n5 };
+   for(int i = 0; i < 5; i++) {
+      CHECK(f.State(*ids[i]) == LFTP_API_JOB_DONE && !strcmp(S(f.Job(*ids[i]).queue_id), q));
+      xstring dir;
+      dir.setf("n%d", i + 1);
+      CHECK(exists(f.a, dir));
+   }
+   expect_queue_events(f, cursor,
+                       "queue-1 item_removed 4;queue-1 item_removed 3;queue-1 item_removed 2;"
+                       "queue-1 item_removed 1;queue-1 item_removed 0;");
+   CHECK(f.jobs.NextWaitMs() == -1);
+
+   // the queue id may point into *out
+   CHECK(f.jobs.GetJob(n1, &info).ok());
+   sleep_action(a, 0);
+   CHECK(f.jobs.AddItem(info.queue_id, &a, -1, &info).ok() && !strcmp(S(info.queue_id), q));
+}
+
+static void test_queue_items_move_delete_and_kill()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   xstring q1, q2, s1, s2, s3, s4;
+   new_queue(f, q1, 0, true);
+   new_queue(f, q2, 0, true);
+   add_sleep(f, q1, 1000, s1);
+   add_sleep(f, q1, 1000, s2);
+   add_sleep(f, q1, 1000, s3);
+   add_sleep(f, q2, 1000, s4);
+   unsigned long long cursor = f.events.LastSeq();
+   CHECK(f.jobs.MoveItem(s3, 0, 0).ok());
+   expect_items(f, q1, "job-3 job-1 job-2");
+   CHECK(f.jobs.MoveItem(s3, "", -1).ok());
+   expect_items(f, q1, "job-1 job-2 job-3");
+   // the position is the one it has afterwards
+   CHECK(f.jobs.MoveItem(s1, q1, 1).ok());
+   expect_items(f, q1, "job-2 job-1 job-3");
+   expect_queue_events(f, cursor, "queue-1 item_moved 3;queue-1 item_moved 3;queue-1 item_moved 3;");
+   CHECK(f.jobs.MoveItem(s1, q2, 0).ok());
+   expect_items(f, q1, "job-2 job-3");
+   expect_items(f, q2, "job-1 job-4");
+   CHECK(!strcmp(S(f.Job(s1).queue_id), q2) && f.State(s1) == LFTP_API_JOB_WAITING);
+   expect_queue_events(f, cursor, "queue-1 item_moved 2;queue-2 item_moved 2;");
+   CHECK(f.jobs.MoveItem(s2, q1, 5).ok());
+   expect_items(f, q1, "job-3 job-2");
+
+   expect_error(f.jobs.MoveItem(s2, 0, -2), LFTP_API_ERR_INVALID_ARGUMENT, "position");
+   expect_error(f.jobs.MoveItem(s2, "queue-9", -1), LFTP_API_ERR_NOT_FOUND, "to_queue_id");
+   expect_error(f.jobs.MoveItem("job-99", 0, -1), LFTP_API_ERR_NOT_FOUND, "job_id");
+   expect_error(f.jobs.MoveItem(0, 0, -1), LFTP_API_ERR_INVALID_ARGUMENT, "job_id");
+   expect_error(f.jobs.DeleteItem("job-99"), LFTP_API_ERR_NOT_FOUND, "job_id");
+   expect_items(f, q1, "job-3 job-2");
+
+   expect_error(f.jobs.SuspendJob(s2), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.ResumeJob(s2), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.ReleaseJob(s2), LFTP_API_ERR_CONFLICT, "job_id");
+   cursor = f.events.LastSeq();
+   CHECK(f.jobs.DeleteItem(s4).ok());
+   CHECK(f.State(s4) == LFTP_API_JOB_CANCELLED && f.Job(s4).start_ms == -1 && f.Job(s4).end_ms >= 0);
+   CHECK(!strcmp(S(f.Job(s4).queue_id), q2));
+   expect_items(f, q2, "job-1");
+   expect_error(f.jobs.DeleteItem(s4), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.MoveItem(s4, q1, -1), LFTP_API_ERR_CONFLICT, "job_id");
+   CHECK(f.jobs.KillJob(s1).ok() && f.State(s1) == LFTP_API_JOB_CANCELLED);
+   expect_items(f, q2, "");
+   expect_queue(f, q2, 0, 0);
+   expect_queue_events(f, cursor, "queue-2 item_removed 1;queue-2 item_removed 0;");
+   CHECK(f.jobs.ReleaseJob(s4).ok());
+
+   // running, suspended and ended items cannot be moved or deleted
+   CHECK(f.jobs.StartQueue(q1).ok());
+   f.Step();
+   CHECK(f.State(s3) == LFTP_API_JOB_RUNNING);
+   expect_error(f.jobs.MoveItem(s3, q2, -1), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.DeleteItem(s3), LFTP_API_ERR_CONFLICT, "job_id");
+   CHECK(f.jobs.SuspendJob(s3).ok());
+   expect_error(f.jobs.MoveItem(s3, q2, -1), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.DeleteItem(s3), LFTP_API_ERR_CONFLICT, "job_id");
+   CHECK(f.jobs.ResumeJob(s3).ok());
+
+   // nor direct jobs that wait
+   xstring ops[16], direct;
+   f.Fill(ops);
+   f.Rm("f1", direct);
+   CHECK(f.State(direct) == LFTP_API_JOB_WAITING);
+   expect_error(f.jobs.MoveItem(direct, q2, -1), LFTP_API_ERR_CONFLICT, "job_id");
+   expect_error(f.jobs.DeleteItem(direct), LFTP_API_ERR_CONFLICT, "job_id");
+}
+
+// An item keeps its session and the directory of the time it was added.
+static void test_a_queue_item_keeps_its_directory()
+{
+   JobFx f;
+   xstring q1, q2, x;
+   new_queue(f, q1, 0, true);
+   new_queue(f, q2);
+   add_rm(f, q1, "x.o", x);
+   f.Cd(f.b);
+   CHECK(f.jobs.MoveItem(x, q2, -1).ok());
+   CHECK(!strcmp(S(f.Job(x).session_id), f.sid));
+   CHECK(f.Wait(x).state == LFTP_API_JOB_DONE);
+   CHECK(!exists(f.a, "x.o") && exists(f.b, "x.o"));
+}
+
+// The next item would start in this very step: what is done with it before that
+// counts. A directory that was made twice would fail the second time.
+static void test_a_queue_item_changed_in_the_step_of_its_start()
+{
+   for(int what = 0; what < 5; what++) {
+      JobFx f;
+      CHECK(f.events.Enable(API_EVENT_ALL).ok());
+      unsigned long long cursor = 0;
+      xstring q, other, one, two, three, order;
+      new_queue(f, q);
+      new_queue(f, other, 0, true);
+      add_mkdir(f, q, "one", one);
+      add_mkdir(f, q, "two", two);
+      add_mkdir(f, q, "three", three);
+      f.Step();
+      CHECK(f.State(one) == LFTP_API_JOB_RUNNING);
+      end_operation(f, one);
+      CHECK(f.State(one) == LFTP_API_JOB_RUNNING && f.State(two) == LFTP_API_JOB_WAITING);
+      switch(what) {
+      case 0: CHECK(f.jobs.DeleteItem(two).ok()); break;
+      case 1: CHECK(f.jobs.KillJob(two).ok()); break;
+      case 2: CHECK(f.jobs.MoveItem(two, 0, -1).ok()); break;
+      case 3: CHECK(f.jobs.MoveItem(two, other, -1).ok()); break;
+      default: CHECK(f.jobs.FreezeQueue(q).ok()); break;
+      }
+      f.Pump(200);
+      order.set("");
+      add_started(f, cursor, order);
+      CHECK(f.State(one) == LFTP_API_JOB_DONE && exists(f.a, "one"));
+      if(what < 2) {
+         CHECK(!strcmp(order, "job-1 job-3 "));
+         CHECK(f.State(two) == LFTP_API_JOB_CANCELLED && !exists(f.a, "two"));
+         CHECK(f.State(three) == LFTP_API_JOB_DONE && exists(f.a, "three"));
+      } else if(what == 2) {
+         CHECK(!strcmp(order, "job-1 job-3 job-2 "));
+         CHECK(f.State(two) == LFTP_API_JOB_DONE && exists(f.a, "two"));
+      } else if(what == 3) {
+         CHECK(!strcmp(order, "job-1 job-3 "));
+         CHECK(f.State(two) == LFTP_API_JOB_WAITING && !exists(f.a, "two"));
+         CHECK(f.jobs.StartQueue(other).ok());
+         CHECK(f.Wait(two).state == LFTP_API_JOB_DONE && exists(f.a, "two"));
+         add_started(f, cursor, order);
+         CHECK(!strcmp(order, "job-1 job-3 job-2 "));
+      } else {
+         CHECK(!strcmp(order, "job-1 "));
+         CHECK(!exists(f.a, "two") && !exists(f.a, "three"));
+         expect_items(f, q, "job-2 job-3");
+      }
+      CHECK(f.Operations() == 0);
+   }
+   // taken back before any step
+   JobFx f;
+   xstring q, id;
+   new_queue(f, q);
+   add_mkdir(f, q, "never", id);
+   CHECK(f.jobs.DeleteItem(id).ok());
+   f.Pump(20);
+   CHECK(!exists(f.a, "never") && f.Operations() == 0 && f.jobs.NextWaitMs() == -1);
+}
+
+static void test_queue_freeze_and_parallel()
+{
+   JobFx f;
+   xstring q, ids[5];
+   new_queue(f, q, 3);
+   for(int i = 0; i < 5; i++)
+      add_sleep(f, q, 1000, ids[i]);
+   f.Step();
+   expect_queue(f, q, 2, 3);
+   CHECK(f.State(ids[2]) == LFTP_API_JOB_RUNNING && f.State(ids[3]) == LFTP_API_JOB_WAITING);
+   CHECK(f.jobs.NextWaitMs() == 1000);     // nothing can start before a place is free
+   // a suspended job keeps its place
+   CHECK(f.jobs.SuspendJob(ids[0]).ok());
+   f.Step();
+   expect_queue(f, q, 2, 3);
+   // lowering the number stops nothing
+   CHECK(f.jobs.SetParallel(q, 1).ok());
+   expect_queue(f, q, 2, 3);
+   f.clock.mono += 1000;
+   f.Step();
+   CHECK(f.State(ids[1]) == LFTP_API_JOB_DONE && f.State(ids[2]) == LFTP_API_JOB_DONE);
+   expect_queue(f, q, 2, 1);        // the suspended one holds the only place
+   CHECK(f.jobs.NextWaitMs() == -1);
+   CHECK(f.jobs.ResumeJob(ids[0]).ok());
+   expect_queue(f, q, 2, 1);
+   f.clock.mono += 1000;
+   f.Step();
+   CHECK(f.State(ids[0]) == LFTP_API_JOB_DONE && f.State(ids[3]) == LFTP_API_JOB_RUNNING);
+   expect_queue(f, q, 1, 1);
+   // a freeze lets what runs finish
+   CHECK(f.jobs.FreezeQueue(q).ok());
+   f.clock.mono += 1000;
+   f.Step();
+   CHECK(f.State(ids[3]) == LFTP_API_JOB_DONE && f.State(ids[4]) == LFTP_API_JOB_WAITING);
+   expect_queue(f, q, 1, 0);
+   CHECK(f.jobs.NextWaitMs() == -1);
+   CHECK(f.jobs.StartQueue(q).ok());
+   CHECK(f.jobs.NextWaitMs() > 0 && f.jobs.NextWaitMs() <= 100);
+   f.Step();
+   CHECK(f.State(ids[4]) == LFTP_API_JOB_RUNNING);
+   // raising it starts more at the next step
+   CHECK(f.jobs.SetParallel(q, 2).ok());
+   add_sleep(f, q, 1000, ids[0]);
+   CHECK(f.State(ids[0]) == LFTP_API_JOB_WAITING);
+   f.Step();
+   CHECK(f.State(ids[0]) == LFTP_API_JOB_RUNNING);
+}
+
+static void test_queue_goes_on_after_failed_and_cancelled_items()
+{
+   {
+      JobFx f;
+      xstring q, bad, f1, sleep, f2;
+      new_queue(f, q);
+      add_rm(f, q, "nothing", bad);
+      add_rm(f, q, "f1", f1);
+      add_sleep(f, q, 100000, sleep);
+      add_rm(f, q, "f2", f2);
+      CHECK(f.Wait(bad).state == LFTP_API_JOB_FAILED);
+      CHECK(f.Wait(f1).state == LFTP_API_JOB_DONE);
+      f.Pump(3);
+      CHECK(f.State(sleep) == LFTP_API_JOB_RUNNING && f.State(f2) == LFTP_API_JOB_WAITING);
+      CHECK(f.jobs.KillJob(sleep).ok());
+      CHECK(f.Wait(f2).state == LFTP_API_JOB_DONE);
+      CHECK(!exists(f.a, "f1") && !exists(f.a, "f2"));
+      expect_queue(f, q, 0, 0);
+   }
+   // one that is refused when it is its turn
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   unsigned long long cursor = 0;
+   xstring q, refused_item, next, moved;
+   new_queue(f, q);
+   add_rm(f, q, "f1", refused_item);
+   add_sleep(f, q, 0, next);
+   join_path(moved, f.root, "moved");
+   CHECK(rename(f.a, moved) == 0 && symlink("b", f.a) == 0);
+   f.Step();
+   CHECK(f.State(refused_item) == LFTP_API_JOB_FAILED);
+   CHECK(f.Job(refused_item).error_code == LFTP_API_ERR_POLICY_DENIED && f.Job(refused_item).start_ms == -1);
+   CHECK(f.State(next) == LFTP_API_JOB_DONE && exists(f.b, "f1"));
+   expect_queue(f, q, 0, 0);
+   expect_queue_events(f, cursor,
+                       "queue-1 created 0;queue-1 item_added 1;queue-1 item_added 2;"
+                       "queue-1 item_removed 1;queue-1 item_removed 0;");
+}
+
+static void test_the_operation_limit_makes_a_queue_wait()
+{
+   JobFx f;
+   xstring q, other, ops[16], first, behind, theirs;
+   new_queue(f, q, 16);
+   new_queue(f, other);
+   f.Fill(ops);
+   add_rm(f, q, "f1", first);
+   add_sleep(f, q, 0, behind);
+   add_sleep(f, other, 0, theirs);
+   f.jobs.Tick();
+   // the head waits and holds back its queue, not the other one
+   CHECK(f.State(first) == LFTP_API_JOB_WAITING && f.State(behind) == LFTP_API_JOB_WAITING);
+   CHECK(f.State(theirs) == LFTP_API_JOB_DONE);
+   CHECK(f.jobs.NextWaitMs() > 0 && f.jobs.NextWaitMs() <= 100);
+   expect_items(f, q, "job-1 job-2");
+   CHECK(f.fs.CancelOperation(ops[0]).ok());
+   f.jobs.Tick();
+   CHECK(f.State(first) == LFTP_API_JOB_RUNNING && f.State(behind) == LFTP_API_JOB_DONE);
+   CHECK(f.Wait(first).state == LFTP_API_JOB_DONE && !exists(f.a, "f1"));
+}
+
+// Places for operations come free one at a time: every queue and the direct jobs
+// get one in turn.
+static void test_queues_take_turns()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   unsigned long long cursor = 0;
+   xstring ops[16], a, b, direct[3], in_a[3], in_b[3], order;
+   new_queue(f, a, 16);
+   new_queue(f, b, 16);
+   f.Fill(ops);
+   for(int i = 0; i < 3; i++)
+      f.Rm("f1", direct[i]);
+   for(int i = 0; i < 3; i++)
+      add_rm(f, a, "f1", in_a[i]);
+   for(int i = 0; i < 3; i++)
+      add_rm(f, b, "f1", in_b[i]);
+   f.jobs.Tick();
+   f.jobs.Tick();
+   order.set("");
+   add_started(f, cursor, order);
+   CHECK(!strcmp(order, ""));
+   for(int i = 0; i < 6; i++) {
+      CHECK(f.fs.CancelOperation(ops[i]).ok());
+      f.jobs.Tick();
+   }
+   add_started(f, cursor, order);
+   CHECK(!strcmp(order, "job-1 job-4 job-7 job-2 job-5 job-8 "));
+}
+
+static void test_a_verifying_session_holds_back_its_queue()
+{
+   MockFtpServer srv;
+   add_remote_files(srv);
+   srv.tree.AddDir("/home/alice/dir");
+   srv.tree.AddFile("/home/alice/dir/x", "2");
+   JobFx f;
+   f.server = &srv;
+   xstring sid, q, other, first, behind, theirs;
+   open_job_ftp(f, sid);
+   new_queue(f, q, 16);
+   new_queue(f, other);
+   add_rm(f, q, "x", first, sid);
+   add_sleep(f, q, 0, behind);
+   add_sleep(f, other, 0, theirs);
+   ApiSessionInfo info;
+   CHECK(f.sessions.ChangeRemoteDir(sid, "dir", true, &info).ok() && info.state == LFTP_API_SESSION_VERIFYING);
+   const char *path = "y";
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_FS_RM;
+   a.session_id = sid;
+   a.params.rm.paths = &path;
+   a.params.rm.path_count = 1;
+   ApiJobInfo ji;
+   CHECK(f.jobs.AddItem(q, &a, -1, &ji).code == LFTP_API_ERR_CONFLICT);
+   f.jobs.Tick();
+   CHECK(f.State(first) == LFTP_API_JOB_WAITING && f.State(behind) == LFTP_API_JOB_WAITING);
+   CHECK(f.State(theirs) == LFTP_API_JOB_DONE);
+   CHECK(f.jobs.NextWaitMs() > 0 && f.jobs.NextWaitMs() <= 100);
+   CHECK(f.Wait(first).state == LFTP_API_JOB_DONE && f.Wait(behind).state == LFTP_API_JOB_DONE);
+   // the directory of the time it was added
+   CHECK(!srv.tree.Find("/home/alice/x") && srv.tree.Find("/home/alice/dir/x"));
+}
+
+static void test_deleting_a_queue()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   xstring q, ids[4];
+   new_queue(f, q, 2);
+   for(int i = 0; i < 4; i++)
+      add_sleep(f, q, 1000, ids[i]);
+   f.Step();
+   CHECK(f.jobs.SuspendJob(ids[1]).ok());
+   unsigned long long cursor = f.events.LastSeq();
+   CHECK(f.jobs.DeleteQueue(q).ok());
+   expect_queue_events(f, cursor, "queue-1 deleted 0;");
+   CHECK(f.State(ids[0]) == LFTP_API_JOB_RUNNING && f.State(ids[1]) == LFTP_API_JOB_SUSPENDED);
+   CHECK(f.State(ids[2]) == LFTP_API_JOB_CANCELLED && f.State(ids[3]) == LFTP_API_JOB_CANCELLED);
+   for(int i = 0; i < 4; i++)
+      CHECK(!strcmp(S(f.Job(ids[i]).queue_id), q));
+   expect_error(f.jobs.MoveItem(ids[0], 0, -1), LFTP_API_ERR_CONFLICT, "job_id");
+   CHECK(f.jobs.ResumeJob(ids[1]).ok());
+   f.clock.mono += 1000;
+   f.Step();
+   CHECK(f.State(ids[0]) == LFTP_API_JOB_DONE && f.State(ids[1]) == LFTP_API_JOB_DONE);
+   expect_queue_events(f, cursor, "");
+   CHECK(f.jobs.NextWaitMs() == -1);
+}
+
+static void test_release_session_cancels_queue_items()
+{
+   JobFx f;
+   ApiSessionOpenParams p;
+   xstring url;
+   url.setf("file://%s", f.b.get());
+   p.url_or_host.set(url);
+   ApiSessionInfo other_info;
+   CHECK(f.sessions.OpenSession(p, &other_info).ok());
+   xstring other;
+   other.set(S(other_info.session_id));
+
+   xstring q1, q2, i1, i2, i3, i4, i5, i6;
+   new_queue(f, q1, 0, true);
+   new_queue(f, q2, 0, true);
+   add_rm(f, q1, "f1", i1);
+   add_rm(f, q1, "f1", i2, other);
+   add_rm(f, q1, "f2", i3);
+   add_sleep(f, q1, 0, i4);
+   add_rm(f, q1, "f2", i5, other);
+   add_rm(f, q2, "x.o", i6);
+   f.jobs.ReleaseSession(f.sid);
+   CHECK(f.State(i1) == LFTP_API_JOB_CANCELLED && f.State(i3) == LFTP_API_JOB_CANCELLED);
+   CHECK(f.State(i6) == LFTP_API_JOB_CANCELLED);
+   expect_items(f, q1, "job-2 job-4 job-5");
+   expect_queue(f, q1, 3, 0);
+   expect_queue(f, q2, 0, 0);
+}
+
+static void test_queue_limits()
+{
+   {
+      JobQueueService::Limits limits;
+      limits.queue_items = 3;
+      limits.queues = 2;
+      JobFx f(limits);
+      xstring q1, q2, ids[3];
+      new_queue(f, q1);
+      new_queue(f, q2);
+      ApiQueueInfo qi;
+      expect_error(f.jobs.CreateQueue("", 0, false, &qi), LFTP_API_ERR_RATE_LIMITED, "name");
+      add_sleep(f, q1, 0, ids[0]);
+      add_sleep(f, q1, 0, ids[1]);
+      add_sleep(f, q2, 0, ids[2]);
+      lftp_api_action_t a;
+      sleep_action(a, 0);
+      ApiJobInfo info;
+      expect_error(f.jobs.AddItem(q2, &a, -1, &info), LFTP_API_ERR_RATE_LIMITED, "queue_id");
+      CHECK(!*S(info.id));
+      CHECK(f.jobs.DeleteItem(ids[0]).ok());
+      add_sleep(f, q2, 0, ids[0]);
+      f.Step();                       // started items no longer wait
+      add_sleep(f, q2, 0, ids[0]);
+      add_sleep(f, q2, 0, ids[1]);
+   }
+   {
+      // the parameters of waiting items count
+      ActionFx probe;
+      lftp_api_action_t a;
+      sleep_action(a, 1000);
+      Ref<ApiAction> act;
+      CHECK(ApiAction::Create(&a, probe.fs, probe.sessions, &act).ok());
+      JobQueueService::Limits limits;
+      limits.param_bytes = 2 * act->ParamBytes();
+      JobFx f(limits);
+      xstring q, one, two;
+      new_queue(f, q, 0, true);
+      add_sleep(f, q, 1000, one);
+      add_sleep(f, q, 1000, two);
+      ApiJobInfo info;
+      expect_error(f.jobs.AddItem(q, &a, -1, &info), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
+      expect_error(f.jobs.StartJob(&a, &info), LFTP_API_ERR_PAYLOAD_TOO_LARGE, "params");
+      CHECK(f.jobs.DeleteItem(one).ok());
+      add_sleep(f, q, 1000, one);
+      CHECK(f.jobs.DeleteQueue(q).ok());
+      CHECK(f.jobs.StartJob(&a, &info).ok() && f.jobs.StartJob(&a, &info).ok());
+   }
+   {
+      // waiting items are not active jobs; a queue waits for the limit of those
+      JobQueueService::Limits limits;
+      limits.live_jobs = 2;
+      JobFx f(limits);
+      xstring q, ids[3], one, two;
+      new_queue(f, q, 16);
+      for(int i = 0; i < 3; i++)
+         add_sleep(f, q, 100000, ids[i]);
+      f.Sleep(100000, one);
+      f.Sleep(100000, two);
+      lftp_api_action_t a;
+      sleep_action(a, 0);
+      ApiJobInfo info;
+      CHECK(f.jobs.StartJob(&a, &info).code == LFTP_API_ERR_RATE_LIMITED);
+      f.Step();
+      expect_queue(f, q, 3, 0);
+      CHECK(f.jobs.KillJob(one).ok());
+      f.Step();
+      expect_queue(f, q, 2, 1);
+      CHECK(f.State(ids[0]) == LFTP_API_JOB_RUNNING);
+      CHECK(f.jobs.StartJob(&a, &info).code == LFTP_API_ERR_RATE_LIMITED);
+      CHECK(f.jobs.KillJob(ids[0]).ok() && f.jobs.KillJob(two).ok());
+      f.Step();
+      expect_queue(f, q, 0, 2);
+   }
+}
+
+// A step does a bounded amount of work, and asks for the next one at once.
+static void test_a_queue_of_sleeps_of_zero()
+{
+   JobFx f;
+   xstring q, first, last, id;
+   new_queue(f, q);
+   add_sleep(f, q, 0, first);
+   for(int i = 0; i < 198; i++)
+      add_sleep(f, q, 0, id);
+   add_sleep(f, q, 0, last);
+   f.jobs.Tick();
+   CHECK(f.State(first) == LFTP_API_JOB_DONE && f.State(last) == LFTP_API_JOB_WAITING);
+   CHECK(f.jobs.NextWaitMs() == 0);
+   for(int i = 0; i < 200 && f.State(last) != LFTP_API_JOB_DONE; i++)
+      f.jobs.Tick();
+   CHECK(f.State(last) == LFTP_API_JOB_DONE && f.jobs.NextWaitMs() == -1);
+}
+
+// Items that are cancelled before they start never push out what has been done.
+static void test_cancelled_queue_items_do_not_push_out_results()
+{
+   {
+      JobFx f;
+      xstring done[5], q, frozen2, id;
+      for(int i = 0; i < 5; i++)
+         f.Sleep(0, done[i]);
+      new_queue(f, q, 0, true);
+      new_queue(f, frozen2, 0, true);
+      lftp_api_action_t a;
+      sleep_action(a, 0);
+      ApiJobInfo info;
+      // 10 000 items, at the end, the front and the middle of two queues
+      for(int i = 0; i < 10000; i++) {
+         const long position = i % 10 == 0 ? 0 : i % 7 == 0 ? i / 4 : -1;
+         CHECK(f.jobs.AddItem(i % 5 == 4 ? frozen2.get() : q.get(), &a, position, &info).ok());
+         id.set(S(info.id));
+      }
+      expect_error(f.jobs.AddItem(q, &a, -1, &info), LFTP_API_ERR_RATE_LIMITED, "queue_id");
+      // moves and deletions among them
+      xstring some;
+      for(int i = 0; i < 100; i++) {
+         some.setf("job-%d", 6 + i * 97);
+         CHECK(f.jobs.MoveItem(some, q, i * 50L).ok());
+         some.setf("job-%d", 7 + i * 97);
+         CHECK(f.jobs.DeleteItem(some).ok());
+      }
+      ApiQueueInfo one, two;
+      CHECK(f.jobs.GetQueue(q, &one).ok() && f.jobs.GetQueue(frozen2, &two).ok());
+      CHECK(one.waiting + two.waiting == 9900);
+      xarray_p<ApiJobInfo> &list = job_list();
+      CHECK(f.jobs.ListItems(q, 0, 10000, list).ok() && list.count() == one.waiting);
+      CHECK(f.jobs.ListItems(q, one.waiting - 1, 10, list).ok() && list.count() == 1);
+      f.Step();
+      CHECK(f.jobs.DeleteQueue(q).ok() && f.jobs.DeleteQueue(frozen2).ok());
+      for(int i = 0; i < 5; i++)
+         CHECK(f.State(done[i]) == LFTP_API_JOB_DONE);
+      CHECK(f.jobs.ListJobs(0, 10000, list).ok() && list.count() == 1000);
+   }
+   // one that ran before it was cancelled is a result like any other
+   JobQueueService::Limits limits;
+   limits.finished_records = 2;
+   JobFx f(limits);
+   xstring done, ran, q, never, next;
+   f.Sleep(0, done);
+   f.Sleep(100000, ran);
+   CHECK(f.jobs.KillJob(ran).ok());
+   new_queue(f, q, 0, true);
+   add_sleep(f, q, 0, never);
+   CHECK(f.jobs.DeleteItem(never).ok());
+   ApiJobInfo info;
+   CHECK(f.jobs.GetJob(never, &info).code == LFTP_API_ERR_NOT_FOUND);
+   CHECK(f.State(done) == LFTP_API_JOB_DONE && f.State(ran) == LFTP_API_JOB_CANCELLED);
+   // only then do the oldest go
+   f.Sleep(0, next);
+   CHECK(f.jobs.GetJob(done, &info).code == LFTP_API_ERR_NOT_FOUND);
+   CHECK(f.State(ran) == LFTP_API_JOB_CANCELLED && f.State(next) == LFTP_API_JOB_DONE);
+}
+
+// ---- random operations against a model of the queues -------------------------
+
+struct QueueModel {
+   enum { QUEUES = 4, JOBS = 1600 };
+   struct Queue {
+      bool used, frozen;
+      int parallel, count;
+      char id[24];
+      int items[JOBS];
+   };
+   struct Item {
+      lftp_api_job_state_t state;
+      bool released;
+      int queue;                 // -1: the queue is gone
+      long long ms, end, left;
+      char queue_id[24];
+   };
+   Queue q[QUEUES];
+   Item j[JOBS];
+   int jobs;
+
+   int Active(int slot) const
+   {
+      int n = 0;
+      for(int i = 0; i < jobs; i++)
+         n += j[i].queue == slot && (j[i].state == LFTP_API_JOB_RUNNING || j[i].state == LFTP_API_JOB_SUSPENDED);
+      return n;
+   }
+   void Take(int slot, int job)
+   {
+      Queue &u = q[slot];
+      int at = 0;
+      while(u.items[at] != job)
+         at++;
+      u.count--;
+      memmove(u.items + at, u.items + at + 1, (u.count - at) * sizeof(int));
+   }
+   void Put(int slot, int job, long position)
+   {
+      Queue &u = q[slot];
+      const int at = position < 0 || position > u.count ? u.count : static_cast<int>(position);
+      memmove(u.items + at + 1, u.items + at, (u.count - at) * sizeof(int));
+      u.items[at] = job;
+      u.count++;
+      j[job].queue = slot;
+      memcpy(j[job].queue_id, u.id, sizeof(u.id));
+   }
+   bool Expired(int job, long long now) const
+   {
+      return j[job].state == LFTP_API_JOB_RUNNING && now >= j[job].end;
+   }
+   void Tick(long long now)
+   {
+      for(int i = 0; i < jobs; i++) {
+         if(Expired(i, now))
+            j[i].state = LFTP_API_JOB_DONE;
+      }
+      for(int s = 0; s < QUEUES; s++) {
+         if(!q[s].used || q[s].frozen)
+            continue;
+         while(q[s].count > 0 && Active(s) < q[s].parallel) {
+            const int i = q[s].items[0];
+            Take(s, i);
+            j[i].end = now + j[i].ms;
+            j[i].state = j[i].ms ? LFTP_API_JOB_RUNNING : LFTP_API_JOB_DONE;
+         }
+      }
+   }
+};
+
+static void check_against(JobFx &f, const QueueModel &m, int step)
+{
+   int used = 0;
+   for(int s = 0; s < QueueModel::QUEUES; s++) {
+      const QueueModel::Queue &u = m.q[s];
+      if(!u.used)
+         continue;
+      used++;
+      ApiQueueInfo qi;
+      CHECK(f.jobs.GetQueue(u.id, &qi).ok());
+      xarray_p<ApiJobInfo> &list = job_list();
+      CHECK(f.jobs.ListItems(u.id, 0, 10000, list).ok());
+      bool same = qi.frozen == u.frozen && qi.parallel == u.parallel && qi.waiting == u.count
+                  && qi.active == m.Active(s) && list.count() == u.count;
+      for(int i = 0; same && i < u.count; i++) {
+         xstring id;
+         id.setf("job-%d", u.items[i] + 1);
+         same = id.eq(S(list[i]->id));
+      }
+      if(!same) {
+         (void)fprintf(stderr, "step %d: %s differs from the model\n", step, u.id);
+         exit(1);
+      }
+   }
+   xarray_p<ApiQueueInfo> &queues = queue_list();
+   CHECK(f.jobs.ListQueues(queues).ok() && queues.count() == used);
+   for(int i = 0; i < m.jobs; i++) {
+      if(m.j[i].released)
+         continue;
+      xstring id;
+      id.setf("job-%d", i + 1);
+      ApiJobInfo info;
+      CHECK(f.jobs.GetJob(id, &info).ok());
+      if(info.state != m.j[i].state || strcmp(S(info.queue_id), m.j[i].queue_id) != 0) {
+         (void)fprintf(stderr, "step %d: %s is %d in \"%s\", the model %d in \"%s\"\n", step, id.get(),
+                       static_cast<int>(info.state), S(info.queue_id), static_cast<int>(m.j[i].state),
+                       m.j[i].queue_id);
+         exit(1);
+      }
+   }
+}
+
+static void test_random_queue_operations_against_a_model()
+{
+   JobFx f;
+   static QueueModel m;
+   memset(&m, 0, sizeof(m));
+   const lftp_api_err_t ok = LFTP_API_OK, conflict = LFTP_API_ERR_CONFLICT, gone = LFTP_API_ERR_NOT_FOUND;
+   for(int step = 0; step < 1500; step++) {
+      const int what = rnd() % 100;
+      const int s = rnd() % QueueModel::QUEUES;
+      QueueModel::Queue &u = m.q[s];
+      const int i = m.jobs ? m.jobs - 1 - rnd() % (m.jobs < 12 ? m.jobs : 12) : 0;
+      xstring id;
+      id.setf("job-%d", i + 1);
+      const char *qid = u.used ? u.id : "queue-999";
+      const long position = rnd() % 4 == 0 ? -1 : rnd() % 8;
+      const long long now = f.clock.mono;
+      if(what < 8) {
+         if(!u.used) {
+            u.parallel = 1 + rnd() % 3;
+            u.frozen = rnd() % 4 == 0;
+            ApiQueueInfo qi;
+            CHECK(f.jobs.CreateQueue("", u.parallel, u.frozen, &qi).ok());
+            u.used = true;
+            u.count = 0;
+            (void)snprintf(u.id, sizeof(u.id), "%s", S(qi.id));
+         }
+      } else if(what < 11) {
+         CHECK(f.jobs.DeleteQueue(qid).code == (u.used ? ok : gone));
+         if(u.used) {
+            for(int k = 0; k < m.jobs; k++) {
+               if(m.j[k].queue == s) {
+                  if(m.j[k].state == LFTP_API_JOB_WAITING)
+                     m.j[k].state = LFTP_API_JOB_CANCELLED;
+                  m.j[k].queue = -1;
+               }
+            }
+            u.used = false;
+         }
+      } else if(what < 35) {
+         const long long ms = (rnd() % 4) * 10LL;
+         lftp_api_action_t a;
+         sleep_action(a, ms);
+         ApiJobInfo info;
+         CHECK(f.jobs.AddItem(qid, &a, position, &info).code == (u.used ? ok : gone));
+         if(u.used) {
+            CHECK(m.jobs < QueueModel::JOBS);
+            QueueModel::Item &n = m.j[m.jobs];
+            n.state = LFTP_API_JOB_WAITING;
+            n.ms = ms;
+            m.Put(s, m.jobs, position);
+            m.jobs++;
+         }
+      } else if(what < 75 && !m.jobs) {
+         continue;
+      } else if(what < 44) {
+         const bool same = rnd() % 2 == 0;
+         const bool is_item = !m.j[i].released && m.j[i].state == LFTP_API_JOB_WAITING;
+         lftp_api_err_t want = m.j[i].released ? gone : !is_item ? conflict : !same && !u.used ? gone : ok;
+         CHECK(f.jobs.MoveItem(id, same ? 0 : qid, position).code == want);
+         if(want == ok) {
+            const int to = same ? m.j[i].queue : s;
+            m.Take(m.j[i].queue, i);
+            m.Put(to, i, position);
+         }
+      } else if(what < 55) {
+         const bool by_kill = what >= 50;
+         const lftp_api_job_state_t state = m.j[i].state;
+         const bool is_item = state == LFTP_API_JOB_WAITING;
+         lftp_api_err_t want = m.j[i].released ? gone : is_item ? ok : conflict;
+         if(by_kill && !m.j[i].released && !m.Expired(i, now)
+            && (state == LFTP_API_JOB_RUNNING || state == LFTP_API_JOB_SUSPENDED))
+            want = ok;
+         CHECK((by_kill ? f.jobs.KillJob(id) : f.jobs.DeleteItem(id)).code == want);
+         if(by_kill && !m.j[i].released && m.Expired(i, now))
+            m.j[i].state = LFTP_API_JOB_DONE;
+         if(want == ok) {
+            if(is_item)
+               m.Take(m.j[i].queue, i);
+            m.j[i].state = LFTP_API_JOB_CANCELLED;
+         }
+      } else if(what < 61) {
+         const bool running = !m.j[i].released && m.j[i].state == LFTP_API_JOB_RUNNING;
+         const bool expired = running && m.Expired(i, now);
+         CHECK(f.jobs.SuspendJob(id).code == (m.j[i].released ? gone : running && !expired ? ok : conflict));
+         if(expired)
+            m.j[i].state = LFTP_API_JOB_DONE;
+         else if(running) {
+            m.j[i].state = LFTP_API_JOB_SUSPENDED;
+            m.j[i].left = m.j[i].end - now;
+         }
+      } else if(what < 69) {
+         const bool suspended = !m.j[i].released && m.j[i].state == LFTP_API_JOB_SUSPENDED;
+         CHECK(f.jobs.ResumeJob(id).code == (m.j[i].released ? gone : suspended ? ok : conflict));
+         if(suspended) {
+            m.j[i].state = LFTP_API_JOB_RUNNING;
+            m.j[i].end = now + m.j[i].left;
+         }
+      } else if(what < 75) {
+         const bool final = !m.j[i].released && is_final(m.j[i].state);
+         CHECK(f.jobs.ReleaseJob(id).code == (m.j[i].released ? gone : final ? ok : conflict));
+         if(final)
+            m.j[i].released = true;
+      } else if(what < 79) {
+         CHECK(f.jobs.FreezeQueue(qid).code == (u.used ? ok : gone));
+         u.frozen = true;
+      } else if(what < 85) {
+         CHECK(f.jobs.StartQueue(qid).code == (u.used ? ok : gone));
+         u.frozen = false;
+      } else if(what < 88) {
+         const int n = 1 + rnd() % 3;
+         CHECK(f.jobs.SetParallel(qid, n).code == (u.used ? ok : gone));
+         u.parallel = n;
+      } else {
+         f.clock.mono += rnd() % 16;
+         f.jobs.Tick();
+         m.Tick(f.clock.mono);
+      }
+      // records over the limit go by themselves: release before that
+      for(int k = 0; k < m.jobs - 500; k++) {
+         if(!m.j[k].released && is_final(m.j[k].state)) {
+            xstring old;
+            old.setf("job-%d", k + 1);
+            CHECK(f.jobs.ReleaseJob(old).ok());
+            m.j[k].released = true;
+         }
+      }
+      check_against(f, m, step);
+   }
+   CHECK(m.jobs > 200);
+}
+
+static void test_destroyed_with_queue_items_in_every_state()
+{
+   {
+      JobFx f;
+      xstring q, frozen, deleted, ids[16];
+      new_queue(f, q, 4);
+      new_queue(f, frozen, 0, true);
+      new_queue(f, deleted);
+      add_rm(f, q, "nothing", ids[0]);
+      (void)f.Wait(ids[0]);
+      add_sleep(f, q, 0, ids[1]);
+      (void)f.Wait(ids[1]);
+      add_rm(f, q, "x.o", ids[2]);
+      add_rm(f, q, "y.o", ids[3]);
+      add_sleep(f, q, 100000, ids[4]);
+      add_sleep(f, q, 100000, ids[5]);
+      add_rm(f, q, "f1", ids[6]);
+      add_rm(f, frozen, "f2", ids[7]);
+      add_sleep(f, frozen, 1, ids[8]);
+      add_sleep(f, deleted, 100000, ids[9]);
+      add_sleep(f, deleted, 1, ids[10]);
+      CHECK(f.jobs.DeleteItem(ids[8]).ok());
+      f.jobs.Tick();
+      CHECK(f.jobs.SuspendJob(ids[3]).ok());
+      CHECK(f.jobs.DeleteQueue(deleted).ok());
+      CHECK(f.State(ids[2]) == LFTP_API_JOB_RUNNING && f.State(ids[6]) == LFTP_API_JOB_WAITING);
+      CHECK(f.State(ids[9]) == LFTP_API_JOB_RUNNING);
+   }
+   // and before the operations of the service are gone
+   ActionFx a;
+   ApiEventBus events;
+   {
+      JobQueueService jobs(a.fs, a.sessions, events);
+      ApiQueueInfo qi;
+      CHECK(jobs.CreateQueue("", 0, false, &qi).ok());
+      const char *one = "f1";
+      lftp_api_action_t act;
+      memset(&act, 0, sizeof(act));
+      act.kind = LFTP_API_ACTION_FS_RM;
+      act.session_id = a.sid;
+      act.params.rm.paths = &one;
+      act.params.rm.path_count = 1;
+      ApiJobInfo info;
+      CHECK(jobs.AddItem(qi.id, &act, -1, &info).ok() && jobs.AddItem(qi.id, &act, -1, &info).ok());
+      CHECK(a.Operations() == 0);
+      jobs.Tick();
+      CHECK(a.Operations() == 1);
+   }
+   CHECK(a.Operations() == 0);
+}
+
 // ---- jobs in an ApiContext ---------------------------------------------------
 
 struct ContextFx {
@@ -2768,6 +3844,26 @@ static void test_context_wakes_a_blocking_caller()
    took = real_ms() - t0;
    CHECK(rm_steps > 3 && took < 20000);
    CHECK(f.State(info.id) == LFTP_API_JOB_DONE && !exists(f.files.a, "big"));
+}
+
+static void test_context_runs_a_queue_for_a_blocking_caller()
+{
+   ContextFx f;
+   Timer far_timer(30);       // see above
+   ApiQueueInfo q;
+   CHECK(f.ctx.Jobs().CreateQueue("", 0, false, &q).ok());
+   lftp_api_action_t a;
+   memset(&a, 0, sizeof(a));
+   a.kind = LFTP_API_ACTION_SLEEP;
+   a.params.sleep.duration_ms = 100;
+   ApiJobInfo first, second;
+   const long long t0 = real_ms();
+   CHECK(f.ctx.Jobs().AddItem(q.id, &a, -1, &first).ok());
+   CHECK(f.ctx.Jobs().AddItem(q.id, &a, -1, &second).ok());
+   const int steps = block_until_done(f, second.id);
+   const long long took = real_ms() - t0;
+   CHECK(took >= 200 && took < 20000 && steps < 40);
+   CHECK(f.State(first.id) == LFTP_API_JOB_DONE);
 }
 
 // ---- Core jobs: type names, the walk over the job list, the text of `jobs` ----
@@ -3933,5 +5029,23 @@ int main(int argc, char **argv)
    test_context_wakes_a_blocking_caller();
    test_observers();
    test_context_setting_events();
+   test_queues_are_created_listed_and_deleted();
+   test_queue_items_run_in_order();
+   test_queue_items_move_delete_and_kill();
+   test_a_queue_item_keeps_its_directory();
+   test_a_queue_item_changed_in_the_step_of_its_start();
+   test_queue_freeze_and_parallel();
+   test_queue_goes_on_after_failed_and_cancelled_items();
+   test_the_operation_limit_makes_a_queue_wait();
+   test_queues_take_turns();
+   test_a_verifying_session_holds_back_its_queue();
+   test_deleting_a_queue();
+   test_release_session_cancels_queue_items();
+   test_queue_limits();
+   test_a_queue_of_sleeps_of_zero();
+   test_cancelled_queue_items_do_not_push_out_results();
+   test_random_queue_operations_against_a_model();
+   test_destroyed_with_queue_items_in_every_state();
+   test_context_runs_a_queue_for_a_blocking_caller();
    return 0;
 }

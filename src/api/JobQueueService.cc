@@ -21,6 +21,7 @@
 #include <string.h>
 #include "api/JobQueueService.h"
 #include "api/ApiText.h"
+#include "api/JobRec.h"
 #include "CmdExec.h"
 #include "Job.h"
 
@@ -31,6 +32,7 @@ static const long retry_ms = 100;
 static const long default_jobs_per_call = 1000;
 static const long max_jobs_per_call = 10000;
 static const int max_taken_errors = 1000;      // an operation stores no more
+static const int max_starts_per_tick = 64;     // items can end as fast as they start
 
 ApiJobInfo::ApiJobInfo()
    : kind(), state(LFTP_API_JOB_WAITING), error_code(LFTP_API_OK),
@@ -75,50 +77,6 @@ ApiJobInfo &ApiJobInfo::operator=(const ApiJobInfo &other)
    core = other.core;
    return *this;
 }
-
-// The numbers that a progress event carries, to see whether one changed.
-struct JobNumbers {
-   long long items_ok, items_failed, bytes_done, bytes_total, rate_bps, eta_sec;
-   void Take(const ApiJobInfo &i)
-   {
-      items_ok = i.items_ok;
-      items_failed = i.items_failed;
-      bytes_done = i.bytes_done;
-      bytes_total = i.bytes_total;
-      rate_bps = i.rate_bps;
-      eta_sec = i.eta_sec;
-   }
-   bool Differs(const ApiJobInfo &i) const
-   {
-      return items_ok != i.items_ok || items_failed != i.items_failed || bytes_done != i.bytes_done
-             || bytes_total != i.bytes_total || rate_bps != i.rate_bps || eta_sec != i.eta_sec;
-   }
-};
-
-struct JobQueueService::Rec {
-   ApiJobInfo info;
-   Ref<ApiAction> action;                 // until the job ends
-   RefArray<ApiFsItemError> errors;       // not xarray_p: see FsOperation
-   xlist<Rec> all_node;
-   xlist<Rec> node;                       // in pending, active or finished
-   long failed_seen;                      // items_failed when the errors were last taken
-   long long sleep_left_ms;               // suspended sleep
-   long long sleep_end_ms;                // running sleep, monotonic
-   long long sample_ms;                   // earliest next progress event
-   JobNumbers sent;                       // at the start or in the last progress event
-   long long bytes;                       // of a finished record
-
-   Rec() : all_node(this), node(this), failed_seen(0), sleep_left_ms(0), sleep_end_ms(0), sample_ms(0), bytes(0)
-   {
-      sent.Take(info);
-   }
-   bool IsFinal() const
-   {
-      return info.state == LFTP_API_JOB_DONE || info.state == LFTP_API_JOB_FAILED
-             || info.state == LFTP_API_JOB_CANCELLED;
-   }
-   bool IsSleep() const { return info.kind == LFTP_API_ACTION_SLEEP; }
-};
 
 static void copy_error(const ApiFsItemError &src, ApiFsItemError &dst)
 {
@@ -254,8 +212,10 @@ static void core_info(Job *j, ApiJobInfo *out)
 JobQueueService::JobQueueService(FilesystemService &filesystem, SessionSlotService &sess, ApiEventBus &bus,
                                  const ApiClock *time, const Limits &lim)
    : fs(filesystem), sessions(sess), events(bus), clock(time ? *time : real_clock), limits(lim), last_id(0),
-     progress_ms(500), live_jobs(0), finished_jobs(0), param_bytes(0), finished_bytes(0)
+     progress_ms(500), live_jobs(0), finished_jobs(0), param_bytes(0), finished_bytes(0),
+     last_queue_id(0), queued(0), more_to_start(false)
 {
+   turns.add_tail(direct.turn);
 }
 
 JobQueueService::~JobQueueService()
@@ -311,7 +271,7 @@ void JobQueueService::SetState(Rec *r, lftp_api_job_state_t state)
    Publish(API_EVENT_JOB_STATE_CHANGED, r, state_name(state));
 }
 
-JobQueueService::Rec *JobQueueService::Add(Ref<ApiAction> &action, const char *queue_id, const char *schedule_id)
+JobQueueService::Rec *JobQueueService::Add(Ref<ApiAction> &action, ApiQueue *queue, const char *schedule_id)
 {
    Rec *r = new Rec;
    r->action = action.borrow();
@@ -324,12 +284,15 @@ JobQueueService::Rec *JobQueueService::Add(Ref<ApiAction> &action, const char *q
    i.type.set(type_name(i.kind));
    i.label.set(r->action->Label());
    i.session_id.set(r->action->SessionId());
-   i.queue_id.set(api_nz(queue_id));
+   i.queue_id.set(queue ? queue->id.get() : "");
    i.schedule_id.set(api_nz(schedule_id));
    i.op_id.set("");
    i.error_message.set("");
    i.created_ms = clock.WallMs();
-   live_jobs++;
+   r->queue = queue;
+   r->live = !queue;
+   if(r->live)
+      live_jobs++;
    param_bytes += r->action->ParamBytes();
    all.add_tail(r->all_node);
    by_id.add(id, r);
@@ -339,43 +302,55 @@ JobQueueService::Rec *JobQueueService::Add(Ref<ApiAction> &action, const char *q
 
 void JobQueueService::Running(Rec *r)
 {
-   r->node.remove();
+   // a queue's item starts here: from now on it is one of the active jobs
+   ApiQueue *q = r->queue;
+   if(q) {
+      q->Remove(r->node);
+      queued--;
+      q->active++;
+      r->live = true;
+      live_jobs++;
+   } else {
+      r->node.remove();
+   }
    active.add_tail(r->node);
    r->info.start_ms = clock.WallMs();
    r->sent.Take(r->info);
    r->sample_ms = clock.MonotonicMs() + progress_ms;
    SetState(r, LFTP_API_JOB_RUNNING);
+   if(q)
+      PublishQueue(*q, "item_removed");
 }
 
-bool JobQueueService::Start(Rec *r)
+JobQueueService::StartResult JobQueueService::Start(Rec *r)
 {
    if(r->IsSleep()) {
       r->sleep_end_ms = clock.MonotonicMs() + r->action->SleepMs();
       Running(r);
       (void)Collect(r);      // a sleep of 0 ms is over at once
-      return true;
+      return START_TAKEN;
    }
    // Asked first: without room a start would still clone the session and look at
    // the operands, at every Tick().
    if(!fs.HasRoom())
-      return false;
+      return START_NO_ROOM;
    // Its operation would be refused now, and for good: it waits instead.
    ApiSessionInfo session;
    if(sessions.GetSession(r->info.session_id, &session).ok() && session.state == LFTP_API_SESSION_VERIFYING)
-      return true;
+      return START_VERIFYING;
    ApiFsOperation op;
    const ApiStatus st = r->action->StartFs(fs, &op);
    if(st.code == LFTP_API_ERR_RATE_LIMITED)
-      return false;
+      return START_NO_ROOM;
    if(!st.ok()) {
       End(r, LFTP_API_JOB_FAILED, st);
-      return true;
+      return START_TAKEN;
    }
    r->info.op_id.set(op.op_id);
    r->info.items_ok = op.items_ok;
    r->info.items_failed = op.items_failed;
    Running(r);
-   return true;
+   return START_TAKEN;
 }
 
 // The errors are taken as they appear, their paths masked by the operation's
@@ -457,8 +432,18 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
 {
    // No Trim() here (see the declaration): the callers do it after their walk.
    ApiJobInfo &i = r->info;
-   if(r->node.listed())
-      r->node.remove();
+   ApiQueue *q = r->queue;
+   const bool item = q && i.state == LFTP_API_JOB_WAITING;     // it never started
+   if(item) {
+      q->Remove(r->node);
+      queued--;
+   } else {
+      if(r->node.listed())
+         r->node.remove();
+      if(q)
+         q->active--;
+   }
+   r->queue = 0;
    i.end_ms = clock.WallMs();
    i.error_code = st.code;
    if(!st.ok()) {
@@ -468,7 +453,10 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
    }
    param_bytes -= r->action->ParamBytes();
    r->action.unset();         // a record needs only its label
-   live_jobs--;
+   if(r->live) {
+      r->live = false;
+      live_jobs--;
+   }
 
    r->bytes = static_cast<long long>(sizeof(Rec));
    r->bytes += static_cast<long long>(strlen(i.label));
@@ -484,7 +472,10 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
       r->errors.truncate();   // the counts stay
    else
       r->bytes += error_bytes;
-   finished.add_tail(r->node);
+   if(state == LFTP_API_JOB_CANCELLED && i.start_ms < 0)
+      unstarted.add_tail(r->node);
+   else
+      finished.add_tail(r->node);
    finished_jobs++;
    finished_bytes += r->bytes;
 
@@ -493,6 +484,8 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
       Publish(API_EVENT_JOB_COMPLETED, r, "");
    else if(state == LFTP_API_JOB_FAILED)
       Publish(API_EVENT_JOB_FAILED, r, i.error_message);
+   if(item)
+      PublishQueue(*q, "item_removed");
 }
 
 void JobQueueService::Delete(Rec *r)
@@ -512,7 +505,7 @@ void JobQueueService::Trim()
 {
    // the newest one stays, also when it alone is over the memory
    while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes))
-      Delete(finished.first_obj());
+      Delete(unstarted.get_next() != &unstarted ? unstarted.first_obj() : finished.first_obj());
 }
 
 bool JobQueueService::FsJobPending() const
@@ -539,7 +532,7 @@ ApiStatus JobQueueService::StartJob(const lftp_api_action_t *a, ApiJobInfo *out)
    if(param_bytes + action->ParamBytes() > limits.param_bytes)
       return ApiStatus::Error(LFTP_API_ERR_PAYLOAD_TOO_LARGE,
                               "the parameters of the jobs that have not ended are too large", "params");
-   Rec *r = Add(action, "", "");
+   Rec *r = Add(action, 0, "");
    // Older jobs that wait go first, also when a place got free just now: Tick()
    // starts them in order. A sleep takes no place.
    const bool behind = !r->IsSleep() && FsJobPending();
@@ -713,19 +706,69 @@ void JobQueueService::SampleProgress(long long now)
    }
 }
 
+bool JobQueueService::StartDirect(xlist<Rec> **next, bool *room)
+{
+   while(*next != &pending) {
+      Rec *r = (*next)->get_obj();
+      *next = (*next)->get_next();
+      if(!*room && !r->IsSleep())
+         continue;
+      const StartResult res = Start(r);
+      if(res == START_TAKEN)
+         return true;
+      if(res == START_NO_ROOM)
+         *room = false;
+   }
+   return false;
+}
+
+bool JobQueueService::StartHead(ApiQueue &q, bool *room)
+{
+   if(!q.CanStart() || q.held || live_jobs >= limits.live_jobs)
+      return false;
+   Rec *r = q.items.first_obj();
+   if(!*room && !r->IsSleep())
+      return false;
+   const StartResult res = Start(r);
+   if(res == START_NO_ROOM)
+      *room = false;
+   else if(res == START_VERIFYING)
+      q.held = true;
+   return res == START_TAKEN;
+}
+
+// One start per turn. Who started goes to the end, so whoever finds no room
+// moves to the front: every queue and the direct jobs get their place.
+void JobQueueService::StartWaiting()
+{
+   for(int i = 0; i < queues.count(); i++)
+      queues[i]->held = false;
+   bool room = true;       // once an operation is refused, no other is tried
+   xlist<Rec> *next_direct = pending.get_next();
+   more_to_start = false;
+   for(int starts = 0; !more_to_start;) {
+      ApiQueue *served = 0;
+      xlist_for_each(ApiQueue, turns, node, q) {
+         if(q == &direct ? StartDirect(&next_direct, &room) : StartHead(*q, &room)) {
+            served = q;
+            break;
+         }
+      }
+      if(!served)
+         break;
+      served->turn.remove();
+      turns.add_tail(served->turn);
+      more_to_start = ++starts >= max_starts_per_tick;
+   }
+}
+
 void JobQueueService::Tick()
 {
    {
       xlist_for_each_safe(Rec, active, node, r, next)
          (void)Collect(r);
    }
-   {
-      bool room = true;       // once an operation is refused, later ones wait their turn
-      xlist_for_each_safe(Rec, pending, node, r, next) {
-         if(room || r->IsSleep())
-            room = Start(r) && room;
-      }
-   }
+   StartWaiting();
    SampleProgress(clock.MonotonicMs());
    Trim();
 }
@@ -758,7 +801,14 @@ long JobQueueService::NextWaitMs() const
       if(wait < 0 || left < wait)
          wait = left;
    }
-   if(pending.get_next() != &pending && (wait < 0 || wait > retry_ms))
+   bool can_start = false;
+   for(int i = 0; i < queues.count(); i++) {
+      if(queues[i]->CanStart())
+         can_start = true;
+   }
+   if(can_start && more_to_start)
+      wait = 0;
+   else if((can_start || pending.get_next() != &pending) && (wait < 0 || wait > retry_ms))
       wait = retry_ms;
    // a sleep of a year does not fit a 32-bit long
    return static_cast<long>(wait > 3600000 ? 3600000 : wait);

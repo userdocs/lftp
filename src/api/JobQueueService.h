@@ -24,6 +24,7 @@
 #include "api/ApiAction.h"
 #include "api/ApiClock.h"
 #include "api/ApiEventBus.h"
+#include "api/ApiQueue.h"
 #include "api/ApiStatus.h"
 #include "api/FilesystemService.h"
 #include "api/SessionSlotService.h"
@@ -34,6 +35,8 @@
 #include "xstring.h"
 
 namespace lftp_api {
+
+struct ApiJobRec;
 
 // A copy of one job record. Unknown numbers and times are -1, never 0.
 // Of a job of the command line (`core`) only the type, which is also its label,
@@ -58,6 +61,13 @@ struct ApiJobInfo {
 // results of ended operations, starts waiting jobs and samples progress.
 // Nothing here blocks.
 //
+// A queue item is a job: it has its record, WAITING and with the queue's id,
+// from AddItem() on. Only Tick() starts it: a queue that is not frozen starts its
+// items in order while fewer than `parallel` of its jobs run or are suspended
+// and Limits::live_jobs allows. A head that finds no room for its operation, or
+// whose session is being verified, holds back its queue only. The queues and the
+// direct waiting jobs take turns, the one that started a job longest ago first.
+//
 // The service never seals the policy; a caller that wants "starting a job
 // seals" seals before StartJob().
 //
@@ -72,7 +82,7 @@ struct ApiJobInfo {
 // operations, though its last request may still be unanswered. Suspending in a
 // loop does not raise their number without bound: every such job holds its
 // operation, and there are at most 64 held ones per context (and at most
-// Limits::live_jobs jobs that have not ended).
+// Limits::live_jobs jobs that run or are suspended).
 class JobQueueService {
 public:
    struct Limits {
@@ -80,12 +90,15 @@ public:
       long long param_bytes;     // the parameters of the actions of jobs that have not ended
       int finished_records;
       long long record_bytes;    // of the finished records with their item errors
+      int queues;
+      long queue_items;          // waiting, over all queues
       Limits() : live_jobs(256), param_bytes(16LL * 1024 * 1024), finished_records(1000),
-                 record_bytes(16LL * 1024 * 1024) {}
+                 record_bytes(16LL * 1024 * 1024), queues(64), queue_items(10000) {}
    };
 
 private:
-   struct Rec;
+   typedef ApiJobRec Rec;
+   enum StartResult { START_TAKEN, START_NO_ROOM, START_VERIFYING };
 
    FilesystemService &fs;
    SessionSlotService &sessions;
@@ -96,7 +109,7 @@ private:
 
    unsigned long last_id;                 // ids are never reused
    long progress_ms;
-   int live_jobs;                         // records that have not ended
+   int live_jobs;                         // running, suspended and direct waiting jobs
    int finished_jobs;
    long long param_bytes, finished_bytes;
    xmap<Rec *> by_id;
@@ -105,16 +118,27 @@ private:
    // waiting job that is not in `pending` is held back and is not tried.
    xlist_head<Rec> pending;               // waiting, in order of creation
    xlist_head<Rec> active;                // running and suspended
-   xlist_head<Rec> finished;              // in order of their end
+   // In order of their end. Jobs cancelled before they started are kept apart:
+   // they are the first to go.
+   xlist_head<Rec> finished;
+   xlist_head<Rec> unstarted;
+
+   unsigned long last_queue_id;           // ids are never reused
+   long queued;                           // waiting items over all queues
+   bool more_to_start;                    // the last Tick() stopped at its bound
+   RefArray<ApiQueue> queues;             // in order of creation
+   ApiQueue direct;                       // the turn of the direct jobs
+   xlist_head<ApiQueue> turns;
 
    JobQueueService(const JobQueueService &);
    JobQueueService &operator=(const JobQueueService &);
 
    Rec *Find(const char *id, ApiStatus *st) const;
-   // A new WAITING record, not yet in `pending`; takes the action.
-   Rec *Add(Ref<ApiAction> &action, const char *queue_id, const char *schedule_id);
-   // Starts a pending job if it can. False: no room for its operation now.
-   bool Start(Rec *r);
+   // A new WAITING record, not yet in `pending` or in the queue's items; takes the
+   // action. queue 0: a direct job, which counts as active from now on.
+   Rec *Add(Ref<ApiAction> &action, ApiQueue *queue, const char *schedule_id);
+   // Starts a waiting job if it can. START_TAKEN: it is running or has ended.
+   StartResult Start(Rec *r);
    bool FsJobPending() const;
    void Running(Rec *r);
    // Takes the numbers and new item errors of the job's operation and returns it.
@@ -128,11 +152,22 @@ private:
    // Every call that ends jobs trims once, when it is done with them.
    void End(Rec *r, lftp_api_job_state_t state, const ApiStatus &st);
    void Delete(Rec *r);
-   // Drops the oldest finished records over the limits.
+   // Drops finished records over the limits, the oldest first; those of
+   // `unstarted` before any other.
    void Trim();
    void SetState(Rec *r, lftp_api_job_state_t state);
    void Publish(ApiEventType type, const Rec *r, const char *text);
    void SampleProgress(long long now);
+
+   int FindQueueAt(const char *queue_id, ApiStatus *st, const char *field) const;    // -1: none
+   ApiQueue *FindQueue(const char *queue_id, ApiStatus *st, const char *field = "queue_id") const;
+   Rec *FindItem(const char *job_id, ApiStatus *st) const;   // one that waits in a queue
+   void PublishQueue(const ApiQueue &q, const char *text);
+   // One turn of Tick(): starts one job of the direct ones from *next on, or the
+   // head of q. *room turns false with the first refusal of an operation.
+   bool StartDirect(xlist<Rec> **next, bool *room);
+   bool StartHead(ApiQueue &q, bool *room);
+   void StartWaiting();
 
 public:
    // All references are kept. clock 0: the real clock.
@@ -159,6 +194,28 @@ public:
    ApiStatus SuspendJob(const char *id);        // RUNNING only
    ApiStatus ResumeJob(const char *id);         // SUSPENDED only; RATE_LIMITED: still suspended
    ApiStatus ReleaseJob(const char *id);        // final only
+
+   // Queues. An unknown queue or item is NOT_FOUND. `name` (may be null) is at
+   // most 256 bytes without control characters and need not be unique; parallel
+   // is 1 to 16, 0 is 1. Limits::queues is RATE_LIMITED.
+   ApiStatus CreateQueue(const char *name, int parallel, bool frozen, ApiQueueInfo *out);
+   // Waiting items become CANCELLED; running and suspended ones go on and keep
+   // the id as text.
+   ApiStatus DeleteQueue(const char *queue_id);
+   ApiStatus GetQueue(const char *queue_id, ApiQueueInfo *out) const;
+   ApiStatus ListQueues(xarray_p<ApiQueueInfo> &out) const;     // in order of creation
+   // The waiting items in order; max_count as in ListJobs().
+   ApiStatus ListItems(const char *queue_id, long offset, long max_count, xarray_p<ApiJobInfo> &out) const;
+   // As StartJob(), but the job only waits: `position` counts from 0, -1 or past
+   // the end is the end. RATE_LIMITED: Limits::queue_items.
+   ApiStatus AddItem(const char *queue_id, const lftp_api_action_t *a, long position, ApiJobInfo *out);
+   // A job that does not wait in a queue is CONFLICT, here and in DeleteItem().
+   // to_queue_id 0 or "": the same queue. `position` is the one it has afterwards.
+   ApiStatus MoveItem(const char *job_id, const char *to_queue_id, long position);
+   ApiStatus DeleteItem(const char *job_id);    // CANCELLED; the record stays
+   ApiStatus FreezeQueue(const char *queue_id);     // running jobs go on
+   ApiStatus StartQueue(const char *queue_id);      // undoes the freeze
+   ApiStatus SetParallel(const char *queue_id, int n);      // stops nothing
    // 250 to 10 000, default 500; active jobs are sampled at most `ms` from now on.
    ApiStatus SetProgressInterval(long ms);
    void Tick();
