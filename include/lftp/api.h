@@ -608,8 +608,10 @@ typedef struct lftp_api_fs_cat_params {
    holds it, are protected. Once a verified open has found "dir" to be a directory
    (a PROPFIND answer, http:use-propfind), they are read inside it. After
    lftp_api_session_cd() they are read inside the directory that the call named; a
-   relative one is itself read next to "dir". An entry named "~" at the root
-   cannot be addressed over HTTP (INVALID_ARGUMENT).
+   relative one is itself read next to "dir". Over HTTP and HFTP no operation,
+   reads included, can address an entry named "~" at the root or anything below
+   it (INVALID_ARGUMENT); in a session whose directory is there, every relative
+   operand is refused until lftp_api_session_cd() leads elsewhere.
 
    rm with patterns or recursive, mmv and chmod with recursive first look up
    every path, expand every pattern and walk every tree; only then are the
@@ -632,6 +634,9 @@ typedef struct lftp_api_fs_cat_params {
    that is reached twice is handled once. On HTTP, removing a directory removes
    everything in it, also what the server's index does not show; an entry that
    the index shows as a file is asked about before it is removed or moved by mmv.
+   rm of a file, mmv, and mv with overwrite first ask an HTTP server about
+   "name/": one that answers that for a file, or for a name that is not there,
+   with 200, 400, 405 or 501 gets the change refused.
 
    Over FISH the server is asked about every directory that such a change walks
    before it is entered (not those written above the path that was given, or
