@@ -22,6 +22,7 @@ src/FileCopyFtp.cc
 src/FileCopy.h
 src/FileSetOutput.cc
 src/Filter.cc
+src/FindJob.cc
 src/FindJobDu.cc
 src/Fish.cc
 src/ftpclass.cc

@@ -41,8 +41,9 @@ class FinderJob : public SessionJob
 
 	 xstring_c path;
 	 Ref<FileSet> fset;
+	 bool keeps;	// something in it was skipped
 
-	 place(const char *p,FileSet *f) : path(p), fset(f) {}
+	 place(const char *p,FileSet *f) : path(p), fset(f), keeps(false) {}
       };
 
    RefArray<place> stack;
@@ -65,6 +66,16 @@ class FinderJob : public SessionJob
    bool validate_args;
 
    Ref<PatternSet> exclude;
+
+   // see GuardChanges()
+   bool guard_changes;
+   bool guard_listed;	// see GuardListedPaths()
+   bool left_kept;	// the directory just left holds a skipped entry
+   bool no_descend;	// the entry just treated is not to be entered
+   int skipped;
+
+   void PassEntry();	// go to the next entry without acting on this one
+   void Keep() { stack.last().get_non_const()->keeps=true; }	// the current directory
 
 protected:
    enum state_t { START_INFO, INFO, LOOP, PROCESSING, WAIT, DONE };
@@ -93,14 +104,42 @@ protected:
 
    bool ProcessingURL() { return session!=SessionJob::session; }
 
+   bool TextListing() const;	// see FileSet::FromTextLines
+   bool Guarded() const { return guard_changes; }
+   // True when the entries now worked on are below a path which the user named.
+   bool BelowNamedPath() const { return guard_changes && (guard_listed || stack.count()>1); }
+   // Reports an entry which is not acted on; the exit status is then nonzero.
+   void SkipEntry(const char *path,const char *why);
+   void DoNotDescend() { no_descend=true; }
+   // Under GuardChanges(): an entry which is passed over without an error, and
+   // one which is skipped because an FTP or FISH listing leaves it in doubt.
+   virtual bool LeftAlone(const FileInfo *fi) const { return false; }
+   virtual bool InDoubt(const FileInfo *fi) const { return fi->Doubtful(); }
+
 public:
    int Do();
    int Done() { return state==DONE; }
-   int ExitCode() { return state!=DONE || (errors && !quiet); }
+   int ExitCode() { return state!=DONE || (errors && !quiet) || skipped; }
+
+   // For a job which changes what it finds. Below a path which the user named,
+   // FISH is asked whether a directory is a symbolic link before it is entered.
+   // An entry which an FTP or FISH listing leaves in doubt is skipped with an
+   // error, and a directory is entered on a listing from the server, not from
+   // the cache.
+   void GuardChanges() { guard_changes=true; }
+   // The paths to work on are names from a listing (mirror): the server is asked
+   // about them as about the names below.
+   void GuardListedPaths() { guard_changes=guard_listed=true; }
 
    void Init();
    FinderJob(FileAccess *s);
-   void PrepareToDie() { session->Close(); SessionJob::PrepareToDie(); }
+   void PrepareToDie()
+      {
+	 session->Close();
+	 if(guard_changes)
+	    session->RefuseLinks(false);	// it may be used again
+	 SessionJob::PrepareToDie();
+      }
    ~FinderJob();
 
    void ShowRunStatus(const SMTaskRef<StatusLine>&);

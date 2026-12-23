@@ -68,6 +68,8 @@ TreatFileJob::prf_res TreatFileJob::ProcessFile(const char *d,const FileInfo *fi
       if(!first)
 	 first=new FileInfo(*fi);
 
+      if(Guarded())
+	 session->RefuseLinks(BelowNamedPath());
       TreatCurrent(d,fi);
    }
    int res=session->Done();
@@ -75,6 +77,13 @@ TreatFileJob::prf_res TreatFileJob::ProcessFile(const char *d,const FileInfo *fi
       return PRF_LATER;
 
    curr=0;
+   if(res<0 && Guarded() && strstr(session->StrError(res),LFTP_LINK_REFUSED))
+   {
+      SkipEntry(dir_file(d,fi->name),_("skipped, it is a symbolic link"));
+      DoNotDescend();
+      session->Close();
+      return PRF_OK;
+   }
    file_count++;
 
    if(res<0)

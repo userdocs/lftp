@@ -73,6 +73,12 @@ int FinderJob::Do()
        * to be a directory.)  Set show_dirs to true, so it'll end up actually
        * being on the stack, with type information. */
       li=new GetFileInfo(session, dir, stack_ptr == -1);
+      if(guard_changes)
+      {
+	 // The directory is an entry of stack[stack_ptr]; at -1 it is the
+	 // parent of a named path which is listed, to find that path in it.
+	 session->RefuseLinks(stack_ptr>=0 && BelowNamedPath());
+      }
 
       /* Prepend for the argument level entry only: */
       if(stack_ptr != -1)
@@ -87,6 +93,15 @@ int FinderJob::Do()
       li->Need(need);
       if(use_cache)
 	 li->UseCache();
+      if(guard_changes && TextListing())
+      {
+	 // A directory which is entered is read from the server: a cached
+	 // listing tells what was there, not what is. A named path is looked up
+	 // as before, so that many of them do not list their parent many times.
+	 if(stack_ptr!=-1)
+	    li->UseCache(false);
+	 li->MarkDoubtful();
+      }
       state=INFO;
       m=MOVED;
    }
@@ -107,7 +122,27 @@ int FinderJob::Do()
       if(stack_ptr != -1 && li->WasDirectory())
 	 Enter(dir);
 
-      Push(li->GetResult());
+      {
+	 Ref<FileSet> found(li->GetResult());
+	 // What is listed in place of a directory is not its content. A FISH
+	 // server lists "." in a directory, and nothing for a link which it was
+	 // asked not to list.
+	 if(guard_changes && stack_ptr!=-1 && TextListing()
+	 && (!li->WasDirectory() || (BelowNamedPath() && !strcmp(session->GetProto(),"fish")
+				     && !found->FindByName("."))))
+	 {
+	    li=0;
+	    SkipEntry(dir_file(top.path,dir),
+		      _("directory skipped, it is a symbolic link or the server did not list it"));
+	    Keep();
+	    if(depth_first)
+	       top.fset->next();	// else it is treated already
+	    depth_done=false;
+	    state=LOOP;
+	    return MOVED;
+	 }
+	 Push(found.borrow());
+      }
       top.fset->rewind();
 
       li=0;
@@ -122,6 +157,34 @@ int FinderJob::Do()
 
       session->SetCwd(init_dir);
       session->Chdir(top.path,false);
+
+      if(left_kept)
+      {
+	 // the entry is the directory just left: it cannot be removed
+	 left_kept=false;
+	 SkipEntry(dir_file(top.path,top.fset->curr()->name),_("directory not removed, it holds a skipped entry"));
+	 Keep();
+	 PassEntry();
+	 return MOVED;
+      }
+      // Each entry once, before anything is done with it: depth first it comes
+      // here again after its directory.
+      if(guard_changes && maxdepth!=0 && !(depth_first && depth_done))
+      {
+	 const FileInfo *f=top.fset->curr();
+	 if(f->ambiguous || (TextListing() && InDoubt(f)))
+	 {
+	    SkipEntry(dir_file(top.path,f->name),_("skipped, the listing leaves what it is in doubt"));
+	    Keep();
+	    PassEntry();
+	    return MOVED;
+	 }
+	 if(LeftAlone(f))
+	 {
+	    PassEntry();
+	    return MOVED;
+	 }
+      }
       // at this point either is true:
       // 1. we just process another file (!depth_done)
       // 2. we just returned from a subdir (depth_done)
@@ -170,7 +233,9 @@ int FinderJob::Do()
       if(!depth_first && (maxdepth == -1 || stack_ptr+1 < maxdepth))
       {
 	 FileInfo *f=top.fset->curr();
-	 if((f->defined&f->TYPE) && f->filetype==f->DIRECTORY)
+	 const bool enter=!no_descend;
+	 no_descend=false;
+	 if(enter && (f->defined&f->TYPE) && f->filetype==f->DIRECTORY)
 	 {
 	    top.fset->next();
 	    Down(f->name);
@@ -200,6 +265,8 @@ void FinderJob::Up()
    {
    done:
       state=DONE;
+      if(guard_changes)
+	 session->RefuseLinks(false);
       Finish();
       return;
    }
@@ -207,9 +274,15 @@ void FinderJob::Up()
     * stack[1] is the contents (ls dir); don't exit for the first. */
    if(stack_ptr)
       Exit();
+   const bool keeps=top.keeps;
    stack.chop();
    if(stack_ptr==-1)
       goto done;
+   if(keeps)
+   {
+      Keep();
+      left_kept=depth_first;
+   }
    depth_done=true;
    state=LOOP;
 }
@@ -247,6 +320,24 @@ void FinderJob::Down(const char *p)
    state=START_INFO;
 }
 
+bool FinderJob::TextListing() const
+{
+   return FileSet::FromTextLines(session->GetProto());
+}
+
+void FinderJob::PassEntry()
+{
+   top.fset->next();
+   depth_done=false;
+}
+
+void FinderJob::SkipEntry(const char *path,const char *why)
+{
+   // also when quiet: -f is not an answer to a listing that may be forged
+   skipped++;
+   eprintf("%s: %s: %s\n",op,printable(path).get(),why);
+}
+
 FinderJob::prf_res FinderJob::ProcessFile(const char *d,const FileInfo *f)
 {
    return PRF_OK;
@@ -270,6 +361,12 @@ void FinderJob::Init()
    quiet=false;
    maxdepth=-1;
    exclude=0;
+
+   guard_changes=false;
+   guard_listed=false;
+   left_kept=false;
+   no_descend=false;
+   skipped=0;
 
    state=START_INFO;
 }

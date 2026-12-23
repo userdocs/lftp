@@ -49,6 +49,9 @@ const char *url_file(const char *url,const char *file);
 // name itself. For names which come from a directory listing.
 const char *non_url_name(const char *name);
 
+// A name for a message: control characters show as `?'. Temporary storage.
+xstring& printable(const char *s);
+
 const char *output_file_name(const char *src,const char *dst,bool dst_local,
 			     const char *dst_base,bool make_dirs);
 

@@ -47,6 +47,8 @@ class Buffer;
 
 // What the server answers a rename or a link that TargetGuard() refuses.
 #define LFTP_TARGET_REFUSED "lftp: the target exists and is not replaced"
+// What the server answers a chmod of a symbolic link under RefuseLinks().
+#define LFTP_LINK_REFUSED "lftp: the mode of a symbolic link is not changed"
 
 class FileAccess : public SMTask, public ResClient, protected ProtoLog
 {

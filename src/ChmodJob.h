@@ -34,6 +34,8 @@ public:
 private:
    void TreatCurrent(const char *d,const FileInfo *fi);
    void CurrentFinished(const char *d,const FileInfo *fi);
+   bool LeftAlone(const FileInfo *fi) const;
+   bool InDoubt(const FileInfo *fi) const { return fi->DoubtfulMode(); }
 
    void Init();
    void Report(const char *d,const FileInfo *fi, bool success);

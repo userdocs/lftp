@@ -52,6 +52,7 @@
 #endif
 
 CDECL_BEGIN
+#include <c-ctype.h>
 #include "regex.h"
 #include "human.h"
 CDECL_END
@@ -116,6 +117,16 @@ const char *non_url_name(const char *name)
    if(!name || !url::path_index(name))
       return name;
    return xstring::cat("./",name,NULL);
+}
+
+xstring& printable(const char *s)
+{
+   xstring& p=xstring::get_tmp(s);
+   char *c=p.get_non_const();
+   for(size_t i=0; i<p.length(); i++)
+      if(c_iscntrl(c[i]))
+	 c[i]='?';
+   return p;
 }
 
 const char *output_file_name(const char *src,const char *dst,bool dst_local,

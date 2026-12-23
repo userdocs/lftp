@@ -63,6 +63,8 @@ class GetFileInfo : public ListInfo
    bool prepend_path;
    /* see SeeSpecial() */
    bool see_special;
+   /* see MarkDoubtful() */
+   bool mark_doubtful;
 
    xstring_c saved_error_text;
    // FileAccess::status values behind saved_error_text and the final error.
@@ -93,6 +95,9 @@ public:
     * about the name itself, as for a name the index does not hold (a directory
     * first, then a file). Only for showdir, and before the first Do(). */
    void NameFromServer() { if(showdir) tried_file=true; }
+   /* FileSet::MarkDoubtful() on a listing, before an entry is picked from it.
+    * For a job which changes what it finds. Before the first Do(). */
+   void MarkDoubtful() { mark_doubtful=true; }
 };
 
 #endif /* GETFILEINFO_H */

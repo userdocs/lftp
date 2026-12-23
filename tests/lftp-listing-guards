@@ -1,0 +1,368 @@
+#!/bin/sh
+
+# This file is part of lftp. It is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the License,
+# or (at your option) any later version. See the file COPYING.
+
+# A FISH listing is text from "ls", and a name with a line break prints lines of
+# its own. "rm -r" and "chmod -R" must not act on the word of such a line: an
+# entry which the listing leaves in doubt is skipped with an error, and below
+# the path the user named the server is asked whether a directory is a symbolic
+# link before it is entered or its mode is changed. ftp-mirror-links does the
+# first part over FTP.
+#
+# The "server" is a fish: session whose "ssh" is a local shell. Every case has a
+# fresh directory of its own, with a tree "outside" which must not change.
+
+lftp=$(cd ../src && pwd)/lftp
+[ -x "$lftp" ] || { echo "no lftp binary: $lftp"; exit 1; }
+
+# The cases run in other directories, so the module path must be absolute.
+if [ -n "$LFTP_MODULE_PATH" ]; then
+   path=
+   IFS=:
+   for dir in $LFTP_MODULE_PATH; do
+      [ -d "$dir" ] && path="$path${path:+:}$(cd "$dir" && pwd)"
+   done
+   unset IFS
+   LFTP_MODULE_PATH=$path
+   export LFTP_MODULE_PATH
+fi
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+LC_ALL=C
+export LC_ALL
+unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+unset http_proxy no_proxy
+umask 022
+failed=0
+ran=0
+number=0
+nl='
+'
+
+new_case() {
+   name=$1
+   number=$((number + 1))
+   c=$tmp/$number
+   t=$c/tree	# what the commands work on
+   o=$c/outside	# what a link in it leads to
+   HOME=$c/home
+   export HOME
+   mkdir -p "$t" "$o" "$c/bin" "$HOME" || exit 1
+   printf '#!/bin/sh\necho FISH:\nPATH="%s/bin:$PATH"\nexec /bin/sh\n' "$c" > "$c/rsh" || exit 1
+   chmod 755 "$c/rsh"
+   echo "set fish:connect-program $c/rsh; set net:max-retries 1; set xfer:log no" > "$HOME/.lftprc"
+   url=fish://localhost$c
+   file "$o/keep" "outside keep"
+   file "$o/extra" "outside extra"
+   file "$o/sub/inner" "outside inner"
+   find "$o" -depth -exec touch -t 200001010000 {} + || exit 1
+   snapshot > "$c/before"
+}
+
+# file <path> <contents>: create a file and its directories.
+file() {
+   mkdir -p "$(dirname "$1")" && echo "$2" > "$1" || exit 1
+}
+
+bad() {
+   echo "FAIL $name: $*"
+   failed=1
+}
+
+snapshot() {
+   (cd "$o" && find . -exec ls -ld {} + | sort -k 9 && find . -type f | sort | xargs cat)
+}
+untouched() {
+   snapshot > "$c/after" 2>&1
+   cmp -s "$c/before" "$c/after" || {
+      bad "the tree behind the link has changed:"
+      diff "$c/before" "$c/after"
+   }
+}
+
+# link <directory>: a link "x" to "outside".
+link() {
+   mkdir -p "$1" && ln -s "$o" "$1/x" || exit 1
+}
+# forge <directory> <line>: a file whose name prints a second line of a listing.
+# The name sorts before "x", so that its line is read first.
+forge() {
+   : > "$1/0$nl$2" || exit 1
+}
+dir_line() { # <name>
+   echo "drwxr-xr-x 2 u g 40 Jan  1  2020 $1"
+}
+# The server's "ls", with its output passed through sed.
+fake_ls() {
+   printf '#!/bin/sh\n/bin/ls "$@" | sed %s\n' "'$1'" > "$c/bin/ls" || exit 1
+   chmod 755 "$c/bin/ls"
+}
+link_as_dir='s/^l\(.*\) -> .*$/d\1/'
+
+# run <ok|failed> <commands>: run them in the case's directory on the server.
+run() {
+   want=$1
+   (cd "$c" && timeout 60 "$lftp" -c "source $HOME/.lftprc; cd $url; ($2) && echo run-ok || echo run-failed") \
+      > "$c/out.txt" 2> "$c/err.txt"
+   ran=$((ran + 1))
+   grep "^run-$want\$" "$c/out.txt" > /dev/null || {
+      bad "'$2' did not end as '$want':"
+      cat "$c/out.txt" "$c/err.txt"
+   }
+}
+
+said() { # <line of standard error>
+   n=$(grep -c -x -F -e "$1" "$c/err.txt")
+   [ "$n" = 1 ] || { bad "not said once ($n): $1"; cat "$c/err.txt"; }
+}
+lines() { # <number of lines on standard error>
+   n=$(grep -c . "$c/err.txt")
+   [ "$n" = "$1" ] || { bad "$n error lines, not $1:"; cat "$c/err.txt"; }
+}
+doubt='skipped, the listing leaves what it is in doubt'
+linkdir='directory skipped, it is a symbolic link or the server did not list it'
+linked='skipped, it is a symbolic link'
+kept='directory not removed, it holds a skipped entry'
+
+gone() {
+   [ ! -e "$1" ] && [ ! -h "$1" ] || bad "${1#"$c"/} is still there"
+}
+there() {
+   [ -e "$1" ] || [ -h "$1" ] || bad "${1#"$c"/} is missing"
+}
+still_linked() {
+   if [ ! -h "$1" ]; then bad "${1#"$c"/} is no longer a link"
+   elif [ "$(readlink "$1")" != "$o" ]; then bad "${1#"$c"/} points elsewhere"
+   fi
+}
+mode() { # <path> <permissions as ls shows them>
+   got=$(ls -ld "$1" | cut -c2-10)
+   [ "$got" = "$2" ] || bad "${1#"$c"/} has mode $got, not $2"
+}
+
+# A forged directory line over a link.
+forged() { # <directory of the link>
+   file "$t/keep" keep
+   file "$1/other/file" other
+   link "$1"
+   forge "$1" "$(dir_line x)"
+}
+
+for flags in -r -rf; do
+   new_case "rm $flags, forged line"
+   forged "$t"
+   run failed "rm $flags tree"
+   untouched
+   still_linked "$t/x"
+   gone "$t/keep"
+   gone "$t/other"
+   said "rm: tree/x: $doubt"
+   said "rm: tree: $kept"
+   lines 2
+done
+
+new_case "rm -r of a URL, forged line"
+forged "$t"
+run failed "cd /; rm -r $url/tree"
+untouched
+still_linked "$t/x"
+grep -F "tree/x: $doubt" "$c/err.txt" > /dev/null || { bad "not skipped"; cat "$c/err.txt"; }
+
+new_case "rm -r, forged line one level down"
+forged "$t/sub"
+run failed "rm -r tree"
+untouched
+still_linked "$t/sub/x"
+gone "$t/keep"
+gone "$t/sub/other"
+said "rm: tree/sub/x: $doubt"
+said "rm: tree/sub: $kept"
+said "rm: tree: $kept"
+lines 3
+
+# A second argument goes on as usual.
+new_case "rm -r, two trees"
+forged "$t"
+file "$c/clean/d/f" f
+run failed "rm -r tree clean"
+untouched
+gone "$c/clean"
+lines 2
+
+new_case "chmod -R, forged line"
+forged "$t"
+run failed "chmod -R 700 tree"
+untouched
+still_linked "$t/x"
+mode "$t/keep" rwx------
+mode "$t/other/file" rwx------
+said "chmod: tree/x: $doubt"
+grep -F "tree/x/" "$c/err.txt" && bad "x was entered"
+
+# The names which a glob gives come from the same listing.
+for cmd in "glob -a rm -r tree/*" "glob -a chmod -R 700 tree/*"; do
+   new_case "$cmd"
+   forged "$t"
+   run failed "$cmd"
+   untouched
+   still_linked "$t/x"
+   grep -F "tree/x: $doubt" "$c/err.txt" > /dev/null || { bad "not skipped"; cat "$c/err.txt"; }
+done
+
+# A listing which shows the link as a directory and has no second line for it:
+# only the server can tell.
+new_case "rm -r, link listed as a directory"
+file "$t/keep" keep
+link "$t"
+fake_ls "$link_as_dir"
+run failed "rm -r tree"
+untouched
+still_linked "$t/x"
+gone "$t/keep"
+said "rm: tree/x: $linkdir"
+said "rm: tree: $kept"
+lines 2
+
+new_case "chmod -R, link listed as a directory"
+file "$t/keep" keep
+link "$t"
+fake_ls "$link_as_dir"
+run failed "chmod -R 700 tree"
+untouched
+mode "$t" rwx------
+mode "$t/keep" rwx------
+said "chmod: tree/x: $linked"
+lines 1
+
+new_case "chmod -R, link listed as a file"
+file "$t/keep" keep
+link "$t"
+fake_ls 's/^l\(.*\) -> .*$/-\1/'
+run failed "chmod -R 700 tree"
+untouched
+said "chmod: tree/x: $linked"
+lines 1
+
+# A link which the listing shows: rm -r removes it, chmod -R leaves it alone,
+# and there is nothing to report.
+new_case "rm -r, a link"
+file "$t/d/f" f
+link "$t/d"
+run ok "rm -r tree"
+untouched
+gone "$t"
+lines 0
+
+new_case "chmod -R, a link"
+file "$t/d/f" f
+link "$t/d"
+ln -s "$o/keep" "$t/to-file" || exit 1
+run ok "chmod -R 700 tree"
+untouched
+mode "$t/d/f" rwx------
+lines 0
+
+# The path which the user names may be a link, or pass through one.
+new_case "rm -r of a link"
+ln -s "$o" "$c/top" || exit 1
+run ok "rm -r top"
+untouched
+gone "$c/top"
+
+new_case "chmod -R of a link"
+file "$c/real/f" f
+ln -s "$c/real" "$c/top" || exit 1
+run ok "chmod -R 700 top"
+mode "$c/real" rwx------
+mode "$c/real/f" rw-r--r--
+
+new_case "through a linked parent"
+file "$c/real/d/sub/f" f
+ln -s "$c/real" "$c/top" || exit 1
+run ok "chmod -R 700 top/d && rm -r top/d"
+gone "$c/real/d"
+there "$c/real"
+lines 0
+
+# A cached listing says what was there before.
+new_case "rm -r after ls"
+file "$t/d/keep" mine
+run ok "cls tree > /dev/null; cls tree/d > /dev/null; !rm -rf tree/d && ln -s $o tree/d
+   rm -r tree"
+untouched
+gone "$t"
+
+# A named path is looked up as before, in the cache where it is: only what is
+# entered is read again.
+new_case "rm -r after cls of the parent"
+file "$t/a/f" f
+run ok "debug -o $c/log 5; cls tree > /dev/null; rm -r tree/a"
+gone "$t/a"
+n=$(grep -c "#LIST" "$c/log")
+[ "$n" = 2 ] || bad "$n listings, not 2 (the parent once, the directory once)"
+
+# Honest names which are skipped now.
+for odd in "a -> b" "b ->"; do
+   new_case "rm -r, the file name '$odd'"
+   file "$t/$odd" odd
+   file "$t/keep" keep
+   run failed "rm -r tree"
+   there "$t/$odd"
+   gone "$t/keep"
+   said "rm: tree/$odd: $doubt"
+   said "rm: tree: $kept"
+   lines 2
+done
+
+new_case "rm -r, a directory name with a leading space"
+file "$t/ d/f" f
+run failed "rm -r tree"
+there "$t/ d/f"
+said "rm: tree/ d: $doubt"
+
+new_case "leading space, plain file"
+file "$t/ f" f
+file "$t/g" g
+run failed "chmod -R 700 tree"
+mode "$t/ f" rw-r--r--
+mode "$t/g" rwx------
+said "chmod: tree/ f: $doubt"
+lines 1
+# rm follows no link, so the file goes.
+run ok "rm -r tree"
+gone "$t"
+
+# An honest tree is changed and removed as before.
+new_case "honest tree"
+file "$t/a b/c" c
+file "$t/.hidden/d" d
+file "$t/~e/f" f
+file "$t/g " g
+mkdir "$t/empty" || exit 1
+run ok "chmod -R 700 tree"
+mode "$t/a b/c" rwx------
+mode "$t/.hidden/d" rwx------
+mode "$t/~e/f" rwx------
+lines 0
+run ok "rm -r tree"
+gone "$t"
+lines 0
+
+# find, du and ls ask nothing and show what they showed.
+new_case "reading"
+forged "$t"
+run ok "debug -o $c/log 5; find tree && du tree && ls tree"
+grep -F '[ -h' "$c/log" && bad "a reading command asks about links"
+grep -F "#LIST" "$c/log" > /dev/null || bad "no log of the listings"
+grep -x -F "tree/x/" "$c/out.txt" > /dev/null || { bad "find changed"; cat "$c/out.txt"; }
+lines 0
+
+echo "lftp ran $ran times"
+[ "$ran" -ge 26 ] || { echo "FAIL: lftp has not run"; exit 1; }
+exit $failed

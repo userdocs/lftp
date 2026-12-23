@@ -36,6 +36,7 @@ void rmJob::Recurse()
 {
    set_maxdepth(-1);
    Need(FileInfo::TYPE);
+   GuardChanges();
    recurse=true;
 }
 

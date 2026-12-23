@@ -160,6 +160,59 @@ void FileSet::AddListed(FileInfo *fi)
    Add(fi);
 }
 
+bool FileInfo::Doubtful() const
+{
+   if(ambiguous)
+      return true;
+   if(!name)
+      return false;
+   const char *base=basename_ptr(name.get());
+   size_t len=strlen(base);
+   while(len>1 && base[len-1]=='/')
+      len--;
+   if(!TypeIs(SYMLINK) && strstr(base," -> "))
+      return true;
+   // A link "x ->" is printed as "x -> -> target" and read as a link "x": whatever has
+   // the whole name can be a forged line, and there is no second one to give it away.
+   if(len>=3 && !memcmp(base+len-3," ->",3))
+      return true;
+   return TypeIs(DIRECTORY) && base[0]==' ';
+}
+
+bool FileInfo::DoubtfulMode() const
+{
+   return Doubtful() || (name && !TypeIs(SYMLINK) && basename_ptr(name.get())[0]==' ');
+}
+
+bool FileSet::FromTextLines(const char *proto)
+{
+   return !strcmp(proto,"ftp") || !strcmp(proto,"ftps") || !strcmp(proto,"fish");
+}
+
+// A link whose target starts with a newline is printed with nothing after " -> ", and is
+// read as a link without a target whose name holds the arrow. The entry that has the name
+// before the arrow is then as likely a forged line as the real one.
+void FileSet::MarkDoubtful()
+{
+   for(int i=0; i<fnum; i++)
+   {
+      FileInfo *fi=files[i].get_non_const();
+      const char *name=fi->name;
+      if(!name || !fi->TypeIs(FileInfo::SYMLINK) || fi->Has(FileInfo::SYMLINK_DEF))
+	 continue;
+      // The name can hold arrows of its own: every part before one is doubted.
+      for(const char *arrow=strstr(name," -> "); arrow; arrow=strstr(arrow+1," -> "))
+      {
+	 fi->ambiguous=true;
+	 xstring before;
+	 before.nset(name,arrow-name);
+	 FileInfo *other=FindByName(before);
+	 if(other)
+	    other->ambiguous=true;
+      }
+   }
+}
+
 void FileSet::Sub(int i)
 {
    assert(!sorted);

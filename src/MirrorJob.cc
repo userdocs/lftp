@@ -54,17 +54,6 @@ static bool has_control_char(const char *s)
 	 return true;
    return false;
 }
-// A name for progress and report messages: control characters show as `?'.
-static xstring& printable(const char *s)
-{
-   xstring& p=xstring::get_tmp(s);
-   char *c=p.get_non_const();
-   for(size_t i=0; i<p.length(); i++)
-      if(c_iscntrl(c[i]))
-	 c[i]='?';
-   return p;
-}
-
 // Removes from the set the entries of these names and what is below them.
 static void remove_trees(FileSet *set,const FileSet *names)
 {

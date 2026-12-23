@@ -55,6 +55,13 @@ void ChmodJob::Recurse()
 {
    set_maxdepth(-1);
    Need(FileInfo::TYPE);
+   GuardChanges();
+}
+
+bool ChmodJob::LeftAlone(const FileInfo *fi) const
+{
+   // As chmod(1) -R: a link below the named path is not followed.
+   return BelowNamedPath() && TextListing() && fi->TypeIs(FileInfo::SYMLINK);
 }
 
 int ChmodJob::GetMode(const FileInfo *fi) const

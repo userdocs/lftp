@@ -94,6 +94,7 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    verify_in_dir=false;
    prepend_path=true;
    see_special=false;
+   mark_doubtful=false;
    saved_error_code=FA::OK;
 
    const char *bn=basename_ptr(dir);
@@ -378,6 +379,8 @@ int GetFileInfo::Do()
       /* Got the list.  Steal it from the listinfo: */
       result=li->GetResult();
       li=0;
+      if(mark_doubtful && result)
+	 result->MarkDoubtful();
 
       /* If this was a listing of the basename: */
       if(!was_directory) {

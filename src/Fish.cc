@@ -37,9 +37,6 @@
 
 #define max_buf 0x10000
 
-// What the server answers a chmod of a symbolic link under RefuseLinks().
-static const char link_refused[]="lftp: the mode of a symbolic link is not changed";
-
 // What the command line is told about a listing that did not come to its end.
 #define LISTING_INTERRUPTED_TEXT _("the connection ended before the listing did")
 // A server with a helper program of its own never sends the marker.
@@ -565,7 +562,7 @@ void Fish::SendMethod()
 	 // chmod follows a symbolic link: the server is asked first
 	 Send("#CHMOD %04o %s\n"
 	      "if [ -h %s ]; then echo '%s'; else chmod %04o %s; fi; echo '### 000'\n",
-	      chmod_mode,e,e,link_refused,chmod_mode,e);
+	      chmod_mode,e,e,LFTP_LINK_REFUSED,chmod_mode,e);
       else
 	 Send("#CHMOD %04o %s\n"
 	      "chmod %04o %s; echo '### 000'\n",chmod_mode,e,chmod_mode,e);
@@ -930,7 +927,7 @@ int Fish::HandleReplies()
       break;
    case EXPECT_DEFAULT:
       if(message)
-	 SetError(message.eq(link_refused) || message.eq(LFTP_TARGET_REFUSED)
+	 SetError(message.eq(LFTP_LINK_REFUSED) || message.eq(LFTP_TARGET_REFUSED)
 		  ?NO_ACCESS:NO_FILE,message);
       break;
    case EXPECT_STOR_PRELIMINARY:

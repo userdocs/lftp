@@ -588,6 +588,128 @@ static void test_sftp_missing(const char *flags)
    check_no_error();
 }
 
+// --- "rm -r" and "chmod -R" do not act on a doubtful entry of a listing ---
+// lftp-listing-guards does the same over FISH, and there also asks the server
+// about links.
+
+static bool command(Server &srv, const char *cmd_text)
+{
+   xstring cmd;
+   cmd.vset(SETTINGS "open ", srv.Url(), "; ", cmd_text, NULL);
+   return run_lftp(cmd, &srv.ftp);
+}
+
+static void check_err(const char *want)
+{
+   xstring err;
+   read_file("err", err);
+   CHECK(err.eq(want));
+   if(!err.eq(want))
+      fprintf(stderr, "%s", err.get());
+}
+
+#define IN_DOUBT ": skipped, the listing leaves what it is in doubt\n"
+#define KEPT ": directory not removed, it holds a skipped entry\n"
+
+// The listing of "t" has a second line for the link "x" to "outside", which
+// says that it is a directory: the name of the file "0" holds a line break.
+// The first form is a plain forged line. In the second the link's own line is
+// split too (its target starts with a line break) and the link is not listed
+// again.
+static void add_forged(Server &srv, bool split)
+{
+   srv.ftp.tree.AddFile(HOME_DIR "/t/keep", "keep");
+   // what the forged lines leave of the name
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   if(split) {
+      srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\nlrwxrwxrwx   1 owner group 1 Jan  1  2020 x -> \r\n"
+                                          "drwxr-xr-x   1 owner group 4096 Jan  1  2020 x");
+      srv.ftp.tree.AddLink(HOME_DIR "/t/x", OUTSIDE)->hidden = true;
+   } else {
+      srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\ndrwxr-xr-x   1 owner group 4096 Jan  1  2020 x");
+      srv.ftp.tree.AddLink(HOME_DIR "/t/x", OUTSIDE);
+   }
+}
+
+static void test_rm_forged(const char *cmd, bool split)
+{
+   new_case(split ? "rm-split" : "rm-forged", cmd);
+   Server srv;
+   add_forged(srv, split);
+   CHECK(!command(srv, cmd));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   xstring err;
+   read_file("err", err);
+   CHECK(strstr(err, "rm: t/x" IN_DOUBT) != 0);
+}
+
+static void test_chmod_forged(bool split)
+{
+   new_case(split ? "chmod-split" : "chmod-forged", "");
+   Server srv;
+   add_forged(srv, split);
+   CHECK(!command(srv, "chmod -R 700 t"));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/keep")->mode == 0700);
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/x")->mode == 0777);
+   xstring err;
+   read_file("err", err);
+   CHECK(strstr(err, "chmod: t/x" IN_DOUBT) != 0);
+}
+
+// The link "a -> b" is read as a link "a": the forged directory line is then the
+// only one of its name.
+static void test_rm_arrow_name()
+{
+   new_case("rm-arrow-name", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/keep", "keep");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\ndrwxr-xr-x   1 owner group 4096 Jan  1  2020 a -> b");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/a -> b", OUTSIDE);
+   CHECK(!command(srv, "rm -r t"));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/a -> b"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   // the link is listed as "a", which is not there to remove
+   check_err("rm: Access failed: 550 cannot delete\n" "rm: t/a -> b" IN_DOUBT "rm: t" KEPT);
+}
+
+// A server's chmod follows a link, and a name with a leading space can lose it
+// on the way: a plain file with such a name is not changed by "chmod -R".
+static void test_chmod_leading_space()
+{
+   new_case("chmod-leading-space", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/ f", "f");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/g", "g");
+   CHECK(!command(srv, "chmod -R 700 t"));
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/ f")->mode == 0644);
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/g")->mode == 0700);
+   check_err("chmod: t/ f" IN_DOUBT);
+}
+
+// A link which the listing shows: "chmod -R" leaves it and what it points to
+// alone and "rm -r" removes it, with nothing to report.
+static void test_honest_link()
+{
+   new_case("honest-link", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/d/f", "f");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/d/x", OUTSIDE);
+   CHECK(command(srv, "chmod -R 700 t"));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/d/f")->mode == 0700);
+   CHECK(srv.ftp.tree.Find(HOME_DIR "/t/d/x")->mode == 0777);
+   check_no_error();
+   CHECK(command(srv, "rm -r t"));
+   srv.CheckUntouched();
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t"));
+   check_no_error();
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -669,6 +791,15 @@ int main(int argc, char **argv)
    test_sftp("-x ^dl$");
    test_sftp("--depth-first");
    test_sftp_missing("");
+   test_rm_forged("rm -r t", false);
+   test_rm_forged("rm -rf t", false);
+   test_rm_forged("glob -a rm -r t/*", false);
+   test_rm_forged("rm -r t", true);
+   test_chmod_forged(false);
+   test_chmod_forged(true);
+   test_rm_arrow_name();
+   test_chmod_leading_space();
+   test_honest_link();
 
    const pid_t rm = fork();
    if(rm == 0) {

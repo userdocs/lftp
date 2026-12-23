@@ -2,7 +2,7 @@ check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l proto-line-breaks mirror-h
 if WITH_API
   check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote api-jobs
 endif
-check_SCRIPTS = module1 lftp-https-get lftp-queue-kill lftp-url-names lftp-line-breaks lftp-mirror-script lftp-mirror-links
+check_SCRIPTS = module1 lftp-https-get lftp-queue-kill lftp-url-names lftp-line-breaks lftp-mirror-script lftp-mirror-links lftp-listing-guards
 
 ftp_mlsd_SOURCES = ftp-mlsd.cc
 ftp_list_SOURCES = ftp-list.cc

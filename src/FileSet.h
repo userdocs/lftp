@@ -85,8 +85,8 @@ public:
    int rank;
 
    // A listing read from text holds this name twice, as two kinds of thing: a
-   // line of it may be forged (a name with a line break). Set by AddListed(),
-   // carried by copies and merges; the command line does not look at it.
+   // line of it may be forged (a name with a line break). Set by AddListed()
+   // and FileSet::MarkDoubtful(), carried by copies and merges.
    bool ambiguous;
 
    // A FIFO, a socket, a device or a door. A listing keeps such an entry beside
@@ -133,6 +133,14 @@ public:
    bool	 NotNewerThan(time_t t) const;
    bool  SizeOutside(const Range *r) const;
    bool	 TypeIs(type t) const { return (defined&TYPE) && filetype==t; }
+
+   // For an entry of a listing made of lines of text (FileSet::FromTextLines):
+   // true when the lines do not tell for certain what kind of thing it is, so
+   // that a change must not rely on them. FileSet::MarkDoubtful() comes first.
+   bool	 Doubtful() const;
+   // The same for a change of mode, which a link passes on to what it points at:
+   // a leading space, which a listing can drop, puts anything but a link in doubt.
+   bool	 DoubtfulMode() const;
 
    void	 SetAssociatedData(const void *d,int len) { data.nset((const char*)d,len); }
    const void *GetAssociatedData() const { return data; }
@@ -201,6 +209,11 @@ public:
    const FileSet *GetSpecial() const { return specials.get(); }
    const FileInfo *FindSpecial(const char *name) const
       { return specials ? specials->FindByName(name) : 0; }
+   // FTP and FISH listings are lines of text, which a name with a line break forges.
+   static bool FromTextLines(const char *proto);
+   // Sets FileInfo::ambiguous where only the listing as a whole shows the doubt:
+   // a link whose line is cut in two, and the entry named like its first part.
+   void	 MarkDoubtful();
    void	 Merge(const FileSet *);
    void	 Merge_insert(const FileSet *set);
    void	 SubtractSame(const FileSet *,int ignore);

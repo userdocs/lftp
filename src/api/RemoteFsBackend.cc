@@ -58,47 +58,6 @@ static bool passes_root_tilde(const char *cwd, const char *path)
    return false;
 }
 
-// True for an entry of a listing made from lines of text whose type a change must
-// not rely on (see FsBackend::SetListForChange).
-static bool entry_is_ambiguous(const FileInfo &fi)
-{
-   if(fi.ambiguous)
-      return true;
-   const char *name = fi.name;
-   if(!name)
-      return false;
-   if(!fi.TypeIs(FileInfo::SYMLINK) && strstr(name, " -> "))
-      return true;
-   // A link "x ->" is printed as "x -> -> target" and read as a link "x": whatever has
-   // the whole name can be a forged line, and there is no second one to give it away.
-   const size_t len = strlen(name);
-   if(len >= 3 && !strcmp(name + len - 3, " ->"))
-      return true;
-   return fi.TypeIs(FileInfo::DIRECTORY) && name[0] == ' ';
-}
-
-// A link whose target starts with a newline is printed with nothing after " -> ", and is
-// read as a link without a target whose name holds the arrow. The entry that has the name
-// before the arrow is then as likely a forged line as the real one.
-static void mark_split_links(FileSet &set)
-{
-   for(int i = 0; i < set.count(); i++) {
-      FileInfo *fi = set[i];
-      const char *name = fi->name;
-      if(!name || !fi->TypeIs(FileInfo::SYMLINK) || fi->Has(FileInfo::SYMLINK_DEF))
-         continue;
-      // The name can hold arrows of its own: every part before one is doubted.
-      for(const char *arrow = strstr(name, " -> "); arrow; arrow = strstr(arrow + 1, " -> ")) {
-         fi->ambiguous = true;
-         xstring before;
-         before.nset(name, static_cast<int>(arrow - name));
-         FileInfo *other = set.FindByName(before);
-         if(other)
-            other->ambiguous = true;
-      }
-   }
-}
-
 // lftp puts "./" before a name that starts with "~". Changing the name in place
 // would break the order of the set, so the set is rebuilt from copies.
 static FileInfo *plain_copy(const FileInfo &fi)
@@ -173,7 +132,7 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    const bool entering = change_next && enter_next;
    change_next = enter_next = false;
    const char *proto = fa->GetProto();
-   distrust = for_change && (!strcmp(proto, "ftp") || !strcmp(proto, "ftps") || !strcmp(proto, "fish"));
+   distrust = for_change && FileSet::FromTextLines(proto);
    fa->RefuseLinks(entering);
    const ApiStatus allowed = CheckAddressable(resolved, "path");
    if(!allowed.ok()) {
@@ -423,12 +382,12 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
       }
    }
    if(distrust)
-      mark_split_links(*out);
+      out->MarkDoubtful();
    for(int i = 0; i < out->count(); i++) {
       FileInfo *fi = (*out)[i];
       if(fi->special && !fi->Has(FileInfo::TYPE))
          fi->defined &= ~FileInfo::SIZE;   // nothing that could be read or counted
-      if(distrust && entry_is_ambiguous(*fi))
+      if(distrust && fi->Doubtful())
          fi->SetType(FileInfo::UNKNOWN);
    }
    result.unset();
