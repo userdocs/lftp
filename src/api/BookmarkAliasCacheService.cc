@@ -242,6 +242,16 @@ void redact_alias_token(const char *tok, xstring &out, bool &fail)
    out.set(tok);
 }
 
+// `next` follows a -u value without a separator, so it can be the rest of a value
+// split by a space: "my user:pw". A host with a port cannot be told from it.
+bool may_be_split_user_spec(const char *spec, const char *next)
+{
+   if(strpbrk(spec, ",:"))
+      return false;
+   const char *colon = strchr(next, ':');
+   return colon && strncmp(colon, "://", 3) != 0;
+}
+
 // `-u` / `--user` argument: mask everything after the first ',' or ':'.
 void mask_user_spec(const char *spec, xstring &out)
 {
@@ -278,8 +288,8 @@ void redact_open_args(TokList &t, bool &fail)
    int n = t.count();
    // open takes one site. A second positional argument can be the rest of a
    // password split by a space, and one with ',' the password of -u "my user,pw".
-   // Not seen without a site: "-u alice,pa ss", "--password pa ss" and
-   // "--password=pa ss" show "ss", which cannot be told from a host name.
+   // Not seen without a site: "-u alice,pa ss", "-u alice pw", "--password
+   // pa ss" and "--password=pa ss" show the end, which cannot be told from a host name.
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
@@ -296,9 +306,17 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
+         if(i + 2 < n && may_be_split_user_spec(t[i + 1]->text.get(), t[i + 2]->text.get())) {
+            fail = true;
+            return;
+         }
          mask_user_spec(t[i + 1]->text.get(), t[i + 1]->out);
          i++;
       } else if(s[1] == 'u' && s[2]) {
+         if(i + 1 < n && may_be_split_user_spec(s + 2, t[i + 1]->text.get())) {
+            fail = true;
+            return;
+         }
          xstring m;
          mask_user_spec(s + 2, m);
          t[i]->out.set("-u");

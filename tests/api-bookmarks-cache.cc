@@ -297,6 +297,10 @@ static void test_alias_redaction()
    { "get ftp://u:1 2 3@h/x", "***", "2 3", 0, 0 },
    // -u "user with space,password": the positional argument holds the password
    { "open -u my user,pw", "***", "pw", 0, 0 },
+   { "open -u my user:pw", "***", "pw", 0, 0 },
+   { "open -umy user:pw", "***", "pw", 0, 0 },
+   { "open -u my user:12", "***", "12", 0, 0 },
+   { "open -u alice ftp://host/x", "open -u alice ftp://host/x", 0, 0, 0 },
    { "connect -u my user,pw", "***", "pw", 0, 0 },
    // the closure of a setting name
    { "set net:limit-rate/u:pw@h 5", "set net:limit-rate/u:***@h 5", "pw", 0, 0 },
