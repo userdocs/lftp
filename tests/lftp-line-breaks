@@ -1,0 +1,138 @@
+#!/bin/sh
+
+# A FISH command is a line of shell. lftp's own command lines end at a line
+# break, so a name with one reaches it from a URL ("%0A"), from a local tree
+# (mput, mirror -R) or from another server. Each is refused with "name contains
+# a line break" before anything is sent: otherwise the server runs the rest of
+# the name as a command, or acts on another file. proto-line-breaks drives every
+# operation of FISH and FTP.
+
+lftp=../src/lftp
+dir=$(mktemp -d) || exit 1
+trap 'rm -rf "$dir"' EXIT
+HOME=$dir/home
+export HOME
+mkdir "$HOME" "$dir/bin" || exit 1
+
+# Core lftp registers its commands with a comparator of another type (CmdExec.cc,
+# through xarray<T>::bsearch): clang's "function" check of the sanitizer build
+# would stop every run at its start. Nothing else is suppressed.
+echo "function:xarray.cc" > "$dir/ubsan.supp"
+UBSAN_OPTIONS="$UBSAN_OPTIONS:suppressions=$dir/ubsan.supp"
+export UBSAN_OPTIONS
+
+# "pwn-now" leaves a mark when something runs it. The connect program puts it in
+# the PATH of the shell that serves the session.
+printf '#!/bin/sh\n: > "%s/pwned"\n' "$dir" > "$dir/bin/pwn-now"
+printf '#!/bin/sh\necho FISH:\ncd "%s/root" || exit 1\nPATH="%s/bin:$PATH"\nexec /bin/sh\n' \
+   "$dir" "$dir" > "$dir/server"
+chmod 700 "$dir/bin/pwn-now" "$dir/server"
+
+nl='
+'
+cr=$(printf '\r')
+run_me="x${nl}pwn-now"	# the second line is a command of its own
+other="x${nl}keep"	# the shell joins the lines: this acts on "xkeep"
+failed=0
+
+fail() {
+   echo "FAIL: $case_name: $1"
+   echo "$out" | sed 's/^/   | /'
+   failed=1
+}
+
+fresh() {
+   rm -rf "$dir/root" "$dir/local" "$dir/pwned"
+   mkdir "$dir/root" "$dir/local"
+   echo sentinel > "$dir/root/xkeep"
+   echo plain > "$dir/root/keep"
+   echo upload > "$dir/local/file"
+}
+
+run() {
+   out=$(timeout 60 $lftp -c "set fish:connect-program $dir/server; set net:max-retries 1;
+      set xfer:log no; open fish://u:x@localhost; $1" 2>&1)
+   status=$?
+}
+
+untouched() {
+   [ ! -e "$dir/pwned" ] || fail "a command ran on the server"
+   [ "$(cat "$dir/root/xkeep" 2>&1)" = sentinel ] || fail "xkeep was touched"
+   [ "$(cat "$dir/root/keep" 2>&1)" = plain ] || fail "keep was touched"
+}
+
+says_refused() {
+   case $out in
+   *"name contains a line break"*) ;;
+   *) fail "not refused for the line break" ;;
+   esac
+}
+
+# refused <name of the case> <lftp command>
+refused() {
+   case_name=$1
+   fresh
+   run "$2"
+   untouched
+   says_refused
+   [ "$status" != 0 ] || fail "exit status 0"
+}
+
+url=fish://u:x@localhost/~/x%0Apwn-now
+joined=fish://u:x@localhost/~/x%0Akeep
+
+refused cat "cat $url"
+refused get "get $url -o $dir/local/got"
+refused put "put $dir/local/file -o $url"
+refused put-joined "put $dir/local/file -o $joined"
+refused put-continue "put -c $dir/local/file -o $url"
+refused cd "cd $url"
+# The working directory is written into the commands that follow. With
+# cmd:verify-path off nothing has checked it before.
+refused unverified-cwd "set cmd:verify-path no; cd $url; cat keep"
+# A carriage return can be typed.
+refused rm "rm \"x${cr}keep\""
+
+# A refused "cd" leaves the session as it was.
+case_name=session-after-cd
+fresh
+run "cd $url; cat keep"
+untouched
+case $out in
+*"name contains a line break"*plain*) ;;
+*) fail "the session is not usable after the refused cd" ;;
+esac
+
+# mput counts the bad name and goes on with the next file.
+case_name=mput
+fresh
+echo a > "$dir/local/a"
+echo z > "$dir/local/z"
+echo bad > "$dir/local/$other"
+run "mput -O . $dir/local/a $dir/local/x*keep $dir/local/z"
+untouched
+says_refused
+[ "$status" != 0 ] || fail "exit status 0"
+[ -f "$dir/root/a" ] && [ -f "$dir/root/z" ] || fail "the other files were not uploaded"
+
+# So does "mirror -R": two files, a directory and a symbolic link text.
+case_name=mirror-reverse
+fresh
+mkdir "$dir/local/tree" "$dir/local/tree/d${nl}pwn-now"
+echo a > "$dir/local/tree/a"
+echo z > "$dir/local/tree/z"
+echo bad > "$dir/local/tree/$run_me"
+echo bad > "$dir/local/tree/$other"
+echo inner > "$dir/local/tree/d${nl}pwn-now/inner"
+ln -s "$other" "$dir/local/tree/link"
+run "set cmd:verbose yes; mirror -R $dir/local/tree up"
+untouched
+says_refused
+[ -f "$dir/root/up/a" ] && [ -f "$dir/root/up/z" ] || fail "the other files were not uploaded"
+[ ! -h "$dir/root/up/link" ] || fail "the link was made"
+case $out in
+*"5 errors"*) ;;	# mirror counts the directory twice
+*) fail "the errors were not counted" ;;
+esac
+
+exit $failed

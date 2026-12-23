@@ -84,6 +84,10 @@ int Fish::Do()
    if(Error())
       return m;
 
+   // before connecting, and before any command of the operation is written
+   if(mode!=CLOSED && !eof && RefuseLineBreaks())
+      return MOVED;
+
    if(!hostname)
       return m;
 
