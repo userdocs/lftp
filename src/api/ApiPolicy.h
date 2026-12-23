@@ -72,9 +72,11 @@ public:
    // "[v6]" or "[v6]:port" (raw text, not url::encode()d), `len` bytes: its
    // colons are the address's, not the start of a password.
    static bool IsIpv6Authority(const char *authority, size_t len);
-   // All three Redact*() scans below leave one kind of password as it is: one with a
-   // raw '/' that has nothing but digits before it ("u:12/34@host", "u:/34@host")
-   // reads like a port and a path, which "ftp://host:21/a@b" is.
+   // The three Redact*() scans below do not recognise every password. For example
+   // they leave one with a raw '/' that has nothing but digits before it
+   // ("u:12/34@host", "u:/34@host"), which reads like a port and a path, as
+   // "ftp://host:21/a@b" is, and one in a percent-encoded nested URL
+   // ("ftp%3A%2F%2Fu%3Apw%40h").
    static void RedactUrl(const char *raw_url, xstring &out);
    static void RedactEmbeddedUrls(const char *raw_text, xstring &out);
    // As RedactEmbeddedUrls(), for one token (an operand, a file name) that was

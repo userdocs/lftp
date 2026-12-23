@@ -634,9 +634,12 @@ typedef struct lftp_api_fs_cat_params {
    that is reached twice is handled once. On HTTP, removing a directory removes
    everything in it, also what the server's index does not show; an entry that
    the index shows as a file is asked about before it is removed or moved by mmv.
-   rm of a file, mmv, and mv with overwrite first ask an HTTP server about
-   "name/": one that answers that for a file, or for a name that is not there,
-   with 200, 400, 405 or 501 gets the change refused.
+   rm of a file and mmv first ask an HTTP server about "name/" for what they
+   remove or move; mv and mmv ask about "to/" for the target, with overwrite
+   always, without it when the index lacks the name. A server that answers that
+   for a file, or for a name that is not there, with 400, 405 or 501 gets the
+   change refused. With 200 the name counts as a collection: rm of it, and mv or
+   mmv onto it, are refused, and an mmv source is moved as one.
 
    Over FISH the server is asked about every directory that such a change walks
    before it is entered (not those written above the path that was given, or
@@ -842,7 +845,10 @@ lftp_api_err_t lftp_api_fs_rm(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_rm_params_t *params, lftp_api_fs_op_t **out_op);
 /* An existing target is CONFLICT; with overwrite a file, and nothing else, is
- * replaced. */
+ * replaced. Over HTTP and HFTP the MOVE of mv and mmv without overwrite carries
+ * "Overwrite: F", so that a server which honours it (RFC 4918) keeps a target
+ * that the lookups did not see (hidden by the index and not described); its 412
+ * answer is CONFLICT. */
 lftp_api_err_t lftp_api_fs_mv(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_mv_params_t *params, lftp_api_fs_op_t **out_op);
@@ -1193,11 +1199,11 @@ typedef struct lftp_api_queue {
 
 /* name may be NULL; parallel 0 is 1; a frozen queue starts nothing until
  * lftp_api_queue_start(). A password in a URL in the name is stored and
- * returned as "***" (a name that this makes too long is cut to 256 bytes). One
- * kind of password in a URL is not recognised, here or in other masked text:
- * one with a raw "/" and only digits before it ("ftp://u:12/34@host/") reads
- * like a port and a path and stays as written, unless it is the session's own;
- * written with "%2F" for the "/" it is masked. */
+ * returned as "***" (a name that this makes too long is cut to 256 bytes). Not
+ * every password is recognised, here or in other masked text. For example, one
+ * with a raw "/" and only digits before it ("ftp://u:12/34@host/") reads like a
+ * port and a path and stays as written (with "%2F" for the "/" it is masked),
+ * and so does one in a percent-encoded nested URL ("ftp%3A%2F%2Fu%3Apw%40h"). */
 lftp_api_err_t lftp_api_queue_create(
    lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen, lftp_api_queue_t **out_queue);
 lftp_api_err_t lftp_api_queue_delete(lftp_api_ctx_t *ctx, const char *queue_id);
