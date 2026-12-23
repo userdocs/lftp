@@ -105,6 +105,17 @@ class Fish : public SSH_Access
    xstring list_tail;	// the last bytes of the listing data handed out
    listing_cut_t listing_cut;
    void ListingCutShort(const char *said);
+   // fish:charset when it is not lftp's own charset, else 0.
+   const char *SendCharset() const;
+   // Makes `out` the word which names `name` in a command. It is written in
+   // lftp's charset: send_buf translates the whole command. False, with `out` a
+   // word that names nothing, when fish:charset cannot hold the name. `ls_arg`
+   // is for an argument of the user's "ls", where "-l" is an option.
+   bool EncodeName(const char *name,xstring &out,bool ls_arg=false) const;
+   // The same for `file` as FishDirList makes it of the arguments of "ls".
+   bool EncodeListArgs(const char *args,xstring &out) const;
+   // True, with the error set, when the open operation is on such a name.
+   bool RefuseUnheldNames();
    void SendList(const char *ls,const char *e);
    void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
    void MakeListMarker();

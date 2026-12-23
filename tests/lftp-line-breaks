@@ -497,4 +497,204 @@ run "cd tree; mrm */*"
 [ "$status" = 0 ] || fail "exit status $status"
 [ "$(find "$dir/root/tree" -type f)" = "" ] || fail "not everything was removed"
 
+# fish:charset: lftp translates a command after it has quoted the names in it.
+# In Shift_JIS, Big5 and GBK the second byte of a character can be "|", "\", a
+# backquote or "[", which the shell of the server, in the C locale, acts on. A
+# character that the charset lacks was sent as "?", a wildcard. A name is quoted
+# as the bytes that are sent, and refused when the charset cannot hold it.
+no_cut
+LC_ALL=C.UTF-8
+export LC_ALL
+
+# sent <charset> <name>: the name as the server has it
+sent() {
+   printf '%s' "$2" | iconv -f UTF-8 -t "$1"
+}
+# run_cs <charset> <lftp commands>; an empty charset leaves fish:charset unset
+run_cs() {
+   pre="set file:charset utf-8;"
+   [ -z "$1" ] || pre="$pre set fish:charset $1;"
+   run "$2"
+   pre=
+}
+not_run() {
+   [ ! -e "$dir/pwned" ] || fail "a command ran on the server"
+}
+worked() {
+   not_run
+   [ "$status" = 0 ] || fail "exit status $status"
+}
+# has <file below root> <content>
+has() {
+   [ "$(cat "$dir/root/$1" 2>&1)" = "$2" ] || fail "not on the server: $1"
+}
+says_unheld() {
+   case $out in
+   *"fish:charset cannot hold"*) ;;
+   *) fail "not refused for the charset" ;;
+   esac
+}
+
+# <charset> and characters whose second byte there is "|", "\", "`" and "["
+charset_cases() {
+   cs=$1 pipe=$2 bs=$3 tick=$4 brack=$5
+   n1="${pipe}pwn-now"		# "|" starts a command
+   n2="$bs;pwn-now"		# "\" takes the "\" which quotes ";"
+   n3="${tick}pwn-now$tick"	# a command substitution
+   s1=$(sent $cs "$n1") s2=$(sent $cs "$n2") s3=$(sent $cs "$n3")
+
+   # names from a local tree
+   case_name="$cs put"
+   fresh
+   echo one > "$dir/local/$n1"
+   run_cs $cs "put \"$dir/local/$n1\""
+   worked
+   has "$s1" one
+
+   case_name="$cs mirror-reverse"
+   fresh
+   mkdir "$dir/local/tree" "$dir/local/tree/$n1"
+   echo one > "$dir/local/tree/$n1/$n1"
+   echo two > "$dir/local/tree/$n2"
+   echo three > "$dir/local/tree/$n3"
+   run_cs $cs "mirror -R $dir/local/tree up"
+   worked
+   has "up/$s1/$s1" one
+   has "up/$s2" two
+   has "up/$s3" three
+
+   # names that the server lists
+   listed_tree() {
+      fresh
+      mkdir "$dir/root/tree" "$dir/root/tree/$s1"
+      echo one > "$dir/root/tree/$s1/$s1"
+      echo two > "$dir/root/tree/$s2"
+      echo three > "$dir/root/tree/$s3"
+   }
+   case_name="$cs mirror"
+   listed_tree
+   run_cs $cs "mirror tree $dir/local/tree"
+   worked
+   [ "$(cat "$dir/local/tree/$n1/$n1" 2>&1)" = one ] &&
+   [ "$(cat "$dir/local/tree/$n2" 2>&1)" = two ] &&
+   [ "$(cat "$dir/local/tree/$n3" 2>&1)" = three ] || fail "not copied"
+
+   case_name="$cs rm-r"
+   listed_tree
+   run_cs $cs "rm -r tree"
+   worked
+   [ ! -e "$dir/root/tree" ] || fail "the tree is still there"
+
+   # the arguments of "ls" are quoted on their own
+   case_name="$cs ls-argument"
+   listed_tree
+   run_cs $cs "cd tree; ls -l \"$n1\""
+   worked
+   case $out in
+   *"$n1"*) ;;
+   *) fail "not listed" ;;
+   esac
+
+   # honest use of a name with all of these, a space and a quote
+   n="$pipe $bs'$tick$brack"
+   s=$(sent $cs "$n")
+   honest $cs "$n" "$s"
+}
+
+# honest <charset or ""> <name> <the name on the server> [<the name as listed>]
+honest() {
+   case_name="$1 honest mkdir-put"
+   fresh
+   echo data > "$dir/local/$2"
+   run_cs "$1" "mkdir \"d$2\"; cd \"d$2\"; put \"$dir/local/$2\"; cls -1; cat \"$2\""
+   worked
+   has "d$3/$3" data
+   case $out in
+   *"${4:-$2}"*data*) ;;
+   *) fail "not listed or not read" ;;
+   esac
+
+   case_name="$1 honest get-ls"
+   run_cs "$1" "get \"d$2/$2\" -o $dir/local/got; ls \"d$2\""
+   worked
+   [ "$(cat "$dir/local/got" 2>&1)" = data ] || fail "not copied"
+   case $out in
+   *"${4:-$2}"*) ;;
+   *) fail "not listed" ;;
+   esac
+
+   case_name="$1 honest mv-ln-chmod"
+   run_cs "$1" "cd \"d$2\"; mv \"$2\" \"m$2\"; ln -s \"m$2\" \"l$2\"; chmod 600 \"m$2\"; ls"
+   worked
+   has "d$3/m$3" data
+   [ "$(readlink "$dir/root/d$3/l$3")" = "m$3" ] || fail "no link"
+   [ "$(stat -c %a "$dir/root/d$3/m$3")" = 600 ] || fail "mode not changed"
+
+   case_name="$1 honest rm"
+   run_cs "$1" "rm \"d$2/l$2\"; rm \"d$2/m$2\"; rmdir \"d$2\""
+   worked
+   [ ! -e "$dir/root/d$3" ] || fail "not removed"
+}
+
+charset_cases CP932 ポ ソ ～ ゼ
+charset_cases SHIFT_JIS ポ ソ 〜 ゼ
+charset_cases BIG5 弋 么 亡 久
+charset_cases GBK 亅 乗 乣 乕
+
+# as before: without a charset, and with the local one
+utf8="ポ ソ'é-[x]"
+honest "" "$utf8" "$utf8"
+honest utf-8 "$utf8" "$utf8"
+honest UTF8 "$utf8" "$utf8"
+honest CP932 "it's a [name]" "it's a [name]"
+# glibc's SHIFT_JIS reads the bytes of "\" and "~" as the yen sign and the
+# overline: a name with "~" is listed so, and that name goes back as "~".
+honest SHIFT_JIS "a~b" "a~b" "a‾b"
+case_name=shift-jis-listed
+fresh
+echo x > "$dir/root/a~b"
+run_cs SHIFT_JIS "rm \"a‾b\""
+worked
+[ ! -e "$dir/root/a~b" ] || fail "not removed"
+
+# A character that the charset lacks, or that iconv drops without a word (a
+# language tag, U+E0001): nothing is sent for such a name.
+smile=$(printf '\360\237\230\200')
+tag=$(printf '\363\240\200\201')
+for bad in "kee$smile" "keep$tag"; do
+   for cs in CP932 BIG5 GBK; do
+      for cmd in "rm \"$bad\"" "cat \"$bad\"" "cd \"$bad\"" "mv keep \"$bad\"" \
+	    "ls \"$bad\"" "put $dir/local/file -o \"$bad\""; do
+	 case_name="$cs unheld $cmd"
+	 fresh
+	 echo other > "$dir/root/keeabcd"  # "kee????" matches it
+	 run_cs $cs "$cmd"
+	 [ "$status" != 0 ] || fail "exit status 0"
+	 says_unheld
+	 untouched
+	 has keeabcd other
+      done
+   done
+done
+
+case_name=unheld-mput
+fresh
+echo a > "$dir/local/a"
+echo z > "$dir/local/z"
+echo bad > "$dir/local/kee$smile"
+run_cs CP932 "mput -O . $dir/local/a $dir/local/kee* $dir/local/z"
+[ "$status" != 0 ] || fail "exit status 0"
+says_unheld
+untouched
+[ -f "$dir/root/a" ] && [ -f "$dir/root/z" ] || fail "the other files were not uploaded"
+
+# The charset is changed in a session which translates already.
+case_name=charset-changed
+fresh
+n1=ポpwn-now
+echo one > "$dir/local/$n1"
+run_cs CP932 "cls -1; set fish:charset utf-8; put \"$dir/local/$n1\""
+worked
+has "$n1" one
+
 exit $failed

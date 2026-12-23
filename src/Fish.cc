@@ -257,14 +257,16 @@ int Fish::Do()
       ExpandTildeInCWD();
       // Checked again as the names are sent: the home directory, which the server
       // says, is in them now, and the charset can make a line break.
-      if(RefuseLineBreaks(ResMgr::Query("fish:charset",hostname)))
+      if(RefuseLineBreaks(ResMgr::Query("fish:charset",hostname)) || RefuseUnheldNames())
 	 return MOVED;
       if(mode!=CHANGE_DIR && xstrcmp(cwd,real_cwd))
       {
 	 if(xstrcmp(path_queue.LastString(),cwd))
 	 {
+	    xstring e;
+	    EncodeName(cwd,e);
 	    Send("#CWD %s\n"
-		 "cd %s; echo '### 000'\n",cwd.path.get(),shell_encode(cwd).get());
+		 "cd %s; echo '### 000'\n",cwd.path.get(),e.get());
 	    PushExpect(EXPECT_CWD);
 	    PushDirectory(cwd);
 	 }
@@ -372,6 +374,7 @@ void Fish::Init()
    eof=false;
    list_at_bol=true;
    listing_cut=LISTING_NOT_CUT;
+   encode_file=true;
 }
 
 Fish::Fish() : SSH_Access("FISH:")
@@ -432,20 +435,190 @@ void Fish::Send(const char *format,...)
    send_buf->Put(str);
 }
 
+const char *Fish::SendCharset() const
+{
+   const char *charset=ResMgr::Query("fish:charset",hostname);
+   const char *local=ResMgr::Query("file:charset",0);
+   // as DirectedBuffer::SetTranslation() decides it
+   if(!charset || !*charset || !local || !*local || !strcasecmp(local,charset))
+      return 0;
+   return charset;
+}
+
+#ifdef HAVE_ICONV
+// The word which a shell reads as the bytes of `s`, whatever they are.
+static void SingleQuote(const char *s,size_t len,bool ls_arg,xstring &out)
+{
+   size_t i=0;
+   out.set("");
+   if(ls_arg)
+   {
+      // "~" and "~name" ahead of a "/" stay bare: the shell expands them
+      if(len && s[0]=='~')
+      {
+	 for(i=1; i<len && (is_ascii_alnum(s[i]) || strchr("._-",s[i])); i++)
+	    ;
+	 if(i<len && s[i]!='/')
+	    i=0;
+	 out.nset(s,i);
+	 if(i>0 && i==len)
+	    return;
+      }
+   }
+   else if(len && (s[0]=='-' || s[0]=='~'))
+      out.set("./");	 // as shell_encode() has it
+   out.append('\'');
+   for( ; i<len; i++)
+   {
+      if(s[i]=='\'')
+	 out.append("'\\''");
+      else
+	 out.append(s[i]);
+   }
+   out.append('\'');
+}
+
+// True when `sent`, read in `charset`, is the characters of `name`: nothing was
+// dropped or replaced by one which looks like it.
+static bool SameCharacters(const char *local,const char *charset,
+			   const char *name,const xstring &sent)
+{
+   xstring a,b;
+   if(DataRecoder::Convert(local,"UCS-4LE",name,strlen(name),a)!=1
+   || DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)!=1
+   || a.length()!=b.length())
+      return false;
+   for(size_t i=0; i<a.length(); i+=4)
+   {
+      if(!memcmp(a+i,b+i,4))
+	 continue;
+      // glibc's SHIFT_JIS writes "\" and "~" as the bytes which it reads as the
+      // yen sign and the overline
+      if(!(!memcmp(a+i,"\\\0\0\0",4) && !memcmp(b+i,"\xa5\0\0\0",4))
+      && !(!memcmp(a+i,"~\0\0\0",4) && !memcmp(b+i,"\x3e\x20\0\0",4)))
+	 return false;
+   }
+   return true;
+}
+#endif //HAVE_ICONV
+
+// Backslash quoting, done before the translation, does not hold in Shift_JIS,
+// Big5 or GBK: the second byte of a character can be "|" or "\" there, which the
+// shell of the server, in the C locale, acts on. A name which is not ASCII is
+// quoted so that the bytes which arrive are one quoted word.
+bool Fish::EncodeName(const char *name,xstring &out,bool ls_arg) const
+{
+   if(ls_arg)
+   {
+      // as ArgV::CombineShellQuoted() does
+      out.set("");
+      for(const char *s=name; *s; s++)
+      {
+	 if(is_shell_special(*s))
+	    out.append('\\');
+	 out.append(*s);
+      }
+   }
+   else
+      out.set(shell_encode(name));
+
+#ifdef HAVE_ICONV
+   const char *charset=SendCharset();
+   if(!charset)
+      return true;
+   const char *local=ResMgr::Query("file:charset",0);
+   const size_t len=strlen(name);
+   xstring sent;
+   const int res=DataRecoder::Convert(local,charset,name,len,sent);
+   if(res<0)
+      return true;   // no such conversion: send_buf sends the text as it is
+   if(res && SameCharacters(local,charset,name,sent))
+   {
+      size_t i=0;
+      while(i<len && !(name[i]&0x80))
+	 i++;
+      if(i==len)
+	 return true;   // ASCII: as without fish:charset
+      xstring quoted,wanted,got;
+      SingleQuote(name,len,ls_arg,quoted);
+      SingleQuote(sent,sent.length(),ls_arg,wanted);
+      // what send_buf will send has to be the bytes of the name, quoted
+      if(DataRecoder::Convert(local,charset,quoted,quoted.length(),got)==1
+      && got.eq(wanted))
+      {
+	 out.set(quoted);
+	 return true;
+      }
+   }
+   out.set("''");
+   return false;
+#else
+   return true;
+#endif //HAVE_ICONV
+}
+
+bool Fish::EncodeListArgs(const char *s,xstring &out) const
+{
+   bool held=true;
+   xstring arg(""),word;
+   out.set("");
+   if(!s)
+      return true;
+   for( ; ; s++)
+   {
+      if(*s=='\\' && s[1])
+	 arg.append(*++s);
+      else if(*s && *s!=' ')
+	 arg.append(*s);
+      else
+      {
+	 held=EncodeName(arg,word,true) && held;
+	 out.append(word);
+	 if(!*s)
+	    break;
+	 out.append(' ');
+	 arg.set("");
+      }
+   }
+   return held;
+}
+
+bool Fish::RefuseUnheldNames()
+{
+   xstring e;
+   bool held=true;
+   // what the user typed after "quote" or "site" is sent as typed
+   if(mode!=QUOTE_CMD)
+   {
+      if(!encode_file)
+	 held=EncodeListArgs(file,e);
+      else
+	 held=(!file || EncodeName(file,e)) && (!file1 || EncodeName(file1,e));
+   }
+   // "cd" does not start from the working directory: it can leave a bad one
+   if(mode!=CHANGE_DIR && mode!=CONNECT_VERIFY && cwd)
+      held=held && EncodeName(cwd,e);
+   // the text must not hold the name, as in RefuseLineBreaks()
+   if(!held)
+      SetError(FATAL,_("name has a character which fish:charset cannot hold"));
+   return !held;
+}
+
 void Fish::SendArrayInfoRequests()
 {
    const char *charset=ResMgr::Query("fish:charset",hostname);
    for(int i=fileset_for_info->curr_index(); i<fileset_for_info->count(); i++)
    {
       FileInfo *fi=(*fileset_for_info)[i];
-      // a name that would end its command is left out: the others are asked about
-      if(fi->need && HasLineBreak(fi->name,charset))
+      // a name that would end its command, or that cannot be sent, is left out:
+      // the others are asked about
+      xstring e;
+      if(fi->need && (HasLineBreak(fi->name,charset) || !EncodeName(fi->name,e)))
 	 fi->need=0;
       if(fi->need)
       {
-	 const char *e=shell_encode(fi->name);
 	 Send("#INFO %s\n"
-	      "ls -lLd %s; echo '### 200'\n",fi->name.get(),e);
+	      "ls -lLd %s; echo '### 200'\n",fi->name.get(),e.get());
 	 PushExpect(EXPECT_INFO);
       }
    }
@@ -453,8 +626,19 @@ void Fish::SendArrayInfoRequests()
 
 void Fish::SendMethod()
 {
-   const char *e=file?alloca_strdup(shell_encode(file)):0;
-   const char *e1=shell_encode(file1);
+   // e and e1 stand for file and file1; "quote" sends file as it was typed, and
+   // the file of the user's "ls" holds its arguments
+   xstring e_buf,e1_buf;
+   if(mode==QUOTE_CMD)
+      e_buf.set(shell_encode(file));
+   else if(!encode_file)
+      EncodeListArgs(file,e_buf);
+   else if(file)
+      EncodeName(file,e_buf);
+   if(file1)
+      EncodeName(file1,e1_buf);
+   const char *e=file?e_buf.get():0;
+   const char *e1=file1?e1_buf.get():0;
    switch((open_mode)mode)
    {
    case CHANGE_DIR:
@@ -464,10 +648,10 @@ void Fish::SendMethod()
       PushDirectory(file);
       break;
    case LONG_LIST:
-      SendList("ls -la",encode_file?e:file.get());
+      SendList("ls -la",e);
       break;
    case LIST:
-      SendList("ls -a",encode_file?e:file.get());
+      SendList("ls -a",e);
       break;
    case RETRIEVE:
       if(pos>0)
@@ -611,7 +795,7 @@ void Fish::SendTargetCommand(const char *name,const char *command,const char *e,
       len--;
    xstring plain;
    plain.nset(file1,len);
-   target.set(shell_encode(plain));
+   EncodeName(plain,target);
    xstring test;
    if(TargetGuard()==GUARD_ABSENT)
       test.vset("[ -e ",target.get()," ] || [ -h ",target.get()," ]",NULL);
@@ -638,7 +822,7 @@ void Fish::SendList(const char *ls,const char *e)
 	 len--;
       xstring plain;
       plain.nset(dir,len);
-      path.set(shell_encode(plain));
+      EncodeName(plain,path);
       e=path;
       guard.vset("[ -h ",e," ] || ",NULL);
    }
@@ -1258,20 +1442,25 @@ void Fish::Reconfig(const char *name)
    // What was listed with the setting off may have been cut short by a name.
    if(!xstrcmp(name,"fish:use-list-marker"))
       cache->ForgetSite(this);
-   if(!xstrcmp(name,"fish:charset") && recv_buf && send_buf)
+   // What EncodeName() assumes is what send_buf does: it follows both charsets.
+   if((!xstrcmp(name,"fish:charset") || !xstrcmp(name,"file:charset"))
+   && recv_buf && send_buf)
    {
       if(!IsSuspended())
 	 cache->TreeChanged(this,"/");
-      const char *charset=ResMgr::Query("fish:charset",hostname);
-      if(charset && *charset)
+      const char *charset=SendCharset();
+      if(charset)
       {
 	 send_buf->SetTranslation(charset,false);
 	 recv_buf->SetTranslation(charset,true);
       }
       else
       {
-	 send_buf->SetTranslator(0);
-	 recv_buf->SetTranslator(0);
+	 // SetTranslation() would leave the old translator in place
+	 if(send_buf->GetTranslator())
+	    send_buf->SetTranslator(0);
+	 if(recv_buf->GetTranslator())
+	    recv_buf->SetTranslator(0);
       }
    }
 }

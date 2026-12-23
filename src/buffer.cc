@@ -339,6 +339,23 @@ try_again:
    }
    return;
 }
+int DataRecoder::Convert(const char *from_code,const char *to_code,const char *s,size_t len,xstring &res)
+{
+   iconv_t cd=iconv_open(to_code,from_code);
+   if(cd==(iconv_t)-1)
+      return -1;
+   res.set("");
+   size_t room=len*8+16;   // no charset writes more than this for one byte
+   char *const space=res.add_space(room);
+   char *out=space;
+   const char *in=s;
+   const bool done=iconv(cd,const_cast<ICONV_CONST char**>(&in),&len,&out,&room)!=(size_t)-1
+      && iconv(cd,0,0,&out,&room)!=(size_t)-1;	// back to the initial state
+   iconv_close(cd);
+   res.add_commit(out-space);
+   res.set_length(res.length());
+   return done;
+}
 void DataRecoder::ResetTranslation()
 {
    Empty();
