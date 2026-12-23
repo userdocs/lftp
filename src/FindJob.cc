@@ -132,13 +132,16 @@ int FinderJob::Do()
 				     && !found->FindByName("."))))
 	 {
 	    li=0;
-	    SkipEntry(dir_file(top.path,dir),
-		      _("directory skipped, it is a symbolic link or the server did not list it"));
-	    Keep();
-	    if(depth_first)
-	       top.fset->next();	// else it is treated already
-	    depth_done=false;
-	    state=LOOP;
+	    LeaveDirectory(_("directory skipped, it is a symbolic link or the server did not list it"));
+	    return MOVED;
+	 }
+	 // A listing with lines which its parser rejected may name a link as a
+	 // directory, and not the link at all: nothing below the named path is
+	 // done on its word. (At -1 the named path is looked up.)
+	 if(guard_changes && stack_ptr!=-1 && found->HasRejectedLines())
+	 {
+	    li=0;
+	    LeaveDirectory(_("directory skipped, its listing has lines which were not understood"));
 	    return MOVED;
 	 }
 	 Push(found.borrow());
@@ -323,6 +326,17 @@ void FinderJob::Down(const char *p)
 bool FinderJob::TextListing() const
 {
    return FileSet::FromTextLines(session->GetProto());
+}
+
+// Not to Push() what was listed for the directory `dir'.
+void FinderJob::LeaveDirectory(const char *why)
+{
+   SkipEntry(dir_file(top.path,dir),why);
+   Keep();
+   if(depth_first)
+      top.fset->next();	// else it is treated already
+   depth_done=false;
+   state=LOOP;
 }
 
 void FinderJob::PassEntry()

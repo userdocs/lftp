@@ -244,6 +244,40 @@ class MockFtpServer {
       }
       return true;
    }
+   // The text of an MLSD of the directory `path`; a raw entry is in it with its name as it is.
+   bool MlsdText(const char *path, xstring &out)
+   {
+      if(!tree.IsDir(path))
+         return false;
+      out.set("");
+      xarray<MockNode *> kids;
+      tree.Children(path, kids);
+      for(int i = 0; i < kids.count(); i++) {
+         const MockNode *n = kids[i];
+         if(n->hidden)
+            continue;
+         const char *type = n->kind == MockNode::DIR_NODE    ? "dir"
+                            : n->kind == MockNode::LINK_NODE ? "OS.unix=symlink"
+                                                             : "file";
+         out.appendf("type=%s;size=%d;modify=20200101000000;UNIX.mode=0%o; %s\r\n", type,
+                     static_cast<int>(n->content.length()), n->mode, n->name.get());
+      }
+      return true;
+   }
+   // The text of an NLST: the names alone, as a server sends them.
+   bool NameText(const char *path, xstring &out)
+   {
+      if(!tree.IsDir(path))
+         return false;
+      out.set("");
+      xarray<MockNode *> kids;
+      tree.Children(path, kids);
+      for(int i = 0; i < kids.count(); i++) {
+         if(!kids[i]->hidden)
+            out.appendf("%s\r\n", kids[i]->name.get());
+      }
+      return true;
+   }
    void Pasv(MockClient &c)
    {
       CloseData(c);
@@ -361,6 +395,24 @@ class MockFtpServer {
          Reply(c, "215 UNIX Type: L8");
       } else if(c.logged_in && !strncasecmp(line, "PASV", 4)) {
          Pasv(c);
+      } else if(mlsd && !strncasecmp(line, "FEAT", 4)) {
+         Reply(c, "211-Features:\r\n MLST type*;size*;modify*;UNIX.mode*;\r\n211 End");
+      } else if(c.logged_in && mlsd && !strncasecmp(line, "OPTS MLST", 9)) {
+         Reply(c, "200 done");
+      } else if(c.logged_in && mlsd && !strncasecmp(line, "MLSD", 4)) {
+         xstring path, text;
+         mock_ftp_path(line[4] == ' ' ? line + 5 : ".", c.user.get(), c.cwd.get(), path);
+         if(!MlsdText(path, text))
+            Refuse(c, "No such directory");
+         else
+            (void)StartTransfer(c, text);
+      } else if(c.logged_in && nlst_names && !strncasecmp(line, "NLST", 4)) {
+         xstring path, text;
+         mock_ftp_path(line[4] == ' ' ? line + 5 : ".", c.user.get(), c.cwd.get(), path);
+         if(!NameText(path, text))
+            Refuse(c, "No such directory");
+         else
+            (void)StartTransfer(c, text);
       } else if(c.logged_in && (!strncasecmp(line, "LIST", 4) || !strncasecmp(line, "NLST", 4))) {
          xstring text;
          if(!ListText(line[4] == ' ' ? line + 5 : "", c.user.get(), c.cwd.get(), text))
@@ -616,6 +668,8 @@ public:
    bool allow_stor;        // STOR is taken; without it, "502"
    bool chmod_follows;     // SITE CHMOD of a link changes what it points to, as servers do
    bool deny_dele;         // DELE is refused
+   bool mlsd;              // FEAT names MLST, and MLSD is answered
+   bool nlst_names;        // NLST gives names alone (else it gives what LIST gives)
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
@@ -630,6 +684,8 @@ public:
       allow_stor = false;
       chmod_follows = false;
       deny_dele = false;
+      mlsd = false;
+      nlst_names = false;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);

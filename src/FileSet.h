@@ -178,6 +178,8 @@ private:
    xarray<int> sorted;
    sort_e sort_mode;
 
+   bool rejected_lines;	// see HasRejectedLines()
+
    int	 ind;
 
    void	 Sub(int);
@@ -215,6 +217,12 @@ public:
    // a link whose line is cut in two, and the entry named like its first part.
    // `also': more entries of the same listing, for those which a line casts doubt on
    void	 MarkDoubtful(const FileSet *also=0);
+   // The parser of the listing made no entry of some of its lines: names may be
+   // missing, and an entry may be what a forged line says it is, so nothing is
+   // to be removed or changed on the word of this set. Set for FTP listings,
+   // also for a cached one; copies and merges keep it.
+   bool	 HasRejectedLines() const { return rejected_lines; }
+   void	 SetRejectedLines() { rejected_lines=true; }
    void	 Merge(const FileSet *);
    void	 Merge_insert(const FileSet *set);
    void	 SubtractSame(const FileSet *,int ignore);

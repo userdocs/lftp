@@ -433,8 +433,11 @@ int GetFileInfo::Do()
 	 copy->ambiguous|=clash;
 	 if(verify_fn[0]=='~' && copy->name.begins_with("./~"))
 	    copy->SetName(verify_fn); // as before: the name that was asked for
+	 const bool rejected=result->HasRejectedLines();
 	 result=new FileSet();
 	 result->Add(copy);
+	 if(rejected)
+	    result->SetRejectedLines();
       }
 
       goto done;

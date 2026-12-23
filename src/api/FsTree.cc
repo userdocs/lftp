@@ -450,6 +450,13 @@ bool FsTreeScan::TakeListing(Frame &f, ApiStatus *st)
    *st = fs_check_listing(backend.Protocol(), *set, strict_listing);   // "." goes next
    if(!st->ok())
       return false;
+   // Names may be missing and a link may be listed as a directory: a walk that
+   // changes things does nothing with what such a listing names.
+   if(strict_listing && set->HasRejectedLines()) {
+      *st = ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL,
+         "the listing has lines which were not understood: nothing in this directory is changed", "path");
+      return false;
+   }
    set->ExcludeDots();
    set->Sort(FileSet::BYNAME);
    int limit = set->count();

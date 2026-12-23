@@ -591,6 +591,8 @@ got_fileset:
 
       if(!result)
 	 result=new FileSet;
+      if(rejected_lines)
+	 result->SetRejectedLines();
 
       if(exclude)
 	 result->Exclude(exclude_prefix,exclude,excluded.get_non_const());
@@ -729,7 +731,8 @@ bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
 
 GenericParseListInfo::GenericParseListInfo(FileAccess *s,const char *p)
    : ListInfo(s,p), redir_resolution(false), redir_count(0),
-     max_redir(ResMgr::Query("xfer:max-redirections",0)), cut_retries(0)
+     max_redir(ResMgr::Query("xfer:max-redirections",0)), rejected_lines(false),
+     cut_retries(0)
 {
    get_time_for_dirs=true;
    can_get_prec_time=true;

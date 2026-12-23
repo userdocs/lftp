@@ -487,6 +487,7 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	    stats.new_files++;
 
 	 Report(_("Transferring file `%s'"),source_name_rel);
+	 const bool remove_source=(remove_source_files && !InMarked(file->name));
 
 	 if(script)
 	 {
@@ -502,7 +503,7 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	       args.Append("-e");
 	    if(FlagSet(ASCII))
 	       args.Append("-a");
-	    if(remove_source_files)
+	    if(remove_source)
 	       args.Append("-E");
 	    args.Append("-O");
 	    args.Append(target_is_local?target_dir.get()
@@ -527,7 +528,7 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	    dst_peer=new FileCopyPeerFA(target_session->Clone(),dst_name,FA::STORE);
 
 	 FileCopy *c=FileCopy::New(src_peer,dst_peer,cont_this);
-	 if(remove_source_files)
+	 if(remove_source)
 	    c->RemoveSourceLater();
 	 if(remove_target)
 	    c->RemoveTargetFirst();
@@ -618,6 +619,7 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	 mj->target_relative_dir.set(target_name_rel);
 
 	 mj->create_target_dir=create_target_subdir;
+	 mj->marked_listing=marked_listing;
 	 const FileInfo *entry=FindTargetEntry(file->name);
 	 mj->target_dir_listed=(entry && entry->TypeIs(entry->DIRECTORY));
 
@@ -790,6 +792,16 @@ void  MirrorJob::InitSets()
 
    if(!FlagSet(DELETE))
       to_transfer->SubtractAny(to_rm_mismatched);
+
+   // what is replaced by another kind of thing is removed first
+   SubtractMarked(to_rm_mismatched.get_non_const(),to_transfer.get_non_const());
+   SubtractMarked(to_rm.get_non_const());
+   SubtractMarked(same.get_non_const());     // modes, and source files to remove
+   if(FlagSet(TARGET_FLAT) && flat_marked)
+   {
+      to_rm->Empty();
+      to_rm_mismatched->Empty();
+   }
 
    if(FlagSet(TARGET_FLAT) && !parent_mirror && target_set) {
       source_set->Unsort();
@@ -1157,6 +1169,66 @@ void MirrorJob::KeepSkippedFlat()
    }
 }
 
+// See marked_listing. One line says so, at the first such directory on the way
+// down; it is an error when something was asked to be removed.
+void MirrorJob::NoteRejectedLines(const FileSet *set,const char *rel_dir)
+{
+   if(!set || !set->HasRejectedLines())
+      return;
+   const bool removes=(FlagSet(DELETE) || remove_source_files || remove_source_dirs);
+   if(!marked_listing && (removes || !FlagSet(NO_PERMS)))
+   {
+      eprintf("mirror: %s: %s\n",printable(rel_dir?rel_dir:".").get(),
+	 _("the listing has lines which were not understood, nothing is removed and no mode is changed there"));
+      if(removes)
+	 stats.error_count++;
+   }
+   marked_listing=true;
+   SomethingSkipped();	   // nothing above counts as empty, nor is a source directory removed
+   if(FlagSet(TARGET_FLAT))
+      root_mirror->flat_marked=true;
+   // --scan-all-first removes and changes modes in the root mirror, by the whole path.
+   if(FlagSet(SCAN_ALL_FIRST) && parent_mirror)
+   {
+      if(!root_mirror->marked_dirs)
+	 root_mirror->marked_dirs=new FileSet();
+      root_mirror->marked_dirs->Add(new FileInfo(source_relative_dir));
+   }
+}
+
+// Whether the entry `name' of this mirror is in a marked directory.
+bool MirrorJob::InMarked(const char *name) const
+{
+   if(marked_listing)
+      return true;
+   if(!marked_dirs)
+      return false;
+   for(const char *slash=strchr(name,'/'); slash; slash=strchr(slash+1,'/'))
+   {
+      xstring dir;
+      dir.nset(name,slash-name);
+      if(marked_dirs->FindByName(dir))
+	 return true;
+   }
+   return false;
+}
+
+// Takes the entries in a marked directory out of `set', and their names out of `also'.
+void MirrorJob::SubtractMarked(FileSet *set,FileSet *also) const
+{
+   if(!set)
+      return;
+   set->rewind();
+   for(const FileInfo *file=set->curr(); file; file=set->next())
+   {
+      if(!InMarked(file->name))
+	 continue;
+      if(also)
+	 also->SubtractByName(file->name);
+      set->SubtractCurr();
+   }
+}
+
 // What the listing of the target says about the entry whose mode is changed.
 // With --flat the files are in the top directory of the target, which the root
 // mirror lists.
@@ -1171,7 +1243,7 @@ const FileInfo *MirrorJob::ModeEntry(const char *name) const
 // or may be, one.
 bool MirrorJob::MayChangeMode(const FileInfo *file,const char *name)
 {
-   if(kept_modes && kept_modes->FindByName(name))
+   if(InMarked(name) || (kept_modes && kept_modes->FindByName(name)))
       return false;
    const FileInfo *old=ModeEntry(name);
    if(old && old->TypeIs(old->SYMLINK))
@@ -1406,6 +1478,7 @@ void MirrorJob::HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>&
       (*fsx)->ExcludeDots();
    }
    list_info=0;
+   NoteRejectedLines(set.get(),&session==&source_session?source_relative_dir:target_relative_dir);
    if(FileSet::FromTextLines(session->GetProto()))
    {
       // over both: a line which the patterns leave out casts doubt as well
@@ -2066,6 +2139,9 @@ int   MirrorJob::Do()
 	 flat_kept=0;
 	 flat_excluded=0;
 	 flat_unknown=false;
+	 marked_listing=false;
+	 marked_dirs=0;
+	 flat_marked=false;
 	 skipped_below=false;
 	 kept_modes=0;
 	 replaced_links=0;
@@ -2103,6 +2179,8 @@ MirrorJob::MirrorJob(MirrorJob *parent,
    target_dir_listed=false;
    skipped_below=false;
    flat_unknown=false;
+   marked_listing=false;
+   flat_marked=false;
    link_redirections=0;
    remove_this_source_dir=false;
 

@@ -86,7 +86,7 @@ private:
    bool only_dirs;  // to_transfer (or to_mkdir) contains directories only
 
    void RemoveSourceLater(const FileInfo *fi) {
-      if(!remove_source_files)
+      if(!remove_source_files || InMarked(fi->name))
 	 return;
       if(!to_rm_src)
 	 to_rm_src=new FileSet();
@@ -129,6 +129,16 @@ private:
    Ref<FileSet> flat_excluded;	     // not removed; `longname' is the source's
    bool flat_unknown;		     // a source directory is not read: nothing is removed
    void KeepSkippedFlat();
+
+   // A listing with lines which its parser rejected (FileSet::HasRejectedLines)
+   // may miss names and name a link as a directory. Where one is, and below,
+   // files are transferred, and nothing is removed or has its mode changed.
+   bool marked_listing;		     // of this directory, or of one above
+   Ref<FileSet> marked_dirs;	     // --scan-all-first, in the root: such directories below it
+   bool flat_marked;		     // --flat, in the root: nothing is removed from the target
+   void NoteRejectedLines(const FileSet *set,const char *rel_dir);
+   bool InMarked(const char *name) const;
+   void SubtractMarked(FileSet *set,FileSet *also=0) const;
 
    // No mode is changed through a link, unless a transfer has replaced it.
    struct Replacement

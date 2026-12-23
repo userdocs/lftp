@@ -183,6 +183,9 @@ class GenericParseListInfo : public ListInfo
 protected:
    int mode;
    SMTaskRef<IOBuffer> ubuf;
+   // Parse() gave no set for lines which it could not read: the result is marked
+   // (FileSet::HasRejectedLines), whatever else is read in its place.
+   bool rejected_lines;
 
    bool get_time_for_dirs;
    bool can_get_prec_time;

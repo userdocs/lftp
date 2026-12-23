@@ -873,6 +873,16 @@ removed or which mode is set. A single forged line of an FTP listing cannot be
 told from a true one: with \-\-Remove\-source\-files such a line for a file of the
 target can make mirror remove a source file which it has not transferred.
 .PP
+An FTP listing in which lftp does not understand every line may miss names, and
+may show a link as a directory: forged lines which outnumber the true ones make
+lftp read the whole listing in their format. `rm \-r' and `chmod \-R' then do
+nothing below such a directory, say so and exit with a nonzero status. A mirror
+still transfers files there and below, but removes nothing on either side and
+sets no mode, says so in one line, and counts an error if it was asked to remove
+something. With \-e that does not keep a transfer from going through a link
+which such a listing hides or shows as a directory. A server whose `LIST' lftp
+cannot read at all is treated in the same way.
+.PP
 With \-e a directory of a remote target (or of a local one with \-L) which is a
 symbolic link is skipped with an error, and so is one whose type the server does
 not tell (FTP servers whose `LIST' lftp cannot read, SFTP servers without type

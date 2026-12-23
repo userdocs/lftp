@@ -239,6 +239,7 @@ void FileSet::Merge_insert(const FileSet *set)
 {
    if(!set)
       return;
+   rejected_lines|=set->rejected_lines;
    merge_specials(set);
    for(int i=0; i<set->fnum; i++)
    {
@@ -255,6 +256,7 @@ void FileSet::Merge(const FileSet *set)
    assert(!sorted);
    if(!set)
       return;
+   rejected_lines|=set->rejected_lines;
    merge_specials(set);
    if(!set->fnum)
       return;
@@ -309,7 +311,7 @@ void FileSet::PrependPath(const char *path)
 }
 
 FileSet::FileSet()
-   : sort_mode(BYNAME), ind(0)
+   : sort_mode(BYNAME), rejected_lines(false), ind(0)
 {
 }
 
@@ -320,7 +322,7 @@ FileSet::~FileSet()
 /* we don't copy the sort state--nothing needs it, and it'd
  * be a bit of a pain to implement. */
 FileSet::FileSet(FileSet const *set)
-   : sort_mode(BYNAME)
+   : sort_mode(BYNAME), rejected_lines(set && set->rejected_lines)
 {
    if(!set) {
       ind=0;
@@ -472,6 +474,7 @@ void FileSet::Empty()
    Unsort();
    files.unset();
    specials.unset();
+   rejected_lines=false;
    ind=0;
 }
 

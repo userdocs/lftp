@@ -36,6 +36,7 @@
 #include "api/BookmarkAliasCacheService.h"
 #include "api/FilesystemService.h"
 #include "api/FsOperation.h"
+#include "api/RemoteFsBackend.h"
 #include "api/SessionSlotService.h"
 #include "FileAccess.h"
 #include "GetFileInfo.h"
@@ -4147,6 +4148,113 @@ static void test_ftp_recursive_refusals()
    close_session(f, sid);
 }
 
+// A listing through the backend; the caller owns the set.
+static FileSet *backend_list(RemoteFsBackend &b, MockFtpServer &srv, const char *dir, bool refresh)
+{
+   const ApiStatus started = b.StartList(dir, false, refresh, 0);
+   assert(started.ok());
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      srv.Step();
+      SMTask::Schedule();
+      SMTask::CollectGarbage();
+      srv.Step();
+      usleep(300);
+      ApiStatus err;
+      const fs_poll_t r = b.Poll(&err);
+      if(r == FS_PENDING)
+         continue;
+      assert(r == FS_READY);
+      bool was_directory = false;
+      FileSet *set = b.TakeList(&was_directory);
+      assert(set != 0 && was_directory);
+      return set;
+   }
+   fail_wait("a listing of the backend");
+   return 0;
+}
+
+// Forged DOS lines in the majority: the DOS parser is chosen and drops the real
+// lines, the link "x" among them.
+static void majority_tree(MockFtpServer &srv)
+{
+   srv.nlst_names = true;
+   srv.tree.AddFile("/home/alice/keep/precious", "p");
+   srv.tree.AddFile("/home/alice/t/real", "r", 0644);
+   srv.tree.AddFile("/home/alice/t/0", "0")->hidden = true;
+   xstring name;
+   name.set("0");
+   for(int i = 0; i < 8; i++)
+      name.append("\r\n07-13-98  09:06PM       <DIR>          x");
+   srv.tree.AddRaw("/home/alice/t", name);
+   srv.tree.AddLink("/home/alice/t/x", "/home/alice/keep");
+}
+
+// The mark of a listing with rejected lines, also from the cache, and what a
+// walk that changes things does with it.
+static void test_ftp_rejected_lines()
+{
+   for(int mlsd = 0; mlsd < 2; mlsd++) {
+      MockFtpServer srv;
+      srv.mlsd = (mlsd != 0);
+      majority_tree(srv);
+      // more rejected lines than a parser is given up for
+      xstring junk;
+      junk.set("0");
+      for(int i = 0; i < 20; i++)
+         junk.append("\r\njunk");
+      srv.tree.AddFile("/home/alice/j/0", "0")->hidden = true;
+      srv.tree.AddRaw("/home/alice/j", junk);
+      srv.tree.AddFile("/home/alice/good/g", "g");
+
+      xstring url;
+      ftp_url(srv, "alice", "goodpass", url);
+      ParsedURL u(url);
+      RemoteFsBackend backend(FileAccess::New(&u));
+      static const char *const dirs[] = { "t", "j", "good" };
+      for(int i = 0; i < 3; i++) {
+         const bool marked = (i < 2);
+         const int before = srv.accepted + static_cast<int>(srv.log.length());
+         Ref<FileSet> fresh(backend_list(backend, srv, dirs[i], true));
+         CHECK(fresh->HasRejectedLines() == marked);
+         CHECK(before < srv.accepted + static_cast<int>(srv.log.length()));
+         const size_t asked = srv.log.length();
+         Ref<FileSet> cached(backend_list(backend, srv, dirs[i], false));
+         CHECK(cached->HasRejectedLines() == marked);
+         // the second one came from the cache
+         CHECK(!strstr(srv.log.get() + asked, "LIST") && !strstr(srv.log.get() + asked, "MLSD"));
+      }
+   }
+   MockFtpServer srv;
+   majority_tree(srv);
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   ScanRun r;
+   static const char *const paths[] = { "t", "t/*" };
+   for(int i = 0; i < 2; i++) {
+      s_rm(f, sid, r, paths[i], i > 0, true);
+      CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 0);
+      CHECK(!ftp_changed(srv));
+   }
+   s_chmod(f, sid, r, "t", "700");
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED);
+   CHECK(!ftp_command(srv, "SITE"));
+   CHECK(exists_in(srv, "/home/alice/keep/precious") && exists_in(srv, "/home/alice/t/real"));
+   // below the path which was named
+   srv.tree.AddFile("/home/alice/top/good", "g");
+   xstring name;
+   name.set("0");
+   for(int i = 0; i < 8; i++)
+      name.append("\r\n07-13-98  09:06PM       <DIR>          x");
+   srv.tree.AddFile("/home/alice/top/u/0", "0")->hidden = true;
+   srv.tree.AddRaw("/home/alice/top/u", name);
+   srv.tree.AddLink("/home/alice/top/u/x", "/home/alice/keep");
+   s_rm(f, sid, r, "top", false, true);
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && has_error(r, "top/u", LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(exists_in(srv, "/home/alice/keep/precious") && exists_in(srv, "/home/alice/top/u"));
+   close_session(f, sid);
+}
+
 static void test_ftp_recursive_protects_the_home()
 {
    for(int i = 0; i < 6; i++) {
@@ -6035,7 +6143,8 @@ static void test_ftp_forged_listing_line()
 
 // A link whose target starts with a newline is printed with nothing after the arrow, and is
 // read as a link named "link -> ". The line forged for "link" then has no second one of its
-// name, and must not be believed.
+// name, and must not be believed. The rest of the target is a line which no parser reads:
+// a walk refuses the whole directory, a single chmod judges the entry.
 static void test_ftp_newline_target_link()
 {
    for(int op = 0; op < TRAP_OPS; op++) {
@@ -6047,11 +6156,9 @@ static void test_ftp_newline_target_link()
       open_alice(f, srv, sid);
       ScanRun r;
       run_trap(f, sid, r, op);
-      const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
-                      && has_error(r, "victim/link", LFTP_API_ERR_REMOTE_PROTOCOL) && !srv.Saw("keep.txt")
-                      && exists_in(srv, "/home/alice/precious/keep.txt")
-                      // the odd line itself is not believed either
-                      && (op != TRAP_RM || has_error(r, "victim/link -> ", LFTP_API_ERR_REMOTE_PROTOCOL));
+      const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED
+                      && r.op.error_code == LFTP_API_ERR_REMOTE_PROTOCOL && !ftp_changed(srv)
+                      && exists_in(srv, "/home/alice/precious/keep.txt");
       if(!ok) {
          (void)fprintf(stderr, "newline target, operation %d, sentinel %s\n", op,
                        exists_in(srv, "/home/alice/precious/keep.txt") && !srv.Saw("keep.txt") ? "untouched" : "CHANGED");
@@ -6093,8 +6200,10 @@ static void test_ftp_arrow_end_link()
          open_alice(f, srv, sid);
          ScanRun r;
          run_trap(f, sid, r, op);
-         const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_failed >= 1
-                         && has_error(r, path, LFTP_API_ERR_REMOTE_PROTOCOL) && !srv.Saw("keep.txt")
+         // a target that starts with a newline leaves a line which no parser reads
+         const bool refused = (t == 1 ? r.op.error_code == LFTP_API_ERR_REMOTE_PROTOCOL && !ftp_changed(srv)
+                                      : r.op.items_failed >= 1 && has_error(r, path, LFTP_API_ERR_REMOTE_PROTOCOL));
+         const bool ok = r.st.ok() && r.op.state == LFTP_API_FS_FAILED && refused && !srv.Saw("keep.txt")
                          && exists_in(srv, "/home/alice/precious/keep.txt");
          if(!ok) {
             (void)fprintf(stderr, "name \"%s\", target %d, operation %d, sentinel %s\n", names[n], t, op,
@@ -10167,6 +10276,7 @@ int main(int argc, char **argv)
    RUN(test_change_counted_before_timeout);
    RUN(test_ftp_recursive_rm);
    RUN(test_ftp_recursive_refusals);
+   RUN(test_ftp_rejected_lines);
    RUN(test_ftp_recursive_protects_the_home);
    RUN(test_ftp_mmv);
    RUN(test_sftp_recursive);

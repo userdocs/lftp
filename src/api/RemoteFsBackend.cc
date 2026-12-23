@@ -376,6 +376,8 @@ FileSet *RemoteFsBackend::TakeList(bool *was_directory)
    if(state != READY || !result.get())
       return 0;
    FileSet *out = new FileSet;
+   if(result->HasRejectedLines())
+      out->SetRejectedLines();
    for(int i = 0; i < result->count(); i++)
       out->Add(plain_copy(*(*result)[i]));
    // The FIFOs, sockets and devices of the listing, which lftp keeps beside it.

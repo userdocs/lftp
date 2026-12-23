@@ -116,6 +116,7 @@ static void snapshot(const MockTree &tree, const char *dir, xstring &out)
    }
 }
 
+#define PARTIAL_LINE ": the listing has lines which were not understood, nothing is removed and no mode is changed there\n"
 #define HOME_DIR "/srv/ftp"
 #define OUTSIDE HOME_DIR "/outside"
 
@@ -214,6 +215,8 @@ static bool mirror(Server &srv, const char *args)
    cmd.vset(SETTINGS "open ", srv.Url(), "; mirror ", args, NULL);
    return run_lftp(cmd, &srv.ftp);
 }
+
+static void check_err(const char *want);
 
 static void check_no_error()
 {
@@ -388,7 +391,8 @@ static void test_link_removed(const char *flags)
 }
 
 // Listings which give no types: an entry of the source without one is a file,
-// unless the target has a directory of its name.
+// unless the target has a directory of its name. No line of them is understood,
+// so -e removes nothing.
 static void test_no_types_update(const char *flags)
 {
    new_case("no-types-update", flags);
@@ -402,9 +406,9 @@ static void test_no_types_update(const char *flags)
    from.set(src.Url());
    to.set(dst.Url());
    cmd.vset(SETTINGS "mirror -e ", flags, " ", from.get(), "/s ", to.get(), "/t", NULL);
-   CHECK(run_lftp(cmd, &src.ftp, &dst.ftp));
+   CHECK(!run_lftp(cmd, &src.ftp, &dst.ftp));
    CHECK(dst.Holds(HOME_DIR "/t/f", "new data"));
-   check_no_error();
+   check_err("mirror: ." PARTIAL_LINE);
 }
 
 // -L: a link to a file has no type in the listing of either side. It replaces a
@@ -469,7 +473,7 @@ static void test_no_types_local(const char *flags)
    CHECK(!mirror(srv, args));
    CHECK(exists("outside/extra"));
    CHECK(!exists("outside/new"));
-   check_named("d");
+   check_err("mirror: ." PARTIAL_LINE "mirror: d: directory skipped, the target is a symbolic link\n");
 }
 
 // FTP through an HTTP proxy: the proxy's listing shows links.
@@ -1239,6 +1243,294 @@ static void test_remove_source_doubtful_target(const char *flags)
    check_err("mirror: f" SKIPPED);
 }
 
+// --- a listing with lines which the chosen parser rejects ---
+// ftp-list-marks has the parsers alone. Here forged DOS lines outnumber the real
+// lines of a directory: the DOS parser is chosen, and the real lines, the link's
+// own among them, are dropped.
+
+#define NOT_UNDERSTOOD ": directory skipped, its listing has lines which were not understood\n"
+
+#define DOS_DIR "\r\n07-13-98  09:06PM       <DIR>          "
+
+// `dir` holds "keep" and the link "x" to "outside". The name of the file "0"
+// holds line breaks: eight DOS lines which say that "x" is a directory.
+static void add_majority(Server &srv, const char *dir, bool mlsd)
+{
+   srv.ftp.mlsd = mlsd;
+   srv.ftp.nlst_names = true;
+   srv.ftp.tree.AddFile(xstring::format("%s/keep", dir), "keep");
+   srv.ftp.tree.AddFile(xstring::format("%s/0", dir), "0")->hidden = true;
+   xstring name;
+   name.set("0");
+   for(int i = 0; i < 8; i++)
+      name.append(DOS_DIR "x");
+   srv.ftp.tree.AddRaw(dir, name);
+   srv.ftp.tree.AddLink(xstring::format("%s/x", dir), OUTSIDE);
+}
+
+// The lines were listed as the case means it: over MLSD when the server has it.
+static void check_listed(const Server &srv, bool mlsd)
+{
+   CHECK((strstr(srv.ftp.log, " MLSD\n") != 0) == mlsd);
+}
+
+static const char *over(bool mlsd)
+{
+   return mlsd ? "MLSD" : "LIST";
+}
+
+static void test_rm_majority(const char *cmd, bool mlsd)
+{
+   new_case("rm-majority", xstring::format("%s %s", over(mlsd), cmd));
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", mlsd);
+   CHECK(!command(srv, cmd));
+   check_listed(srv, mlsd);
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   check_err("rm: t" NOT_UNDERSTOOD);
+}
+
+static void test_chmod_majority(bool mlsd)
+{
+   new_case("chmod-majority", over(mlsd));
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", mlsd);
+   CHECK(!command(srv, "chmod -R 700 t"));
+   srv.CheckUntouched();
+   CHECK(mode_of(srv, HOME_DIR "/t") == 0700);      // the path which was named
+   CHECK(mode_of(srv, HOME_DIR "/t/keep") == 0644);
+   CHECK(mode_of(srv, HOME_DIR "/t/x") == 0777);
+   check_err("chmod: t" NOT_UNDERSTOOD);
+}
+
+// The marked directory is below the named one: the rest is done.
+static void test_rm_majority_below()
+{
+   new_case("rm-majority-below", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/top/good", "good");
+   add_majority(srv, HOME_DIR "/top/t", false);
+   CHECK(!command(srv, "rm -r top"));
+   srv.CheckUntouched();
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/top/good"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/top/t/keep"));
+   check_err("rm: top/t" NOT_UNDERSTOOD "rm: top" KEPT);
+}
+
+// -e onto such a target. "stale" is in no listing of the chosen parser; the
+// names of the NLST fallback would have it removed.
+static void test_mirror_majority_target(const char *flags, bool mlsd)
+{
+   new_case("mirror-majority-up", xstring::format("%s %s", over(mlsd), flags));
+   make_dir("src");
+   make_mode_file("src/new", "new", 0600);
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", mlsd);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/q", "excluded");
+
+   xstring args;
+   args.vset("-R -e ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   check_listed(srv, mlsd);
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/q"));
+   CHECK(srv.Holds(HOME_DIR "/t/new", "new"));
+   CHECK(mode_of(srv, HOME_DIR "/t/new") == 0644);
+   check_err("mirror: ." PARTIAL_LINE);
+}
+
+// The source has a directory "x" too: mirror transfers into it, through the link,
+// and deletes nothing there.
+static void test_mirror_majority_entered(const char *flags, bool mlsd)
+{
+   new_case("mirror-majority-x", xstring::format("%s %s", over(mlsd), flags));
+   make_dir("src");
+   make_dir("src/x");
+   make_file("src/x/new", "new in x");
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", mlsd);
+
+   xstring args;
+   args.vset("-R -e ", flags, " src t", NULL);
+   (void)mirror(srv, args);
+   CHECK(srv.Holds(OUTSIDE "/keep", "outside keep"));
+   CHECK(srv.Holds(OUTSIDE "/extra", "outside extra"));
+   CHECK(srv.Holds(OUTSIDE "/sub/inner", "outside inner"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   CHECK(said("mirror: ." PARTIAL_LINE));
+}
+
+// A download: names of the source may be missing, and "x" is not what it is
+// said to be. Nothing is removed on either side.
+static void test_mirror_majority_source(const char *flags, bool mlsd)
+{
+   new_case("mirror-majority-down", xstring::format("%s %s", over(mlsd), flags));
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", mlsd);
+   make_dir("got");
+   make_dir("got/x");
+   make_file("got/x/mine", "mine");
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset(flags, " t got", NULL);
+   (void)mirror(srv, args);
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+   CHECK(exists("got/keep"));
+   CHECK(exists("got/x/mine"));
+   CHECK(exists("got/stale"));
+   CHECK(said("mirror: ." PARTIAL_LINE));
+}
+
+// The marked listing is that of a sub-directory: the rest is as ever. With
+// --flat nothing is removed at the root.
+static bool said_once(const char *line)
+{
+   xstring err;
+   read_file("err", err);
+   const char *found = strstr(err, "were not understood");
+   const bool once = strstr(err, line) != 0 && found != 0 && strstr(found + 1, "were not understood") == 0;
+   if(!once)
+      fprintf(stderr, "%s", err.get());
+   return once;
+}
+
+static void test_mirror_majority_below(const char *flags)
+{
+   new_case("mirror-majority-below", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/good/g", "g");
+   add_majority(srv, HOME_DIR "/s/t", false);
+   make_dir("got");
+   make_dir("got/good");
+   make_dir("got/t");
+   make_file("got/good/stale", "stale");
+   make_file("got/t/mine", "mine");
+   make_file("got/stale", "stale");
+   const bool flat = strstr(flags, "--flat") != 0;
+
+   xstring args;
+   args.vset("-e ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(exists("got/t/mine"));
+   CHECK(exists("got/stale") == flat);
+   CHECK(exists("got/good/stale") == flat);
+   CHECK(said_once("mirror: t" PARTIAL_LINE));
+}
+
+// The listing of the source is whole, that of a sub-directory of the target is not.
+static void test_mirror_majority_target_below(const char *flags)
+{
+   new_case("mirror-majority-target-below", flags);
+   make_dir("src");
+   make_dir("src/t");
+   make_file("src/t/new", "new");
+   make_file("src/top", "top");
+   Server srv;
+   add_majority(srv, HOME_DIR "/t/t", false);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/t/stale", "stale");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+
+   xstring args;
+   args.vset("-R -e ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/t/x"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/t/stale"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(srv.Holds(HOME_DIR "/t/t/new", "new"));
+   check_err("mirror: t" PARTIAL_LINE);
+}
+
+// A file which the source seems to have no longer is not removed there, nor the
+// source directory.
+static void test_majority_remove_source(const char *flags)
+{
+   new_case("majority-remove-source", flags);
+   make_dir("src");
+   make_file("src/f", "data");
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", false);
+
+   xstring args;
+   args.vset("-R --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(exists("src/f"));
+   CHECK(srv.Holds(HOME_DIR "/t/f", "data"));
+   check_err("mirror: ." PARTIAL_LINE);
+}
+
+// Without -e nothing is asked which is not done but the modes: no error.
+static void test_majority_modes_only()
+{
+   new_case("majority-modes", "");
+   make_dir("src");
+   make_mode_file("src/new", "new", 0600);
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", false);
+
+   CHECK(mirror(srv, "-R src t"));
+   CHECK(srv.Holds(HOME_DIR "/t/new", "new"));
+   CHECK(mode_of(srv, HOME_DIR "/t/new") == 0644);
+   check_err("mirror: ." PARTIAL_LINE);
+}
+
+// More rejected lines than a parser is given up for: what is left is the NLST
+// fallback, and that listing is marked too.
+static void test_mirror_all_rejected()
+{
+   new_case("mirror-all-rejected", "");
+   make_dir("src");
+   make_file("src/new", "new");
+   Server srv;
+   srv.ftp.nlst_names = true;
+   xstring name;
+   name.set("0");
+   for(int i = 0; i < 20; i++)
+      name.append("\r\njunk");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", name);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+
+   CHECK(!mirror(srv, "-R -e src t"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(srv.Holds(HOME_DIR "/t/new", "new"));
+   CHECK(said("mirror: ." PARTIAL_LINE));
+}
+
+// An honest server, over MLSD: nothing is marked.
+static void test_honest_mlsd()
+{
+   new_case("honest-mlsd", "");
+   make_dir("src");
+   make_file("src/new", "new");
+   Server srv;
+   srv.ftp.mlsd = true;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/d/f", "f");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/d/x", OUTSIDE);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+   CHECK(mirror(srv, "-R -e src t"));
+   check_listed(srv, true);
+   srv.CheckUntouched();
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/d"));
+   check_no_error();
+   CHECK(command(srv, "rm -r t"));
+   srv.CheckUntouched();
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t"));
+   check_no_error();
+}
+
 static void absolute_module_path()
 {
    const char *path = getenv("LFTP_MODULE_PATH");
@@ -1382,6 +1674,32 @@ int main(int argc, char **argv)
    test_remove_source_doubtful_target("");
    test_remove_source_doubtful_target("-p");
    test_remove_source_doubtful_target("--depth-first");
+
+   for(int mlsd = 0; mlsd < 2; mlsd++) {
+      test_rm_majority("rm -r t", mlsd != 0);
+      test_rm_majority("rm -rf t", mlsd != 0);
+      test_chmod_majority(mlsd != 0);
+      const char *const marked[] = { "", "--delete-first", "--depth-first", "--scan-all-first", "--no-empty-dirs",
+         "-x '^q$' --delete-excluded" };
+      for(size_t i = 0; i < sizeof(marked) / sizeof(marked[0]); i++)
+         test_mirror_majority_target(marked[i], mlsd != 0);
+      for(size_t i = 0; i < sizeof(some) / sizeof(some[0]); i++) {
+         test_mirror_majority_entered(some[i], mlsd != 0);
+         test_mirror_majority_source(xstring::format("-e %s", some[i]), mlsd != 0);
+         test_mirror_majority_source(xstring::format("--Remove-source-files %s", some[i]), mlsd != 0);
+      }
+   }
+   test_rm_majority_below();
+   for(size_t i = 0; i < sizeof(some) / sizeof(some[0]); i++) {
+      test_mirror_majority_below(some[i]);
+      test_mirror_majority_target_below(some[i]);
+      test_majority_remove_source(some[i]);
+   }
+   test_mirror_majority_below("--flat");
+   test_mirror_majority_below("-i . ");
+   test_majority_modes_only();
+   test_mirror_all_rejected();
+   test_honest_mlsd();
 
    const pid_t rm = fork();
    if(rm == 0) {

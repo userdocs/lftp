@@ -43,6 +43,8 @@ FileSet *FtpListInfo::Parse(const char *buf,int len)
       }
       int err;
       FileSet *set=session->ParseLongList(buf,len,&err);
+      if(!set)
+	 rejected_lines=true;
       if(!set || err>0)
       {
 	 if(mode==FA::MP_LIST)
@@ -58,6 +60,41 @@ FileSet *FtpListInfo::Parse(const char *buf,int len)
    }
 }
 
+// A line which a server adds to a listing and which names no file: blank, the
+// "total" of `ls', the header of a STAT reply.
+static bool IsNoEntryLine(const char *line)
+{
+   if(!line[strspn(line," \t")])
+      return true;
+   if(!strncasecmp(line,"Status of ",10))
+      return true;
+   if(strncmp(line,"total ",6))
+      return false;
+   const char *s=line+6+strspn(line+6," ");
+   if(!is_ascii_digit(*s))
+      return false;
+   s+=strspn(s,"0123456789.,");
+   s+=strspn(s,"kKMGTPEZYiB");
+   return !s[strspn(s," \t")];
+}
+
+// A line of `ls -l': no listing of another format has one.
+static bool IsLsLine(const char *line)
+{
+   if(!line[0] || !strchr("-dlbcpsD",line[0]) || strlen(line)<10)
+      return false;
+   char perms[10];
+   memcpy(perms,line+1,9);
+   perms[9]=0;
+   return parse_perms(perms)!=-1;
+}
+
+// The parsers of `ls -l' lines by their place in line_parsers: UNIX, MacWebStar.
+static bool ReadsLsLines(int parser)
+{
+   return parser==0 || parser==number_of_parsers-1;
+}
+
 FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 {
    if(err_ret)
@@ -65,11 +102,15 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 
    int err[number_of_parsers];
    FileSet *set[number_of_parsers];
+   // Lines which a parser did not read, or read though they are of another
+   // format: see FileSet::HasRejectedLines().
+   bool rejected[number_of_parsers];
    int i;
    for(i=0; i<number_of_parsers; i++)
    {
       err[i]=0;
       set[i]=new FileSet;
+      rejected[i]=false;
    }
 
    xstring line;
@@ -101,12 +142,18 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
       len-=nl+1-buf;
       buf=nl+1;
 
+      // before a parser clobbers the line
+      const bool no_entry=IsNoEntryLine(line);
+      const bool ls_line=IsLsLine(line);
+
       if(!guessed_parser)
       {
 	 for(i=0; i<number_of_parsers; i++)
 	 {
 	    tmp_line.set(line);	 // parser can clobber the line - work on a copy
 	    FileInfo *info=(*line_parsers[i])(tmp_line.get_non_const(),&err[i],tz);
+	    if(!no_entry && (!info || (ls_line && !ReadsLsLines(i))))
+	       rejected[i]=true;
 	    if(info && info->name.length()>1)
 	       info->name.chomp('/');
 	    if(info && !strchr(info->name,'/'))
@@ -132,6 +179,8 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
       else
       {
 	 FileInfo *info=(*guessed_parser)(line.get_non_const(),the_err,tz);
+	 if(!no_entry && (!info || (ls_line && !ReadsLsLines(the_err-err))))
+	    rejected[the_err-err]=true;
 	 if(info && info->name.length()>1)
 	    info->name.chomp('/');
 	 if(info && !strchr(info->name,'/'))
@@ -152,6 +201,8 @@ leave:
 	 delete set[i];
    if(err_ret && the_err)
       *err_ret=*the_err;
+   if(the_set && rejected[the_set-set])
+      (*the_set)->SetRejectedLines();
    return the_set?*the_set:0;
 }
 
@@ -389,7 +440,7 @@ FileInfo *ParseFtpLongList_AS400(char *line,int *err,const char *tz)
    if(slash)
    {
       if(slash==t)
-	 return 0;
+	 return new FileInfo(t);  // passed over: a name with a slash is dropped
       *slash=0;
       type=FileInfo::DIRECTORY;
       if(slash[1])

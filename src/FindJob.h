@@ -75,6 +75,7 @@ class FinderJob : public SessionJob
    int skipped;
 
    void PassEntry();	// go to the next entry without acting on this one
+   void LeaveDirectory(const char *why);
    void Keep() { stack.last().get_non_const()->keeps=true; }	// the current directory
 
 protected:
