@@ -209,11 +209,11 @@ void redact_alias_token(const char *tok, xstring &out, bool &fail)
       }
       for(const char *q = sep; q; q = strstr(q + 3, "://")) {
          const char *a = q + 3;
-         if(*a == '[')
-            continue;
          const char *ae = a;
          while(*ae && *ae != '/')
             ae++;
+         if(ApiPolicy::IsIpv6Authority(a, static_cast<size_t>(ae - a)))
+            continue;
          bool has_at = false;
          const char *colon = 0;
          for(const char *p = a; p < ae; p++) {

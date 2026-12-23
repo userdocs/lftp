@@ -489,6 +489,33 @@ static void test_redaction_schemeless_and_slash() {
    assert(!strcmp(out, "bob:***@h1,ftp://u:***@h2"));
 }
 
+// The search for a later '@' is not made again for every URL of one token, so
+// a long run of URLs without one is scanned in linear time.
+static void test_redaction_long_text() {
+   using namespace lftp_api;
+   xstring out;
+
+   // the search goes on over the end of a token, and finds an '@' behind it
+   static const char *const kIn = "a://b:c/a://b:c/ a://b:c/a://b:c/d@h a://b:c/";
+   ApiPolicy::RedactEmbeddedUrls(kIn, out);
+   assert(!strcmp(out, "a://b:c/a://b:c/ a://b:***@h a://b:c/"));
+   ApiPolicy::RedactEncodedToken(kIn, out);
+   assert(!strcmp(out, "a://b:***@h a://b:c/"));
+
+   xstring text("");
+   while(text.length() < static_cast<size_t>(1024) * 1024)
+      text.append("a://b:c/");
+
+   alarm(60);   // a quadratic scan takes minutes
+   ApiPolicy::RedactEmbeddedUrls(text.get(), out);
+   assert(out.eq(text));
+   ApiPolicy::RedactEncodedToken(text.get(), out);
+   assert(out.eq(text));
+   ApiPolicy::RedactUrl(text.get(), out);
+   assert(out.eq(text));
+   alarm(0);
+}
+
 static void test_protocol_allowlist_and_dlopen_traversal_guard() {
    using namespace lftp_api;
    ApiPolicy p;
@@ -1049,6 +1076,7 @@ int main(int argc, char **argv) {
    test_redaction();
    test_redaction_delimiters_and_nested();
    test_redaction_schemeless_and_slash();
+   test_redaction_long_text();
    test_protocol_allowlist_and_dlopen_traversal_guard();
    test_redact_embedded_urls();
    test_cache_forget_site();

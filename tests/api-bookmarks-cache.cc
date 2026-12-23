@@ -261,6 +261,9 @@ static void test_alias_redaction()
    { "open x:y ftp://u:pw@host/x", "***", "pw", 0, 0 },
    { "get x:ftp://u:pw@host/x", "get ***", "pw", 0, 0 },
    { "get ftp://[::1]:21/x", "get ftp://[::1]:21/x", 0, 0, 0 },
+   { "get ftp://[fe80::1%eth0]/a@b", "get ftp://[fe80::1%eth0]/a@b", 0, 0, 0 },
+   // a '[' that does not start an address does not excuse a password
+   { "get ftp://[u:pa ss@h/x", "***", "pa", 0, 0 },
    { "get ftp://host:21/x", "get ftp://host:21/x", 0, 0, 0 },
    { "open 'ftp://u:pw@h'", "***", "pw", 0, 0 },
    { "open ftp://u:pw@h # c", "***", "pw", 0, 0 },

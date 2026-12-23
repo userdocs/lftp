@@ -2637,10 +2637,18 @@ static void test_redact_for_session()
       { 1, "d/ftp://bob:a/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
       { 0, "d/ftp://bob:a/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
       { 1, "d/ftp://bob:s3cr3t/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
-      { 1, "ftp://[::1]/pub/a@b", "ftp://[::1]/pub/a@b" },
-      { 1, "ftp://[::1]:21/pub/a@b", "ftp://[::1]:21/pub/a@b" },
-      { 1, "ftp://[fe80::1%eth0]:21/a@b", "ftp://[fe80::1%eth0]:21/a@b" },
-      { 1, "http://[::ffff:127.0.0.1]/x y@z", "http://[::ffff:127.0.0.1]/x y@z" },
+      // no IPv6 address is told from the encoded form: with a later '@', the
+      // colons of one are read as the start of a password (masked more than needed)
+      { 1, "ftp://[::1]/pub/a@b", "ftp://[:***@b" },
+      { 1, "ftp://[::1]:21/pub/a@b", "ftp://[:***@b" },
+      { 1, "ftp://[fe80::1%eth0]:21/a@b", "ftp://[fe80:***@b" },
+      { 1, "http://[::ffff:127.0.0.1]/x y@z", "http://[:***@z" },
+      { 1, "ftp://[a::b]/c@h", "ftp://[a:***@h" },
+      { 1, "ftp://[a::b]:12/secret@h", "ftp://[a:***@h" },
+      { 1, "ftp://[a::%hunter2]/c@h", "ftp://[a:***@h" },
+      // without a later '@' they stay readable
+      { 1, "ftp://[::1]/pub/a", "ftp://[::1]/pub/a" },
+      { 1, "ftp://[fe80::1%eth0]:21/pub x", "ftp://[fe80::1%eth0]:21/pub x" },
       { 0, "ftp://[2001:db8::2] failed", "ftp://[2001:db8::2] failed" },
       { 1, "ftp://u:pw@[::1]:21/p", "ftp://u:***@[::1]:21/p" },
       { 1, "ftp://u@[::1]:21/p", "ftp://u@[::1]:21/p" },

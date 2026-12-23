@@ -69,11 +69,15 @@ public:
    ApiStatus ValidateLocalPath(const char *input_path, xstring_c *canonical_out = 0) const;
 
    static ApiStatus CheckHost(const char *host);
+   // "[v6]" or "[v6]:port" (raw text, not url::encode()d), `len` bytes: its
+   // colons are the address's, not the start of a password.
+   static bool IsIpv6Authority(const char *authority, size_t len);
    static void RedactUrl(const char *raw_url, xstring &out);
    static void RedactEmbeddedUrls(const char *raw_text, xstring &out);
    // As RedactEmbeddedUrls(), for one token (an operand, a file name) that was
    // url::encode()d with URL_PATH_UNSAFE: nothing in it ends a URL, so a space or
-   // '/' in a password does not hide the rest of it.
+   // '/' in a password does not hide the rest of it, and nothing in it is taken
+   // for an IPv6 address.
    static void RedactEncodedToken(const char *encoded_text, xstring &out);
    static void RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out);
 };
