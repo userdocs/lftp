@@ -213,7 +213,8 @@ public:
    static bool FromTextLines(const char *proto);
    // Sets FileInfo::ambiguous where only the listing as a whole shows the doubt:
    // a link whose line is cut in two, and the entry named like its first part.
-   void	 MarkDoubtful();
+   // `also': more entries of the same listing, for those which a line casts doubt on
+   void	 MarkDoubtful(const FileSet *also=0);
    void	 Merge(const FileSet *);
    void	 Merge_insert(const FileSet *set);
    void	 SubtractSame(const FileSet *,int ignore);

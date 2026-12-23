@@ -192,7 +192,7 @@ bool FileSet::FromTextLines(const char *proto)
 // A link whose target starts with a newline is printed with nothing after " -> ", and is
 // read as a link without a target whose name holds the arrow. The entry that has the name
 // before the arrow is then as likely a forged line as the real one.
-void FileSet::MarkDoubtful()
+void FileSet::MarkDoubtful(const FileSet *also)
 {
    for(int i=0; i<fnum; i++)
    {
@@ -208,6 +208,8 @@ void FileSet::MarkDoubtful()
 	 before.nset(name,arrow-name);
 	 FileInfo *other=FindByName(before);
 	 if(other)
+	    other->ambiguous=true;
+	 if(also && (other=also->FindByName(before)))
 	    other->ambiguous=true;
       }
    }

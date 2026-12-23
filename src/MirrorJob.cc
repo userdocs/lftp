@@ -79,6 +79,17 @@ static void remove_trees(FileSet *set,const FileSet *names)
    }
 }
 
+// The same by base name, for --flat.
+static void remove_base_names(FileSet *set,const FileSet *names)
+{
+   if(!set || !names)
+      return;
+   set->rewind();
+   for(FileInfo *file=set->curr(); file; file=set->next())
+      if(names->FindByName(basename_ptr(file->name)))
+	 set->SubtractCurr();
+}
+
 // The only writer of the script. lftp syntax cannot quote a line break, so a
 // name with one would end the command and start another one. A line with any
 // control character is left out.
@@ -787,6 +798,7 @@ void  MirrorJob::InitSets()
       same->UnsortFlat();
       to_mkdir->Empty();
       new_files_set->UnsortFlat();
+      KeepSkippedFlat();
    }
 
    const char *sort_by=ResMgr::Query("mirror:sort-by",0);
@@ -883,8 +895,8 @@ const char *MirrorJob::LinkedTarget(const char *name) const
 }
 
 // A listing which may be forged, or may name an entry otherwise than it is
-// called, is not acted on: see FileInfo::Doubtful(). With -e that is so on both
-// sides, with --Remove-source-files on the source.
+// called, is not acted on, on either side, with -e or --Remove-source-files: see
+// FileInfo::Doubtful().
 bool MirrorJob::GuardsSource() const
 {
    return !source_is_local && (FlagSet(DELETE) || remove_source_files);
@@ -893,7 +905,7 @@ bool MirrorJob::GuardsSource() const
 // Also where modes are changed: the listing tells which entries are links.
 bool MirrorJob::GuardsTarget() const
 {
-   return !target_is_local && (FlagSet(DELETE) || !FlagSet(NO_PERMS));
+   return !target_is_local && (FlagSet(DELETE) || remove_source_files || !FlagSet(NO_PERMS));
 }
 
 // Whether the server is asked before this side of a sub-mirror is listed, so
@@ -954,6 +966,8 @@ void MirrorJob::SkipThisDir(const char *rel_dir)
       _("directory skipped, it is a symbolic link or the server did not list it"));
    stats.error_count++;
    SomethingSkipped();
+   if(FlagSet(TARGET_FLAT))
+      root_mirror->flat_unknown=true;
    // --scan-all-first changes modes in the root mirror, by the whole path.
    MirrorJob *up=(FlagSet(SCAN_ALL_FIRST)?root_mirror:parent_mirror);
    if(!up->kept_modes)
@@ -970,14 +984,54 @@ void MirrorJob::SkipDoubtfulIn(const Ref<FileSet>& set,const FileAccessRef& sess
    if(!set)
       return;
    const bool text=FileSet::FromTextLines(session->GetProto());
+   const bool flat=FlagSet(TARGET_FLAT);
+   const bool excluded=(&set==&source_set_excluded);
    for(int i=0; i<set->count(); i++)
    {
       const FileInfo *file=(*set)[i];
       if(!file->ambiguous && !(text && file->Doubtful()))
 	 continue;
+      if(flat && excluded)
+      {
+	 // The target is listed by the root mirror, later. An entry of two
+	 // kinds may be a directory which the patterns would let through.
+	 if(file->ambiguous)
+	    root_mirror->flat_unknown=true;
+	 if(!root_mirror->flat_excluded)
+	    root_mirror->flat_excluded=new FileSet();
+	 FileInfo *kept=new FileInfo(basename_ptr(file->name));
+	 kept->longname.set(dir_file(rel_dir,file->name));
+	 root_mirror->flat_excluded->Add(kept);
+	 continue;
+      }
       if(only && !only->FindByName(file->name))
 	 continue;
-      LeaveAlone(file->name,rel_dir,_("skipped, the listing leaves what it is in doubt"));
+      const char *why=_("skipped, the listing leaves what it is in doubt");
+      // A directory of the flat target has nothing to do with the source
+      // directory of its name, which must not be left out with it.
+      if(flat && &session==&target_session)
+      {
+	 if(!root_mirror->flat_kept || !root_mirror->flat_kept->FindByName(file->name))
+	 {
+	    eprintf("mirror: %s: %s\n",printable(dir_file(rel_dir,file->name)).get(),why);
+	    stats.error_count++;
+	    SomethingSkipped();
+	 }
+      }
+      else
+      {
+	 // what may be a directory has names which are not known now
+	 if(flat && (file->ambiguous
+	 || !(file->TypeIs(file->NORMAL) || file->TypeIs(file->SYMLINK))))
+	    root_mirror->flat_unknown=true;
+	 LeaveAlone(file->name,rel_dir,why);
+      }
+      if(flat)
+      {
+	 if(!root_mirror->flat_kept)
+	    root_mirror->flat_kept=new FileSet();
+	 root_mirror->flat_kept->Add(new FileInfo(basename_ptr(file->name)));
+      }
    }
 }
 
@@ -985,12 +1039,17 @@ void MirrorJob::SkipDoubtful()
 {
    if(FlagSet(DELETE) || remove_source_files)
       SkipDoubtfulIn(source_set,source_session,source_relative_dir);
-   if(!FlagSet(DELETE) || target_is_local)
+   // What the patterns leave out of the source is not missing on the target,
+   // where the listing may be wrong about it: see what the target has.
+   if(FlagSet(DELETE) && (target_set || FlagSet(TARGET_FLAT)))
+      SkipDoubtfulIn(source_set_excluded,source_session,source_relative_dir,target_set.get());
+   // A file which the target seems to have already is removed from the source.
+   if(target_is_local || !(FlagSet(DELETE) || remove_source_files))
       return;
    SkipDoubtfulIn(target_set,target_session,target_relative_dir);
    // the excluded entries of the target are left alone anyway, mostly
    SkipDoubtfulIn(target_set_excluded,target_session,target_relative_dir,
-      FlagSet(DELETE_EXCLUDED)?0:source_set.get());
+      FlagSet(DELETE) && FlagSet(DELETE_EXCLUDED)?0:source_set.get());
    // the look before the target is listed: only what is entered matters
    if(source_set)
       SkipDoubtfulIn(target_links,target_session,target_relative_dir,source_set.get());
@@ -1052,6 +1111,35 @@ void MirrorJob::SkipEntries()
    remove_trees(source_set.get_non_const(),left_alone.get());
    remove_trees(target_set.get_non_const(),left_alone.get());
    remove_trees(target_set_excluded.get_non_const(),left_alone.get());
+}
+
+// With --flat, after the root mirror has the sets of all directories.
+void MirrorJob::KeepSkippedFlat()
+{
+   remove_base_names(to_transfer.get_non_const(),flat_kept.get());
+   remove_base_names(same.get_non_const(),flat_kept.get());
+   remove_base_names(to_rm_mismatched.get_non_const(),flat_kept.get());
+   if(!FlagSet(DELETE))
+      return;
+   remove_base_names(to_rm.get_non_const(),flat_kept.get());
+   to_rm->rewind();
+   for(FileInfo *file=to_rm->curr(); file && flat_excluded; file=to_rm->next())
+   {
+      const FileInfo *kept=flat_excluded->FindByName(basename_ptr(file->name));
+      if(!kept)
+	 continue;
+      eprintf("mirror: %s: %s\n",printable(kept->longname).get(),
+	 _("skipped, the listing leaves what it is in doubt"));
+      stats.error_count++;
+      to_rm->SubtractCurr();
+   }
+   if(flat_unknown && to_rm->count()>0)
+   {
+      eprintf("mirror: %s\n",
+	 _("nothing is removed: with --flat not every name of the source is known"));
+      stats.error_count++;
+      to_rm->Empty();
+   }
 }
 
 // What the listing of the target says about the entry whose mode is changed.
@@ -1298,7 +1386,12 @@ void MirrorJob::HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>&
    }
    list_info=0;
    if(FileSet::FromTextLines(session->GetProto()))
-      set->MarkDoubtful();
+   {
+      // over both: a line which the patterns leave out casts doubt as well
+      set->MarkDoubtful(fsx?fsx->get():0);
+      if(fsx)
+	 (*fsx)->MarkDoubtful(set.get());
+   }
    set->ExcludeDots(); // don't need .. and .
 }
 
@@ -1475,7 +1568,7 @@ int   MirrorJob::Do()
       goto pre_GETTING_BOTH_LISTS;
 
    case(GETTING_LIST_INFO):
-      HandleListInfo(source_session,source_list_info,source_set);
+      HandleListInfo(source_session,source_list_info,source_set,&source_set_excluded);
       HandleListInfo(target_session,target_list_info,target_set,&target_set_excluded);
       if(state!=GETTING_LIST_INFO)
 	 return MOVED;
@@ -1946,8 +2039,12 @@ int   MirrorJob::Do()
 	 printf(_("Retrying mirror...\n"));
 	 stats.Reset();
 	 source_set=0;
+	 source_set_excluded=0;
 	 target_set=0;
 	 left_alone=0;
+	 flat_kept=0;
+	 flat_excluded=0;
+	 flat_unknown=false;
 	 skipped_below=false;
 	 kept_modes=0;
 	 replaced_links=0;
@@ -1984,6 +2081,7 @@ MirrorJob::MirrorJob(MirrorJob *parent,
    no_target_dir=false;
    target_dir_listed=false;
    skipped_below=false;
+   flat_unknown=false;
    link_redirections=0;
    remove_this_source_dir=false;
 

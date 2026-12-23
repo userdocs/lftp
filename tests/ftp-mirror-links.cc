@@ -132,6 +132,11 @@ struct Server {
       ftp.tree.AddFile(OUTSIDE "/extra", "outside extra");
       ftp.tree.AddFile(OUTSIDE "/sub/inner", "outside inner");
       ftp.tree.AddDir(HOME_DIR "/t");
+      TakeSnapshot();
+   }
+   // what "outside" holds now is what it has to hold at the end
+   void TakeSnapshot()
+   {
       before.set("");
       snapshot(ftp.tree, OUTSIDE, before);
    }
@@ -971,6 +976,227 @@ static void test_proxy_bare_link_download()
 }
 
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
+// --- --flat, patterns and --Remove-source-files ---
+
+#define NOTHING_REMOVED "mirror: nothing is removed: with --flat not every name of the source is known\n"
+
+static bool said(const char *line)
+{
+   xstring err;
+   read_file("err", err);
+   const bool found = strstr(err, line) != 0;
+   if(!found)
+      fprintf(stderr, "%s", err.get());
+   return found;
+}
+
+// --flat puts the files side by side: what the target has for a skipped entry
+// of a sub-directory is known by its base name only.
+static void test_flat_skipped_source(const char *flags)
+{
+   new_case("flat-skipped-source", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/a -> b", "odd");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/new", "new");
+   make_dir("got");
+   make_file("got/a -> b", "mine");
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset("--flat -e ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("got/a -> b"));
+   CHECK(exists("got/new"));
+   CHECK(!exists("got/stale"));
+   check_err("mirror: d/a -> b" SKIPPED);
+}
+
+// The names in a skipped directory are not known: nothing is removed.
+static void test_flat_skipped_dir(const char *flags)
+{
+   new_case("flat-skipped-dir", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/ d/x", "x");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   make_dir("got");
+   make_file("got/x", "mine");
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset("--flat -e ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("got/x"));
+   CHECK(exists("got/stale"));
+   CHECK(exists("got/new"));
+   CHECK(said("mirror:  d" SKIPPED));
+   CHECK(said(NOTHING_REMOVED));
+}
+
+// A forged line makes the link "a" of the target doubtful: nothing of that name
+// is written over it, although the source file is in a sub-directory.
+static void test_flat_skipped_target(const char *flags)
+{
+   new_case("flat-skipped-target", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_mode_file("src/d/a", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\ndrwxr-xr-x   1 owner group 4096 Jan  1  2020 a");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/a", OUTSIDE "/keep");
+
+   xstring args;
+   args.vset("-R --flat -e ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.IsLink(HOME_DIR "/t/a"));
+   CHECK(said("mirror: a" SKIPPED));
+}
+
+// A doubtful directory of a flat target has nothing to do with the source
+// directory of its name: that one is mirrored, and its files are not removed.
+static void test_flat_target_dir(const char *flags)
+{
+   new_case("flat-target-dir", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/x", "new x");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "old");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\n-rw-r--r--   1 owner group 1 Jan  1  2020 d");
+   srv.ftp.tree.AddDir(HOME_DIR "/t/d");
+
+   xstring args;
+   args.vset("-R --flat -e ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(srv.Holds(HOME_DIR "/t/x", "new x"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/d"));
+   check_err("mirror: d" SKIPPED);
+}
+
+// The forged file "d" is left out by the patterns, and the real directory "d"
+// with it: what the target has under that name stays.
+static void test_excluded_source(const char *pattern, const char *flags)
+{
+   new_case("excluded-source", xstring::format("%s %s", pattern, flags));
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s", "0\r\n-rw-r--r--   1 owner group 1 Jan  1  2020 d");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/f.txt", "f");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new.txt", "new");
+   make_dir("got");
+   make_dir("got/d");
+   make_file("got/d/mine.txt", "mine");
+   make_file("got/stale.txt", "stale");
+
+   xstring args;
+   args.vset("-e ", pattern, " ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("got/d/mine.txt"));
+   CHECK(exists("got/new.txt"));
+   CHECK(!exists("got/stale.txt"));
+   check_err("mirror: d" SKIPPED);
+}
+
+// The same with --flat, where the files of "d" are not in a directory.
+static void test_excluded_source_flat(const char *pattern)
+{
+   new_case("excluded-source-flat", pattern);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s", "0\r\n-rw-r--r--   1 owner group 1 Jan  1  2020 d");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/f.txt", "f");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new.txt", "new");
+   make_dir("got");
+   make_file("got/f.txt", "mine");
+
+   xstring args;
+   args.vset("--flat -e ", pattern, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("got/f.txt"));
+   CHECK(exists("got/new.txt"));
+   check_err(NOTHING_REMOVED);
+}
+
+// add_forged() with files which the patterns of these cases let through, and
+// which they leave out.
+static void add_forged_txt(Server &srv, bool split)
+{
+   add_forged(srv, split);
+   srv.ftp.tree.AddFile(OUTSIDE "/o.txt", "outside txt");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/keep.txt", "keep");
+   srv.TakeSnapshot();
+}
+
+// The line which is split is left out by the patterns: the forged directory is
+// still in doubt. On the target of an upload with -e.
+static void test_excluded_target(const char *pattern, const char *flags, bool split, bool has_x)
+{
+   new_case("excluded-target", xstring::format("%s %s", pattern, flags));
+   make_dir("src");
+   make_file("src/new.txt", "new");
+   if(has_x) {
+      make_dir("src/x");
+      make_file("src/x/new.txt", "new in x");
+   }
+   Server srv;
+   add_forged_txt(srv, split);
+
+   xstring args;
+   args.vset("-R -e ", pattern, " ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(srv.Holds(HOME_DIR "/t/new.txt", "new"));
+   CHECK(said("mirror: x" SKIPPED));
+}
+
+// And in the source of a download.
+static void test_excluded_forged_source(const char *pattern, const char *flags, bool split)
+{
+   new_case("excluded-forged-source", xstring::format("%s %s", pattern, flags));
+   Server srv;
+   add_forged_txt(srv, split);
+   make_dir("got");
+   make_dir("got/x");
+   make_file("got/x/mine.txt", "mine");
+
+   xstring args;
+   args.vset(flags, " ", pattern, " t got", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(exists("got/keep.txt"));
+   CHECK(!exists("got/x/o.txt"));
+   CHECK(exists("got/x/mine.txt"));
+   CHECK(said("mirror: x" SKIPPED));
+}
+
+// A forged line of the right size and a newer date must not make a source file
+// look uploaded: it would be removed.
+static void test_remove_source_doubtful_target(const char *flags)
+{
+   new_case("remove-source-target", flags);
+   make_dir("src");
+   make_file("src/f", "data");
+   make_file("src/g", "g");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\n-rw-r--r--   1 owner group 4 Jan  1  2035 f");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+
+   xstring args;
+   args.vset("-R --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(exists("src/f"));
+   CHECK(!exists("src/g"));
+   CHECK(srv.Holds(HOME_DIR "/t/g", "g"));
+   check_err("mirror: f" SKIPPED);
+}
+
 static void absolute_module_path()
 {
    const char *path = getenv("LFTP_MODULE_PATH");
@@ -1085,6 +1311,32 @@ int main(int argc, char **argv)
    test_proxy_bare_link("--depth-first");
    test_proxy_bare_link_rm();
    test_proxy_bare_link_download();
+   test_flat_skipped_source("");
+   test_flat_skipped_dir("");
+   test_flat_skipped_target("");
+   test_flat_skipped_target("-p");
+   test_flat_target_dir("");
+   test_flat_target_dir("-p");
+   const char *const patterns[] = { "-i '[.]txt$'", "-x '^d$'" };
+   for(size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+      for(size_t j = 0; j < sizeof(some) / sizeof(some[0]); j++)
+         test_excluded_source(patterns[i], some[j]);
+      test_excluded_source_flat(patterns[i]);
+   }
+   const char *const split_off[] = { "-i '[.]txt$'", "-x ' -> $'" };
+   for(size_t i = 0; i < sizeof(split_off) / sizeof(split_off[0]); i++) {
+      for(int split = 0; split < 2; split++) {
+         test_excluded_target(split_off[i], "", split != 0, false);
+         test_excluded_target(split_off[i], "", split != 0, true);
+         test_excluded_forged_source(split_off[i], "-e", split != 0);
+         test_excluded_forged_source(split_off[i], "--Remove-source-files", split != 0);
+      }
+      test_excluded_target(split_off[i], "--depth-first", true, true);
+      test_excluded_target(split_off[i], "--scan-all-first", true, true);
+   }
+   test_remove_source_doubtful_target("");
+   test_remove_source_doubtful_target("-p");
+   test_remove_source_doubtful_target("--depth-first");
 
    const pid_t rm = fork();
    if(rm == 0) {

@@ -69,6 +69,7 @@ private:
    Ref<FileSet> target_set;
    Ref<FileSet> target_set_excluded;
    Ref<FileSet> source_set;
+   Ref<FileSet> source_set_excluded;
    Ref<FileSet> target_set_recursive;
    Ref<FileSet> source_set_recursive;
 
@@ -120,6 +121,14 @@ private:
       const char *rel_dir,const FileSet *only=0);
    void SkipDoubtful();
    void SkipEntries();
+
+   // --flat, in the root mirror: the files of all source directories are side by
+   // side in the top directory of the target, so what belongs to a skipped entry
+   // is known there by its base name only.
+   Ref<FileSet> flat_kept;	     // nothing is done with these names
+   Ref<FileSet> flat_excluded;	     // not removed; `longname' is the source's
+   bool flat_unknown;		     // a source directory is not read: nothing is removed
+   void KeepSkippedFlat();
 
    // No mode is changed through a link, unless a transfer has replaced it.
    struct Replacement

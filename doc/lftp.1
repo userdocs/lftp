@@ -771,10 +771,10 @@ T}
 don't try to transfer files with no read access.
 T}
 	\-\-use-cache	T{
-use cached directory listings
+use cached directory listings (see Skipped entries below)
 T}
 	\-\-Remove\-source\-files	T{
-remove source files after transfer (use with caution)
+remove source files after transfer (use with caution; see Skipped entries below)
 T}
 	\-\-Remove\-source\-dirs	T{
 remove source files and directories after transfer (use with caution).
@@ -854,13 +854,24 @@ the listing has one name twice as two kinds of thing.
 mirror \-e also skips a source directory with such a name which the target does
 not show, and a mirror sets no mode of such a name.
 A link whose target the listing of an HTTP proxy does not tell is skipped too.
+An entry which the include and exclude patterns leave out casts doubt like any
+other, and with \-e the target keeps what it has under the name of a doubtful one.
 A skipped entry stays on both sides, and so do the directories which hold it.
+With \-\-flat its name is left alone in the top directory of the target, and after
+a skipped source directory nothing is removed there.
 Below the path you have named, FISH is also asked whether a directory is a
 symbolic link before anything is changed in it. `chmod \-R' and mirror do not
-set the mode of a link which the listing shows.
+set the mode of a link which the listing shows. With \-L and without \-e the
+listing of an FTP target does not show its links, so a mode can be changed
+through one.
 The rules hold for the path you name to `rm \-r' or `chmod \-R' too: rename it
 first, e.g. `mv "a \-> b" ab', which renames the entry itself, and then remove
 or change it.
+.PP
+Over FTP and FISH \-\-use-cache has no effect on a listing which decides what is
+removed or which mode is set. A single forged line of an FTP listing cannot be
+told from a true one: with \-\-Remove\-source\-files such a line for a file of the
+target can make mirror remove a source file which it has not transferred.
 .PP
 With \-e a directory of a remote target (or of a local one with \-L) which is a
 symbolic link is skipped with an error, and so is one whose type the server does

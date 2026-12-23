@@ -450,6 +450,22 @@ for flags in "" --depth-first --scan-all-first --Remove-source-dirs; do
    said "mirror: d/x: $linkdir"
 done
 
+# --flat does not know which names a skipped directory holds: nothing is removed.
+new_case "mirror -e --flat, link listed as a directory in a sub-directory"
+file "$t/d/keep" keep
+link "$t/d"
+fake_ls "$link_as_dir"
+file "$c/got/inner" mine
+file "$c/got/stale" stale
+run failed "mirror -e --flat tree got"
+untouched
+has "$c/got/inner" mine
+has "$c/got/stale" stale
+has "$c/got/keep" keep
+said "mirror: d/x: $linkdir"
+said "mirror: nothing is removed: with --flat not every name of the source is known"
+lines 2
+
 # A directory with nothing but the skipped one is not an empty one, which -e would
 # then remove.
 new_case "mirror -R -e --no-empty-dirs, only a skipped directory"
