@@ -1975,13 +1975,15 @@ static void test_m3_tree_operations()
    check_paths(ctx, op_id, found, 5);
    assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_OK);
 
-   // a depth above 32 bits is not cut down to one below
+   // a depth above 32 bits is not cut down to one below (where long holds one)
    find.limit_depth = 1;
+#if LONG_MAX > 0x7fffffffL
    find.max_depth = 4294967296L;
    assert(lftp_api_fs_find(ctx, sid, &find, &started) == LFTP_API_OK);
    lftp_api_fs_op_free(finish_op(ctx, started, op_id, sizeof(op_id)));
    check_paths(ctx, op_id, found, 5);
    assert(lftp_api_fs_op_release(ctx, op_id) == LFTP_API_OK);
+#endif
    find.max_depth = 0;
    assert(lftp_api_fs_find(ctx, sid, &find, &started) == LFTP_API_OK);
    lftp_api_fs_op_free(finish_op(ctx, started, op_id, sizeof(op_id)));

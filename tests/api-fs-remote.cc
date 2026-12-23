@@ -2548,7 +2548,7 @@ static void test_sftp_dirlist_session_closed()
       SMTask::CollectGarbage();
       usleep(300);
    }
-   // no crash is the point; the listing ended with an error or with what it had
+   CHECK(list->Error());   // closed before the listing came: not an empty directory
    list.unset();
    session.unset();
    SMTask::CollectGarbage();
@@ -4880,6 +4880,56 @@ static void test_fish_dropped_cd()
    (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
 }
 
+// The same for a single change and for cat. Each sends one "cd" into `sub`: before the
+// look at the file (rm, chmod), before the change itself (rmdir), or before the read (cat).
+static void test_fish_dropped_cd_of_one_path()
+{
+   static const char *const ops[] = { "rm", "rmdir", "chmod", "cat" };
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, "1");
+   for(int op = 0; op < 4; op++) {
+      Dirs d;
+      assert(mkdir(d.sub("fish-root"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
+      assert(mkdir(d.sub("fish-root/sub/empty"), 0700) == 0);
+      write_file(d.sub("fish-root/sub/f"), "x");
+      assert(chmod(d.sub("fish-root/sub/f"), 0600) == 0);
+      xstring mark, script, pipeline;
+      mark.set(d.sub("dropped"));
+      pipeline.setf("exec 7>&2\nsed -u '/^cd .*sub; echo/s|.*|: >\"%s\"; echo \"%s\" >\\&7; sleep 0.2; "
+                    "kill -9 $PPID; exit|' | /bin/sh", mark.get(), terminal_says);
+      make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
+      set_fish_program(script);
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      MutCall c;
+      if(op == 0)
+         c = m_rm(f, sid, "sub/f");
+      else if(op == 1)
+         c = m_rmdir(f, sid, "sub/empty");
+      else if(op == 2)
+         c = m_chmod(f, sid, "sub/f", "750");
+      else {
+         c.ran = true;
+         c.op = run_cat(f, sid, cat_params("sub/f"), id);
+      }
+      struct stat st;
+      const bool kept = lstat(d.sub("fish-root/sub/f"), &st) == 0 && (st.st_mode & 0777) == 0600
+                        && lstat(d.sub("fish-root/sub/empty"), &st) == 0;
+      const bool ok = access(mark, F_OK) == 0 && c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL) && kept
+                      && c.op.byte_count == 0;
+      if(!ok) {
+         (void)fprintf(stderr, "drop at the cd of %s: kept %d\n", ops[op], kept);
+         show_call(ops[op], c);
+      }
+      CHECK(ok);
+      close_session(f, sid);
+   }
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0));
+}
+
 // A directory that is not there is still not there: its "cd" is answered.
 static void test_fish_missing_directory()
 {
@@ -6335,7 +6385,7 @@ static void test_http_mmv_redirect()
          && has_error(r, "m/lown", LFTP_API_ERR_INVALID_ARGUMENT) && has_error(r, "m/lgone", LFTP_API_ERR_NOT_FOUND));
    CHECK(!srv.Saw("MOVE /pub/m/lown") && !srv.Saw("MOVE /pub/m/lforeign") && !srv.Saw("MOVE /pub/m/lgone"));
    CHECK(srv.tree.Has("/pub/m/lown") && srv.tree.Has("/pub/t/a"));
-   // collections are moved whole (the mock moves the entry, not what is below it)
+   // collections are moved whole
    CHECK(srv.tree.Has("/pub/dest/lfile") && srv.tree.Has("/pub/dest/lcoll") && srv.tree.Has("/pub/dest/ldir"));
    close_session(f, sid);
 }
@@ -9885,6 +9935,7 @@ int main(int argc, char **argv)
    RUN(test_fish_cut_listing_is_an_error);
    RUN(test_fish_dropped_listing);
    RUN(test_fish_dropped_cd);
+   RUN(test_fish_dropped_cd_of_one_path);
    RUN(test_fish_missing_directory);
    RUN(test_fish_dropped_listing_error_codes);
    RUN(test_fish_guard_controls);

@@ -297,7 +297,7 @@ public:
       }
       return false;
    }
-   // Moves one entry; its children (if a directory) are not followed.
+   // Moves one entry, a directory with what is below it.
    bool Rename(const char *from, const char *to)
    {
       MockNode *n = Find(from);

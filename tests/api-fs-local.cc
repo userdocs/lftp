@@ -20,6 +20,7 @@
 #include <config.h>
 #include <assert.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
@@ -54,6 +55,35 @@
 char *program_name;
 
 using namespace lftp_api;
+
+// LocalFsBackend::ChangeMode() falls back to fchmod() where fchmodat() cannot be told not to
+// follow a link. The systems the tests run on can, so this definition gives the other answer
+// while it is asked to; then it can also put a link in the place of `chmod_swap_path`, as
+// another process might between the look at the name and the open.
+static bool chmod_refuses_nofollow = false;
+static int chmod_refusals = 0;
+static const char *chmod_swap_path = 0, *chmod_swap_target = 0;
+
+#ifdef __GLIBC__
+# define LIBC_NOTHROW __THROW
+#else
+# define LIBC_NOTHROW
+#endif
+
+extern "C" int fchmodat(int dir_fd, const char *path, mode_t mode, int flags) LIBC_NOTHROW
+{
+   if(chmod_refuses_nofollow && (flags & AT_SYMLINK_NOFOLLOW)) {
+      chmod_refusals++;
+      if(chmod_swap_path)
+         assert(unlink(chmod_swap_path) == 0 && symlink(chmod_swap_target, chmod_swap_path) == 0);
+      errno = ENOTSUP;
+      return -1;
+   }
+   typedef int (*fchmodat_t)(int, const char *, mode_t, int);
+   static const fchmodat_t real = reinterpret_cast<fchmodat_t>(dlsym(RTLD_NEXT, "fchmodat"));
+   assert(real != 0);
+   return real(dir_fd, path, mode, flags);
+}
 
 static int count_open_descriptors()
 {
@@ -5576,6 +5606,87 @@ static void test_mutation_swap()
    }
 }
 
+// The same swap on the way to the target only: the source is found, the target's parent
+// is not followed. The backend is driven by itself, so that nothing looks before.
+static void test_mutation_swap_target_walk()
+{
+   static const FsMutation::kind_t kinds[] = { FsMutation::RENAME, FsMutation::HARD_LINK, FsMutation::SYM_LINK };
+   for(size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+      xstring base, root, d, moved, sentinel, src, to;
+      make_base(base);
+      join_path(root, base, "root");
+      make_dir(root);
+      join_path(d, root, "d");
+      make_dir(d);
+      join_path(moved, root, "d.real");
+      join_path(sentinel, base, "sentinel");
+      make_dir(sentinel);
+      join_path(src, root, "src");
+      write_text(src, "inside");
+      join_path(to, d, "new");
+      ApiPolicy policy;
+      assert(policy.ClearAllowedLocalDirs().ok());
+      assert(policy.AddAllowedLocalDir(root).ok());
+      policy.Seal();
+      {
+         LocalFsBackend be(policy, root);
+         FsMutation m;
+         m.kind = kinds[k];
+         m.path.set(kinds[k] == FsMutation::SYM_LINK ? "src" : src.get());
+         m.path2.set(to);
+         assert(be.StartMutation(m).ok());
+         rename_to(d, moved);
+         make_link(sentinel, d);
+         ApiStatus err;
+         assert(be.Poll(&err) == FS_FAILED && err.code == LFTP_API_ERR_POLICY_DENIED);
+      }
+      assert(path_exists(src) && !path_exists(under(sentinel, "new")) && !path_exists(under(moved, "new")));
+      remove_all(base);
+   }
+}
+
+static ApiFsOperation chmod_one(FsFixture &f, const char *path, const char *mode)
+{
+   const char *one[1] = { path };
+   ApiFsOperation started;
+   assert(f.fs.StartChmod(f.sid, chmod_params(one, 1, mode), &started).ok());
+   return wait_op(f.fs, S(started.op_id));
+}
+
+static void test_chmod_without_nofollow_support()
+{
+   xstring base, root, sentinel, file, dir, swap;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   join_path(file, root, "f");
+   write_text(file, "f");
+   assert(chmod(file, 0600) == 0);
+   join_path(dir, root, "dd");
+   make_dir(dir);
+   join_path(swap, root, "swap");
+   write_text(swap, "s");
+   join_path(sentinel, base, "sentinel");
+   write_text(sentinel, "s");
+   assert(chmod(sentinel, 0600) == 0);
+   {
+      FsFixture f(root);
+      chmod_refuses_nofollow = true;
+      assert(chmod_one(f, "f", "640").state == LFTP_API_FS_DONE && path_mode(file) == 0640);
+      assert(chmod_one(f, "dd", "750").state == LFTP_API_FS_DONE && path_mode(dir) == 0750);
+      assert(chmod_refusals == 2);
+      // a link that appears at the name is not followed
+      chmod_swap_path = swap;
+      chmod_swap_target = sentinel;
+      const ApiFsOperation op = chmod_one(f, "swap", "777");
+      assert(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(chmod_refusals == 3 && path_mode(sentinel) == 0600);
+      chmod_refuses_nofollow = false;
+      chmod_swap_path = 0;
+   }
+   remove_all(base);
+}
+
 // Arguments that are wrong everywhere.
 static void test_mutation_arguments()
 {
@@ -8049,6 +8160,8 @@ int main(int argc, char **argv)
    RUN(test_chmod_modes);
    RUN(test_chmod_special_bits_swap);
    RUN(test_mutation_swap);
+   RUN(test_mutation_swap_target_walk);
+   RUN(test_chmod_without_nofollow_support);
    RUN(test_mutation_arguments);
    RUN(test_mutation_settles_before_timeout);
    RUN(test_http_rm_takes_plain_files_only);
