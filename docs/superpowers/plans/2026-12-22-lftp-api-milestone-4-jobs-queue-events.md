@@ -281,9 +281,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 **Files:** as in Task 7A.
 
-- [ ] Functions: `lftp_api_queue_*` (create, delete, list, items, add, move, remove, freeze, start, set_parallel), `lftp_api_schedule_*` (create, delete, list), `lftp_api_events_*` (enable, disable, read).
-- [ ] Split into two dispatches (queues; schedules and events), as `CLAUDE.md` asks for more than ten functions. One review covers both.
-- [ ] Gates: all. Commit.
+- [x] Functions: `lftp_api_queue_*` (create, delete, list, items, add, move, remove, freeze, start, set_parallel), `lftp_api_schedule_*` (create, delete, list), `lftp_api_events_*` (enable, disable, read).
+- [x] Split into two dispatches (queues; schedules and events), as `CLAUDE.md` asks for more than ten functions. One review covers both.
+- [x] Gates: all. Commit.
 
 ### Task 8: Milestone verification
 
