@@ -1,0 +1,364 @@
+#!/bin/sh
+
+# This file is part of lftp. It is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the License,
+# or (at your option) any later version. See the file COPYING.
+
+# The script of "mirror --script" and "mirror --log" is run as lftp commands.
+# lftp syntax cannot quote a line break, so a server's name must never put one
+# into the script, or the rest of the name is a command of its own, which may
+# start a local shell. A line without control characters is written as before.
+#
+# The "server" is a directory behind a file: session, or behind a fish: session
+# whose "ssh" is a local shell. Every case has a fresh tree of its own.
+
+lftp=$(cd ../src && pwd)/lftp
+[ -x "$lftp" ] || { echo "no lftp binary: $lftp"; exit 1; }
+
+# The cases run in other directories, so the module path must be absolute.
+if [ -n "$LFTP_MODULE_PATH" ]; then
+   path=
+   IFS=:
+   for dir in $LFTP_MODULE_PATH; do
+      [ -d "$dir" ] && path="$path${path:+:}$(cd "$dir" && pwd)"
+   done
+   unset IFS
+   LFTP_MODULE_PATH=$path
+   export LFTP_MODULE_PATH
+fi
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+LC_ALL=C
+export LC_ALL
+unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+unset http_proxy no_proxy
+umask 022	# chmod lines depend on it
+failed=0
+nl='
+'
+
+new_case() {
+   name=$1
+   c=$tmp/$name
+   r=$c/remote
+   w=$c/work
+   HOME=$c/home
+   export HOME
+   mkdir -p "$r" "$w" "$HOME" || exit 1
+   printf '#!/bin/sh\necho FISH:\nexec /bin/sh\n' > "$c/rsh" || exit 1
+   chmod 755 "$c/rsh"
+   echo "set fish:connect-program $c/rsh" > "$HOME/.lftprc"
+}
+
+# file <path> <contents>: create a file and its directories.
+file() {
+   mkdir -p "$(dirname "$1")" && echo "$2" > "$1" || exit 1
+}
+
+bad() {
+   echo "FAIL $name: $*"
+   failed=1
+}
+
+# run <commands>: run lftp in the work directory.
+run() {
+   (cd "$w" && "$lftp" -c "$1") > "$c/out" 2> "$c/err"
+   status=$?
+   [ "$status" = 0 ] || { bad "lftp exited with status $status"; cat "$c/out" "$c/err"; }
+}
+
+# mirror <ok|failed> <arguments>: run mirror and check how it ended.
+mirror() {
+   want=$1
+   shift
+   run "mirror $* && echo mirror-ok || echo mirror-failed"
+   grep "^mirror-$want\$" "$c/out" > /dev/null || {
+      bad "mirror did not end as '$want':"
+      cat "$c/out" "$c/err"
+   }
+}
+
+# Run a script of mirror as a user would, and check that the names of the
+# server have run nothing.
+run_script() {
+   (cd "$w" && "$lftp" -f "$1") > "$c/script-out" 2>&1
+   for f in "$w"/pwned* "$c"/pwned*; do
+      if [ -e "$f" ] || [ -L "$f" ]; then
+	 bad "the script has made a file of a part of a name: ${f##*/}"
+      fi
+   done
+}
+
+has() { # <path> <contents>
+   if [ ! -f "$1" ]; then bad "${1#"$c"/} is missing"
+   elif [ "$(cat "$1")" != "$2" ]; then bad "${1#"$c"/} holds '$(cat "$1")', not '$2'"
+   fi
+}
+
+# One comment stands for every line which is left out, and nothing of the name
+# is in it.
+note='# mirror: a command is omitted here: a name holds a control character'
+omitted() { # <script> <number of lines left out>
+   n=$(grep -c -x -F "$note" "$1")
+   [ "$n" = "$2" ] || bad "$n lines were omitted from the script, not $2"
+   if grep '^[\\]*!' "$1" > /dev/null; then
+      bad "a name with a line break is in the script:"
+      cat "$1"
+   fi
+}
+
+# get -O <local directory>
+evil="a$nl!touch pwned-get #"
+new_case get
+file "$r/$evil/f" evil
+file "$r/ok/f" fine
+mirror failed "--script=$c/script file:$r $w/out"
+grep 'a name holds a control character' "$c/err" > /dev/null || bad "no error message"
+run_script "$c/script"
+omitted "$c/script" 1
+has "$w/out/ok/f" fine	# the script itself ran
+run "set cmd:interactive yes; mirror --script=$c/script2 file:$r $w/out2 || echo"
+grep '^1 error detected' "$c/out" > /dev/null || bad "no error in the summary"
+
+# With --log the transfer goes on as without it, even with --max-errors.
+new_case get-log
+file "$r/$evil/f" evil
+file "$r/ok/f" fine
+mirror failed "--max-errors=1 --log=$c/log file:$r $w/out"
+has "$w/out/$evil/f" evil
+has "$w/out/ok/f" fine
+run_script "$c/log"
+omitted "$c/log" 1
+
+# The same with the error in a directory of a directory, and two such names.
+new_case get-deep
+file "$r/d/$evil/f" evil
+file "$r/d/b${nl}!c/f" evil2
+file "$r/z/f" fine
+mirror failed "--max-errors=1 --log=$c/log file:$r $w/out"
+has "$w/out/d/$evil/f" evil
+has "$w/out/d/b${nl}!c/f" evil2
+has "$w/out/z/f" fine
+omitted "$c/log" 2
+
+# Every control character counts, not only the line break.
+new_case controls
+file "$r/$(printf 'cr\r')/f" 1
+file "$r/$(printf 'tab\t')/f" 2
+file "$r/$(printf 'esc\033')/f" 3
+file "$r/$(printf 'del\177')/f" 4
+file "$r/$(printf 'one\001')/f" 5
+file "$r/h$(printf '\303\251')/f" 6	# UTF-8 is not a control character
+mirror failed "--script=$c/script file:$r $w/out"
+omitted "$c/script" 5
+run_script "$c/script"
+has "$w/out/h$(printf '\303\251')/f" 6
+
+# ln -s <link text> <name>, the target being remote
+new_case ln
+file "$w/src/f" fine
+ln -s "x$nl!touch pwned-ln #" "$w/src/link" || exit 1
+mirror failed "-R --script=$c/script $w/src fish://localhost$r/out"
+run_script "$c/script"
+omitted "$c/script" 1
+has "$r/out/f" fine
+
+# shell ln -sf <link text> <name>, the target being local. The local shell gets
+# every special character of the text escaped, so no command of the name runs;
+# but the first part of the broken line makes a link of its own here.
+new_case shell-ln
+file "$r/f" fine
+text="/nonexistent/pwned-shell$nl!z"
+ln -s "$text" "$r/link" || exit 1
+mirror failed "--script=$c/script file:$r $w/out"
+run_script "$c/script"
+omitted "$c/script" 1
+has "$w/out/f" fine
+mirror failed "--log=$c/log file:$r $w/out2"
+[ "$(readlink "$w/out2/link")" = "$text" ] || bad "the link was not made"
+omitted "$c/log" 1
+
+# --script=- with -v: the progress messages are in the script too.
+new_case stdout
+file "$r/$evil/f" evil
+file "$r/ok/f" fine
+ln -s "x$nl!touch pwned-shell #" "$r/link" || exit 1
+mirror failed "-vvv --script=- file:$r $w/out"
+cp "$c/out" "$c/script"
+grep 'a?!touch pwned-get #' "$c/script" > /dev/null || bad "no '?' in the progress messages"
+run_script "$c/script"
+omitted "$c/script" 2
+has "$w/out/ok/f" fine
+# --log=- and a name of standard output are the same stream. Only a mirror which
+# transfers reports the links.
+mirror failed "-vvv --log=- file:$r $w/out-log"
+cp "$c/out" "$c/log"
+grep 'x?!touch pwned-shell #' "$c/log" > /dev/null || bad "no '?' in the link message"
+run_script "$c/log"
+omitted "$c/log" 2
+(cd "$w" && "$lftp" -c "mirror -vvv --script=/dev/stdout file:$r $w/out-dev") 2> "$c/err" |
+   cat > "$c/out"
+grep "Transferring file" "$c/out" > /dev/null || bad "no progress on /dev/stdout"
+grep "^!" "$c/out" > /dev/null && bad "/dev/stdout: a name with a line break was printed"
+
+# On a terminal the progress messages show '?' too. This needs script(1) of
+# util-linux.
+if script --version 2>/dev/null | grep util-linux > /dev/null; then
+   new_case terminal
+   file "$r/$evil/f" evil
+   (cd "$w" && SHELL=/bin/sh script -qec "'$lftp' -c 'mirror -vvv file:$r $w/out && echo mirror-ok'" /dev/null) \
+      < /dev/null 2>&1 | tr -d '\r' > "$c/out"
+   grep 'mirror-ok' "$c/out" > /dev/null || bad "mirror failed on a terminal"
+   grep 'a?!touch pwned-get #' "$c/out" > /dev/null || bad "no '?' on a terminal"
+   grep '^!' "$c/out" > /dev/null && bad "a line break was printed to a terminal"
+   has "$w/out/$evil/f" evil
+fi
+
+# Names without control characters are written byte for byte as before.
+new_case same
+big=$(printf '%0200000d' 0)
+file "$r/plain" 1
+file "$r/with space" 2
+file "$r/q\"uote" 3
+file "$r/s'quote" 4
+file "$r/back\\slash" 5
+file "$r/#hash" 6
+file "$r/!bang" 7
+file "$r/semi;a&b|c>d" 8
+file "$r/d #!\"'\\ x/inner file" 9
+file "$r/exec" 10
+chmod 755 "$r/exec"
+file "$r/clash/f" 11
+file "$r/same" 12
+printf %s "$big" > "$r/big"
+ln -s "t a\"r'g \\ # ! ;x" "$r/l!ink #" || exit 1
+mkdir -p "$w/out/extra dir" "$w/out2/extra dir"
+file "$w/out/extra #" 13
+file "$w/out/extra dir/f" 14
+file "$w/out2/extra dir/f" 15
+file "$w/out/clash" 16
+cp -p "$r/same" "$w/out/same" || exit 1
+mirror ok "-e --use-pget-n=3 --script=$c/s1 file:$r $w/out"
+mirror ok "-e --no-recursion --script=$c/s2 file:$r $w/out2"
+mirror ok "--Remove-source-dirs --script=$c/s3 file:$r $w/out"
+mirror ok "--scan-all-first --script=$c/s4 file:$r $w/out3"
+mirror ok "-R -e --script=$c/s5 $r fish://localhost$w/back"
+cat "$c"/s[1-5] | sed "s|$c|@|g" | sort > "$c/got"
+sort > "$c/want" <<'EOF'
+chmod -f 644 fish://localhost@/work/back/!bang
+chmod -f 644 fish://localhost@/work/back/%23hash
+chmod -f 644 fish://localhost@/work/back/back%5Cslash
+chmod -f 644 fish://localhost@/work/back/big
+chmod -f 644 fish://localhost@/work/back/clash/f
+chmod -f 644 fish://localhost@/work/back/d%20%23!%22%27%5C%20x/inner%20file
+chmod -f 644 fish://localhost@/work/back/plain
+chmod -f 644 fish://localhost@/work/back/q%22uote
+chmod -f 644 fish://localhost@/work/back/s%27quote
+chmod -f 644 fish://localhost@/work/back/same
+chmod -f 644 fish://localhost@/work/back/semi%3Ba%26b%7Cc%3Ed
+chmod -f 644 fish://localhost@/work/back/with%20space
+chmod -f 755 file:@/work/out/clash
+chmod -f 755 file:@/work/out/clash
+chmod -f 755 file:@/work/out/exec
+chmod -f 755 file:@/work/out/exec
+chmod -f 755 file:@/work/out2/exec
+chmod -f 755 file:@/work/out3/exec
+chmod -f 755 fish://localhost@/work/back/clash
+chmod -f 755 fish://localhost@/work/back/d%20%23!%22%27%5C%20x
+chmod -f 755 fish://localhost@/work/back/exec
+get -E -O "@/work/out/d #!\"'\\ x" file:@/remote/d%20%23!%22%27%5C%20x/inner%20file
+get -E -O @/work/out file:@/remote/!bang
+get -E -O @/work/out file:@/remote/%23hash
+get -E -O @/work/out file:@/remote/back%5Cslash
+get -E -O @/work/out file:@/remote/big
+get -E -O @/work/out file:@/remote/exec
+get -E -O @/work/out file:@/remote/plain
+get -E -O @/work/out file:@/remote/q%22uote
+get -E -O @/work/out file:@/remote/s%27quote
+get -E -O @/work/out file:@/remote/semi%3Ba%26b%7Cc%3Ed
+get -E -O @/work/out file:@/remote/with%20space
+get -E -O @/work/out/clash file:@/remote/clash/f
+get -O "@/work/out/d #!\"'\\ x" file:@/remote/d%20%23!%22%27%5C%20x/inner%20file
+get -O @/work/out file:@/remote/!bang
+get -O @/work/out file:@/remote/%23hash
+get -O @/work/out file:@/remote/back%5Cslash
+get -O @/work/out file:@/remote/exec
+get -O @/work/out file:@/remote/plain
+get -O @/work/out file:@/remote/q%22uote
+get -O @/work/out file:@/remote/s%27quote
+get -O @/work/out file:@/remote/semi%3Ba%26b%7Cc%3Ed
+get -O @/work/out file:@/remote/with%20space
+get -O @/work/out/clash file:@/remote/clash/f
+get -O @/work/out2 file:@/remote/!bang
+get -O @/work/out2 file:@/remote/%23hash
+get -O @/work/out2 file:@/remote/back%5Cslash
+get -O @/work/out2 file:@/remote/big
+get -O @/work/out2 file:@/remote/exec
+get -O @/work/out2 file:@/remote/plain
+get -O @/work/out2 file:@/remote/q%22uote
+get -O @/work/out2 file:@/remote/s%27quote
+get -O @/work/out2 file:@/remote/same
+get -O @/work/out2 file:@/remote/semi%3Ba%26b%7Cc%3Ed
+get -O @/work/out2 file:@/remote/with%20space
+get -O @/work/out3 file:@/remote/!bang
+get -O @/work/out3 file:@/remote/%23hash
+get -O @/work/out3 file:@/remote/back%5Cslash
+get -O @/work/out3 file:@/remote/big
+get -O @/work/out3 file:@/remote/clash/f
+get -O @/work/out3 file:@/remote/d%20%23!%22%27%5C%20x/inner%20file
+get -O @/work/out3 file:@/remote/exec
+get -O @/work/out3 file:@/remote/plain
+get -O @/work/out3 file:@/remote/q%22uote
+get -O @/work/out3 file:@/remote/s%27quote
+get -O @/work/out3 file:@/remote/same
+get -O @/work/out3 file:@/remote/semi%3Ba%26b%7Cc%3Ed
+get -O @/work/out3 file:@/remote/with%20space
+get -O fish://localhost@/work/back file:@/remote/!bang
+get -O fish://localhost@/work/back file:@/remote/%23hash
+get -O fish://localhost@/work/back file:@/remote/back%5Cslash
+get -O fish://localhost@/work/back file:@/remote/big
+get -O fish://localhost@/work/back file:@/remote/exec
+get -O fish://localhost@/work/back file:@/remote/plain
+get -O fish://localhost@/work/back file:@/remote/q%22uote
+get -O fish://localhost@/work/back file:@/remote/s%27quote
+get -O fish://localhost@/work/back file:@/remote/same
+get -O fish://localhost@/work/back file:@/remote/semi%3Ba%26b%7Cc%3Ed
+get -O fish://localhost@/work/back file:@/remote/with%20space
+get -O fish://localhost@/work/back/clash file:@/remote/clash/f
+get -O fish://localhost@/work/back/d%20%23!%22%27%5C%20x file:@/remote/d%20%23!%22%27%5C%20x/inner%20file
+ln -s "t a\"r'g \\ # ! ;x" "@/work/back/l!ink #"
+mkdir -p file:@/work/out3
+mkdir -p fish://localhost@/work/back
+mkdir file:@/work/out/clash
+mkdir file:@/work/out/clash
+mkdir file:@/work/out/d%20%23!%22%27%5C%20x
+mkdir file:@/work/out/d%20%23!%22%27%5C%20x
+mkdir file:@/work/out3/clash
+mkdir file:@/work/out3/d%20%23!%22%27%5C%20x
+mkdir fish://localhost@/work/back/clash
+mkdir fish://localhost@/work/back/d%20%23!%22%27%5C%20x
+pget -n 3 -O @/work/out file:@/remote/big
+rm -r file:@/work/out/extra%20dir
+rm file:@/remote/same
+rm file:@/work/out/clash
+rm file:@/work/out/clash
+rm file:@/work/out/extra%20%23
+rmdir file:@/remote
+rmdir file:@/remote/clash
+rmdir file:@/remote/d%20%23!%22%27%5C%20x
+rmdir file:@/work/out2/extra%20dir
+shell ln -sf "t\\ a\\\"r\\'g\\ \\\\\\ \\#\\ \\!\\ \\;x" "@/work/out/l\\!ink\\ \\#"
+shell ln -sf "t\\ a\\\"r\\'g\\ \\\\\\ \\#\\ \\!\\ \\;x" "@/work/out/l\\!ink\\ \\#"
+shell ln -sf "t\\ a\\\"r\\'g\\ \\\\\\ \\#\\ \\!\\ \\;x" "@/work/out2/l\\!ink\\ \\#"
+shell ln -sf "t\\ a\\\"r\\'g\\ \\\\\\ \\#\\ \\!\\ \\;x" "@/work/out3/l\\!ink\\ \\#"
+EOF
+if ! cmp -s "$c/want" "$c/got"; then
+   bad "the script has changed:"
+   diff "$c/want" "$c/got"
+fi
+
+exit $failed
