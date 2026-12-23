@@ -848,7 +848,9 @@ lftp_api_err_t lftp_api_fs_rm(
  * replaced. Over HTTP and HFTP the MOVE of mv and mmv without overwrite carries
  * "Overwrite: F", so that a server which honours it (RFC 4918) keeps a target
  * that the lookups did not see (hidden by the index and not described); its 412
- * answer is CONFLICT. */
+ * answer is CONFLICT. A MOVE whose answer is lost is sent again: such a CONFLICT
+ * can then mean that the first one was done (the source is gone), as NOT_FOUND
+ * for the source can. */
 lftp_api_err_t lftp_api_fs_mv(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_mv_params_t *params, lftp_api_fs_op_t **out_op);

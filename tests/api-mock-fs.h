@@ -459,6 +459,7 @@ class MockHttpServer {
    xstring_c auth_user, auth_pass;
    xstring_c hold_path;
    xstring_c drop_path;
+   int lose_move;
    xstring_c hold_method;
    bool propfind_on;
    bool propfind_garbage;
@@ -800,7 +801,7 @@ class MockHttpServer {
             to.truncate(to.length() - 1);
          // WebDAV: without "Overwrite: F" an existing target is deleted first, a collection with all below it;
          // with it the request fails (RFC 4918).
-         if(tree.Find(plain) && tree.Find(to)) {
+         if((tree.Find(plain) || lose_move == 2) && tree.Find(to)) {
             if(strstr(raw.get(), "\r\nOverwrite: F\r\n")) {
                Answer(c, 412, "", "text/plain", "", false);
                return;
@@ -812,6 +813,10 @@ class MockHttpServer {
          }
          if(!tree.Rename(plain, to))
             Answer(c, 409, "", "text/plain", "", false);
+         else if(lose_move == 1) {
+            lose_move = 2;
+            Drop(c);
+         }
          else
             Answer(c, 201, "", "text/plain", "", false);
          return;
@@ -912,7 +917,7 @@ public:
       }
    }
 
-   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), propfind_on(false), propfind_garbage(false), accepted(0)
+   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false), accepted(0)
    {
       log.set("");
       g_mock_log = &log;
@@ -963,6 +968,9 @@ public:
    // GET and HEAD of `path`, with or without a trailing slash, get no answer: the
    // server closes the connection instead.
    void LoseConnection(const char *path) { drop_path.set(path); }
+   // The next MOVE is done but its answer is lost. From then on a MOVE looks at the target before
+   // the source, as some servers do.
+   void LoseNextMoveAnswer() { lose_move = 1; }
    // Index pages and PROPFIND listings leave this entry out; the entry itself still exists.
    void Hide(const char *path)
    {

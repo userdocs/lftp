@@ -5094,6 +5094,20 @@ static void http_hidden_target_case(int via)
       CHECK_CALL("mv to a fresh name", c, c.done());
       CHECK(srv.tree.Has("/pub/fresh"));
 
+      // The move is done, its answer is lost, and core sends it again: "exists" is then the
+      // moved file, and the message says so.
+      srv.tree.AddFile("/pub/d.txt", "d");
+      const int sent = srv.Count("MOVE ");
+      srv.LoseNextMoveAnswer();
+      assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, "0") == 0);
+      c = m_mv(f, sid, "d.txt", "fresh2");
+      assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+      assert(ResMgr::Set("net:reconnect-interval-base", 0, "15") == 0);
+      CHECK_CALL("mv with a lost answer", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(strstr(S(c.op.error_message), "look at the source") != 0);
+      CHECK(srv.Count("MOVE ") == sent + 2 && srv.tree.Has("/pub/fresh2") && !srv.tree.Has("/pub/d.txt"));
+
       // with overwrite the MOVE says nothing: the server's default replaces
       const int refusing = srv.Count("\r\nOverwrite: ");
       const int moves = srv.Count("MOVE ");
