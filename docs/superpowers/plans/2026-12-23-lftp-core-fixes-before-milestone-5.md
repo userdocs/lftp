@@ -18,6 +18,8 @@
 
 Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not started.
 
+After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Accept these too"). Order: 9, 10, 13, 12, 11, 14, 15, because Milestone 5 waits for 13 and 12. The rulings and the known problems which stay as they are: `.superpowers/sdd/2026-12-23-lftp-core-fixes-before-milestone-5/progress.md`.
+
 ## Global Constraints
 
 - Every fix starts with a test that shows the bug on the old code. A bug that cannot be reproduced is not fixed: say so in the report.
@@ -69,3 +71,35 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 ### Task 8: Review and handoff
 
 - [x] Whole-branch review, all gates, `STATUS.md`, `upstream-reports.md` complete.
+
+### Task 9: FISH names and data with Shift_JIS, Big5, GBK
+
+- [x] No name runs a command after its translation to `fish:charset`; a name which the charset cannot hold is refused.
+- [x] Uploaded data is sent as it is, not translated.
+- [x] `mirror -R -e` keeps a file which the server lists under another name than the one sent.
+
+### Task 10: `cat bm:p/x`; a server file named `~`
+
+- [ ] A bookmark that is a plain path or points at itself gives an error, no crash.
+- [ ] A name `~` from a listing is a file name, never the home directory; what the user types is still expanded.
+
+### Task 13: Reading files over FISH
+
+- [ ] `### ` in the data does not end `get`, `cat` or `quote`; a cut download is an error, and never puts lftp's marker or wrong bytes into the file.
+- [ ] Downloaded data is not translated.
+
+### Task 12: Refused resume of an upload
+
+- [ ] Nothing that changes the server's file is sent before the server has accepted the position (FTP, FISH).
+
+### Task 11: `mirror --Remove-source-files` checks with the server
+
+- [ ] A source file that was not transferred in this run is removed only after the target server has confirmed that very file.
+
+### Task 14: `mirror --loop`
+
+- [ ] It ends without `--parallel`, and with a sub-directory in `mirror -R`.
+
+### Task 15: `mirror --flat`
+
+- [ ] `-R --flat` does not write through a target link; `--only-missing --Remove-source-files` never removes a file which the target does not hold.
