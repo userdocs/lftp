@@ -1237,6 +1237,8 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
       {
 	 eprintf("mirror: %s\n",session->StrError(res));
 	 stats.error_count++;
+	 if(FlagSet(TARGET_FLAT))
+	    root_mirror->flat_unknown=true;
 	 MirrorFinished();
 	 set_state(FINISHING);
 	 return;

@@ -1124,14 +1124,17 @@ static void test_excluded_source_below(const char *pattern)
    check_err("mirror: x/d" SKIPPED);
 }
 
-// With --flat a sub-directory that is not listed leaves names unknown.
-static void test_flat_list_error()
+// With --flat a sub-directory that is not listed, or not entered, leaves names unknown.
+static void test_flat_list_error(bool enters)
 {
-   new_case("flat-list-error", "");
+   new_case("flat-list-error", enters ? "LIST" : "CWD");
    Server srv;
-   srv.ftp.tree.AddFile(HOME_DIR "/s/x/a", "a");
    srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
-   srv.ftp.deny_path.set(HOME_DIR "/s/x");
+   if(enters) {
+      srv.ftp.tree.AddFile(HOME_DIR "/s/x/a", "a");
+      srv.ftp.deny_path.set(HOME_DIR "/s/x");
+   } else    // listed, and gone when it is entered
+      srv.ftp.tree.AddRaw(HOME_DIR "/s", "0\r\ndrwxr-xr-x   2 owner group 4096 Jan  1  2020 x");
    make_dir("got");
    make_file("got/a", "a");
 
@@ -1350,7 +1353,8 @@ int main(int argc, char **argv)
    test_proxy_bare_link("--depth-first");
    test_proxy_bare_link_rm();
    test_proxy_bare_link_download();
-   test_flat_list_error();
+   test_flat_list_error(true);
+   test_flat_list_error(false);
    test_flat_skipped_source("");
    test_flat_skipped_dir("");
    test_flat_skipped_target("");
