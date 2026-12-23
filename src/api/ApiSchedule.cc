@@ -279,14 +279,14 @@ void JobQueueService::RunEnded(ApiSchedule &s, lftp_api_job_state_t state)
    idle.add_tail(s.node);
 }
 
-// A due schedule makes its job, which then waits and starts like a direct one.
-// At the limit on jobs it stays due; who has waited longest is asked first.
-void JobQueueService::MakeRuns()
+// The job then waits and starts like a direct one. At the limit on jobs the
+// schedule stays due; who has waited longest is asked first.
+JobQueueService::Rec *JobQueueService::MakeRun()
 {
+   if(live_jobs >= limits.live_jobs)
+      return 0;
    const long long mono = clock.MonotonicMs(), wall = clock.WallMs();
-   xlist_for_each_safe(ApiSchedule, idle, node, s, next) {
-      if(live_jobs >= limits.live_jobs)
-         break;
+   xlist_for_each(ApiSchedule, idle, node, s) {
       if(s->LeftMs(mono, wall) > 0)
          continue;
       s->node.remove();
@@ -296,7 +296,9 @@ void JobQueueService::MakeRuns()
          s->runs++;
       s->last_job_id.set(r->info.id);
       pending.add_tail(r->node);
+      return r;            // `s` has left the walked list
    }
+   return 0;
 }
 
 } // namespace lftp_api

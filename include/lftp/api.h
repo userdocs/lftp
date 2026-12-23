@@ -952,11 +952,15 @@ void lftp_api_fs_data_free(void *data);
  * Records: an ended job stays until lftp_api_job_release(). When there are more
  * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
  * records are dropped until they fit: first those of jobs that were CANCELLED
- * before they started, which can be one that was cancelled just now, then the
- * others; in both groups the one that ended first goes first. One record always
- * stays; a record that is too large by itself is kept without its item errors
- * (the counts stay). A job that has not ended is never dropped. Of the finished
- * runs of one schedule only the newest 10 stay.
+ * before they started, then those of the other runs of schedules, then the rest;
+ * in each group the one that ended first goes first. Not dropped for room are
+ * the newest of the first group, so that a job that was just cancelled can be
+ * read, and the newest of the rest; one record always stays. So while the rest
+ * fill the limit, the record of a run is gone as soon as it ends, and the
+ * 16 MiB can be passed by the one small record of the first group. A record that
+ * is too large by itself is kept without its item errors (the counts stay). A
+ * job that has not ended is never dropped. Of the finished runs of one schedule
+ * only the newest 10 stay.
  *
  * Limits (per context):
  *
@@ -1097,11 +1101,13 @@ void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
  * Starting: only lftp_api_ctx_step() starts items. A queue that is not frozen
  * starts them in order while fewer than "parallel" of its jobs are running or
  * suspended. An item makes room for the next however it ends: a failure does
- * not stop the queue. An item for which there is no room, or whose session is
- * being verified, holds back its own queue only. The queues and the directly
- * started waiting jobs take turns; lftp_api_job_start() does not wait behind
- * the items of queues. An item that is refused when its turn comes is FAILED,
- * and its record says why.
+ * not stop the queue. An item whose session is being verified holds back its
+ * own queue only; while there is no room for an operation, no file system job
+ * starts. The queues and the directly started waiting jobs take turns, and a
+ * due schedule makes its run in a turn of the latter, at most one at a turn: at
+ * the limit on jobs the schedules and the queues get the free places in turn.
+ * lftp_api_job_start() does not wait behind the items of queues. An item that
+ * is refused when its turn comes is FAILED, and its record says why.
  *
  * Session and directory are fixed when the item is added, as under "Jobs":
  * a later lftp_api_session_cd() does not move it, a VERIFYING session accepts
@@ -1121,7 +1127,9 @@ void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
  *
  * Records are those of jobs (see "Jobs" above), and waiting items are not among
  * them. After a successful remove or kill of a waiting item, NOT_FOUND for its
- * id means that it was cancelled and its record has been dropped to make room.
+ * id means that it was cancelled and its record has been dropped to make room,
+ * which does not happen while it is the newest job that was cancelled before it
+ * started.
  *
  * Refusals: NOT_FOUND for an unknown queue, job or session id. CONFLICT for
  * move or remove of a job that does not wait in a queue. POLICY_DENIED for move
@@ -1268,7 +1276,8 @@ void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
  *     have not ended                                      PAYLOAD_TOO_LARGE
  *   jobs that have not ended (see "Jobs")   256         a due schedule makes
  *                                                       its job when there is
- *                                                       room
+ *                                                       room, in turn with
+ *                                                       the queues
  *   finished records of one schedule        10          older ones are dropped
  *
  * Sealing: lftp_api_schedule_create() and _delete() seal the policy, also when

@@ -533,8 +533,10 @@ int ApiContext::Step()
 
 ApiStatus ApiContext::EnableEvents(unsigned mask, long progress_ms)
 {
-   const long ms = progress_ms ? progress_ms : 500;
-   if(ms < 250 || ms > 10000)
+   long ms = progress_ms;
+   if(!ms)
+      ms = JobQueueService::PROGRESS_DEFAULT_MS;
+   if(ms < JobQueueService::PROGRESS_MIN_MS || ms > JobQueueService::PROGRESS_MAX_MS)
       return api_bad_arg("the progress interval is not 0 or 250 to 10000 ms", "progress_ms");
    ApiStatus st = events.Enable(mask);   // changes nothing when it refuses the mask
    if(!st.ok())

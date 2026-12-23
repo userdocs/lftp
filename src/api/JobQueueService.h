@@ -65,16 +65,20 @@ struct ApiJobInfo {
 // A queue item is a job: it has its record, WAITING and with the queue's id,
 // from AddItem() on. Only Tick() starts it: a queue that is not frozen starts its
 // items in order while fewer than `parallel` of its jobs run or are suspended
-// and Limits::live_jobs allows. A head that finds no room for its operation, or
-// whose session is being verified, holds back its queue only. The queues and the
-// direct waiting jobs take turns, the one that started a job longest ago first.
+// and Limits::live_jobs allows. A head whose session is being verified holds back
+// its queue only; while there is no room for an operation, no file system job
+// starts. The queues and the direct waiting jobs take turns, the one that started
+// a job longest ago first.
 //
 // A schedule (design D7) keeps the action it was made with and makes a job from
 // it for every run, so that every check runs again at each run. A run is a direct
-// job: at Limits::live_jobs the schedule stays due, else the job takes its turn
-// with the direct ones. Runs never overlap. A CANCELLED run ends the schedule. A
-// schedule that has ended stays until it is deleted or its place is needed. Of
-// its finished records the newest ApiSchedule::KEPT_RUNS stay.
+// job. A due schedule makes it in a turn of the direct jobs, at most one run per
+// turn, so that at Limits::live_jobs, where the schedule stays due, the schedules
+// and the queues get the free places in turn. Runs never overlap. A CANCELLED run
+// ends the schedule, but a run whose operation is over keeps its result when it
+// is killed: only DeleteSchedule() stops a schedule reliably. A schedule that has
+// ended stays until it is deleted or its place is needed. Of its finished records
+// the newest ApiSchedule::KEPT_RUNS stay.
 //
 // The service never seals the policy; a caller that wants "starting a job
 // seals" seals before StartJob().
@@ -83,8 +87,9 @@ struct ApiJobInfo {
 // the API's own, with the id "core-<jobno>"; the shell itself is left out. A
 // number can come back for another job. A job without one has an empty id, and a
 // parent without one gives an empty parent_id. They have no events, and nothing
-// of them is kept between calls. A failed torrent has exit code 0 and is listed
-// as done.
+// of them is kept between calls. A failed torrent and a shell command ended by a
+// signal have exit code 0 and are listed as done. A finished "cmd" or "queue" is
+// listed as running until core removes it.
 //
 // Requests in flight: a suspended job holds no place among the running
 // operations, though its last request may still be unanswered. Suspending in a
@@ -93,6 +98,8 @@ struct ApiJobInfo {
 // Limits::live_jobs jobs that run or are suspended).
 class JobQueueService {
 public:
+   // The interval of progress events in milliseconds.
+   enum { PROGRESS_MIN_MS = 250, PROGRESS_DEFAULT_MS = 500, PROGRESS_MAX_MS = 10000 };
    struct Limits {
       int live_jobs;             // running, suspended and directly started waiting jobs
       long long param_bytes;     // the parameters of the actions of jobs and schedules not ended
@@ -127,10 +134,11 @@ private:
    // waiting job that is not in `pending` is held back and is not tried.
    xlist_head<Rec> pending;               // waiting, in order of creation
    xlist_head<Rec> active;                // running and suspended
-   // In order of their end. Jobs cancelled before they started are kept apart:
-   // they are the first to go.
-   xlist_head<Rec> finished;
+   // Each in order of their end, and in this order the first to go: jobs
+   // cancelled before they started, the other runs of schedules, the rest.
    xlist_head<Rec> unstarted;
+   xlist_head<Rec> scheduled;
+   xlist_head<Rec> finished;
 
    unsigned long last_queue_id;           // ids are never reused
    long queued;                           // waiting items over all queues
@@ -168,8 +176,9 @@ private:
    // Every call that ends jobs trims once, when it is done with them.
    void End(Rec *r, lftp_api_job_state_t state, const ApiStatus &st);
    void Delete(Rec *r);
-   // Drops finished records over the limits, the oldest first; those of
-   // `unstarted` before any other.
+   // Drops finished records over the limits: in the order of the three lists, in
+   // each the oldest first. The newest of `unstarted` and of `finished` stay, and
+   // one record always does.
    void Trim();
    void SetState(Rec *r, lftp_api_job_state_t state);
    void Publish(ApiEventType type, const Rec *r, const char *text);
@@ -179,8 +188,9 @@ private:
    ApiQueue *FindQueue(const char *queue_id, ApiStatus *st, const char *field = "queue_id") const;
    Rec *FindItem(const char *job_id, ApiStatus *st) const;   // one that waits in a queue
    void PublishQueue(const ApiQueue &q, const char *text);
-   // One turn of Tick(): starts one job of the direct ones from *next on, or the
-   // head of q. *room turns false with the first refusal of an operation.
+   // One turn of Tick(): the direct jobs make at most one run of a schedule and
+   // start one job of theirs from *next on, a queue starts its head. false: the
+   // turn was not used. *room turns false with the first refusal of an operation.
    bool StartDirect(xlist<Rec> **next, bool *room);
    bool StartHead(ApiQueue &q, bool *room);
    void StartWaiting();
@@ -193,7 +203,9 @@ private:
    void RemoveSchedule(int at);
    void EndSchedule(ApiSchedule &s);
    void RunEnded(ApiSchedule &s, lftp_api_job_state_t state);
-   void MakeRuns();
+   // A job for the due schedule that has waited longest, in `pending`; 0: none is
+   // due, or there is no place.
+   Rec *MakeRun();
 
 public:
    // All references are kept. clock 0: the real clock.
@@ -207,11 +219,13 @@ public:
    // verified, or older file system jobs are still waiting, which it does not
    // overtake (a SLEEP starts at once). A refusal (those of
    // ApiAction::Create(); RATE_LIMITED and PAYLOAD_TOO_LARGE for Limits) makes no
-   // job. `a` may refer to *out.
+   // job. `a` may refer to *out. It does not look at queues or schedules: a place
+   // that the client itself frees between two steps can go to this job although a
+   // queue's head or a due schedule waits for one.
    ApiStatus StartJob(const lftp_api_action_t *a, ApiJobInfo *out);
    ApiStatus GetJob(const char *id, ApiJobInfo *out) const;
-   // The API's jobs in order of creation, then the command line's, newest first;
-   // max_count 0: up to 1000, at most 10 000.
+   // The API's jobs in order of creation, then the command line's in the core's
+   // own order, which it changes; max_count 0: up to 1000, above 10 000: 10 000.
    ApiStatus ListJobs(long offset, long max_count, xarray_p<ApiJobInfo> &out) const;
    ApiStatus GetJobErrors(const char *id, xarray_p<ApiFsItemError> &out) const;
    // A job that has ended (also in a way not seen yet) is CONFLICT. A job of the
@@ -248,7 +262,7 @@ public:
    // ended, Limits::param_bytes PAYLOAD_TOO_LARGE. `a` and `p` may refer to *out.
    ApiStatus CreateSchedule(const lftp_api_action_t *a, const ApiScheduleParams &p, ApiScheduleInfo *out);
    // Starts nothing more; a waiting run is CANCELLED, one that has started goes
-   // on and keeps the id as text.
+   // on and keeps the id as text. The only sure way to stop a schedule.
    ApiStatus DeleteSchedule(const char *id);
    ApiStatus GetSchedule(const char *id, ApiScheduleInfo *out) const;
    ApiStatus ListSchedules(xarray_p<ApiScheduleInfo> &out) const;    // in order of creation

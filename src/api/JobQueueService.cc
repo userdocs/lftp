@@ -212,7 +212,7 @@ static void core_info(Job *j, ApiJobInfo *out)
 JobQueueService::JobQueueService(FilesystemService &filesystem, SessionSlotService &sess, ApiEventBus &bus,
                                  const ApiClock *time, const Limits &lim)
    : fs(filesystem), sessions(sess), events(bus), clock(time ? *time : real_clock), limits(lim), last_id(0),
-     progress_ms(500), live_jobs(0), finished_jobs(0), param_bytes(0), finished_bytes(0),
+     progress_ms(PROGRESS_DEFAULT_MS), live_jobs(0), finished_jobs(0), param_bytes(0), finished_bytes(0),
      last_queue_id(0), queued(0), more_to_start(false), last_schedule_id(0)
 {
    turns.add_tail(direct.turn);
@@ -473,6 +473,8 @@ void JobQueueService::End(Rec *r, lftp_api_job_state_t state, const ApiStatus &s
       r->bytes += error_bytes;
    if(state == LFTP_API_JOB_CANCELLED && i.start_ms < 0)
       unstarted.add_tail(r->node);
+   else if(api_has(i.schedule_id))
+      scheduled.add_tail(r->node);
    else
       finished.add_tail(r->node);
    finished_jobs++;
@@ -507,6 +509,11 @@ void JobQueueService::Delete(Rec *r)
    delete r;
 }
 
+static bool has_two(const xlist_head<ApiJobRec> &list)
+{
+   return list.get_next() != &list && list.get_next()->get_next() != &list;
+}
+
 void JobQueueService::Trim()
 {
    // first those of the schedules, so that these push out nothing else
@@ -520,9 +527,20 @@ void JobQueueService::Trim()
          Delete(r);
       }
    }
-   // the newest one stays, also when it alone is over the memory
-   while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes))
-      Delete(unstarted.get_next() != &unstarted ? unstarted.first_obj() : finished.first_obj());
+   // one record stays, also when it alone is over the memory
+   while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes)) {
+      // the newest of a list of which only the oldest can go is what stays of it
+      Rec *r = 0;
+      if(has_two(unstarted))
+         r = unstarted.first_obj();
+      else if(scheduled.get_next() != &scheduled)
+         r = scheduled.first_obj();
+      else if(has_two(finished))
+         r = finished.first_obj();
+      if(!r)
+         break;
+      Delete(r);
+   }
 }
 
 bool JobQueueService::FsJobPending() const
@@ -552,8 +570,10 @@ ApiStatus JobQueueService::StartJob(const lftp_api_action_t *a, ApiJobInfo *out)
    ApiActionRef held;
    held.Own(action, param_bytes);
    Rec *r = Add(held, 0, 0);
-   // Older jobs that wait go first, also when a place got free just now: Tick()
-   // starts them in order. A sleep takes no place.
+   // Older direct jobs that wait go first, also when a place got free just now:
+   // Tick() starts them in order. A sleep takes no place. Queue heads and due
+   // schedules are not looked at, so a job can pass them when the client itself
+   // frees a place between two steps.
    const bool behind = !r->IsSleep() && FsJobPending();
    pending.add_tail(r->node);
    if(!behind)
@@ -701,7 +721,7 @@ ApiStatus JobQueueService::ReleaseJob(const char *id)
 
 ApiStatus JobQueueService::SetProgressInterval(long ms)
 {
-   if(ms < 250 || ms > 10000)
+   if(ms < PROGRESS_MIN_MS || ms > PROGRESS_MAX_MS)
       return api_bad_arg("the interval is not 250 to 10000 ms", "ms");
    progress_ms = ms;
    const long long latest = clock.MonotonicMs() + ms;
@@ -727,6 +747,10 @@ void JobQueueService::SampleProgress(long long now)
 
 bool JobQueueService::StartDirect(xlist<Rec> **next, bool *room)
 {
+   // one run per turn: a queue's head gets the next free place
+   Rec *made = MakeRun();
+   if(made && *next == &pending)
+      *next = &made->node;
    while(*next != &pending) {
       Rec *r = (*next)->get_obj();
       *next = (*next)->get_next();
@@ -738,7 +762,7 @@ bool JobQueueService::StartDirect(xlist<Rec> **next, bool *room)
       if(res == START_NO_ROOM)
          *room = false;
    }
-   return false;
+   return made != 0;       // its place is taken although it waits
 }
 
 bool JobQueueService::StartHead(ApiQueue &q, bool *room)
@@ -756,8 +780,9 @@ bool JobQueueService::StartHead(ApiQueue &q, bool *room)
    return res == START_TAKEN;
 }
 
-// One start per turn. Who started goes to the end, so whoever finds no room
-// moves to the front: every queue and the direct jobs get their place.
+// One start per turn, and at most one run of a schedule. Who started goes to the
+// end, so whoever finds no room moves to the front: every queue and the direct
+// jobs, with the schedules, get their place.
 void JobQueueService::StartWaiting()
 {
    for(int i = 0; i < queues.count(); i++)
@@ -787,7 +812,6 @@ void JobQueueService::Tick()
       xlist_for_each_safe(Rec, active, node, r, next)
          (void)Collect(r);
    }
-   MakeRuns();
    StartWaiting();
    SampleProgress(clock.MonotonicMs());
    Trim();
