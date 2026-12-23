@@ -63,8 +63,8 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 7: FTP listings with rejected lines (topic 1; after Task 6)
 
-- [ ] A listing with rejected lines is marked. `rm -r` and `chmod -R` do not enter or delete from it; `mirror` transfers but does not delete there, and says so.
-- [ ] Test: forged DOS lines in the majority, on LIST and MLSD.
+- [x] A listing with rejected lines is marked. `rm -r` and `chmod -R` do not enter or delete from it; `mirror` transfers but does not delete there, and says so.
+- [x] Test: forged DOS lines in the majority, on LIST and MLSD.
 
 ### Task 8: Review and handoff
 
