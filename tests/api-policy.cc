@@ -584,6 +584,14 @@ static void test_redact_embedded_urls() {
       "open http://u1@h1 && open https://h2/path?k=v", out);
    assert(!strcmp(out, "open http://u1@h1 && open https://h2/path?k=v"));
 
+   // '[' stands for an IPv6 address only when one follows
+   ApiPolicy::RedactEmbeddedUrls("open ftp://[::1]:21/a@b and ftp://[fe80::1%eth0]/c@d", out);
+   assert(!strcmp(out, "open ftp://[::1]:21/a@b and ftp://[fe80::1%eth0]/c@d"));
+   ApiPolicy::RedactEmbeddedUrls("open ftp://[u:pa/ss@h/p now", out);
+   assert(!strcmp(out, "open ftp://[u:***@h/p now"));
+   ApiPolicy::RedactUrl("ftp://[x]:pa/ss@h", out);
+   assert(!strcmp(out, "ftp://[x]:***@h"));
+
    ApiPolicy::RedactEmbeddedUrls("plain text without any urls", out);
    assert(!strcmp(out, "plain text without any urls"));
 

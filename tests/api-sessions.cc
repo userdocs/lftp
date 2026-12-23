@@ -2605,6 +2605,84 @@ static void test_cached_listing_error_keeps_its_code()
    FileAccess::cache->Flush();
 }
 
+// RedactForSession(): the text is one token, so a space or a '/' in it does not
+// end a URL or a password in it.
+static void test_redact_for_session()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+
+   // the session's own password: none, plain, with a space, with URL delimiters
+   static const char *const passwords[] = { 0, "s3cr3t", "my pw", "a/b@c" };
+   xstring ids[4];
+   for(int i = 0; i < 4; i++) {
+      ApiSessionOpenParams p;
+      p.url_or_host.set("ftp://127.0.0.1:1");
+      if(passwords[i]) {
+         p.user.set("alice");
+         p.password.set(passwords[i]);
+         p.has_password = true;
+      }
+      ApiSessionInfo info;
+      const ApiStatus st = svc.OpenSession(p, &info);
+      if(!st.ok())
+         (void)fprintf(stderr, "api-sessions: open %d: %d %s %s\n", i, static_cast<int>(st.code), S(st.message.get()), "");
+      assert(st.ok());
+      ids[i].set(S(info.session_id));
+   }
+   static const struct { int session; const char *in, *out; } cases[] = {
+      { 1, "", "" },
+      { 1, "d/ftp://bob:a/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
+      { 0, "d/ftp://bob:a/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
+      { 1, "d/ftp://bob:s3cr3t/b@c/d e@h/p", "d/ftp://bob:***@h/p" },
+      { 1, "ftp://[::1]/pub/a@b", "ftp://[::1]/pub/a@b" },
+      { 1, "ftp://[::1]:21/pub/a@b", "ftp://[::1]:21/pub/a@b" },
+      { 1, "ftp://[fe80::1%eth0]:21/a@b", "ftp://[fe80::1%eth0]:21/a@b" },
+      { 1, "http://[::ffff:127.0.0.1]/x y@z", "http://[::ffff:127.0.0.1]/x y@z" },
+      { 0, "ftp://[2001:db8::2] failed", "ftp://[2001:db8::2] failed" },
+      { 1, "ftp://u:pw@[::1]:21/p", "ftp://u:***@[::1]:21/p" },
+      { 1, "ftp://u@[::1]:21/p", "ftp://u@[::1]:21/p" },
+      // a '[' that does not start an address is a part of a user name
+      { 1, "ftp://[u:pa/ss@h/p", "ftp://[u:***@h/p" },
+      { 1, "ftp://[x]:pa/ss@h", "ftp://[x]:***@h" },
+      { 1, "ftp://[::1]:pa/ss@h", "ftp://[:***@h" },
+      { 1, "ftp://[a::?]/c@h", "ftp://[a:***@h" },   // encoded, "?" is "%3F": no zone
+      { 1, "ftp://[a::[x]/c@h", "ftp://[a:***@h" },
+      { 1, "x-s3cr3t-y", "x-***-y" },
+      { 1, "ftp://alice:s3cr3t@h/p", "ftp://alice:***@h/p" },
+      { 2, "ftp://alice:my pw@h/p", "ftp://alice:***@h/p" },
+      { 2, "ftp://alice:my%20pw@h/p", "ftp://alice:***@h/p" },
+      { 2, "my pw and my%20pw", "*** and ***" },
+      { 3, "ftp://alice:a/b@c@h/p", "***" },
+      { 3, "x a%2Fb%40c y", "x *** y" },
+      // not URLs, but masked: the scan sees the encoded form, where "]" is "%5D"
+      { 1, "]://u:pw@h", "]://u:***@h" },
+      { 1, "a+://u:pw@h", "a+://u:***@h" },
+      { 1, "ftp://bob:a@b/c@h", "ftp://bob:***@b/c@h" },
+      { 1, "ftp://bob:a/b@h", "ftp://bob:***@h" },
+      { 1, "ftp://bob:a%2Fb%40c@h", "ftp://bob:***@h" },
+      { 1, "ftp://b%40b:pw@h", "ftp://b%40b:***@h" },
+      { 1, "ftp://a:one@h1/ ftp://b:two@h2/", "ftp://a:***@h1/ ftp://b:***@h2/" },
+      { 1, "ftp://h1 ftp://b:two@h2", "ftp://h1 ftp://b:***@h2" },
+      { 1, "http://sso/l?next=ftp://u:pw@h/&r=ftp://v:pq@i/", "http://sso/l?next=ftp://u:***@h/&r=ftp://v:***@i/" },
+      { 1, "http://sso/l?next=ftp://u:p w/q@h/", "http://sso/l?next=ftp://u:***@h/" },
+      { 0, "x:y@z d/ftp://h:21/a b@c 100% #?&+[]", "x:y@z d/ftp://h:21/a b@c 100% #?&+[]" }
+   };
+   int bad = 0;
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      xstring_c out;
+      assert(svc.RedactForSession(ids[cases[i].session], cases[i].in, out).ok());
+      if(strcmp(out.get(), cases[i].out) != 0) {
+         (void)fprintf(stderr, "api-sessions: redact \"%s\" gives \"%s\", want \"%s\"\n", cases[i].in, out.get(),
+                       cases[i].out);
+         bad++;
+      }
+   }
+   assert(bad == 0);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2634,6 +2712,7 @@ int main(int argc, char **argv)
    test_cache_credentials_end_with_the_session();
    test_foreign_entries_with_option_like_user();
    test_cached_listing_error_keeps_its_code();
+   test_redact_for_session();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 

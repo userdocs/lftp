@@ -71,6 +71,10 @@ public:
    static ApiStatus CheckHost(const char *host);
    static void RedactUrl(const char *raw_url, xstring &out);
    static void RedactEmbeddedUrls(const char *raw_text, xstring &out);
+   // As RedactEmbeddedUrls(), for one token (an operand, a file name) that was
+   // url::encode()d with URL_PATH_UNSAFE: nothing in it ends a URL, so a space or
+   // '/' in a password does not hide the rest of it.
+   static void RedactEncodedToken(const char *encoded_text, xstring &out);
    static void RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out);
 };
 

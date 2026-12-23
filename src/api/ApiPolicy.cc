@@ -707,13 +707,40 @@ static bool is_numeric_port(const char *s, size_t len)
    return true;
 }
 
+// "[v6]" or "[v6]:port": its colons are the address's, not the start of a
+// password. The address has two colons or more and may have a %zone. In encoded
+// text the brackets are %5B and %5D, and the zone's '%' is %25.
+static bool is_ipv6_authority(const char *s, size_t len, bool encoded)
+{
+   const char *open = encoded ? "%5B" : "[";
+   const char *close = encoded ? "%5D" : "]";
+   const size_t w = strlen(open);
+   if(len < w || strncmp(s, open, w) != 0)
+      return false;
+   size_t i = w;
+   int colons = 0;
+   for(; i < len && (is_hex_char(s[i]) || s[i] == ':' || s[i] == '.'); i++)
+      colons += (s[i] == ':');
+   const char *percent = encoded ? "%25" : "%";
+   const size_t pw = strlen(percent);
+   if(i + pw <= len && !strncmp(s + i, percent, pw)) {
+      for(i += pw; i < len && (is_ascii_alnum_char(s[i]) || s[i] == '.' || s[i] == '_' || s[i] == '-'); i++)
+         ;
+   }
+   if(colons < 2 || i + w > len || strncmp(s + i, close, w) != 0)
+      return false;
+   i += w;
+   return i == len || (s[i] == ':' && is_numeric_port(s + i + 1, len - i - 1));
+}
+
 // Scans `n` bytes of `s` for "scheme://" occurrences and masks any password in
 // their authority. The authority ends only at '/' (as ParsedURL does) or, when
 // stop_at_break is set, at whitespace/control characters; '#', '?', ';', quotes
 // and brackets are valid password bytes. The password ends at the last '@'.
 // Without credentials only "scheme://" is emitted and scanning resumes at the
-// authority start, so nested and adjacent URLs are still found.
-static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstring &out)
+// authority start, so nested and adjacent URLs are still found. `encoded`: see
+// is_ipv6_authority().
+static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstring &out, bool encoded = false)
 {
    size_t i = 0;
    while(i < n) {
@@ -742,7 +769,7 @@ static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstr
          if(s[k] == '@')
             at_idx = k;
       }
-      if(at_idx == auth_end && s[auth_start] != '[') {
+      if(at_idx == auth_end && !is_ipv6_authority(s + auth_start, auth_end - auth_start, encoded)) {
          // A raw '/' inside the password ends the authority early: mask through
          // a later '@' when the text after the first ':' is not a numeric port.
          size_t colon = auth_start;
@@ -850,6 +877,20 @@ void ApiPolicy::RedactEmbeddedUrls(const char *raw_text, xstring &out)
 
    const char *s = input.get();
    redact_scheme_urls(s, strlen(s), true, out);
+}
+
+void ApiPolicy::RedactEncodedToken(const char *encoded_text, xstring &out)
+{
+   if(!encoded_text || !*encoded_text) {
+      out.set("");
+      return;
+   }
+
+   xstring_c input(encoded_text);
+   out.set("");
+
+   const char *s = input.get();
+   redact_scheme_urls(s, strlen(s), false, out, true);
 }
 
 void ApiPolicy::RedactSettingValue(const char *canonical_name, const char *raw_value, xstring &out)

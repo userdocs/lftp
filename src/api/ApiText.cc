@@ -198,7 +198,7 @@ bool api_looks_like_url(const char *text)
 // original text, so that no fragment survives the URL scan. A password that
 // contains URL delimiters can swallow the delimiters of a URL in the text and
 // hide it from the scan: then the whole text is dropped (fail closed).
-void api_redact_error_text(const char *raw, const char *password, xstring_c &out)
+bool api_mask_password(const char *raw, const char *password, xstring &out)
 {
    xstring step1;
    step1.set(api_nz(raw));
@@ -215,12 +215,19 @@ void api_redact_error_text(const char *raw, const char *password, xstring_c &out
       mask_secret(step1.get(), password, tmp, &delimiter_hit);
       step1.set(tmp.get() ? tmp.get() : "");
    }
-   if(delimiter_hit) {
+   out.set(delimiter_hit ? "***" : api_nz(step1.get()));
+   return !delimiter_hit;
+}
+
+void api_redact_error_text(const char *raw, const char *password, xstring_c &out)
+{
+   xstring masked;
+   if(!api_mask_password(raw, password, masked)) {
       out.set("***");
       return;
    }
    xstring red;
-   ApiPolicy::RedactEmbeddedUrls(api_nz(step1.get()), red);
+   ApiPolicy::RedactEmbeddedUrls(api_nz(masked.get()), red);
    out.set(red.length() > 0 ? red.get() : "");
 }
 

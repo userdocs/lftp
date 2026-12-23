@@ -20,6 +20,7 @@
 #include <config.h>
 #include <string.h>
 #include "api/ApiObservers.h"
+#include "api/ApiText.h"
 #include "FileAccess.h"
 
 namespace lftp_api {
@@ -54,6 +55,15 @@ ApiConnLevel api_connection_level(const FileAccess *fa)
    // are not declared const, but they only read.
    FileAccess *f = const_cast<FileAccess *>(fa);
    const char *proto = fa->GetProto();
+
+   // With a user name the proxy logs in to the server, and an open socket to the
+   // proxy says nothing about that. Only an answer whose data arrives does.
+   if(!strcmp(proto, "hftp") && api_has(fa->GetUser())) {
+      if(level < 2)
+         return API_CONN_NONE;
+      return status_is(f->CurrentStatus(), _("Receiving data")) && f->GetErrorCode() == FA::OK
+             ? API_CONN_LOGGED_IN : API_CONN_UNSURE;
+   }
 
    if(!strcmp(proto, "http") || !strcmp(proto, "https") || !strcmp(proto, "hftp"))
       return level >= 2 ? API_CONN_LOGGED_IN : API_CONN_NONE;   // 1: connecting

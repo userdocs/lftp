@@ -55,6 +55,9 @@ bool api_looks_like_url(const char *text);
 // contains URL delimiters can hide a URL from that scan: then the whole text
 // becomes "***" (fail closed). Pass the session's password, or NULL.
 void api_redact_error_text(const char *raw, const char *password, xstring_c &out);
+// The first half of api_redact_error_text(): the password alone is masked. False,
+// with out "***", when the text has to be dropped as a whole.
+bool api_mask_password(const char *raw, const char *password, xstring &out);
 
 // NO_FILE is NOT_FOUND; every other FileAccess::status, NO_ACCESS (the server
 // refused or failed, so nothing is known about the file) included, is

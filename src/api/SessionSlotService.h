@@ -91,6 +91,18 @@ struct ApiCachedSessionEntry {
 };
 
 class SessionSlotService {
+public:
+   // Told before a session's user or password changes by a login, while
+   // RedactForSession() still looks for the old password: what holds text of the
+   // session and masks it later has to do that now.
+   class IdentityListener {
+   public:
+      virtual void BeforeIdentityChange(const char *session_id) = 0;
+   protected:
+      ~IdentityListener() {}
+   };
+
+private:
    struct SessionEntry {
       xstring_c id;
       SMTaskRef<FileAccess> fa;
@@ -114,6 +126,7 @@ class SessionSlotService {
    const BookmarkAliasCacheService &bookmarks;
    RefArray<SessionEntry> sessions;
    unsigned long next_id;                // ids are never reused
+   IdentityListener *identity_listener;  // not owned; 0: none
 
    SessionSlotService(const SessionSlotService &);
    SessionSlotService &operator=(const SessionSlotService &);
@@ -160,6 +173,9 @@ class SessionSlotService {
 public:
    SessionSlotService(const ApiPolicy &pol, const BookmarkAliasCacheService &bookmarks);
    ~SessionSlotService();
+
+   // One listener (FilesystemService); 0 removes it.
+   void SetIdentityListener(IdentityListener *l) { identity_listener = l; }
 
    // Cooperative: call once per scheduler step (after SMTask::Schedule()); never blocks.
    void TickVerifications();

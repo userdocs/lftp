@@ -307,6 +307,47 @@ static int rnd()
    return static_cast<int>(x >> 1);
 }
 
+// One setting.changed per name, as one progress per job: the last change, with a new
+// number. It pushes nothing else out.
+static void test_one_setting_event_per_name()
+{
+   ApiEventBus bus(4);
+   CHECK(bus.Enable(API_EVENT_ALL).ok());
+   publish(bus, API_EVENT_JOB_COMPLETED, "job-1");             // 1
+   publish(bus, API_EVENT_SETTING_CHANGED, "http:cookie");     // 2
+   publish(bus, API_EVENT_SETTING_CHANGED, "net:timeout");     // 3
+   publish(bus, API_EVENT_JOB_PROGRESS, "http:cookie");        // 4: another kind, the same text
+   for(int i = 0; i < 100; i++)
+      publish(bus, API_EVENT_SETTING_CHANGED, "http:cookie");  // 5 to 104
+   CHECK(bus.Count() == 4);
+   {
+      ReadResult r(bus, 0);
+      CHECK(r.code == LFTP_API_OK && r.lost == 0 && r.next == 104 && r.ev.count() == 4);
+      CHECK(r.ev[0]->seq == 1 && r.ev[1]->seq == 3 && r.ev[2]->seq == 4 && r.ev[3]->seq == 104);
+      CHECK(r.ev[3]->type == API_EVENT_SETTING_CHANGED && r.ev[3]->subject_id.eq("http:cookie"));
+      CHECK(r.ev[2]->type == API_EVENT_JOB_PROGRESS);
+   }
+   // "anything may have changed" is one name too
+   publish(bus, API_EVENT_SETTING_CHANGED, "");                // 105: evicts 1
+   publish(bus, API_EVENT_SETTING_CHANGED, "");                // 106
+   {
+      ReadResult r(bus, 0);
+      CHECK(r.code == LFTP_API_OK && r.lost == 1 && r.ev.count() == 4 && r.ev[3]->seq == 106);
+   }
+   // an evicted or dropped one is not replaced any more
+   publish(bus, API_EVENT_SETTING_CHANGED, "a");
+   publish(bus, API_EVENT_SETTING_CHANGED, "b");
+   publish(bus, API_EVENT_SETTING_CHANGED, "c");
+   publish(bus, API_EVENT_SETTING_CHANGED, "d");
+   publish(bus, API_EVENT_SETTING_CHANGED, "net:timeout");
+   CHECK(bus.Count() == 4);
+   bus.Disable();
+   CHECK(bus.Enable(API_EVENT_ALL).ok() && bus.Count() == 0);
+   publish(bus, API_EVENT_SETTING_CHANGED, "d");
+   publish(bus, API_EVENT_SETTING_CHANGED, "d");
+   CHECK(bus.Count() == 1);
+}
+
 struct ModelEvent {
    unsigned long long seq;
    int type;
@@ -341,7 +382,8 @@ static void test_random_against_model()
          CHECK(bus.Enable(mask).ok());
       } else if(what < 70) {
          ModelEvent m;
-         m.type = 1 << (rnd() % 4);
+         const int kind = rnd() % 5;
+         m.type = kind < 4 ? 1 << kind : API_EVENT_SETTING_CHANGED;
          m.subject = rnd() % 4;
          const int len = rnd() % 150;
          memset(text, 't', len);
@@ -351,7 +393,8 @@ static void test_random_against_model()
             continue;
          m.seq = ++seq;
          m.bytes = static_cast<long long>(sizeof(ApiEvent)) + m.subject + 2 + len + 1;
-         for(int i = 0; i < n && m.type == API_EVENT_JOB_PROGRESS; i++) {
+         const bool one_per_subject = m.type == API_EVENT_JOB_PROGRESS || m.type == API_EVENT_SETTING_CHANGED;
+         for(int i = 0; i < n && one_per_subject; i++) {
             if(stored[i].type == m.type && stored[i].subject == m.subject) {
                bytes -= stored[i].bytes;
                memmove(stored + i, stored + i + 1, (--n - i) * sizeof(m));
@@ -3765,6 +3808,61 @@ static void test_a_verifying_login_cancels_jobs()
    CHECK(srv.Count(" DELE ") == 0);
 }
 
+// The errors that a job has not taken yet hold paths with the password of their
+// time. A login replaces it: they are masked before that.
+static void test_a_login_masks_the_errors_of_the_old_password()
+{
+   for(int what = 0; what < 6; what++) {
+      const bool over = what >= 3;      // the operation has ended; else one request is held
+      MockFtpServer srv;
+      srv.echo_password = true;
+      ContextFx f;
+      xstring url, sid, id, op_id;
+      url.setf("ftp://alice:goodpass@127.0.0.1:%d", srv.Port());
+      f.Open(url, sid);
+      if(!over)
+         srv.hold_verb.set("DELE x");
+      const char *paths[] = { "y-goodpass", "x" };
+      lftp_api_action_t a;
+      memset(&a, 0, sizeof(a));
+      a.kind = LFTP_API_ACTION_FS_RM;
+      a.session_id = sid;
+      a.params.rm.paths = paths;
+      a.params.rm.path_count = over ? 1 : 2;
+      ApiJobInfo job;
+      CHECK(f.ctx.Jobs().StartJob(&a, &job).ok());
+      id.set(S(job.id));
+      op_id.set(S(job.op_id));
+      // the operation goes on, but the job service takes nothing from it
+      ApiFsOperation op;
+      for(int i = 0; i < 20000; i++) {
+         CHECK(f.ctx.Filesystem().GetOperation(op_id, &op).ok());
+         if(over ? op.state != LFTP_API_FS_RUNNING : op.items_failed == 1 && srv.Saw(" DELE x\n"))
+            break;
+         srv.Step();
+         SMTask::Schedule();
+         f.ctx.Sessions().TickVerifications();
+         f.ctx.Filesystem().TickOperations();
+         SMTask::CollectGarbage();
+         srv.Step();
+         usleep(300);
+      }
+      CHECK(op.items_failed == 1 && (op.state == LFTP_API_FS_RUNNING) == !over);
+      ApiSessionInfo info;
+      switch(what % 3) {
+      case 0: CHECK(f.ctx.LoginSession(sid, "bob", "other", false, &info).ok()); break;
+      case 1: CHECK(f.ctx.AnonymousLoginSession(sid, false, &info).ok()); break;
+      default: CHECK(f.ctx.LoginSession(sid, "alice", "wrong", true, &info).ok()); break;
+      }
+      CHECK(f.State(id) == (over ? LFTP_API_JOB_FAILED : LFTP_API_JOB_CANCELLED));
+      xarray_p<ApiFsItemError> &errors = job_errors();
+      CHECK(f.ctx.Jobs().GetJobErrors(id, errors).ok() && errors.count() == 1);
+      CHECK(!strcmp(S(errors[0]->path), "y-***"));
+      CHECK(!holds(errors[0]->message, "goodpass"));
+      CHECK(f.ctx.Jobs().GetJob(id, &job).ok() && !holds(job.error_message, "goodpass") && !holds(job.label, "goodpass"));
+   }
+}
+
 static void test_context_destroyed_with_jobs()
 {
    ContextFx f;
@@ -5280,9 +5378,11 @@ static void test_setting_observer()
    CHECK(bus.Enable(API_EVENT_ALL).ok());
 
    CHECK(ResMgr::Set("net:limit-rate", 0, "3000") == 0);
+   expect_observed(bus, cursor, "set:net:limit-rate;");
    CHECK(ResMgr::Set("net:limit-rate", "example.org", "4000") == 0);
+   expect_observed(bus, cursor, "set:net:limit-rate;");
    CHECK(ResMgr::Set("net:limit-r", 0, no_value) == 0);               // an abbreviation, and an unset
-   expect_observed(bus, cursor, "set:net:limit-rate;set:net:limit-rate;set:net:limit-rate;");
+   expect_observed(bus, cursor, "set:net:limit-rate;");
    CHECK(ResMgr::Set("net:limit-rate", 0, no_value) == 0);            // nothing to unset: no change
    CHECK(ResMgr::Set("net:limit-rate", 0, "not a number") != 0);
    expect_observed(bus, cursor, "");
@@ -5297,11 +5397,12 @@ static void test_setting_observer()
    expect_observed(bus, cursor, "set:http:cookie;");
 
    // "anything may have changed", and a name that is no setting
-   ResClient::ReconfigAll(0);
-   ResClient::ReconfigAll("");
-   ResClient::ReconfigAll("sentinel:not-a-setting");
-   ResClient::ReconfigAll("net:limit-r");                      // only full names are known
-   expect_observed(bus, cursor, "set:;set:;set:;set:;");
+   static const char *const unknown[] = { 0, "", "sentinel:not-a-setting",
+                                          "net:limit-r" };     // only full names are known
+   for(int i = 0; i < 4; i++) {
+      ResClient::ReconfigAll(unknown[i]);
+      expect_observed(bus, cursor, "set:;");
+   }
 
    // one observer per context: each gets its own events
    {
@@ -5500,13 +5601,13 @@ static int closed_port()
 
 // Logged in and idle, then closed by net:idle, which is read at the login.
 static void check_idle_disconnect(const char *proto, const char *host, int port, const char *path,
-                                  MockHttpServer *http = 0)
+                                  MockHttpServer *http = 0, ApiConnLevel idle = API_CONN_LOGGED_IN)
 {
    CHECK(ResMgr::Set("net:idle", 0, "0") == 0);
    {
       ConnFx c(proto, host, port, "test", "pw", 0, http);
       CHECK(c.Run(path) == FA::OK);
-      CHECK(c.Level() == API_CONN_LOGGED_IN);
+      CHECK(c.Level() == idle);
       c.Until(API_CONN_NONE);
    }
    CHECK(ResMgr::Set("net:idle", 0, no_value) == 0);
@@ -5656,7 +5757,9 @@ static void test_http_level()
       c.fa->DontSleep();
       c.Until(API_CONN_LOGGED_IN);
       c.fa->Close();
-      check_idle_disconnect(protos[p], "127.0.0.1", srv.Port(), "/d", &srv);
+      // with a user name an idle hftp connection does not tell (see test_proxy_levels())
+      check_idle_disconnect(protos[p], "127.0.0.1", srv.Port(), "/d", &srv,
+                            p == 1 ? API_CONN_UNSURE : API_CONN_LOGGED_IN);
       if(p == 1)
          CHECK(ResMgr::Set("hftp:proxy", 0, no_value) == 0);
    }
@@ -5665,6 +5768,83 @@ static void test_http_level()
    r.Pump(100);
    CHECK(!r.was_in && r.Level() == API_CONN_NONE);
    r.fa->Close();
+}
+
+// Through a proxy. hftp with a user name: the proxy has to answer before the
+// session counts, as it is the one that logs in. https: a CONNECT in progress is
+// no connection.
+static void test_proxy_levels()
+{
+   int port = 0;
+   const int silent = mock_listen(&port);       // accepts, and never answers
+   xstring proxy;
+   proxy.setf("http://127.0.0.1:%d", port);
+   CHECK(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+   {
+      ConnFx c("hftp", "127.0.0.1", 21, "alice", "goodpass");
+      c.fa->Chdir("/d");
+      for(int i = 0; i < 20000 && c.fa->IsConnected() < 2; i++)
+         c.Step();
+      c.Pump(50);
+      CHECK(c.fa->IsConnected() == 2);
+      CHECK(c.Level() == API_CONN_UNSURE && !c.was_in);
+      c.fa->Close();
+   }
+   CHECK(close(silent) == 0);
+   {
+      // and when it answers
+      MockHttpServer srv;
+      srv.tree.AddDir("/d");
+      srv.tree.AddFile("/d/f", "data", 0644);
+      proxy.setf("http://127.0.0.1:%d", srv.Port());
+      CHECK(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+      CHECK(ResMgr::Set("hftp:use-type", 0, "no") == 0);    // the mock has no ";type="
+      ConnFx c("hftp", "127.0.0.1", 21, "alice", "goodpass", 0, &srv);
+      c.fa->Open("d/f", FA::RETRIEVE);
+      c.Until(API_CONN_LOGGED_IN);             // the body is on its way
+      CHECK(srv.Saw("GET ftp://") && srv.Saw("/d/f HTTP/"));
+      c.fa->Close();
+      c.Pump(50);
+      CHECK(c.fa->IsConnected() == 2 && c.Level() == API_CONN_UNSURE);
+      // a refusal never counts
+      srv.Fail("/d/f", 403);
+      c.Forget();
+      c.fa->Open("d/f", FA::RETRIEVE);
+      c.fa->DontSleep();
+      c.Pump(200);
+      CHECK(c.fa->Done() != FA::OK && !c.was_in);
+      c.fa->Close();
+   }
+   CHECK(ResMgr::Set("hftp:proxy", 0, no_value) == 0);
+   CHECK(ResMgr::Set("hftp:use-type", 0, no_value) == 0);
+#if USE_SSL
+   {
+      const int mute = mock_listen(&port);
+      proxy.setf("http://127.0.0.1:%d", port);
+      CHECK(ResMgr::Set("https:proxy", 0, proxy) == 0);
+      ConnFx c("https", "127.0.0.1", 443, 0, 0);
+      c.fa->Chdir("/d");
+      int peer = -1;
+      xstring request;
+      request.set("");
+      for(int i = 0; i < 20000 && !strstr(request, "\r\n\r\n"); i++) {
+         c.Step();
+         if(peer < 0) {
+            peer = accept(mute, 0, 0);
+            if(peer >= 0)
+               CHECK(fcntl(peer, F_SETFL, O_NONBLOCK) == 0);
+         }
+         if(peer >= 0)
+            CHECK(mock_recv_all(peer, request));
+      }
+      CHECK(!strncmp(request, "CONNECT 127.0.0.1:443 ", 22));
+      c.Pump(50);
+      CHECK(c.fa->IsConnected() == 1 && c.Level() == API_CONN_NONE && !c.was_in);
+      c.fa->Close();
+      CHECK(close(peer) == 0 && close(mute) == 0);
+      CHECK(ResMgr::Set("https:proxy", 0, no_value) == 0);
+   }
+#endif
 }
 
 // SFTP and FISH run a program in place of ssh.
@@ -5774,6 +5954,7 @@ static void test_observers()
    test_ftp_level("on");
    test_ftp_level("off");
    test_http_level();
+   test_proxy_levels();
    test_ssh_level();
 }
 
@@ -5812,7 +5993,7 @@ static void test_context_setting_events()
    items[0].value.set("2500");
    items[1].value.set("no number");
    CHECK(a.ApplySettingsBatch(items, 2).code == LFTP_API_ERR_INVALID_ARGUMENT);
-   expect_observed(a.Events(), ca, "set:net:limit-rate;set:net:limit-rate;");
+   expect_observed(a.Events(), ca, "set:net:limit-rate;");   // the two are one: the last
    CHECK(a.UnsetSetting("net:limit-rate", 0).ok() && a.UnsetSetting("net:limit-max", 0).ok());
    expect_observed(a.Events(), ca, "set:net:limit-rate;set:net:limit-max;");
 
@@ -5859,6 +6040,7 @@ int main(int argc, char **argv)
    test_bytes_and_cuts();
    test_progress();
    test_lost_bound();
+   test_one_setting_event_per_name();
    test_random_against_model();
    test_actions_run_in_the_remembered_directory();
    test_sleep_action();
@@ -5897,6 +6079,7 @@ int main(int argc, char **argv)
    test_a_job_behind_a_verifying_one_starts_at_the_next_tick();
    test_context_session_changes_cancel_jobs();
    test_a_verifying_login_cancels_jobs();
+   test_a_login_masks_the_errors_of_the_old_password();
    test_context_destroyed_with_jobs();
    test_context_wakes_a_blocking_caller();
    test_observers();

@@ -56,12 +56,14 @@ struct ApiEvent {
 // A bounded list of events that the caller reads with a cursor. No callbacks.
 // Nothing is stored until Enable(). The oldest events go when more than
 // max_events are stored or they take more than max_bytes (the newest one always
-// stays). At most one JOB_PROGRESS event per subject_id is stored.
+// stays). At most one JOB_PROGRESS event per subject_id is stored, and at most
+// one SETTING_CHANGED per setting name: the newest, with its own number, so that
+// a setting that changes all the time does not push out the other events.
 //
 // `lost` of Read() is the number of events after the cursor that the limits
-// evicted or Disable() dropped. Replaced progress events are not counted. The
-// sequence numbers of the gone events are kept as at most MAX_RUNS runs of
-// consecutive numbers; replaced progress events split runs. Past that the two
+// evicted or Disable() dropped. Replaced events are not counted. The sequence
+// numbers of the gone events are kept as at most MAX_RUNS runs of consecutive
+// numbers; replaced events split runs. Past that the two
 // oldest runs are merged, and for a cursor inside a merged run `lost` is an
 // upper bound (never less than the true number). It is exact for a cursor before
 // such a run or after it.
@@ -88,8 +90,11 @@ class ApiEventBus {
    int stored;
    long long stored_bytes;
    xmap<Node *> progress;          // subject_id to its stored JOB_PROGRESS
+   xmap<Node *> settings;          // setting name to its stored SETTING_CHANGED
    xarray<Run> gone;               // oldest first
 
+   // The map of a type that is stored once per subject_id, else 0.
+   xmap<Node *> *OnePerSubject(ApiEventType t);
    void Unlink(Node *n);           // and delete
    void Evict();                   // the oldest, remembered in `gone`
 

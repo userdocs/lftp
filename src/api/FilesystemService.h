@@ -96,7 +96,7 @@ struct FsStartOptions {
 //
 // The service never seals the policy. A caller that wants "starting an operation
 // seals" (the C functions do) seals before calling a Start* method.
-class FilesystemService {
+class FilesystemService : private SessionSlotService::IdentityListener {
    struct Worker {
       xstring_c session_id;
       SMTaskRef<FileAccess> fa;
@@ -114,6 +114,9 @@ class FilesystemService {
    FilesystemService &operator=(const FilesystemService &);
 
    FsOperation *FindOp(const char *op_id) const;
+   // The item errors of a job's operation are masked when they are read, with the
+   // session's password of that time: before a login, the old one is masked.
+   void BeforeIdentityChange(const char *session_id);
    // The operations that run and are not paused.
    int RunningCount() const;
    // FindOp(), with the reason in *st when the id is empty or unknown (then 0).
@@ -249,9 +252,9 @@ public:
    // ones do; paused ones do not count. -1: no limit from here.
    int StepWaitMs() const;
    // Drops the idle worker; with cancel_running also cancels the session's operations.
-   // Closing a session or logging it in again does not reach the operations or the
-   // worker of this service: the owner of the session calls this afterwards, with
-   // cancel_running true when the operations must not go on.
+   // Closing a session or logging it in again does not end the operations or drop
+   // the worker of this service: the owner of the session calls this afterwards,
+   // with cancel_running true when the operations must not go on.
    void ReleaseSession(const char *session_id, bool cancel_running);
    // Idle connections kept for the next operation, one per session at most.
    int IdleWorkerCount() const { return workers.count(); }

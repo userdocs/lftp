@@ -265,7 +265,8 @@ struct SessionSlotService::OpenTarget {
 SessionSlotService::SessionSlotService(const ApiPolicy &pol, const BookmarkAliasCacheService &bm_service)
    : policy(pol),
      bookmarks(bm_service),
-     next_id(0)
+     next_id(0),
+     identity_listener(0)
 {
 }
 
@@ -761,6 +762,8 @@ void SessionSlotService::TickVerifications()
 
 ApiStatus SessionSlotService::StartLogin(SessionEntry *e, const char *user, const char *pass, bool verify)
 {
+   if(identity_listener)
+      identity_listener->BeforeIdentityChange(e->id);   // the old password is still there
    FileAccess *fa = e->fa.get_non_const();
    e->prev_user.set(fa->GetUser());
    e->prev_pass.set(fa->GetPassword());
@@ -1023,15 +1026,19 @@ ApiStatus SessionSlotService::RedactForSession(const char *session_id, const cha
    const SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
-   xstring_c masked;
-   api_redact_error_text(text, e->fa->GetPassword(), masked);
+   xstring masked;
+   if(!api_mask_password(text, e->fa->GetPassword(), masked)) {
+      out.set("***");
+      return ApiStatus::Ok();
+   }
    // The text is one token, so a space or control character in it does not end a
-   // URL. As for the cwd in fill_endpoint(), the URLs are masked again in the
-   // encoded form, which has neither and comes back unchanged.
+   // URL: the URLs are masked in the encoded form, which has neither and comes
+   // back unchanged. Only this scan runs: one that stopped at a space would cut a
+   // password in two and leave its end for this one not to find.
    xstring enc;
    enc.set(url::encode(api_nz(masked.get()), URL_PATH_UNSAFE).get());
    xstring red;
-   ApiPolicy::RedactEmbeddedUrls(api_nz(enc.get()), red);
+   ApiPolicy::RedactEncodedToken(api_nz(enc.get()), red);
    out.set(url::decode(api_nz(red.get())));
    return ApiStatus::Ok();
 }

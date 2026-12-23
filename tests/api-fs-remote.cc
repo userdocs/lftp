@@ -6927,6 +6927,7 @@ static void test_pause_ftp_cat_taken_over()
       // the buffer fills, and the connection is suspended
       for(int i = 0; i < PUMP_LIMIT && f.fs.NextDeadlineMs() != -1; i++)
          pump(f);
+      CHECK(f.fs.NextDeadlineMs() == -1);   // the clock stands
       pump_n(f, 100);
       check_paused(f, id, 0);
       CHECK(f.fs.ResultBytesInUse() == in_use);

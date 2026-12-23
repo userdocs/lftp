@@ -65,8 +65,12 @@ enum ApiConnLevel {   // in this order: the best of several objects is the highe
 // received, or data is moving. A command in flight is UNSURE: PASS may still be
 // unanswered there, so UNSURE must never raise a level.
 // sftp, fish: LOGGED_IN once the server has answered the protocol's greeting.
-// http, https, hftp: there is no login. LOGGED_IN is an open socket after a
-// successful connect; for https that is before the TLS handshake ends.
+// http, https, and hftp without a user name: there is no login. LOGGED_IN is an
+// open socket after a successful connect; for https that is before the TLS
+// handshake ends, and NONE while a proxy has not answered CONNECT.
+// hftp with a user name: the proxy logs in. LOGGED_IN only while the data of an
+// accepted request arrives, else UNSURE: an idle connection does not tell, so
+// such a session may never be reported as connected.
 ApiConnLevel api_connection_level(const FileAccess *fa);
 
 // SESSION_CONNECTED and SESSION_DISCONNECTED from the levels that the caller

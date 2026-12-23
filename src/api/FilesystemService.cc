@@ -115,6 +115,7 @@ static void copy_entry(const ApiFsEntry &src, ApiFsEntry *dst)
 FilesystemService::FilesystemService(const ApiPolicy &pol, SessionSlotService &sess, long long context_result_bytes)
    : policy(pol), sessions(sess), context_cap(context_result_bytes), context_bytes(0), next_id(0)
 {
+   sessions.SetIdentityListener(this);
 }
 
 FilesystemService::~FilesystemService()
@@ -123,6 +124,7 @@ FilesystemService::~FilesystemService()
    // backends hold open descriptors and connections.
    ops.truncate();
    workers.truncate();
+   sessions.SetIdentityListener(0);
 }
 
 FsOperation *FilesystemService::FindOp(const char *op_id) const
@@ -1342,6 +1344,22 @@ ApiStatus FilesystemService::GetItemErrors(const char *op_id, xarray_p<ApiFsItem
       out.append(copy);
    }
    return ApiStatus::Ok();
+}
+
+void FilesystemService::BeforeIdentityChange(const char *session_id)
+{
+   for(int i = 0; i < ops.count(); i++) {
+      FsOperation *op = ops[i].get_non_const();
+      if(!op->IsOwned() || strcmp(op->SessionId(), session_id) != 0)
+         continue;   // a caller's own operation gives its paths as they are
+      for(int k = 0; k < op->ItemErrorCount(); k++) {
+         ApiFsItemError *e = op->MutableItemError(k);
+         xstring_c masked;
+         if(!sessions.RedactForSession(session_id, api_nz(e->path.get()), masked).ok())
+            masked.set("***");
+         e->path.set(masked.get());
+      }
+   }
 }
 
 FsOperation *FilesystemService::LookUp(const char *op_id, ApiStatus *st) const

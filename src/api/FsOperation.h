@@ -153,6 +153,8 @@ public:
    const ApiFsEntry *EntryAt(int i) const { return entries[i].get(); }
    int ItemErrorCount() const { return item_errors.count(); }
    const ApiFsItemError *ItemErrorAt(int i) const { return item_errors[i].get(); }
+   // For masking a stored path (see FilesystemService::BeforeIdentityChange()).
+   ApiFsItemError *MutableItemError(int i) const { return item_errors[i].get_non_const(); }
 
    // RUNNING to CANCELLED. The backend is aborted and dropped; results stay.
    void Cancel();

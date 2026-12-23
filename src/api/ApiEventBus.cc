@@ -111,10 +111,18 @@ ApiEventBus::~ApiEventBus()
       Unlink(oldest);
 }
 
+xmap<ApiEventBus::Node *> *ApiEventBus::OnePerSubject(ApiEventType t)
+{
+   if(t == API_EVENT_JOB_PROGRESS)
+      return &progress;
+   return t == API_EVENT_SETTING_CHANGED ? &settings : 0;
+}
+
 void ApiEventBus::Unlink(Node *n)
 {
-   if(n->ev.type == API_EVENT_JOB_PROGRESS)
-      progress.remove(xstring::get_tmp(n->ev.subject_id.get()));
+   xmap<Node *> *once = OnePerSubject(n->ev.type);
+   if(once)
+      once->remove(xstring::get_tmp(n->ev.subject_id.get()));
    // by identity, not by a null link: the analyzer can follow this
    if(n == oldest)
       oldest = n->next;
@@ -186,12 +194,13 @@ void ApiEventBus::Publish(const ApiEvent &e)
    n->bytes = static_cast<long long>(sizeof(ApiEvent)) + static_cast<long long>(n->ev.subject_id.length())
               + static_cast<long long>(n->ev.text.length()) + 2;
 
-   if(n->ev.type == API_EVENT_JOB_PROGRESS) {
+   xmap<Node *> *once = OnePerSubject(n->ev.type);
+   if(once) {
       const xstring &key = xstring::get_tmp(n->ev.subject_id.get());
-      Node *replaced = progress.lookup(key);
+      Node *replaced = once->lookup(key);
       if(replaced)
          Unlink(replaced);
-      progress.add(xstring::get_tmp(n->ev.subject_id.get()), n);
+      once->add(xstring::get_tmp(n->ev.subject_id.get()), n);
    }
 
    n->next = 0;
