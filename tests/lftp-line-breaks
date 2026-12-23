@@ -14,13 +14,6 @@ HOME=$dir/home
 export HOME
 mkdir "$HOME" "$dir/bin" || exit 1
 
-# Core lftp registers its commands with a comparator of another type (CmdExec.cc,
-# through xarray<T>::bsearch): clang's "function" check of the sanitizer build
-# would stop every run at its start. Nothing else is suppressed.
-echo "function:xarray.cc" > "$dir/ubsan.supp"
-UBSAN_OPTIONS="$UBSAN_OPTIONS:suppressions=$dir/ubsan.supp"
-export UBSAN_OPTIONS
-
 # "pwn-now" leaves a mark when something runs it. The connect program puts it in
 # the PATH of the shell that serves the session.
 printf '#!/bin/sh\n: > "%s/pwned"\n' "$dir" > "$dir/bin/pwn-now"
