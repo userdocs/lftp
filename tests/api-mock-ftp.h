@@ -331,7 +331,7 @@ class MockFtpServer {
             return;
          }
          xstring msg;
-         msg.setf("257 \"%s\" is the current directory", c.cwd.get());
+         msg.setf("257 \"%s\" is the current directory", pwd_text.length() > 0 ? pwd_text.get() : c.cwd.get());
          Reply(c, msg);
       } else if(!strncasecmp(line, "CWD", 3) && (line[3] == 0 || line[3] == ' ')) {
          // lftp walks into a directory one component at a time, relative to the cwd;
@@ -577,6 +577,7 @@ public:
    bool no_mdtm;           // MDTM is not implemented
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
    xstring deny_path;      // LIST of this one directory is refused
+   xstring pwd_text;       // what PWD answers instead of the working directory
    xstring stall_verb;     // a command that starts like this is never answered
    xstring hold_verb;      // a command that starts like this waits for Release()
    bool reject_pass;       // no password is accepted any more

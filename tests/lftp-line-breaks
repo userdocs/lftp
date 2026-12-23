@@ -103,6 +103,30 @@ case $out in
 *) fail "the session is not usable after the refused cd" ;;
 esac
 
+# A queue goes on after a refused command.
+case_name=queue
+fresh
+run "queue cat $url; queue put $dir/local/file -o after; wait all"
+untouched
+says_refused
+[ "$(cat "$dir/root/after" 2>&1)" = upload ] || fail "the queue did not go on"
+
+# A listing with a bad link among good ones: "mirror -L" still learns what the
+# good ones point to.
+case_name=mirror-follow-links
+fresh
+mkdir "$dir/root/tree" "$dir/root/sub"
+echo inner > "$dir/root/sub/inner"
+ln -s ../sub "$dir/root/tree/dirlink"
+ln -s ../keep "$dir/root/tree/filelink"
+ln -s ../keep "$dir/root/tree/x${cr}bad"
+run "mirror -L tree $dir/local/got"
+untouched
+says_refused
+[ "$status" != 0 ] || fail "exit status 0"
+[ "$(cat "$dir/local/got/dirlink/inner" 2>&1)" = inner ] || fail "the linked directory was not mirrored"
+[ "$(cat "$dir/local/got/filelink" 2>&1)" = plain ] || fail "the linked file was not mirrored"
+
 # mput counts the bad name and goes on with the next file.
 case_name=mput
 fresh

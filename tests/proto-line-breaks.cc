@@ -19,7 +19,8 @@
 
 // FTP and FISH send one command per line. Every operation on something with a
 // line break fails with "name contains a line break" before anything is sent,
-// and the session stays usable. Each entry point of both protocols is driven
+// and the session stays usable; only an information request leaves such a name
+// out and asks about the others. Each entry point of both protocols is driven
 // here, FTP against the mock server of the API tests and FISH against a real
 // shell; lftp-line-breaks covers what the command line reaches.
 
@@ -50,13 +51,13 @@ static const char REFUSED[] = "name contains a line break";
 
 enum op_t {
    CHDIR, LIST, LONG_LIST, MP_LIST, RETRIEVE, STORE, MKDIR, MKDIR_PARENTS, RMDIR, REMOVE,
-   RENAME_FROM, RENAME_TO, LINK_FROM, LINK_TO, SYMLINK_TEXT, SYMLINK_NAME, CHMOD, INFO, CWD_OF_OPERATION,
+   RENAME_FROM, RENAME_TO, LINK_FROM, LINK_TO, SYMLINK_TEXT, SYMLINK_NAME, CHMOD, CWD_OF_OPERATION,
    OP_COUNT
 };
 
 static const char *const op_names[OP_COUNT] = {
    "cd", "list", "long list", "mlsd", "retrieve", "store", "mkdir", "mkdir -p", "rmdir", "remove",
-   "rename from", "rename to", "link from", "link to", "symlink text", "symlink name", "chmod", "info",
+   "rename from", "rename to", "link from", "link to", "symlink text", "symlink name", "chmod",
    "cwd of an operation"
 };
 
@@ -113,7 +114,7 @@ static int drive(FileAccess *fa, MockFtpServer *srv)
 }
 
 // Starts the operation `op` with `bad` as its name.
-static void start(FileAccess *fa, op_t op, const char *bad, FileSet &info)
+static void start(FileAccess *fa, op_t op, const char *bad)
 {
    switch(op) {
    case CHDIR: fa->Chdir(bad); break;
@@ -133,13 +134,6 @@ static void start(FileAccess *fa, op_t op, const char *bad, FileSet &info)
    case SYMLINK_TEXT: fa->Symlink(bad, "linked"); break;
    case SYMLINK_NAME: fa->Symlink("keep", bad); break;
    case CHMOD: fa->Chmod(bad, 0600); break;
-   case INFO: {
-      FileInfo *fi = new FileInfo(bad);
-      fi->Need(FileInfo::SIZE | FileInfo::DATE);
-      info.Add(fi);
-      fa->GetInfoArray(&info);
-      break;
-   }
    case CWD_OF_OPERATION:
       fa->SetCwd(FileAccess::Path(bad));
       fa->Remove("keep");
@@ -196,14 +190,8 @@ static void test_ftp_operation(op_t op, const char *bad)
    MockFtpServer srv;
    ftp_tree(srv);
    SMTaskRef<FileAccess> fa(ftp_session(srv, "alice", "goodpass"));
-   FileSet info;
-   start(fa.get_non_const(), op, bad, info);
-   const int res = drive(fa.get_non_const(), &srv);
-   if(op == INFO && !strchr(bad, '\n'))
-      // only asked about, and the CR is sent as part of the name (CR NUL)
-      CHECK(res == FA::OK && srv.Saw("MDTM x\r"));
-   else
-      check_refused(fa.get_non_const(), res);
+   start(fa.get_non_const(), op, bad);
+   check_refused(fa.get_non_const(), drive(fa.get_non_const(), &srv));
    ftp_untouched(srv);
 
    fa->Close();
@@ -357,6 +345,123 @@ static void test_ftp_quote()
    fa->Close();
 }
 
+// An information request leaves out the names that it cannot send and asks about
+// the others. They only read, so a CR that is part of a name is sent (CR NUL).
+static void add_info(FileSet &info, const char *name)
+{
+   FileInfo *fi = new FileInfo(name);
+   fi->Need(FileInfo::SIZE | FileInfo::DATE);
+   info.Add(fi);
+}
+
+static bool answered_about(const FileSet &info, const char *name)
+{
+   const FileInfo *fi = info.FindByName(name);
+   return fi && fi->Has(FileInfo::SIZE) && fi->Has(FileInfo::DATE);
+}
+
+static void test_ftp_info(bool cr)
+{
+   case_name = cr ? "ftp info (CR)" : "ftp info";
+   MockFtpServer srv;
+   ftp_tree(srv);
+   SMTaskRef<FileAccess> fa(ftp_session(srv, "alice", "goodpass"));
+   // one before the good names and one between them
+   const char *first = cr ? "a\rDELE victim" : "a\nDELE victim";
+   const char *between = "h\nDELE victim";
+   FileSet info;
+   add_info(info, first);
+   add_info(info, "good");
+   add_info(info, between);
+   add_info(info, "keep");
+   fa->GetInfoArray(&info);
+   CHECK(drive(fa.get_non_const(), &srv) == FA::OK);
+   CHECK(answered_about(info, "good") && answered_about(info, "keep"));
+   CHECK(!answered_about(info, between));
+   CHECK(!srv.Saw("MDTM h") && !srv.Saw("SIZE h") && !srv.Saw("\nDELE"));
+   if(cr)
+      CHECK(srv.Saw("MDTM a\r") && srv.Saw("SIZE a\r"));
+   else
+      CHECK(!srv.Saw("victim") && !answered_about(info, first));
+   CHECK(srv.tree.Has("/home/alice/victim") && srv.tree.Has("/home/alice/x"));
+   fa->Close();
+}
+
+// The home directory comes from the server, and it takes the place of "~" after
+// the names have been looked at.
+enum home_case_t { RELATIVE, TILDE, TILDE_CWD, URL_PATH, HOME_CASES };
+static const char *const home_case_names[HOME_CASES] = { "relative name", "~/name", "cwd ~/sub", "URL path" };
+
+static void start_in_home(FileAccess *fa, home_case_t c)
+{
+   switch(c) {
+   case RELATIVE: fa->Remove("good"); break;
+   case TILDE: fa->Remove("~/good"); break;
+   case TILDE_CWD:
+      fa->SetCwd(FileAccess::Path("~/sub"));
+      fa->Remove("good");
+      break;
+   case URL_PATH:
+   case HOME_CASES: break;
+   }
+}
+
+static void test_ftp_home(home_case_t c)
+{
+   xstring title;
+   title.setf("ftp home with a CR, %s", home_case_names[c]);
+   case_name = title;
+   MockFtpServer srv;
+   ftp_tree(srv);
+   srv.tree.AddDir("/home/alice/sub");
+   srv.tree.AddFile("/home/alice/sub/good", "good");
+   srv.pwd_text.set("/evil\rDELE victim");
+   SMTaskRef<FileAccess> fa(ftp_session(srv, "alice", "goodpass"));
+   if(c == URL_PATH) {
+      // the home directory goes in front of the path of a URL
+      xstring url;
+      url.setf("ftp://127.0.0.1:%d/good", srv.Port());
+      fa->SetCwd(FileAccess::Path("/home/alice"));
+      fa->Open("good", FA::RETRIEVE);
+      fa->SetFileURL(url);
+   } else {
+      start_in_home(fa.get_non_const(), c);
+   }
+   check_refused(fa.get_non_const(), drive(fa.get_non_const(), &srv));
+   CHECK(!srv.Saw("DELE") && !srv.Saw("RETR") && !srv.Saw(" CWD"));
+   CHECK(srv.tree.Has("/home/alice/good") && srv.tree.Has("/home/alice/sub/good"));
+   ftp_untouched(srv);
+
+   fa->Close();
+   fa->Chdir("/home/alice", false);
+   fa->Remove("good");
+   CHECK(drive(fa.get_non_const(), &srv) == FA::OK);
+   CHECK(!srv.tree.Has("/home/alice/good"));
+   CHECK(srv.Count(" DELE ") == 1);     // the refused one was never sent
+   fa->Close();
+}
+
+// Under some charsets other characters are sent as CR or LF bytes: CP922 keeps
+// ASCII, and sends U+25D9 as a LF and U+266A as a CR.
+static void test_ftp_charset(const char *title, const char *bad)
+{
+   case_name = title;
+   MockFtpServer srv;
+   ftp_tree(srv);
+   ResMgr::Set("ftp:charset", "127.0.0.1", "CP922");
+   SMTaskRef<FileAccess> fa(ftp_session(srv, "alice", "goodpass"));
+   fa->Remove(bad);
+   check_refused(fa.get_non_const(), drive(fa.get_non_const(), &srv));
+   CHECK(!srv.Saw("DELE"));
+   ftp_untouched(srv);
+   fa->Close();
+   fa->Remove("good");
+   CHECK(drive(fa.get_non_const(), &srv) == FA::OK);
+   CHECK(!srv.tree.Has("/home/alice/good"));
+   fa->Close();
+   ResMgr::Set("ftp:charset", "127.0.0.1", static_cast<const char *>(0));
+}
+
 // --------------------------------------------------------------------------
 // FISH, on a real shell that finds "pwn-now" in its PATH
 
@@ -445,8 +550,7 @@ static void test_fish_operation(op_t op, const char *bad)
    xstring user;
    user.setf("u%d", sessions++);
    fa->Login(user, "x");
-   FileSet info;
-   start(fa.get_non_const(), op, bad, info);
+   start(fa.get_non_const(), op, bad);
    check_refused(fa.get_non_const(), drive(fa.get_non_const(), 0));
    fish_untouched();
 
@@ -460,6 +564,88 @@ static void test_fish_operation(op_t op, const char *bad)
    fish_untouched();
 }
 
+static void test_fish_info(const char *bad)
+{
+   case_name = strchr(bad, '\n') ? "fish info" : "fish info (CR)";
+   fish_fresh();
+   SMTaskRef<FileAccess> fa(FileAccess::New("fish", "localhost"));
+   fa->Login(strchr(bad, '\n') ? "info" : "info-cr", "x");
+   FileSet info;
+   add_info(info, bad);          // "a..." is before the good names, "h..." between them
+   add_info(info, "good");
+   add_info(info, "h\npwn-now");
+   add_info(info, "keep");
+   fa->GetInfoArray(&info);
+   CHECK(drive(fa.get_non_const(), 0) == FA::OK);
+   CHECK(answered_about(info, "good") && answered_about(info, "keep"));
+   CHECK(!answered_about(info, bad) && !answered_about(info, "h\npwn-now"));
+   fa->Close();
+   fish_untouched();
+}
+
+// A server whose home directory holds a line break: "pwd" answers it, and it
+// takes the place of "~" in what is sent afterwards.
+static void test_fish_home(const char *home, const char *user, home_case_t c)
+{
+   xstring title;
+   title.setf("fish home with %s, %s", strchr(home, '\n') ? "a LF" : "a CR", home_case_names[c]);
+   case_name = title;
+   fish_fresh();
+   xstring dir;
+   dir.setf("%s/root/%s", fish_dir.get(), home);
+   assert(mkdir(dir, 0700) == 0);
+   assert(mkdir(xstring::cat(dir.get(), "/sub", (const char *)0), 0700) == 0);
+   xstring good, sub_good;
+   good.setf("%s/good", dir.get());
+   sub_good.setf("%s/sub/good", dir.get());
+   put_file(good, "good");
+   put_file(sub_good, "good");
+   xstring text;
+   text.setf("#!/bin/sh\necho FISH:\ncd '%s' || exit 1\nPATH='%s/bin':$PATH\nexec /bin/sh\n",
+             dir.get(), fish_dir.get());
+   put_file(in_fish_dir("server-home"), text);
+   assert(chmod(in_fish_dir("server-home"), 0700) == 0);
+   ResMgr::Set("fish:connect-program", 0, in_fish_dir("server-home"));
+
+   SMTaskRef<FileAccess> fa(FileAccess::New("fish", "localhost"));
+   xstring login;
+   login.setf("%s%d", user, static_cast<int>(c));
+   fa->Login(login, "x");
+   start_in_home(fa.get_non_const(), c);
+   check_refused(fa.get_non_const(), drive(fa.get_non_const(), 0));
+   CHECK(file_is(good, "good") && file_is(sub_good, "good"));
+   fish_untouched();
+
+   fa->Close();
+   fa->Chdir(in_fish_dir("root"), false);
+   fa->Remove("good");
+   CHECK(drive(fa.get_non_const(), 0) == FA::OK);
+   CHECK(access(in_fish_dir("root/good"), F_OK) != 0);
+   CHECK(file_is(good, "good") && file_is(sub_good, "good"));   // the refused command was never sent
+   fa->Close();
+   fish_untouched();
+   ResMgr::Set("fish:connect-program", 0, in_fish_dir("server"));
+}
+
+static void test_fish_charset(const char *title, const char *bad)
+{
+   case_name = title;
+   fish_fresh();
+   ResMgr::Set("fish:charset", "localhost", "CP922");
+   SMTaskRef<FileAccess> fa(FileAccess::New("fish", "localhost"));
+   fa->Login(title, "x");
+   fa->Remove(bad);
+   check_refused(fa.get_non_const(), drive(fa.get_non_const(), 0));
+   fish_untouched();
+   fa->Close();
+   fa->Remove("good");
+   CHECK(drive(fa.get_non_const(), 0) == FA::OK);
+   CHECK(access(in_fish_dir("root/good"), F_OK) != 0);
+   fa->Close();
+   fish_untouched();
+   ResMgr::Set("fish:charset", "localhost", static_cast<const char *>(0));
+}
+
 int main()
 {
    signal(SIGPIPE, SIG_IGN);
@@ -469,6 +655,7 @@ int main()
    ResMgr::Set("net:max-retries", 0, "1");
    ResMgr::Set("net:reconnect-interval-base", 0, "1");
    ResMgr::Set("ftp:ssl-allow", 0, "no");
+   ResMgr::Set("file:charset", 0, "UTF-8");      // as lftp takes it from the locale
 
    // "DELE x" is what an FTP server reads first: it removes the wrong file
    static const char *const ftp_bad[] = { "x\nDELE victim", "x\rDELE victim" };
@@ -481,6 +668,12 @@ int main()
    test_ftp_login();
    test_ftp_send_layer();
    test_ftp_quote();
+   test_ftp_info(false);
+   test_ftp_info(true);
+   for(int c = 0; c < HOME_CASES; c++)
+      test_ftp_home(static_cast<home_case_t>(c));
+   test_ftp_charset("ftp charset, LF", "\xe2\x97\x99" "DELE victim");
+   test_ftp_charset("ftp charset, CR", "\xe2\x99\xaa" "DELE victim");
 
    fish_setup();
    // The second line runs as a command; joined by the shell, "x\nkeep" is "xkeep"
@@ -491,6 +684,14 @@ int main()
       for(int i = 0; i < 3; i++)
          test_fish_operation(static_cast<op_t>(op), fish_bad[i]);
    }
+   test_fish_info("a\npwn-now");
+   test_fish_info("a\rkeep");
+   for(int c = 0; c < URL_PATH; c++) {
+      test_fish_home("h\npwn-now #", "lf", static_cast<home_case_t>(c));
+      test_fish_home("h\rx", "cr", static_cast<home_case_t>(c));
+   }
+   test_fish_charset("fish charset, LF", "\xe2\x97\x99pwn-now");
+   test_fish_charset("fish charset, CR", "x\xe2\x99\xaakeep");
    xstring cmd;
    cmd.setf("rm -rf '%s'", fish_dir.get());
    shell(cmd);
