@@ -1161,6 +1161,60 @@ for opt in "" --flat; do
    kept_both
 done
 
+# The entry which is left out is the one listed by its own name: the other is
+# skipped, and its file on the target belongs to neither. It stays, in every
+# round, also with --delete-excluded.
+# excluded_twin <options> <dir of the skipped one>: "first" is on the target
+excluded_twin() {
+   echo stale > "$dir/root/up/stale"
+   for round in 1 2; do
+      run_cs CP932 "mirror -v -R -e $1 $dir/local/tree up"
+      not_run
+      says_twin
+      on_server CP932 "1～2.txt" first
+      [ "$(cat "$dir/local/tree/$2/1〜2.txt" 2>&1)" = first ] || fail "the source file is gone"
+      [ ! -e "$dir/root/up/stale" ] || fail "a file is not removed"
+   done
+}
+excluded_tree() {
+   fresh
+   mkdir "$dir/local/tree" "$dir/local/tree/s" "$dir/local/tree/t" "$dir/root/up"
+   echo first > "$dir/local/tree/$1/1〜2.txt"
+   run_cs CP932 "mirror -R $2 $dir/local/tree up"
+   worked
+   on_server CP932 "1～2.txt" first
+}
+for opt in "" --scan-all-first --depth-first; do
+   for pat in "-x '^t/1'" "--delete-excluded -x ～"; do
+      case_name="excluded twin --flat $opt $pat"
+      excluded_tree s --flat
+      echo second-one > "$dir/local/tree/t/1～2.txt"
+      excluded_twin "--flat $opt $pat" s
+      [ -f "$dir/local/tree/t/1～2.txt" ] || fail "the excluded file is gone"
+   done
+   case_name="excluded twin directory $opt"
+   excluded_tree . ""
+   mkdir "$dir/local/tree/1～2.txt"
+   echo second-one > "$dir/local/tree/1～2.txt/in"
+   excluded_twin "$opt -x '2.txt/\$'" .
+   [ -f "$dir/local/tree/1～2.txt/in" ] || fail "the excluded directory is gone"
+   case_name="excluded twin --delete-excluded $opt"
+   excluded_tree . ""
+   echo second-one > "$dir/local/tree/1～2.txt"
+   excluded_twin "$opt --delete-excluded -x ～" .
+   [ -f "$dir/local/tree/1～2.txt" ] || fail "the excluded file is gone"
+done
+# Another file of the excluded one's name is not excluded: the target's is that one.
+case_name="excluded twin --flat, one more is sent"
+excluded_tree s --flat
+mkdir "$dir/local/tree/u"
+echo second-one > "$dir/local/tree/t/1～2.txt"
+echo the-third-one > "$dir/local/tree/u/1～2.txt"
+run_cs CP932 "mirror -v -R -e --flat -x '^t/1' $dir/local/tree up"
+not_run
+says_twin
+on_server CP932 "1～2.txt" the-third-one
+
 # "#" does not survive every charset: ISO646-GB has a pound sign at its place,
 # and what follows is run then, unless it is quoted. A session can get that
 # charset while it runs. "cd" to a directory that has been listed sends nothing,

@@ -1271,13 +1271,15 @@ static FileInfo *take_by_name(FileSet *set,const char *name)
 // Gives the entries of the target the names of the source, before anything
 // compares them, so that all sets have one name for one file. Two source entries
 // which the server lists under one name would replace each other: only one is
-// acted on, the one listed by its own name if there is such.
+// acted on, the one listed by its own name if there is such. When that one is
+// excluded, what the target has may be the file of the skipped one: it stays.
 void MirrorJob::MatchListedNames()
 {
    if(!listed_names)
       return;
    const bool flat=FlagSet(TARGET_FLAT);
-   FileSet taken;	// by the listed name; `longname' is the source's
+   FileSet taken;	// by the listed name; `longname' is the source's, rank 1: excluded
+   FileSet lost;	// the listed names of what is skipped here
    for(int others=0; others<2; others++)
    {
       for(int i=0; i<listed_names->count(); i++)
@@ -1287,16 +1289,24 @@ void MirrorJob::MatchListedNames()
 	 name.set(flat?listing_name(basename_ptr(file->name)):file->name.get());
 	 if(name.eq(file->longname)==(others!=0))
 	    continue;
-	 const FileInfo *twin=taken.FindByName(file->longname);
+	 FileInfo *twin=taken.FindByName(file->longname);
 	 if(!twin)
 	 {
 	    FileInfo *fi=new FileInfo(file->longname);
 	    fi->SetLongName(name);
+	    fi->SetRank(file->GetRank());
 	    taken.Add(fi);
 	 }
-	 else if(!twin->longname.eq(name) && !file->GetRank())
+	 else if(file->GetRank())
+	    continue;
+	 else if(twin->longname.eq(name))
+	    twin->SetRank(0);	// --flat: this file of the same name is sent
+	 else
+	 {
 	    LeaveAlone(file->name,flat?0:source_relative_dir.get(),
 	       _("skipped, the server lists another entry under the same name"));
+	    lost.Add(new FileInfo(file->longname));
+	 }
       }
    }
 
@@ -1305,6 +1315,18 @@ void MirrorJob::MatchListedNames()
    {
       const char *listed=taken[i]->name;
       const char *name=taken[i]->longname;
+      if(taken[i]->GetRank() && lost.FindByName(listed))
+      {
+	 // the target's entry has this name below
+	 if(!flat)
+	    LeaveAlone(name,0,0);
+	 else
+	 {
+	    if(!flat_kept)
+	       flat_kept=new FileSet();
+	    flat_kept->Add(new FileInfo(name));
+	 }
+      }
       if(!strcmp(listed,name))
 	 continue;
       FileInfo *fi=take_by_name(target_links.get_non_const(),listed);
