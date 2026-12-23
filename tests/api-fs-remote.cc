@@ -4274,6 +4274,29 @@ static void test_ftp_rejected_lines_single_chmod()
    close_session(f, sid);
 }
 
+// The same for a recursive change of one entry of a marked listing.
+static void test_ftp_rejected_lines_named_entry()
+{
+   MockFtpServer srv;
+   srv.chmod_follows = true;
+   srv.follow_parents = true;
+   majority_tree(srv);
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   const MockNode *keep = srv.tree.Find("/home/alice/keep");
+   CHECK(keep != 0);
+   const unsigned mode = keep ? keep->mode : 0;
+   ScanRun r;
+   s_rm(f, sid, r, "t/x", false, true);
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED && r.op.items_ok == 0);
+   CHECK(!ftp_changed(srv) && exists_in(srv, "/home/alice/keep/precious"));
+   s_chmod(f, sid, r, "t/x", "700");
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED);
+   CHECK(!ftp_command(srv, "SITE") && srv.tree.Find("/home/alice/keep")->mode == mode);
+   close_session(f, sid);
+}
+
 static void test_ftp_recursive_protects_the_home()
 {
    for(int i = 0; i < 6; i++) {
@@ -10297,6 +10320,7 @@ int main(int argc, char **argv)
    RUN(test_ftp_recursive_refusals);
    RUN(test_ftp_rejected_lines);
    RUN(test_ftp_rejected_lines_single_chmod);
+   RUN(test_ftp_rejected_lines_named_entry);
    RUN(test_ftp_recursive_protects_the_home);
    RUN(test_ftp_mmv);
    RUN(test_sftp_recursive);

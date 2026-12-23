@@ -528,6 +528,13 @@ bool FsMutateOperation::StageScanParent()
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, leaf)) {
+         // Such a listing may call a link a directory; chmod follows any link.
+         if(look_set->HasRejectedLines()
+            && (fi.TypeIs(FileInfo::DIRECTORY) || Record().kind == LFTP_API_FS_CHMOD)) {
+            Stop(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL,
+                                  "the listing has lines which were not understood: nothing is changed", field));
+            return false;
+         }
          PlanOperand(fi, false);
          return IsRunning();
       }
