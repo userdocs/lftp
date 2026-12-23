@@ -3515,8 +3515,17 @@ CMD(get1)
 	 const char *bn=basename_ptr(src);
 	 if(bn[0]!='/')
 	 {
-	    // after the root of a URL "~x" would be a home directory
-	    bn=listing_name(bn);
+	    // After the root of a URL "~x" would be a home directory. "%7E" is
+	    // written there, as a web server takes "./" as it is; a slot needs
+	    // "./", as what follows its name is decoded and then joined.
+	    int path_index=url::path_index(dst);
+	    if(bn[0]=='~' && path_index && !strcmp(dst+path_index,"/"))
+	    {
+	       if(!strncmp(dst,"slot:",5))
+		  bn=listing_name(bn);
+	       else
+		  bn=xstring::cat("%7E",bn+1,NULL);
+	    }
 	    dst=xstring::get_tmp(dst).append(bn);
 	    auto_rename=true;
 	 }

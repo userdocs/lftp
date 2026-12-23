@@ -809,12 +809,17 @@ static void test_literal_credentials_and_login_arguments()
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
    assert(!fa->GetCwd().is_file);
    assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/app/dir/sub/"));
-   // "/~user" makes Path::Change drop the URL form; the cwd must stay a URL
+   // "/~user" makes Path::Change drop the URL form; the cwd must stay a URL. It
+   // is written with "%7E", as "/~" after the host is read as a home directory.
    assert(svc.ChangeRemoteDir(hid, "/~user", false, &info).ok());
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
-   assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/~user/"));
+   assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/%7Euser/"));
    assert(svc.GetSession(hid, &info).ok());
    CHECK_EQ(S(info.remote_cwd), "/~user");
+   assert(svc.ChangeRemoteDir(hid, "sub", false, &info).ok());
+   CHECK_EQ(S(info.remote_cwd), "/~user/sub");
+   assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
+   assert(fa->GetCwd().url && !strcmp(fa->GetCwd().url, "http://127.0.0.1:8080/%7Euser/sub/"));
 
    // DisconnectIdleSession on idle sessions that have nothing to disconnect
    assert(svc.DisconnectIdleSession(cid, false).ok());

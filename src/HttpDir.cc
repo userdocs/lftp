@@ -911,6 +911,14 @@ parse_url_again:
       int p_len=strlen(p_path);
       if(p_len>1 && p_path[p_len-1]=='/')
 	 p_path[--p_len]=0;
+      // to a web server "/~x" and "~x" are the same directory
+      if(p_path[0]=='/' && p_path[1]=='~')
+      {
+	 p_path++;
+	 p_len--;
+	 if(link_target[0]=='/' && link_target[1]=='~')
+	    link_target.set_substr(0,1,"",0);
+      }
       if(p_len==1 && p_path[0]=='/' && link_target[0]=='/')
       {
 	 if(link_target.length()>1)

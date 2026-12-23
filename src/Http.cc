@@ -544,8 +544,12 @@ void Http::DirFile(xstring& path,const xstring& ecwd,const xstring& efile) const
    if(efile[0]=='/') {
       path.append(efile);
    } else if(efile[0]=='~' || ecwd.length()==0 || (ecwd.eq("~") && !hftp)) {
+      // the "./" of a name such as "./~x" is not for the server
+      const char *e=efile;
+      while(e[0]=='.' && e[1]=='/')
+	 e+=2;
       path.append('/');
-      path.append(efile);
+      path.append(e);
    } else {
       size_t min_len=path.length()+1;
       if(ecwd[0]!='/')
@@ -649,7 +653,14 @@ void Http::SendRequest(const char *connection,const char *f)
       add_slash=false;
    }
    else
+   {
       efile.set(url::encode(f,URL_PATH_UNSAFE));
+      // "./~" and "/~" name an entry "~": it is written so that DirFile() does
+      // not remove it as it does a home directory.
+      int tilde=!strncmp(efile,"./~",3)?2:!strncmp(efile,"/~",2)?1:0;
+      if(tilde && (efile[tilde+1]==0 || efile[tilde+1]=='/'))
+	 efile.set_substr(tilde,1,"%7E");
+   }
 
    if(cwd.url)
       ecwd.set(cwd.url+url::path_index(cwd.url));

@@ -1,4 +1,4 @@
-check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l proto-line-breaks mirror-http ftp-mirror-links ftp-list-marks
+check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l proto-line-breaks mirror-http ftp-mirror-links ftp-list-marks url-round-trip
 if WITH_API
   check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote api-jobs
 endif
@@ -12,6 +12,7 @@ proto_line_breaks_SOURCES = proto-line-breaks.cc
 mirror_http_SOURCES = mirror-http.cc
 ftp_mirror_links_SOURCES = ftp-mirror-links.cc
 ftp_list_marks_SOURCES = ftp-list-marks.cc
+url_round_trip_SOURCES = url-round-trip.cc
 
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/lib -I$(top_srcdir)/trio -I$(top_srcdir)/src
 
@@ -39,6 +40,7 @@ proto_line_breaks_LDADD = $(PROTO_FTP) $(PROTO_FISH) $(LIBTASKS)
 mirror_http_LDADD = $(LIBTASKS)
 ftp_mirror_links_LDADD = $(LIBTASKS)
 ftp_list_marks_LDADD = $(PROTO_FTP) $(LIBTASKS)
+url_round_trip_LDADD = $(LIBTASKS)
 if WITH_API
   api_policy_SOURCES = api-policy.cc
   api_policy_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow

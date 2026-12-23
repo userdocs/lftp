@@ -104,8 +104,8 @@ const char *url_file(const char *url,const char *file)
    }
    if(file && file[0]=='~')
       u.path.set(file);
-   else
-      u.path.set(dir_file(u.path,file));
+   else	 // a URL without a path names the login directory
+      u.path.set(dir_file(u.path?u.path.get():"~",file));
    buf.truncate();
    return u.CombineTo(buf);
 }

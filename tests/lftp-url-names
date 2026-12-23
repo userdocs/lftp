@@ -672,6 +672,18 @@ ok
 has_tilde_names "$w"
 home_untouched
 
+# into the directory of a slot and of a bookmark, which are targets as URLs are
+tilde_case tilde-get1-slot
+file "$r/~x" r1
+file "$r/~root" r2
+mkdir "$s/one"
+run "open file:$s; slot t; slot u; bookmark add b file:$s/one; open file:$r; \
+   get1 ./~x -o slot:t/; get1 ./~root -o bm:b/"
+ok
+has "$s/~x" r1
+has "$s/one/~root" r2
+home_untouched
+
 # the same names from a directory, into a directory and into a URL
 tilde_case tilde-target-dir
 tilde_names "$r/d"
@@ -752,5 +764,319 @@ has "$HOME/a" r1
 has "$r/kept" home
 has "$HOME/uploaded" l1
 has "$HOME/kept" home
+
+# A written URL names what it was made from. After the host, "/~x" is read as a
+# home directory, so a "~" which is part of a name must be written otherwise.
+# The server here is a small FTP server on a directory of the case: ftp/ is its
+# root, the login directory is ftp/home/u (or the one the case names), "~name"
+# is ftp/home/name, and LIST shows dot files.
+cat > "$tmp/ftpd.pl" <<'END'
+use strict;
+use IO::Socket::INET;
+my ($portfile,$root,$login)=@ARGV;
+my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',Listen=>5) or die "listen: $!";
+open(F,'>',"$portfile.new") && print(F $s->sockport) && close(F) or die;
+rename("$portfile.new",$portfile) or die;
+$SIG{CHLD}='IGNORE';
+alarm 120;	# do not stay behind
+sub resolve {
+   my ($a,$cwd)=@_;
+   if($a=~m{^~([^/]*)(.*)$}s) { $a=($1 eq '' ? $login : "/home/$1").$2; }
+   elsif($a!~m{^/}) { $a="$cwd/$a"; }
+   my @path;
+   for(split m{/},$a) {
+      next if $_ eq '' || $_ eq '.';
+      if($_ eq '..') { pop @path; next; }
+      push @path,$_;
+   }
+   return '/'.join('/',@path);
+}
+sub entry {
+   my ($path,$name)=@_;
+   my $type=-d $path ? 'drwxr-xr-x' : '-rw-r--r--';
+   return "$type 1 u u ".(-s $path || 0)." Jan 01  2020 $name\r\n";
+}
+while(1) {
+   my $c=$s->accept or next;
+   if(fork) { close $c; next; }
+   alarm 120;
+   my ($cwd,$pasv)=($login);
+   print $c "220 ready\r\n";
+   while(my $line=<$c>) {
+      $line=~s/\r?\n$//;
+      my ($verb,$arg)=split / /,$line,2;
+      $verb=uc $verb;
+      $arg='' unless defined $arg;
+      $arg=~s/^-\S+ ?// if $verb eq 'LIST';
+      my $path=resolve($arg eq '' ? $cwd : $arg,$cwd);
+      my $real=$root.$path;
+      my $reply="502 no $verb";
+      if($verb eq 'USER') { $reply='331 password'; }
+      elsif($verb eq 'PASS') { $reply='230 in'; }
+      elsif($verb eq 'PWD') { $reply="257 \"$cwd\""; }
+      elsif($verb eq 'TYPE' || $verb eq 'SITE') { $reply='200 ok'; }
+      elsif($verb eq 'PASV') {
+	 $pasv=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',Listen=>1);
+	 my $p=$pasv->sockport;
+	 $reply=sprintf('227 (127,0,0,1,%d,%d)',$p>>8,$p&255);
+      }
+      elsif($verb eq 'CWD') {
+	 if(-d $real) { $cwd=$path; $reply='250 ok'; }
+	 else { $reply='550 no directory'; }
+      }
+      elsif($verb eq 'SIZE') { $reply=-f $real ? '213 '.(-s $real) : '550 no file'; }
+      elsif($verb eq 'MDTM') { $reply=-f $real ? '213 20200101000000' : '550 no file'; }
+      elsif($verb eq 'DELE') { $reply=unlink($real) ? '250 ok' : '550 failed'; }
+      elsif($verb eq 'RMD') { $reply=rmdir($real) ? '250 ok' : '550 failed'; }
+      elsif($verb eq 'MKD') { $reply=mkdir($real) ? "257 \"$path\"" : '550 failed'; }
+      elsif($verb eq 'LIST' || $verb eq 'RETR' || $verb eq 'STOR') {
+	 my $ok=$verb eq 'LIST' ? -e $real : $verb eq 'RETR' ? -f $real : !-d $real;
+	 if(!$ok || !$pasv) { $reply='550 failed'; }
+	 else {
+	    print $c "150 go\r\n";
+	    my $d=$pasv->accept or last;
+	    if($verb eq 'STOR') {
+	       if(open(my $f,'>',$real)) {
+		  my $buf;
+		  print {$f} $buf while sysread($d,$buf,4096);
+		  close $f;
+	       }
+	    } elsif($verb eq 'RETR') {
+	       if(open(my $f,'<',$real)) { local $/; print {$d} scalar <$f>; }
+	    } elsif(-d $real) {
+	       opendir(my $dir,$real);
+	       print {$d} entry("$real/$_",$_) for sort grep { $_ ne '.' && $_ ne '..' } readdir $dir;
+	    } else {
+	       print {$d} entry($real,(split m{/},$path)[-1]);
+	    }
+	    close $d;
+	    undef $pasv;
+	    $reply='226 done';
+	 }
+      }
+      elsif($verb eq 'QUIT') { print $c "221 bye\r\n"; last; }
+      print $c "$reply\r\n";
+   }
+   exit 0;
+}
+END
+# wait_port: of the server which was just started.
+wait_port() {
+   server=$!
+   tries=0
+   while [ ! -f "$c/port" ] && kill -0 $server 2>/dev/null && [ $tries -lt 100 ]; do
+      sleep 0.1
+      tries=$((tries+1))
+   done
+}
+stop_server() {
+   kill $server
+   wait $server 2>/dev/null
+}
+# ftp_case <name> [<login directory>]: a case with a server; $url names it, $h is
+# the login directory. The sentinel there must outlive every case.
+ftp_case() {
+   new_case "$1"
+   login=${2:-/home/u}
+   h=$c/ftp${login%/}
+   file "$h/.keep" sentinel
+   for other in root x bob; do file "$c/ftp/home/$other/own" "$other"; done
+   perl "$tmp/ftpd.pl" "$c/port" "$c/ftp" "$login" &
+   wait_port
+   url=ftp://127.0.0.1:$(cat "$c/port")
+}
+ftp() { # <commands>
+   run "set net:max-retries 1; set net:timeout 10; $1"
+}
+homes_untouched() {
+   stop_server
+   has "$h/.keep" sentinel
+   for other in root x bob; do
+      [ "$(ls -A "$c/ftp/home/$other" 2>/dev/null)" = own ] ||
+	 bad "the home of $other was changed"
+   done
+}
+
+# mrm -r with a URL wildcard: the listed "~" is not the login directory
+ftp_case ftp-mrm-home
+file "$h/~" r1
+file "$h/~bob" r2
+file "$h/other" r3
+ftp "open $url; mrm -r $url/*"
+ok
+gone "$h/~"
+gone "$h/~bob"
+gone "$h/other"
+homes_untouched
+
+# the same with directories
+ftp_case ftp-glob-rm-home
+file "$h/~/f" r1
+file "$h/~bob/f" r2
+ftp "open $url; glob -a rm -r $url/*"
+ok
+gone "$h/~"
+gone "$h/~bob"
+homes_untouched
+
+# a target URL which ends at its root
+ftp_case ftp-mput-root
+tilde_names "$w"
+ftp "open $url; mput -O $url/ ./~*"
+ok
+has_tilde_names "$h"
+homes_untouched
+
+# the same with a server whose login directory is its root
+ftp_case ftp-mput-root-login /
+tilde_names "$w"
+ftp "open $url; mput -O $url/ ./~*"
+ok
+has_tilde_names "$h"
+homes_untouched
+
+ftp_case ftp-put-root
+file "$w/~x" l1
+file "$w/~" l2
+ftp "open $url; put ./~x -o $url/; put ./~ -o $url/"
+ok
+has "$h/~x" l1
+has "$h/~" l2
+homes_untouched
+
+ftp_case ftp-mget-root
+tilde_names "$r"
+file "$r/~bob/f" r4
+ftp "open file:$r; mget -O $url/ ./~ ./~root; mget -d -O $url/ */*; get1 ./~x -o $url/"
+ok
+has_tilde_names "$h"
+has "$h/~bob/f" r4
+homes_untouched
+
+# the script of mirror, run later
+ftp_case ftp-script
+tilde_names "$w/in"
+ftp "open $url; mirror -R --script=$c/script in ."
+ok
+ftp "source $c/script"
+ok
+has_tilde_names "$h"
+homes_untouched
+
+# with "/" as its target and as the login directory of the server
+ftp_case ftp-script-root /
+tilde_names "$w/in"
+ftp "open $url; mirror -R --script=$c/script in /"
+ok
+ftp "source $c/script"
+ok
+has_tilde_names "$h"
+homes_untouched
+
+# nor may its "rm" mean the login directory; .keep and home/ are not mirrored
+ftp_case ftp-script-delete /
+file "$w/in/a" l1
+file "$h/~/f" r1
+file "$h/~bob/f" r2
+ftp "open $url; mirror -R -e --exclude-glob .keep --exclude-glob home/ \
+   --script=$c/script in /"
+ok
+ftp "source $c/script"
+ok
+has "$h/a" l1
+gone "$h/~"
+gone "$h/~bob"
+homes_untouched
+
+# No "./" may reach a web server, which takes it as it is.
+cat > "$tmp/httpd.pl" <<'END'
+use strict;
+use IO::Socket::INET;
+my ($portfile,$log)=@ARGV;
+my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',Listen=>5) or die "listen: $!";
+my $port=$s->sockport;
+open(F,'>',"$portfile.new") && print(F $port) && close(F) or die;
+rename("$portfile.new",$portfile) or die;
+$SIG{CHLD}='IGNORE';
+alarm 120;
+while(1) {
+   my $c=$s->accept or next;
+   if(fork) { close $c; next; }
+   alarm 120;
+   while(defined(my $request=<$c>)) {
+      my $length=0;
+      while(defined(my $line=<$c>)) {
+	 last if $line=~/^\r?\n$/;
+	 $length=$1 if $line=~/^Content-Length: *(\d+)/i;
+      }
+      my $body='';
+      read($c,$body,$length) if $length;
+      open(L,'>>',$log) && print(L $request) && close(L);
+      $body='';
+      $body=join('',map { "<a href=\"$_\">x</a>\n" }
+	 "http://127.0.0.1:$port/~bob/full","/~bob/absolute","relative")
+	 if $request=~m{^GET \S*bob/ };
+      my $status=$request=~/^PUT/ ? '201 Created' : '200 OK';
+      if($request=~m{^PROPFIND / }) {	# a WebDAV listing of the root
+	 $status='207 Multi-Status';
+	 $body='<?xml version="1.0"?><multistatus xmlns="DAV:">'.join('',map {
+	    "<response><href>$_</href><propstat><prop><getcontentlength>2".
+	    '</getcontentlength></prop></propstat></response>' }
+	    '/~','/plain').'</multistatus>';
+      }
+      print $c "HTTP/1.1 $status\r\nContent-Type: text/html\r\n",
+	 "Content-Length: ",length($body),"\r\n\r\n",($request=~/^HEAD/ ? '' : $body);
+   }
+   exit 0;
+}
+END
+http_case() {
+   new_case "$1"
+   perl "$tmp/httpd.pl" "$c/port" "$c/log" &
+   wait_port
+   url=http://127.0.0.1:$(cat "$c/port")
+}
+# sent <request line without the version>
+sent() {
+   grep -F -x -- "$1 HTTP/1.1$(printf '\r')" "$c/log" >/dev/null || bad "not sent: $1"
+}
+
+http_case http-put
+file "$w/~x" l1
+file "$r/~y" r1
+run "set net:max-retries 1; open $url; put ./~x; mput ./~*; put ./~x -o $url/dir/; \
+   mput -O $url/other ./~*; open file:$r; get1 ./~y -o $url/dir/; get1 ./~y -o $url/"
+stop_server
+ok
+sent "PUT /~x"
+sent "PUT /dir/~x"
+sent "PUT /other/~x"
+sent "PUT /dir/~y"
+sent "PUT /%7Ey"
+! grep -F '/./' "$c/log" || bad '"./" was sent to the server'
+
+# A listed "~" at the root of a web server is not the root: with WebDAV a
+# "DELETE /" removes the whole site. A local "~" is put under its own name.
+http_case http-root-name
+file "$w/~" l1
+run "set net:max-retries 1; set http:use-propfind true; open $url; mrm $url/*; \
+   set http:use-propfind false; put ./~; put ./~ -o $url/dir/"
+stop_server
+ok
+sent "DELETE /%7E"
+sent "DELETE /plain"
+sent "PUT /%7E"
+sent "PUT /dir/~"
+! grep -E '^(DELETE|PUT) / |/\./' "$c/log" || bad "the root or \"./\" was sent to the server"
+
+# A web server's links to "/~bob/x" and "http://host/~bob/x" are both below the
+# directory "~bob", however it was entered.
+http_case http-home-links
+run "set net:max-retries 1; open $url/; cd ./~bob/; cls -1"
+stop_server
+ok
+printed "absolute
+full
+relative"
 
 exit $failed

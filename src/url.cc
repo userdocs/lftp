@@ -322,7 +322,7 @@ char *ParsedURL::Combine(const char *home,bool use_rfc1738)
 xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) const
 {
    bool is_file=!xstrcmp(proto,"file");
-   bool is_ftp=(!xstrcmp(proto,"ftp") || !xstrcmp(proto,"hftp"));
+   bool is_ftp=(!xstrcmp(proto,"ftp") || !xstrcmp(proto,"ftps") || !xstrcmp(proto,"hftp"));
 
    if(proto)
    {
@@ -369,7 +369,18 @@ xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) cons
 	 else if(path[0]=='~' && path[1]=='/')
 	    p_offset=2;
       }
-      u.append(url::encode(path+p_offset,URL_PATH_UNSAFE));
+      const char *rest=path+p_offset;
+      // parse() reads "/~" after the host as a home directory: where the "~"
+      // begins a name there, it is written encoded. ("file:" has no such rule.)
+      if(!is_file && ((p_offset==0 && !strncmp(rest,"/~",2))
+		   || (p_offset==2 && rest[0]=='~')))
+      {
+	 if(rest[0]=='/')
+	    u.append(*rest++);
+	 u.append("%7E");
+	 rest++;
+      }
+      u.append(url::encode(rest,URL_PATH_UNSAFE));
    }
    return u;
 }
