@@ -326,7 +326,8 @@ void redact_open_args(TokList &t, bool &fail)
    // argument can be the rest of a password split by a space ("my user,pw" too), so
    // it is shown only in the plain form of a site, not as a URL, and the value of a
    // later option only as a plain word. What stays visible is a rest of that form:
-   // "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s", "pa -p ss".
+   // "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s", "pa -p ss",
+   // "pa [12:34:]". A user after a password can be such a rest too and is masked.
    bool secret = false;
    bool have_user = false;
    bool have_password = false;
@@ -343,7 +344,7 @@ void redact_open_args(TokList &t, bool &fail)
       }
       const bool user_option = s[1] == 'u' || !strncmp(s, "--user", 6);
       const bool password_option = !strncmp(s, "--password", 10);
-      if((user_option && have_user) || (password_option && have_password)) {
+      if((user_option && (have_user || have_password)) || (password_option && have_password)) {
          fail = true;
          return;
       }
