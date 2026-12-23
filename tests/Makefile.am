@@ -2,7 +2,7 @@ check_PROGRAMS = ftp-mlsd ftp-list http-get ftp-cls-l
 if WITH_API
   check_PROGRAMS += api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote api-jobs
 endif
-check_SCRIPTS = module1 lftp-https-get lftp-queue-kill
+check_SCRIPTS = module1 lftp-https-get lftp-queue-kill lftp-url-names
 
 ftp_mlsd_SOURCES = ftp-mlsd.cc
 ftp_list_SOURCES = ftp-list.cc

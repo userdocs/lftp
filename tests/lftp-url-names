@@ -1,0 +1,362 @@
+#!/bin/sh
+
+# A name such as "file:x" or "bm:x" found in a directory listing is a file
+# name. It must never be read as a URL, which would act on a local file or on
+# the site of a bookmark instead. A URL which the user types keeps its meaning.
+#
+# The "server" is a directory behind a file: session. Every case has a fresh
+# tree of its own:
+#    remote/        the server
+#    a/b/work/      current local directory, with the files which must survive
+#    site/          what the bookmarks point to
+#    home/          HOME, so that bookmarks and rc files are the case's own
+# The work directory is deep enough for a ".." which is wrongly followed to
+# stay inside the temporary directory.
+
+lftp=$(cd ../src && pwd)/lftp
+[ -x "$lftp" ] || { echo "no lftp binary: $lftp"; exit 1; }
+
+# The cases run in other directories, so the module path must be absolute.
+if [ -n "$LFTP_MODULE_PATH" ]; then
+   path=
+   IFS=:
+   for dir in $LFTP_MODULE_PATH; do
+      [ -d "$dir" ] && path="$path${path:+:}$(cd "$dir" && pwd)"
+   done
+   unset IFS
+   LFTP_MODULE_PATH=$path
+   export LFTP_MODULE_PATH
+fi
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+LC_ALL=C	# the order of glob results
+export LC_ALL
+unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+failed=0
+
+new_case() {
+   name=$1
+   c=$tmp/$name
+   r=$c/remote
+   w=$c/a/b/work
+   s=$c/site
+   HOME=$c/home
+   export HOME
+   mkdir -p "$r" "$w" "$s" "$HOME" || exit 1
+}
+
+# file <path> <contents>: create a file and its directories.
+file() {
+   mkdir -p "$(dirname "$1")" && echo "$2" > "$1" || exit 1
+}
+
+# run <commands>: run lftp in the work directory.
+run() {
+   (cd "$w" && "$lftp" -c "$1") > "$c/out" 2>&1
+   status=$?
+}
+
+bad() {
+   echo "FAIL $name: $*"
+   failed=1
+}
+has() { # <path> <contents>
+   if [ ! -f "$1" ]; then bad "${1#"$c"/} is missing"
+   elif [ "$(cat "$1")" != "$2" ]; then bad "${1#"$c"/} holds '$(cat "$1")', not '$2'"
+   fi
+}
+gone() {
+   [ ! -e "$1" ] || bad "${1#"$c"/} still exists"
+}
+absent() {
+   [ ! -e "$1" ] || bad "${1#"$c"/} was created"
+}
+ok() {
+   [ "$status" = 0 ] || { bad "lftp exited with status $status"; cat "$c/out"; }
+}
+printed() { # <exact output>
+   [ "$(cat "$c/out")" = "$1" ] || { bad "wrong output:"; cat "$c/out"; }
+}
+
+# mrm *
+new_case mrm
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$w/victim" local
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; mrm *"
+ok
+has "$w/victim" local
+has "$s/x" site
+gone "$r/file:victim"
+gone "$r/bm:x"
+
+# mrm -r * : the server's plain files must not name local trees, nor the parent
+# directory
+new_case mrm-r
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$r/file:.." r3
+file "$w/victim/f" local
+file "$w/../kept" parent
+file "$s/x/f" site
+run "bookmark add x file:$s/x; open file:$r; mrm -r *"
+ok
+has "$w/victim/f" local
+has "$w/../kept" parent
+has "$s/x/f" site
+gone "$r/file:victim"
+gone "$r/bm:x"
+gone "$r/file:.."
+
+# nor the home directory
+new_case mrm-home
+file "$r/file:~" r1
+file "$HOME/kept" home
+run "open file:$r; mrm -r *"
+ok
+has "$HOME/kept" home
+gone "$r/file:~"
+
+# the same with directories
+new_case rm-r-dirs
+file "$r/file:victim/f" r1
+file "$r/bm:x/f" r2
+file "$w/victim/f" local
+file "$s/x/f" site
+run "bookmark add x file:$s/x; open file:$r; glob -a rm -r *"
+ok
+has "$w/victim/f" local
+has "$s/x/f" site
+gone "$r/file:victim"
+gone "$r/bm:x"
+
+# mrm */* and */*/*: the URL-like part is a directory on the server
+new_case mrm-deep
+file "$r/bm:x/f" r1
+file "$r/bm:x/sub/g" r2
+file "$r/file:d/h" r3
+file "$w/d/h" local
+file "$s/x/f" site-f
+file "$s/x/sub/g" site-g
+run "bookmark add x file:$s/x; open file:$r; mrm */*/* */h; mrm */f"
+ok
+has "$w/d/h" local
+has "$s/x/f" site-f
+has "$s/x/sub/g" site-g
+gone "$r/bm:x/f"
+gone "$r/bm:x/sub/g"
+gone "$r/file:d/h"
+
+# the name of a connection slot
+new_case slot
+file "$r/slot:y" r1
+file "$s/kept" site
+run "open file:$s; slot y; slot z; open file:$r; mrm -r *"
+ok
+has "$s/kept" site
+gone "$r/slot:y"
+
+# Only names which would be read as URLs are changed.
+new_case shown
+file "$r/-a:b" r1
+file "$r/a:b" r2
+file "$r/file:y" r3
+file "$r/a/file:x" r4
+file "$r/bm:x/sub/file" r5
+run "bookmark add x file:$s; open file:$r; glob echo *; glob echo */*; \
+   glob echo */*/*; glob echo ./*"
+ok
+printed "-a:b a:b ./file:y
+a/file:x
+./bm:x/sub/file
+./-a:b ./a:b ./file:y"
+
+# glob cat *
+new_case glob-cat
+file "$r/bm:x" r1
+file "$r/file:victim" r2
+file "$w/victim" local
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; glob cat *"
+ok
+printed "r1
+r2"
+
+# mget * keeps the server's names on disk
+new_case mget
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$w/victim" local
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; mget *"
+ok
+has "$w/file:victim" r1
+has "$w/bm:x" r2
+has "$w/victim" local
+has "$s/x" site
+
+# mget -E removes the sources on the server
+new_case mget-E
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$w/victim" local
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; mget -E *"
+ok
+has "$w/file:victim" r1
+has "$w/bm:x" r2
+has "$w/victim" local
+has "$s/x" site
+gone "$r/file:victim"
+gone "$r/bm:x"
+
+# mget -e removes the target first
+new_case mget-e
+file "$r/file:victim" r1
+file "$w/victim" local
+run "open file:$r; mget -e *"
+ok
+has "$w/file:victim" r1
+has "$w/victim" local
+
+# mget */* and */*/* into the current directory
+new_case mget-deep
+file "$r/bm:x/f" r1
+file "$r/bm:x/sub/g" r2
+file "$s/x/f" site-f
+file "$s/x/sub/g" site-g
+run "bookmark add x file:$s/x; open file:$r; mget */f */*/g"
+ok
+has "$w/f" r1
+has "$w/g" r2
+
+# mget -d creates the server's directories
+new_case mget-d
+file "$r/bm:x/f" r1
+file "$r/file:d/g" r2
+file "$s/x/f" site
+run "bookmark add x file:$s/x; open file:$r; mget -d */*"
+ok
+has "$w/bm:x/f" r1
+has "$w/file:d/g" r2
+absent "$w/d"
+has "$s/x/f" site
+
+# mput *: local files, for example left by a download
+new_case mput
+file "$w/file:secret" wanted1
+file "$w/secret" secret
+file "$w/bm:x" wanted2
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; mput *"
+ok
+has "$r/file:secret" wanted1
+has "$r/secret" secret
+has "$r/bm:x" wanted2
+
+# mput -E removes the local sources
+new_case mput-E
+file "$w/file:secret" wanted1
+file "$w/secret" secret
+file "$w/bm:x" wanted2
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; mput -E *:*"
+ok
+has "$r/file:secret" wanted1
+has "$r/bm:x" wanted2
+has "$w/secret" secret
+has "$s/x" site
+gone "$w/file:secret"
+gone "$w/bm:x"
+
+# get and put of a typed name with a directory part
+new_case get-put
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$w/victim" local
+file "$w/file:up" up
+file "$w/up" not-this
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; get -e ./file:victim ./bm:x; put ./file:up"
+ok
+has "$w/file:victim" r1
+has "$w/bm:x" r2
+has "$w/victim" local
+has "$s/x" site
+has "$r/file:up" up
+absent "$r/up"
+
+# mirror --scan-all-first makes the directories by their relative names
+new_case mirror-scan
+file "$r/bm:x/f" r1
+file "$r/file:d/g" r2
+run "bookmark add x file:$s/x; open file:$r; mirror --scan-all-first . out"
+ok
+has "$w/out/bm:x/f" r1
+has "$w/out/file:d/g" r2
+absent "$s/x"
+absent "$w/out/d"
+
+new_case mirror-R-scan
+file "$w/in/bm:x/f" l1
+file "$w/in/file:d/g" l2
+run "bookmark add x file:$s/x; open file:$r; mirror -R --scan-all-first in ."
+ok
+has "$r/bm:x/f" l1
+has "$r/file:d/g" l2
+absent "$s/x"
+absent "$r/d"
+
+# A bookmark which points at itself must not be looked up for a server's name:
+# doing so never ends.
+new_case self-bookmark
+file "$r/bm:self" r1
+run "bookmark add self bm:self; open file:$r; mirror . m; mirror --use-pget-n=2 . p; glob cat *; mget *; mrm *"
+ok
+has "$w/m/bm:self" r1
+has "$w/p/bm:self" r1
+has "$w/bm:self" r1
+gone "$r/bm:self"
+
+# A URL which the user typed keeps its meaning.
+new_case typed
+file "$r/file:x" r1
+file "$w/x" local
+file "$s/dir/a" a
+file "$s/dir/b" b
+mkdir "$w/got"
+run "bookmark add dir file:$s/dir; open file:$r; \
+   cat bm:dir/a; glob cat bm:dir/b; glob cat bm:dir/*; glob cat file:$s/dir/*"
+ok
+printed "a
+b
+a
+b
+a
+b"
+run "bookmark add dir file:$s/dir; open file:$r; mget -O got bm:dir/*; \
+   mget bm:dir/a; get file:$s/dir/b -o copy; get ./file:x -o copy2"
+ok
+has "$w/x" local
+has "$w/got/a" a
+has "$w/got/b" b
+has "$w/a" a
+has "$w/copy" b
+has "$w/copy2" r1
+
+# Two memory errors in what the cases above run, which only the sanitizer build
+# shows: "open" puts a "cd" in front of the commands which are left, and "glob"
+# copies an argument which has no wildcards.
+new_case memory
+run "open file:$r; echo x"
+ok
+printed x
+run "glob echo a"
+ok
+printed a
+
+exit $failed
