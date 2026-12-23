@@ -287,9 +287,9 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 ### Task 8: Milestone verification
 
-- [ ] All gates in one run by the controller.
-- [ ] Milestone review (opus/high) with the points under "Review Focus"; fix rounds until no Critical or Important finding is left.
-- [ ] Update `STATUS.md`; note new minor findings under "Carry Forward".
+- [x] All gates in one run by the controller.
+- [x] Milestone review (opus/high) with the points under "Review Focus"; fix rounds until no Critical or Important finding is left.
+- [x] Update `STATUS.md`; note new minor findings under "Carry Forward".
 
 ---
 
