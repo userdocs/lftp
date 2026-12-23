@@ -42,8 +42,8 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 3: `mirror --script` (topic 4; after Task 1)
 
-- [ ] One helper writes every script line. A line with a control character becomes a `#` note without the name and counts as an error. Progress messages show such characters as `?`.
-- [ ] Test: directory name and link text with a line break; the script run by `lftp -f` starts nothing.
+- [x] One helper writes every script line. A line with a control character becomes a `#` note without the name and counts as an error. Progress messages show such characters as `?`.
+- [x] Test: directory name and link text with a line break; the script run by `lftp -f` starts nothing.
 
 ### Task 4: Linked target directory in `mirror -R` (topic 1b; after Task 3)
 
