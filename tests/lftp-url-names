@@ -35,6 +35,8 @@ tmp=$(cd "$tmp" && pwd -P)
 LC_ALL=C	# the order of glob results
 export LC_ALL
 unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+unset http_proxy no_proxy
+norc=
 failed=0
 
 new_case() {
@@ -53,9 +55,9 @@ file() {
    mkdir -p "$(dirname "$1")" && echo "$2" > "$1" || exit 1
 }
 
-# run <commands>: run lftp in the work directory.
+# run <commands>: run lftp in the work directory. $norc may hold "--norc".
 run() {
-   (cd "$w" && "$lftp" -c "$1") > "$c/out" 2>&1
+   (cd "$w" && "$lftp" $norc -c "$1") > "$c/out" 2>&1
    status=$?
 }
 
@@ -348,15 +350,168 @@ has "$w/a" a
 has "$w/copy" b
 has "$w/copy2" r1
 
+# get1 names its target after the source when there is no -o.
+new_case get1
+file "$r/file:victim" r1
+file "$r/bm:x" r2
+file "$r/file:other" r3
+file "$w/victim" local
+file "$w/other" local2
+file "$s/x" site
+run "bookmark add x file:$s/x; open file:$r; get1 ./file:victim; get1 ./bm:x; \
+   get1 file:$r/file:other"
+ok
+has "$w/file:victim" r1
+has "$w/bm:x" r2
+has "$w/file:other" r3
+has "$w/victim" local
+has "$w/other" local2
+has "$s/x" site
+
+new_case get1-glob
+file "$r/file:victim" r1
+file "$w/victim" local
+run "open file:$r; glob get1 *"
+ok
+has "$w/file:victim" r1
+has "$w/victim" local
+
+# mirror makes the target of a directory which it cannot enter. The server here
+# is a FISH one made of the local shell, which refuses to enter "locked".
+new_case mirror-locked
+file "$r/bm:x/locked/f" r1
+file "$s/x/f" site
+cat > "$c/server" <<'END'
+{
+   echo 'cd() { case $1 in *locked) echo refused;; *) command cd "$@";; esac; }'
+   echo 'echo FISH:'
+   cat
+} | sh
+END
+run "bookmark add x file:$s/x; set net:max-retries 1; \
+   set fish:connect-program 'sh $c/server'; open fish://server; cd $r; \
+   mirror --depth-first ./bm:x"
+grep refused "$c/out" >/dev/null || { bad "the server did not refuse cd:"; cat "$c/out"; }
+absent "$s/x/locked"
+
+# Completion on a terminal, which "script" provides. type_keys <keystrokes>: \t
+# asks for completion, \n ends a line.
+type_keys() {
+   (cd "$w" && printf '%b' "$1"'exit\n' |
+      SHELL=/bin/sh TERM=dumb timeout 60 script -qec "'$lftp' --norc" /dev/null) \
+      > "$c/out" 2>&1
+   status=$?
+}
+
+new_case tab-remote
+file "$r/file:victim" r1
+file "$w/victim" local
+type_keys "open file:$r\ncat fil\t> got\n"
+ok
+has "$w/got" r1
+
+# With several matches the common prefix is inserted. "bm:" is not a URL, but
+# becomes one with the next letter.
+new_case tab-remote-prefix
+file "$r/bm:a" r1
+file "$r/bm:b" r2
+file "$s/a" site
+type_keys "bookmark add a file:$s/a\nopen file:$r\ncat b\ta > got\n"
+ok
+has "$w/got" r1
+
+# A prefix which cannot become a URL stays as it is.
+new_case tab-remote-short-prefix
+file "$r/file:x" r1
+file "$r/filea" r2
+type_keys "open file:$r\ncat fil\ta > got\n"
+ok
+has "$w/got" r2
+
+new_case tab-put
+file "$w/file:up" up
+file "$w/up" not-this
+type_keys "open file:$r\nput fil\t\n"
+ok
+has "$r/file:up" up
+absent "$r/up"
+
+new_case tab-put-prefix
+file "$w/bm:a" l1
+file "$w/bm:b" l2
+file "$s/a" site
+type_keys "bookmark add a file:$s/a\nopen file:$r\nput b\ta\n"
+ok
+has "$r/bm:a" l1
+absent "$r/a"
+
+# The target directory of get, and lcd, "!" and source, whose arguments are not
+# URLs, but must still get a name which works.
+new_case tab-local-dir
+file "$r/f" r1
+mkdir "$w/file:d"
+type_keys "open file:$r\nget -O fil\t f\n"
+ok
+has "$w/file:d/f" r1
+absent "$w/d"
+
+new_case tab-local-other
+file "$w/file:d/g" g
+file "$w/file:cmds" 'echo sourced > sourced'
+type_keys "source fil\tc\t\n!cat fil\tc\t > shown\nlcd fil\t\necho here > here\n"
+ok
+has "$w/sourced" sourced
+has "$w/shown" 'echo sourced > sourced'
+has "$w/file:d/here" here
+
 # Two memory errors in what the cases above run, which only the sanitizer build
 # shows: "open" puts a "cd" in front of the commands which are left, and "glob"
-# copies an argument which has no wildcards.
+# copies an argument which has no wildcards. Without the rc files the buffer of
+# the commands is small.
 new_case memory
+norc=--norc
 run "open file:$r; echo x"
 ok
 printed x
 run "glob echo a"
 ok
 printed a
+norc=
+
+# A server reaches the first of the two: its redirect of "cd" puts "open" and an
+# address of the length which it likes in front of the commands.
+new_case memory-redirect
+cat > "$c/server.pl" <<'END'
+use IO::Socket::INET;
+my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',Listen=>5) or die "listen: $!";
+my $port=$s->sockport;
+open(F,'>',"$ARGV[0].new") && print(F $port) && close(F) or die;
+rename("$ARGV[0].new",$ARGV[0]) or die;
+alarm 60;	# do not stay behind
+while(my $c=$s->accept) {
+   while(defined(my $request=<$c>)) {
+      while(defined(my $line=<$c>)) { last if $line=~/^\r?\n$/; }
+      my $reply="200 OK\r\n";
+      $reply="301 Moved\r\nLocation: http://127.0.0.1:$port/".('n' x 40)."/\r\n"
+	 if $request=~m{ /moved};
+      print $c "HTTP/1.1 ${reply}Content-Length: 0\r\n\r\n";
+   }
+}
+END
+perl "$c/server.pl" "$c/port" &
+server=$!
+tries=0
+while [ ! -f "$c/port" ] && kill -0 $server 2>/dev/null && [ $tries -lt 100 ]; do
+   sleep 0.1
+   tries=$((tries+1))
+done
+norc=--norc
+run "set net:max-retries 1; open http://127.0.0.1:$(cat "$c/port")/moved/; echo x"
+norc=
+kill $server
+wait $server 2>/dev/null
+ok
+grep redirection "$c/out" >/dev/null && grep '^x$' "$c/out" >/dev/null ||
+   { bad "no redirect, or the next command did not run:"; cat "$c/out"; }
 
 exit $failed
