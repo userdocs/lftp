@@ -850,6 +850,10 @@ void Http::SendRequest(const char *connection,const char *f)
       {
 	 SendMethod("MOVE",efile);
 	 Send("Destination: %s\r\n",GetFileURL(file1).get());
+	 // Without the header a server replaces an existing target (RFC 4918).
+	 // Only the API guards a target; the command line never does.
+	 if(TargetGuard()==GUARD_ABSENT)
+	    Send("Overwrite: F\r\n");
       }
    }
    if(proxy && !https)

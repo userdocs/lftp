@@ -321,9 +321,15 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
          // Only the guard on a target answers with this. Read before the text is redacted: a
          // password may be a part of it.
          const bool exists = res == FileAccess::NO_ACCESS && strstr(fa->StrError(res), LFTP_TARGET_REFUSED);
+         // An HTTP server answers 412 to a MOVE with "Overwrite: F" when the target is there,
+         // its one condition. The status is behind the first ": " of the text.
+         const char *status = res == FileAccess::NO_ACCESS ? strstr(fa->StrError(res), ": ") : 0;
+         const bool refused_move = status && !strncmp(status + 2, "412 ", 4) && is_http_family(fa->GetProto())
+                                   && fa->TargetGuard() == FileAccess::GUARD_ABSENT;
          api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
-         last_error = ApiStatus::Error(exists ? LFTP_API_ERR_CONFLICT : api_map_access_error(res),
-                                       text.get() && *text.get() ? text.get() : "the change failed");
+         last_error = ApiStatus::Error(exists || refused_move ? LFTP_API_ERR_CONFLICT : api_map_access_error(res),
+                                       refused_move ? "the target exists"
+                                       : text.get() && *text.get() ? text.get() : "the change failed");
          fa->Close();
          state = FAILED;
          *error = last_error;

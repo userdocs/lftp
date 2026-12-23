@@ -5039,6 +5039,149 @@ static int finish_change(RemoteFixture &f, FileAccess *fa, const char *from, con
    return res;
 }
 
+// An index that hides the target, and a server that answers 404 for "name/" and 403 for
+// "name": the lookups take it for absent. The MOVE of mv and mmv without overwrite says
+// so to the server, which keeps the file. via: 0 direct, 1 through a proxy, 2 hftp.
+static void http_hidden_target_case(int via)
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "a");
+   srv.tree.AddFile("/pub/b.txt", "b");
+   srv.tree.AddFile("/pub/c.txt", "c");
+   srv.tree.AddFile("/pub/.secret", "keep");
+   srv.Hide("/pub/.secret");
+   srv.FailBare("/pub/.secret", 403);
+   srv.tree.AddFile("/pub/m/x", "x");
+   srv.tree.AddFile("/pub/dest/x", "keep");
+   srv.Hide("/pub/dest/x");
+   srv.FailBare("/pub/dest/x", 403);
+   xstring proxy;
+   http_url(srv, "", "", proxy);
+   if(via == 1)
+      assert(ResMgr::Set("http:proxy", 0, proxy) == 0);
+   if(via == 2) {
+      assert(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+      assert(ResMgr::Set("hftp:use-type", 0, "no") == 0);
+   }
+   {
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid;
+      if(via == 0)
+         http_url(srv, "", "/pub/", url);
+      else
+         url.set(via == 1 ? "http://example.test/pub/" : "hftp://example.test/pub/");
+      open_session(f, url, sid);
+
+      MutCall c = m_mv(f, sid, "a.txt", ".secret");
+      CHECK_CALL("mv onto a hidden file", c, c.failed_with(LFTP_API_ERR_CONFLICT));
+      CHECK(strstr(S(c.op.error_message), "exists") != 0);
+      CHECK(srv.Saw("MOVE ") && srv.Saw("\r\nOverwrite: F\r\n"));
+      CHECK(srv.tree.Has("/pub/a.txt") && !strcmp(srv.tree.Find("/pub/.secret")->content.get(), "keep"));
+
+      ScanRun r;
+      s_mmv(f, sid, r, "m/x*", "dest");
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_CONFLICT, 0, 1));
+      CHECK(has_error(r, "m/x", LFTP_API_ERR_CONFLICT));
+      CHECK(srv.tree.Has("/pub/m/x") && !strcmp(srv.tree.Find("/pub/dest/x")->content.get(), "keep"));
+
+      // another refusal of the MOVE is not "exists"
+      c = m_mv(f, sid, "missing", "fresh");
+      CHECK_CALL("mv of nothing", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+
+      // and with a name that is not there the same call goes through
+      c = m_mv(f, sid, "c.txt", "fresh");
+      CHECK_CALL("mv to a fresh name", c, c.done());
+      CHECK(srv.tree.Has("/pub/fresh"));
+
+      // with overwrite the MOVE says nothing: the server's default replaces
+      const int refusing = srv.Count("\r\nOverwrite: ");
+      const int moves = srv.Count("MOVE ");
+      c = m_mv(f, sid, "a.txt", "b.txt", true);
+      CHECK_CALL("mv overwrite", c, c.done());
+      s_mmv(f, sid, r, "m/x*", "dest", true);
+      CHECK_RUN(r, run_done(r, 1));
+      CHECK(srv.Count("MOVE ") == moves + 2 && srv.Count("\r\nOverwrite: ") == refusing);
+      CHECK(!strcmp(srv.tree.Find("/pub/b.txt")->content.get(), "a"));
+      close_session(f, sid);
+   }
+   assert(ResMgr::Set("http:proxy", 0, "") == 0);
+   assert(ResMgr::Set("hftp:proxy", 0, "") == 0);
+   assert(ResMgr::Set("hftp:use-type", 0, "yes") == 0);
+}
+
+static void test_http_mv_hidden_target()
+{
+   for(int via = 0; via < 3; via++)
+      http_hidden_target_case(via);
+}
+
+// The last MOVE that the server got, request line and headers.
+static void last_move(const MockHttpServer &srv, xstring &out)
+{
+   const char *at = 0;
+   for(const char *p = srv.log.get(); p && (p = strstr(p, "MOVE ")) != 0; p++)
+      at = p;
+   CHECK(at != 0);
+   const char *end = at ? strstr(at, "\r\n\r\n") : 0;
+   CHECK(end != 0);
+   if(end)
+      out.nset(at, static_cast<int>(end - at) + 4);
+}
+
+// The command line never guards a target: the MOVE of its sessions has the bytes it
+// always had, and a guarded one differs by the one header. via: as above.
+static void http_move_bytes_case(int via)
+{
+   MockHttpServer srv;
+   xstring proxy, port;
+   http_url(srv, "", "", proxy);
+   port.setf("%d", srv.Port());
+   if(via == 1)
+      assert(ResMgr::Set("http:proxy", 0, proxy) == 0);
+   if(via == 2) {
+      assert(ResMgr::Set("hftp:proxy", 0, proxy) == 0);
+      assert(ResMgr::Set("hftp:use-type", 0, "no") == 0);
+   }
+   {
+      RemoteFixture f;
+      f.servers.http = &srv;
+      SMTaskRef<FileAccess> fa(via == 0 ? FileAccess::New("http", "127.0.0.1", port)
+                                        : FileAccess::New(via == 1 ? "http" : "hftp", "example.test"));
+      CHECK(fa.get() != 0);
+      CHECK(fa->TargetGuard() == FileAccess::GUARD_NONE);
+      static const FileAccess::target_guard_t guards[] =
+         { FileAccess::GUARD_NONE, FileAccess::GUARD_PLAIN_FILE, FileAccess::GUARD_ABSENT };
+      xstring sent[3];
+      for(int i = 0; i < 3; i++) {
+         srv.tree.AddFile("/pub/from", "x");
+         fa->GuardTarget(guards[i]);
+         CHECK(finish_change(f, fa.get_non_const(), "/pub/from", "/pub/to", FileAccess::RENAME) == FileAccess::OK);
+         last_move(srv, sent[i]);
+         srv.tree.Remove("/pub/to");
+      }
+      CHECK(sent[0].length() > 0 && !strstr(sent[0].get(), "Overwrite"));
+      CHECK(!strcmp(sent[1].get(), sent[0].get()));
+      const char *header = strstr(sent[2].get(), "Overwrite: F\r\n");
+      CHECK(header != 0);
+      if(header) {
+         xstring rest;
+         rest.nset(sent[2].get(), static_cast<int>(header - sent[2].get()));
+         rest.append(header + strlen("Overwrite: F\r\n"));
+         CHECK(!strcmp(rest.get(), sent[0].get()));
+      }
+   }
+   assert(ResMgr::Set("http:proxy", 0, "") == 0);
+   assert(ResMgr::Set("hftp:proxy", 0, "") == 0);
+   assert(ResMgr::Set("hftp:use-type", 0, "yes") == 0);
+}
+
+static void test_http_move_bytes()
+{
+   for(int via = 0; via < 3; via++)
+      http_move_bytes_case(via);
+}
+
 static void finish_list(RemoteFixture &f, ListInfo *li)
 {
    for(int i = 0; i < PUMP_LIMIT && !li->Done(); i++)
@@ -9913,6 +10056,8 @@ int main(int argc, char **argv)
    RUN(test_http_delete_is_not_recursive);
    RUN(test_http_index_is_a_hint);
    RUN(test_http_change_reports_server_error);
+   RUN(test_http_mv_hidden_target);
+   RUN(test_http_move_bytes);
    RUN(test_http_rm_unlisted_collection_message);
    RUN(test_remote_chmod_refuses_symlinks);
    RUN(test_remote_ln_keeps_link_text);

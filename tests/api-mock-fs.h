@@ -446,7 +446,8 @@ class MockHttpServer {
       xstring_c path;
       int code;
       bool get_only;
-      Failure() : code(500), get_only(false) {}
+      bool bare_only;
+      Failure() : code(500), get_only(false), bare_only(false) {}
    };
 
    int listen_fd;
@@ -518,6 +519,7 @@ class MockHttpServer {
       case 404: return "Not Found";
       case 405: return "Method Not Allowed";
       case 409: return "Conflict";
+      case 412: return "Precondition Failed";
       case 416: return "Requested Range Not Satisfiable";
       case 500: return "Internal Server Error";
       default: return "Status";
@@ -620,10 +622,11 @@ class MockHttpServer {
       needle.setf("\r\nAuthorization: Basic %s\r\n", token.get());
       return strstr(headers.get(), needle.get()) != 0;
    }
-   const Failure *FindFailure(const char *path, bool head) const
+   const Failure *FindFailure(const char *path, bool head, bool slash) const
    {
       for(int i = 0; i < failures.count(); i++) {
-         if(!strcmp(failures[i]->path.get(), path) && !(failures[i]->get_only && head))
+         if(!strcmp(failures[i]->path.get(), path) && !(failures[i]->get_only && head)
+            && !(failures[i]->bare_only && slash))
             return failures[i].get();
       }
       return 0;
@@ -666,6 +669,12 @@ class MockHttpServer {
       }
       xstring path;
       path.set(url::decode(target.get()).get());
+      // hftp names the root of the FTP server "/%2F".
+      if(scheme_len == 6 && !strncmp(path.get(), "//", 2)) {
+         xstring from_root;
+         from_root.set(path.get() + 1);
+         path.set(from_root.get());
+      }
       const bool head = !strcmp(method.get(), "HEAD");
 
       if(!Authorized(raw)) {
@@ -689,7 +698,7 @@ class MockHttpServer {
             Drop(c);
             return;
          }
-         const Failure *fail = FindFailure(plain.get(), head);
+         const Failure *fail = FindFailure(plain.get(), head, path.last_char() == '/');
          if(fail) {
             Answer(c, fail->code, "", "text/plain", "refused", head);
             return;
@@ -781,10 +790,21 @@ class MockHttpServer {
          const char *slash = after ? strchr(after + 3, '/') : 0;
          xstring to;
          to.set(url::decode(slash ? slash : "/").get());
+         // ("hftp://" there: lftp writes its own scheme into the header)
+         if((!strncmp(d.get(), "ftp://", 6) || !strncmp(d.get(), "hftp://", 7)) && !strncmp(to.get(), "//", 2)) {
+            xstring from_root;
+            from_root.set(to.get() + 1);
+            to.set(from_root.get());
+         }
          while(to.length() > 1 && to.last_char() == '/')
             to.truncate(to.length() - 1);
-         // WebDAV: without "Overwrite: F" an existing target is deleted first, a collection with all below it
-         if(tree.Find(plain) && tree.Find(to) && !strstr(raw.get(), "\r\nOverwrite: F\r\n")) {
+         // WebDAV: without "Overwrite: F" an existing target is deleted first, a collection with all below it;
+         // with it the request fails (RFC 4918).
+         if(tree.Find(plain) && tree.Find(to)) {
+            if(strstr(raw.get(), "\r\nOverwrite: F\r\n")) {
+               Answer(c, 412, "", "text/plain", "", false);
+               return;
+            }
             if(tree.IsDir(to))
                RemoveTree(to);
             else
@@ -932,6 +952,13 @@ public:
       x->code = code;
       x->get_only = get_only;
       failures.append(x);
+   }
+   // As Fail(), but only for the name without a trailing slash: "name/" is answered
+   // as if there were no failure.
+   void FailBare(const char *path, int code)
+   {
+      Fail(path, code);
+      failures[failures.count() - 1]->bare_only = true;
    }
    // GET and HEAD of `path`, with or without a trailing slash, get no answer: the
    // server closes the connection instead.
