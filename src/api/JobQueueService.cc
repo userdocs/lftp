@@ -257,6 +257,7 @@ void JobQueueService::Publish(ApiEventType type, const Rec *r, const char *text)
    e.subject_id.set(r->info.id);
    e.text.set(text);
    const ApiJobInfo &i = r->info;
+   e.job_type.set(i.type);
    e.bytes_done = i.bytes_done;
    e.bytes_total = i.bytes_total;
    e.rate_bps = i.rate_bps;

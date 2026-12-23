@@ -4203,7 +4203,7 @@ static event_read read_events(lftp_api_ctx_t *ctx, unsigned long long after, uns
           == LFTP_API_OK);
    assert((r.count > 0) == (r.events != 0));
    for(size_t i = 0; i < r.count; i++)
-      assert(r.events[i].subject_id != 0 && r.events[i].text != 0);
+      assert(r.events[i].subject_id != 0 && r.events[i].text != 0 && r.events[i].job_type != 0);
    return r;
 }
 
@@ -4213,9 +4213,10 @@ static void free_events(event_read &r)
 }
 
 static void check_event(const lftp_api_event_t &e, lftp_api_event_type_t type, const char *subject,
-                        const char *text)
+                        const char *text, const char *job_type = "")
 {
    assert(e.type == type && !strcmp(e.subject_id, subject) && !strcmp(e.text, text));
+   assert(!strcmp(e.job_type, job_type));
 }
 
 // A read that is refused: every output is zeroed.
@@ -4296,7 +4297,7 @@ static void test_m4_event_refusals()
    add_item(ctx, qid, sleep_action(0), -1, id, sizeof(id));
    r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
    assert(r.count == 1 && r.next == 1);
-   check_event(r.events[0], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s");
+   check_event(r.events[0], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s", "sleep");
    free_events(r);
    assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_ALL, 10000) == LFTP_API_OK);
 
@@ -4326,7 +4327,7 @@ static void test_m4_event_life()
    assert(all.count == 4 && all.next == 4 && all.lost == 0);
    check_event(all.events[0], LFTP_API_EVENT_QUEUE_UPDATED, qid, "created");
    check_event(all.events[1], LFTP_API_EVENT_SETTING_CHANGED, "net:timeout", "");
-   check_event(all.events[2], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s");
+   check_event(all.events[2], LFTP_API_EVENT_JOB_CREATED, id, "sleep 0s", "sleep");
    check_event(all.events[3], LFTP_API_EVENT_QUEUE_UPDATED, qid, "item_added");
    for(size_t i = 0; i < all.count; i++) {
       const lftp_api_event_t &e = all.events[i];
@@ -4354,10 +4355,10 @@ static void test_m4_event_life()
    r = read_events(ctx, all.next, LFTP_API_EVENT_ALL, 0);
    assert(r.count == 5 && r.next == 9 && r.lost == 0);
    check_event(r.events[0], LFTP_API_EVENT_QUEUE_UPDATED, qid, "started");
-   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running");
+   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running", "sleep");
    check_event(r.events[2], LFTP_API_EVENT_QUEUE_UPDATED, qid, "item_removed");
-   check_event(r.events[3], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "done");
-   check_event(r.events[4], LFTP_API_EVENT_JOB_COMPLETED, id, "");
+   check_event(r.events[3], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "done", "sleep");
+   check_event(r.events[4], LFTP_API_EVENT_JOB_COMPLETED, id, "", "sleep");
    free_events(r);
 
    // disable drops what is stored; the numbers go on
@@ -4404,9 +4405,9 @@ static void test_m4_event_failed_job()
    assert(job->state == LFTP_API_JOB_FAILED);
    event_read r = read_events(ctx, 0, LFTP_API_EVENT_ALL, 0);
    assert(r.count == 3 && r.lost == 0);
-   check_event(r.events[0], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running");
-   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "failed");
-   check_event(r.events[2], LFTP_API_EVENT_JOB_FAILED, id, job->error_message);
+   check_event(r.events[0], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "running", "fs.mkdir");
+   check_event(r.events[1], LFTP_API_EVENT_JOB_STATE_CHANGED, id, "failed", "fs.mkdir");
+   check_event(r.events[2], LFTP_API_EVENT_JOB_FAILED, id, job->error_message, "fs.mkdir");
    assert(r.events[2].items_done == 1 && r.events[2].items_total == -1);
    free_events(r);
    lftp_api_job_free(job);

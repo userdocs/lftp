@@ -46,6 +46,7 @@ struct ApiEvent {
    long long time_ms;            // set by Publish(): wall clock, ms since the epoch
    xstring_c subject_id;         // job, queue or session id, or the setting's name
    xstring_c text;               // state name or error text; already redacted by the publisher
+   xstring_c job_type;           // of a job event: the record's type; else empty
    long long bytes_done, bytes_total, rate_bps, eta_sec, items_done, items_total;   // -1: unknown
 
    ApiEvent();

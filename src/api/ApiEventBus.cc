@@ -44,6 +44,7 @@ ApiEvent::ApiEvent(const ApiEvent &other)
      time_ms(other.time_ms),
      subject_id(other.subject_id.get()),
      text(other.text.get()),
+     job_type(other.job_type.get()),
      bytes_done(other.bytes_done),
      bytes_total(other.bytes_total),
      rate_bps(other.rate_bps),
@@ -61,6 +62,7 @@ ApiEvent &ApiEvent::operator=(const ApiEvent &other)
       time_ms = other.time_ms;
       subject_id.set(other.subject_id.get());
       text.set(other.text.get());
+      job_type.set(other.job_type.get());
       bytes_done = other.bytes_done;
       bytes_total = other.bytes_total;
       rate_bps = other.rate_bps;
@@ -171,6 +173,7 @@ void ApiEventBus::Publish(const ApiEvent &e)
    n->ev.time_ms = wall_clock_ms();
    api_set_cut(n->ev.subject_id, api_nz(e.subject_id.get()), MAX_SUBJECT);
    api_set_cut(n->ev.text, api_nz(e.text.get()), MAX_TEXT);
+   api_set_cut(n->ev.job_type, api_nz(e.job_type.get()), MAX_SUBJECT);
    n->ev.bytes_done = e.bytes_done;
    n->ev.bytes_total = e.bytes_total;
    n->ev.rate_bps = e.rate_bps;
@@ -178,7 +181,7 @@ void ApiEventBus::Publish(const ApiEvent &e)
    n->ev.items_done = e.items_done;
    n->ev.items_total = e.items_total;
    n->bytes = static_cast<long long>(sizeof(ApiEvent)) + static_cast<long long>(n->ev.subject_id.length())
-              + static_cast<long long>(n->ev.text.length()) + 2;
+              + static_cast<long long>(n->ev.text.length()) + static_cast<long long>(n->ev.job_type.length()) + 3;
 
    xmap<Node *> *once = OnePerSubject(n->ev.type);
    if(once) {

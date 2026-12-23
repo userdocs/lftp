@@ -188,7 +188,7 @@ static void test_eviction_and_disable()
 
 static void test_bytes_and_cuts()
 {
-   const long long one = sizeof(ApiEvent) + 2 + 1001;
+   const long long one = sizeof(ApiEvent) + 3 + 1001;
    ApiEventBus bus(100, 3 * one);
    CHECK(bus.Enable(API_EVENT_ALL).ok());
    char text[3000];
@@ -199,6 +199,21 @@ static void test_bytes_and_cuts()
    CHECK(bus.Count() == 3 && bus.BytesInUse() == 3 * one);
    ReadResult r(bus, 0);
    CHECK(r.lost == 2 && r.ev[0]->seq == 3);
+
+   // the job's type is stored, copied and counted
+   ApiEventBus typed;
+   CHECK(typed.Enable(API_EVENT_ALL).ok());
+   ApiEvent e;
+   e.type = API_EVENT_JOB_CREATED;
+   e.subject_id.set("j");
+   e.text.set("label");
+   e.job_type.set("fs.mkdir");
+   ApiEvent assigned;
+   assigned = ApiEvent(e);
+   typed.Publish(assigned);
+   CHECK(typed.BytesInUse() == static_cast<long long>(sizeof(ApiEvent)) + 2 + 6 + 9);
+   ReadResult t(typed, 0);
+   CHECK(t.ev.count() == 1 && t.ev[0]->job_type.eq("fs.mkdir") && t.ev[0]->text.eq("label"));
 
    // one event always fits
    ApiEventBus tiny(0, 0);
@@ -392,7 +407,7 @@ static void test_random_against_model()
          if(!(mask & m.type))
             continue;
          m.seq = ++seq;
-         m.bytes = static_cast<long long>(sizeof(ApiEvent)) + m.subject + 2 + len + 1;
+         m.bytes = static_cast<long long>(sizeof(ApiEvent)) + m.subject + 2 + len + 1 + 1;
          const bool one_per_subject = m.type == API_EVENT_JOB_PROGRESS || m.type == API_EVENT_SETTING_CHANGED;
          for(int i = 0; i < n && one_per_subject; i++) {
             if(stored[i].type == m.type && stored[i].subject == m.subject) {
@@ -2183,6 +2198,29 @@ static void test_job_events()
    CHECK(r.ev[3]->bytes_total == -1 && r.ev[3]->rate_bps == -1 && r.ev[3]->eta_sec == -1);
 }
 
+// Every event of a job names the job's type; the others have "".
+static void test_events_name_the_job_type()
+{
+   JobFx f;
+   CHECK(f.events.Enable(API_EVENT_ALL).ok());
+   xstring rm, failed, sleep;
+   f.Rm("f1", rm);
+   (void)f.Wait(rm);
+   f.Rm("nothing", failed);
+   (void)f.Wait(failed);
+   f.Sleep(0, sleep);
+   ApiQueueInfo queue;
+   CHECK(f.jobs.CreateQueue("q", 1, false, &queue).ok());
+   ReadResult r(f.events, 0);
+   CHECK(r.ev.count() == 13);
+   for(int i = 0; i < r.ev.count(); i++) {
+      const ApiEvent &e = *r.ev[i];
+      const char *want = e.type == API_EVENT_QUEUE_UPDATED ? ""
+                         : !strcmp(S(e.subject_id), sleep) ? "sleep" : "fs.rm";
+      CHECK(!strcmp(S(e.job_type), want));
+   }
+}
+
 static void add_remote_files(MockFtpServer &srv)
 {
    static const char *const names[] = { "x", "y", "z" };
@@ -2290,6 +2328,7 @@ static void test_progress_events()
    wait_items(f, id, 1);
    ReadResult first(f.events, f.cursor);
    CHECK(first.ev.count() == 1 && first.ev[0]->type == API_EVENT_JOB_PROGRESS);
+   CHECK(!strcmp(S(first.ev[0]->job_type), "fs.rm"));
    CHECK(first.ev[0]->items_done == 1 && first.ev[0]->items_total == -1 && first.ev[0]->bytes_done == -1);
    f.cursor = first.next;
    // within the interval: held back, with a deadline for it
@@ -7000,6 +7039,7 @@ int main(int argc, char **argv)
    test_a_later_start_checks_again();
    test_the_end_wins_over_kill_and_suspend();
    test_job_events();
+   test_events_name_the_job_type();
    test_suspend_and_kill_with_a_request_in_flight();
    test_progress_events();
    test_a_new_progress_interval_counts_at_once();

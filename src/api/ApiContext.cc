@@ -382,6 +382,7 @@ void fill_c(const ApiEvent &src, lftp_api_event_t *dst)
    dst->time_ms = src.time_ms;
    dst->subject_id = dup_text(src.subject_id);
    dst->text = dup_text(src.text);
+   dst->job_type = dup_text(src.job_type);
    dst->bytes_done = src.bytes_done;
    dst->bytes_total = src.bytes_total;
    dst->rate_bps = src.rate_bps;
@@ -394,6 +395,7 @@ void clear_c(lftp_api_event_t *item)
 {
    free_text(item->subject_id);
    free_text(item->text);
+   free_text(item->job_type);
 }
 
 // Shared marshalling of one object or one array into a caller-owned C copy.

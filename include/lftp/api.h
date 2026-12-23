@@ -92,7 +92,8 @@ typedef struct lftp_api_system_info {
    int allow_tls_trust_mutation;
    int allow_host_exec;
    int active_sm_tasks;
-   int active_jobs;
+   int active_jobs;               /* jobs of lftp's command line only; the API's
+                                     own are in lftp_api_job_list() */
    int debug_level;
 } lftp_api_system_info_t;
 
@@ -109,7 +110,10 @@ lftp_api_err_t lftp_api_policy_clear_allowed_local_dirs(lftp_api_ctx_t *ctx);
 lftp_api_err_t lftp_api_policy_add_allowed_local_dir(lftp_api_ctx_t *ctx, const char *dir_path);
 void lftp_api_ctx_seal(lftp_api_ctx_t *ctx);
 
-/* Non-blocking cooperative SMTask stepping */
+/* Advances the context by one round of cooperative SMTask stepping, without
+ * blocking. Returns the number of lftp's internal tasks, -1 for a NULL ctx.
+ * 0 does not mean that nothing is pending: jobs, queue items, schedules and
+ * operations are not tasks. */
 int lftp_api_ctx_step(lftp_api_ctx_t *ctx);
 
 /* System & diagnostics (ver, capabilities, tasks, debug level) */
@@ -1371,7 +1375,8 @@ void lftp_api_schedule_array_free(lftp_api_schedule_t *items, size_t count);
  * A number is -1 where the table names none and where it is unknown. A job's
  * numbers are bytes_done, bytes_total, rate_bps, eta_sec and items_done, which
  * is items_ok + items_failed of a file system job. time_ms is in milliseconds
- * since the Epoch. Text holds no password.
+ * since the Epoch. Text holds no password. job_type is the job's type in the
+ * five JOB_ events, as lftp_api_job_t.type gives it, and "" in the others.
  *
  * Jobs: a new job gives job.created, and each later change of its state gives
  * job.state_changed; DONE adds job.completed and FAILED adds job.failed after
@@ -1488,6 +1493,7 @@ typedef struct lftp_api_event {
    long long time_ms;
    const char *subject_id;
    const char *text;
+   const char *job_type;          /* of a job event: as lftp_api_job_t.type; else "" */
    long long bytes_done;
    long long bytes_total;
    long long rate_bps;
