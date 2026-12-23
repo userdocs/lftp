@@ -205,6 +205,66 @@ omitted "$c/log" 2
 grep "Transferring file" "$c/out" > /dev/null || bad "no progress on /dev/stdout"
 grep "^!" "$c/out" > /dev/null && bad "/dev/stdout: a name with a line break was printed"
 
+# What mirror writes to the script's stream besides the script are comments:
+# a name needs no control character to be a command there.
+# comments_only <output>: every line is a command of the script or a comment.
+comments_only() {
+   if grep -Ev '^(#|(mkdir|get|pget|shell|ln|rm|rmdir|chmod) |mirror-(ok|failed)$)' "$1"
+   then bad "lines which are neither commands of the script nor comments"
+   fi
+}
+said() { # <start of a message> <output>
+   grep "^# $1" "$2" > /dev/null || bad "no '# $1' in the output"
+}
+semi='a;!touch pwned-semi #'
+
+new_case comments
+file "$r/$semi/f" semi
+file "$r/ok/f" fine
+ln -s "x;!touch pwned-link #" "$r/link" || exit 1
+mkdir -p "$w/out/old;!touch pwned-old #" "$w/out2/old;!touch pwned-old #" || exit 1
+# an interactive lftp prints the final statistics
+run "set cmd:interactive yes; mirror -vvv -e --script=- file:$r $w/out && echo mirror-ok"
+cp "$c/out" "$c/script"
+comments_only "$c/script"
+said "Transferring file \`$semi/f'" "$c/script"
+said "Removing old directory \`old;" "$c/script"
+said "New: " "$c/script"
+run_script "$c/script"
+has "$w/out/ok/f" fine
+# The same with a transfer. --parallel: mirror --loop stalls without it.
+run "set cmd:interactive yes; mirror -vvv -e --loop --parallel=3 --log=- file:$r $w/out2 && echo mirror-ok"
+cp "$c/out" "$c/log"
+comments_only "$c/log"
+said "Making symbolic link \`link' to \`x;" "$c/log"
+said "Finished " "$c/log"
+said "New: " "$c/log"
+said "Retrying mirror" "$c/log"
+run_script "$c/log"
+has "$w/out2/$semi/f" semi
+# A name of standard output is the same stream.
+(cd "$w" && "$lftp" -c "mirror -vvv --script=/dev/stdout file:$r $w/out3") 2> "$c/err" |
+   cat > "$c/dev"
+said "Transferring file" "$c/dev"
+comments_only "$c/dev"
+run_script "$c/dev"
+# Error messages are comments too when standard error is the script's stream.
+(cd "$w" && "$lftp" -c "mirror --script=- 'file:$r/no;!touch pwned-err #' $w/out4") \
+   > "$c/errors" 2>&1
+said "mirror: " "$c/errors"
+comments_only "$c/errors"
+run_script "$c/errors"
+
+# Messages are as before when the script is not on their stream.
+new_case plain
+file "$r/$semi/f" semi
+run "set cmd:interactive yes; mirror -vvv --log=$c/log file:$r $w/out && echo mirror-ok"
+grep "^Transferring file \`$semi/f'" "$c/out" > /dev/null || bad "a message has changed"
+grep '^New: 1 file' "$c/out" > /dev/null || bad "the statistics have changed"
+grep '^#' "$c/out" > /dev/null && bad "a comment without a script on the stream"
+(cd "$w" && "$lftp" -c "mirror --script=$c/script 'file:$r/no' $w/out2") > "$c/out" 2> "$c/err"
+grep '^mirror: ' "$c/err" > /dev/null || bad "the error message has changed"
+
 # On a terminal the progress messages show '?' too. This needs script(1) of
 # util-linux.
 if script --version 2>/dev/null | grep util-linux > /dev/null; then
