@@ -242,7 +242,7 @@ class MockFtpServer {
    {
       CloseData(c);
       int port = 0;
-      c.pasv_fd = mock_listen(&port);
+      c.pasv_fd = mock_listen_any(&port);     // not a site; thousands of them would use up the ports
       xstring msg;
       msg.setf("227 Entering Passive Mode (127,0,0,1,%d,%d)", port / 256, port % 256);
       Reply(c, msg);
