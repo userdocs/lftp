@@ -54,6 +54,7 @@ protected:
    bool do_verify;
    bool removing;
    bool file_removed;
+   bool remove_refused;	// RemoveFile() has left the file where it was
    bool temp_file;
    bool do_mkdir;
 
@@ -133,6 +134,9 @@ public:
    bool WritePending() { return mode==PUT && Size()>0; }
 
    bool FileRemoved() { return file_removed; }
+   // After a successful transfer: what was there before is not there any more,
+   // a symbolic link included.
+   bool ReplacedTarget() const { return temp_file || (file_removed && !remove_refused); }
 
    void DontStartTransferYet() { start_transfer=false; }
    void StartTransfer() { start_transfer=true; }

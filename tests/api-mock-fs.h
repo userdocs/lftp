@@ -73,7 +73,9 @@ struct MockNode {
    bool hidden;         // left out of HTTP index pages
    bool noslash;        // a directory that HTTP index pages list as a plain name, without the "/"
    char special;        // SPECIAL_NODE: the letter of `ls -l`: 'p' FIFO, 's' socket, 'c', 'b' device
-   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false), special(0)
+   bool no_target;      // a link that HTTP index pages show as one without its target (Netscape proxy form)
+   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false), special(0),
+                no_target(false)
    {
       content.set("");
    }
@@ -623,7 +625,9 @@ class MockHttpServer {
          xstring esc;
          Escape(k->name.get(), esc);
          xstring line;
-         if(k->kind == MockNode::LINK_NODE)    // as squid shows it for ftp://
+         if(k->kind == MockNode::LINK_NODE && k->no_target)
+            line.setf("<a href=\"%s\">%s</a>  Wed Jan  1 00:00:00 2020\n", esc.get(), k->name.get());
+         else if(k->kind == MockNode::LINK_NODE)    // as squid shows it for ftp://
             line.setf("<a href=\"%s\">%s</a> Jan  1  2020 -> <A HREF=\"%s\">%s</A>\n", esc.get(), k->name.get(),
                       k->content.get(), k->content.get());
          else if(k->IsDir() && !k->noslash)

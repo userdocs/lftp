@@ -233,15 +233,31 @@ echo FISH:
 cd "$dir/root" || exit 1
 tee -a "$dir/sent" | sed -u "s/; echo '### 200 [0-9a-f]*'\\\$/; echo '### 200'/" | /bin/sh
 END
-# The same, but ssh says something after the listing and no end line follows.
+# The same, but ssh says something after the listing and no end line follows. It
+# speaks when lftp has printed the listing, not after a time: what ssh says
+# before lftp has handed out any of it is taken for the listing's own error.
+mkdir "$dir/dropbin" || exit 1
+cat > "$dir/dropbin/wait-listed" <<END
+#!/bin/sh
+i=0
+while [ \$i -lt 200 ]; do
+   if grep ' c\$' "$dir/listing.out" > /dev/null 2>&1; then
+      : > "$dir/listed"
+      exit 0
+   fi
+   sleep 0.1
+   i=\$((i+1))
+done
+END
 cat > "$dir/dropper" <<END
 #!/bin/sh
 echo FISH:
 cd "$dir/root" || exit 1
+PATH="$dir/dropbin:\$PATH"
 exec 7>&2
-sed -u "s/; echo '### 200 [0-9a-f]*'\\\$/; sleep 1; echo 'ssh: gone' >\\&7/" | /bin/sh
+sed -u "s/; echo '### 200 [0-9a-f]*'\\\$/; wait-listed; echo 'ssh: gone' >\\&7/" | /bin/sh
 END
-chmod 700 "$dir/helper" "$dir/dropper"
+chmod 700 "$dir/helper" "$dir/dropper" "$dir/dropbin/wait-listed"
 
 # run_with <connect program> <lftp commands>
 run_with() {
@@ -272,7 +288,14 @@ run_with helper "set fish:use-list-marker no; mirror -e tree $dir/local/tree"
 [ ! -e "$dir/local/tree/only-here" ] || fail "the listing was not used"
 
 case_name=ssh-message-no-marker
-run_with dropper "ls tree"
+rm -f "$dir/listed"
+# The output goes to a file, which "ssh" watches. No time limit of lftp's own
+# may come first.
+timeout 60 $lftp -c "set fish:connect-program $dir/dropper; set net:max-retries 1; set net:timeout 40;
+   set xfer:log no; open fish://u:x@localhost; ls tree" > "$dir/listing.out" 2>&1
+status=$?
+out=$(cat "$dir/listing.out")
+[ -f "$dir/listed" ] || fail "the listing was not printed before ssh spoke"
 [ "$status" != 0 ] || fail "exit status 0"
 case $out in
 *"ssh: gone; the connection ended before the listing did"*) ;;

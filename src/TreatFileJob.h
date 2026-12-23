@@ -33,6 +33,7 @@ protected:
    const FileInfo *curr;
    Ref<FileInfo> first;
    int	 failed,file_count;
+   bool	 pass_over_links;	// see PassOverLinks()
 
    virtual void	TreatCurrent(const char *d,const FileInfo *fi) = 0;
    virtual void CurrentFinished(const char *d,const FileInfo *fi) { }
@@ -46,6 +47,9 @@ protected:
 public:
    xstring& FormatStatus(xstring&,int,const char *);
    void	 ShowRunStatus(const SMTaskRef<StatusLine>&);
+
+   // A link which the server refuses to change (GuardListedPaths) is no error.
+   void	 PassOverLinks() { pass_over_links=true; }
 
    TreatFileJob(FileAccess *session,ArgV *a);
    virtual ~TreatFileJob();

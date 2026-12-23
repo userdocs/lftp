@@ -322,6 +322,17 @@ void MirrorJob::TransferFinished(Job *j)
    AddBytesTransferred(bytes_count);
    stats.bytes+=bytes_count;
    stats.time +=j->GetTimeSpent();
+   for(int i=0; i<replacing.count(); i++) {
+      if(replacing[i]->job!=j)
+	 continue;
+      if(j->ExitCode()==0 && replacing[i]->job->GetPut()->ReplacedTarget()) {
+	 if(!replaced_links)
+	    replaced_links=new FileSet();
+	 replaced_links->Add(new FileInfo(replacing[i]->name));
+      }
+      replacing.remove(i);
+      break;
+   }
    if(j->ExitCode()==0 && verbose_report>=2) {
       xstring finished;
       const xstring& cmd=j->GetCmdLine();
@@ -421,7 +432,8 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	       if(old && ((old->Has(old->SIZE) && old->size!=st.st_size)
 			||(old->Has(old->DATE) && old->date!=st.st_mtime)))
 		  goto skip;  // the file has changed after mirror start
-	       if(!script_only && access(target_name,W_OK)==-1)
+	       // chmod would follow a link to what it points at
+	       if(!script_only && !S_ISLNK(st.st_mode) && access(target_name,W_OK)==-1)
 	       {
 		  // try to enable write access.
 		  chmod(target_name,st.st_mode|0200);
@@ -516,6 +528,14 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	    cp->SetDate(file->date);
 	 if(file->Has(file->SIZE) && !FlagSet(IGNORE_SIZE))
 	    cp->SetSize(file->size);
+	 // The mode of a link is not changed (MayChangeMode), unless this
+	 // transfer puts a file in its place.
+	 if(!target_is_local && !FlagSet(NO_PERMS))
+	 {
+	    const FileInfo *entry=ModeEntry(dst_name);
+	    if(entry && entry->TypeIs(entry->SYMLINK))
+	       replacing.append(new Replacement(cp,dst_name));
+	 }
 	 TransferStarted(cp);
 	 cp->cmdline.vset("\\transfer `",source_name_rel,"'",NULL);
 
@@ -803,10 +823,16 @@ bool MirrorJob::SkipsLinkedDirs() const
 // one; that of a proxy for FTP (hftp) can.
 bool MirrorJob::NeedLinkList() const
 {
-   if(!SkipsLinkedDirs() || target_is_local)
+   if(target_is_local)
       return false;
    const char *proto=target_session->GetProto();
    if(!strcmp(proto,"http") || !strcmp(proto,"https"))
+      return false;
+   // --flat --depth-first transfers into the target before it is listed: a
+   // mode must not be changed through a link of it.
+   if(FlagSet(TARGET_FLAT) && FlagSet(DEPTH_FIRST) && !parent_mirror && !FlagSet(NO_PERMS))
+      return true;
+   if(!SkipsLinkedDirs())
       return false;
    if(FlagSet(RETR_SYMLINKS) || !strcmp(proto,"sftp"))
       return true;
@@ -856,56 +882,218 @@ const char *MirrorJob::LinkedTarget(const char *name) const
    return _("directory skipped, the target is a symbolic link");
 }
 
+// A listing which may be forged, or may name an entry otherwise than it is
+// called, is not acted on: see FileInfo::Doubtful(). With -e that is so on both
+// sides, with --Remove-source-files on the source.
+bool MirrorJob::GuardsSource() const
+{
+   return !source_is_local && (FlagSet(DELETE) || remove_source_files);
+}
+
+// Also where modes are changed: the listing tells which entries are links.
+bool MirrorJob::GuardsTarget() const
+{
+   return !target_is_local && (FlagSet(DELETE) || !FlagSet(NO_PERMS));
+}
+
+// Whether the server is asked before this side of a sub-mirror is listed, so
+// that a directory which is changed is not a symbolic link (FISH).
+bool MirrorJob::AsksAboutLinks(const FileAccessRef& session) const
+{
+   if(!parent_mirror)	// the user has named it: it may be a link
+      return false;
+   // -L follows the links of the source.
+   if(&session==&source_session)
+      return GuardsSource() && !FlagSet(RETR_SYMLINKS);
+   return !target_is_local && SkipsLinkedDirs();
+}
+
+void MirrorJob::DontAskAboutLinks()
+{
+   // pooled sessions keep the flag
+   if(source_session)
+      source_session->RefuseLinks(false);
+   if(target_session)
+      target_session->RefuseLinks(false);
+   if(link_session)
+      link_session->RefuseLinks(false);
+}
+
+// Something here is left as it is: the directories above are not empty.
+void MirrorJob::SomethingSkipped()
+{
+   for(MirrorJob *mj=this; mj; mj=mj->parent_mirror)
+   {
+      mj->remove_this_source_dir=false;
+      mj->skipped_below=true;
+   }
+}
+
+// The entry is taken out of every set (SkipEntries), so that nothing is done
+// with it on either side. Without `why' it is not an error.
+void MirrorJob::LeaveAlone(const char *name,const char *rel_dir,const char *why)
+{
+   if(left_alone && left_alone->FindByName(name))
+      return;
+   if(why)
+   {
+      eprintf("mirror: %s: %s\n",printable(dir_file(rel_dir,name)).get(),why);
+      stats.error_count++;
+   }
+   if(!left_alone)
+      left_alone=new FileSet();
+   left_alone->Add(new FileInfo(name));
+   SomethingSkipped();
+}
+
+// The server did not list the directory of this sub-mirror as one: nothing is
+// done in it, and the mirror above does not change its mode.
+void MirrorJob::SkipThisDir(const char *rel_dir)
+{
+   eprintf("mirror: %s: %s\n",printable(rel_dir).get(),
+      _("directory skipped, it is a symbolic link or the server did not list it"));
+   stats.error_count++;
+   SomethingSkipped();
+   // --scan-all-first changes modes in the root mirror, by the whole path.
+   MirrorJob *up=(FlagSet(SCAN_ALL_FIRST)?root_mirror:parent_mirror);
+   if(!up->kept_modes)
+      up->kept_modes=new FileSet();
+   up->kept_modes->Add(new FileInfo(FlagSet(SCAN_ALL_FIRST)?target_relative_dir.get()
+      :basename_ptr(target_relative_dir)));
+}
+
+// Skips the entries of `set' which are in doubt; when `only' is given, those
+// which it names.
+void MirrorJob::SkipDoubtfulIn(const Ref<FileSet>& set,const FileAccessRef& session,
+   const char *rel_dir,const FileSet *only)
+{
+   if(!set)
+      return;
+   const bool text=FileSet::FromTextLines(session->GetProto());
+   for(int i=0; i<set->count(); i++)
+   {
+      const FileInfo *file=(*set)[i];
+      if(!file->ambiguous && !(text && file->Doubtful()))
+	 continue;
+      if(only && !only->FindByName(file->name))
+	 continue;
+      LeaveAlone(file->name,rel_dir,_("skipped, the listing leaves what it is in doubt"));
+   }
+}
+
+void MirrorJob::SkipDoubtful()
+{
+   if(FlagSet(DELETE) || remove_source_files)
+      SkipDoubtfulIn(source_set,source_session,source_relative_dir);
+   if(!FlagSet(DELETE) || target_is_local)
+      return;
+   SkipDoubtfulIn(target_set,target_session,target_relative_dir);
+   // the excluded entries of the target are left alone anyway, mostly
+   SkipDoubtfulIn(target_set_excluded,target_session,target_relative_dir,
+      FlagSet(DELETE_EXCLUDED)?0:source_set.get());
+   // the look before the target is listed: only what is entered matters
+   if(source_set)
+      SkipDoubtfulIn(target_links,target_session,target_relative_dir,source_set.get());
+
+   // An FTP or FISH listing can show a link under another name: `a -> b' is
+   // read as `a', and a leading space can be lost. A directory of the source
+   // with such a name, which the target does not show, may be there as a link.
+   if(!source_set || !SkipsLinkedDirs() || !FileSet::FromTextLines(target_session->GetProto()))
+      return;
+   for(int i=0; i<source_set->count(); i++)
+   {
+      const FileInfo *file=(*source_set)[i];
+      const char *base=basename_ptr(file->name);
+      if(file->TypeIs(file->DIRECTORY) && (base[0]==' ' || strstr(base," -> "))
+      && !FindTargetEntry(file->name))
+	 LeaveAlone(file->name,source_relative_dir,_("skipped, the listing leaves what it is in doubt"));
+   }
+}
+
 // With -e nothing is uploaded, deleted or changed through a link on the target:
-// what is behind it is not part of the target tree. The directory is taken out
-// of every set, so the link itself stays too, and the source keeps its files.
+// what is behind it is not part of the target tree. The source keeps its files.
 void MirrorJob::SkipLinkedDirs()
 {
-   if(!SkipsLinkedDirs())
+   if(!SkipsLinkedDirs() || !source_set)
       return;
-   if(source_set)
+   source_set->rewind();
+   for(FileInfo *file=source_set->curr(); file; file=source_set->next())
    {
-      source_set->rewind();
-      for(FileInfo *file=source_set->curr(); file; file=source_set->next())
+      const FileInfo *old=target_set?target_set->FindByName(file->name):0;
+      // --recursion=missing does not enter it anyway (InitSets)
+      const bool missing_only=(recursion_mode==RECURSION_MISSING
+	 && file->TypeIs(file->DIRECTORY) && old && old->TypeIs(old->DIRECTORY));
+      if(!file->Has(file->TYPE))
       {
-	 const FileInfo *old=target_set?target_set->FindByName(file->name):0;
-	 // --recursion=missing does not enter it anyway (InitSets)
-	 const bool missing_only=(recursion_mode==RECURSION_MISSING
-	    && file->TypeIs(file->DIRECTORY) && old && old->TypeIs(old->DIRECTORY));
-	 if(!file->Has(file->TYPE))
-	 {
-	    // HandleFile takes it for what the target has under its name
-	    if(!old && target_set_excluded)
-	       old=target_set_excluded->FindByName(file->name);
-	    if(!old || !old->TypeIs(old->DIRECTORY))
-	       continue;
-	 }
-	 else if(file->filetype!=file->DIRECTORY)
+	 // HandleFile takes it for what the target has under its name
+	 if(!old && target_set_excluded)
+	    old=target_set_excluded->FindByName(file->name);
+	 if(!old || !old->TypeIs(old->DIRECTORY))
 	    continue;
-	 if(linked_dirs && linked_dirs->FindByName(file->name))
-	    continue;
-	 const char *why=LinkedTarget(file->name);
-	 if(!why)
-	    continue;
-	 if(!missing_only)
-	 {
-	    eprintf("mirror: %s: %s\n",
-	       printable(dir_file(target_relative_dir,file->name)).get(),why);
-	    stats.error_count++;
-	 }
-	 if(!linked_dirs)
-	    linked_dirs=new FileSet();
-	 linked_dirs->Add(new FileInfo(file->name));
-	 // the source directories above it are not empty
-	 for(MirrorJob *mj=this; mj; mj=mj->parent_mirror)
-	    mj->remove_this_source_dir=false;
       }
+      else if(file->filetype!=file->DIRECTORY)
+	 continue;
+      if(left_alone && left_alone->FindByName(file->name))
+	 continue;
+      const char *why=LinkedTarget(file->name);
+      if(why)
+	 LeaveAlone(file->name,target_relative_dir,missing_only?0:why);
    }
-   if(!linked_dirs)
+}
+
+// The entries which are not acted on are taken out of every set, so that they
+// stay on both sides: a skipped one never counts as missing on the source.
+void MirrorJob::SkipEntries()
+{
+   SkipDoubtful();
+   SkipLinkedDirs();
+   if(!left_alone)
       return;
-   remove_trees(source_set.get_non_const(),linked_dirs.get());
-   remove_trees(target_set.get_non_const(),linked_dirs.get());
-   remove_trees(target_set_excluded.get_non_const(),linked_dirs.get());
+   remove_trees(source_set.get_non_const(),left_alone.get());
+   remove_trees(target_set.get_non_const(),left_alone.get());
+   remove_trees(target_set_excluded.get_non_const(),left_alone.get());
+}
+
+// What the listing of the target says about the entry whose mode is changed.
+// With --flat the files are in the top directory of the target, which the root
+// mirror lists.
+const FileInfo *MirrorJob::ModeEntry(const char *name) const
+{
+   if(FlagSet(TARGET_FLAT))
+      return root_mirror->FindTargetEntry(name);
+   return FindTargetEntry(name);
+}
+
+// A server's chmod follows a symbolic link: the mode is not changed of what is,
+// or may be, one.
+bool MirrorJob::MayChangeMode(const FileInfo *file,const char *name)
+{
+   if(kept_modes && kept_modes->FindByName(name))
+      return false;
+   const FileInfo *old=ModeEntry(name);
+   if(old && old->TypeIs(old->SYMLINK))
+   {
+      if(target_is_local)
+      {
+	 struct stat st;
+	 if(lstat(dir_file(target_dir,name),&st)==-1 || S_ISLNK(st.st_mode))
+	    return false;
+      }
+      else if(!replaced_links || !replaced_links->FindByName(name))
+	 return false;
+      old=0;	// this run has put something else there
+   }
+   if(target_is_local)
+      return true;
+   if((old && old->ambiguous) || (FileSet::FromTextLines(target_session->GetProto())
+      && (file->DoubtfulMode() || (old && old->DoubtfulMode()))))
+   {
+      eprintf("mirror: %s: %s\n",printable(dir_file(target_relative_dir,name)).get(),
+	 _("mode not changed, the listing leaves what it is in doubt"));
+      stats.error_count++;
+      return false;
+   }
+   return true;
 }
 
 void MirrorJob::ExcludeEmptyDir(const char *target_rel_dir)
@@ -1040,6 +1228,7 @@ void MirrorJob::HandleListInfoCreation(const FileAccessRef& session,SMTaskRef<Li
       return;
    }
 
+   session->RefuseLinks(AsksAboutLinks(session));
    list_info=session->MakeListInfo();
    if(list_info==0)
    {
@@ -1049,7 +1238,9 @@ void MirrorJob::HandleListInfoCreation(const FileAccessRef& session,SMTaskRef<Li
       set_state(FINISHING);
       return;
    }
-   list_info->UseCache(use_cache);
+   // What is changed is decided from the server's answer, not from the cache.
+   const bool changes=(session==target_session?GuardsTarget():GuardsSource());
+   list_info->UseCache(use_cache && !(changes && FileSet::FromTextLines(session->GetProto())));
    int need=FileInfo::ALL_INFO;
    if(FlagSet(IGNORE_TIME))
       need&=~FileInfo::DATE;
@@ -1063,7 +1254,8 @@ void MirrorJob::HandleListInfoCreation(const FileAccessRef& session,SMTaskRef<Li
    list_info->Roll();
 }
 
-void MirrorJob::HandleListInfo(SMTaskRef<ListInfo>& list_info, Ref<FileSet>& set, Ref<FileSet> *fsx)
+void MirrorJob::HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>& list_info,
+   Ref<FileSet>& set,Ref<FileSet> *fsx)
 {
    if(!list_info)
       return;
@@ -1078,15 +1270,35 @@ void MirrorJob::HandleListInfo(SMTaskRef<ListInfo>& list_info, Ref<FileSet>& set
       source_list_info=0;
       target_list_info=0;
       link_list_info=0;
+      DontAskAboutLinks();
       return;
    }
    set=list_info->GetResult();
+   Ref<FileSet> excluded(list_info->GetExcluded());
+   // A FISH server lists "." in a directory, and nothing for a link which it
+   // was asked not to list.
+   const bool not_listed=(session->LinksRefused() && !strcmp(session->GetProto(),"fish")
+      && !set->FindByName(".") && !(excluded && excluded->FindByName(".")));
+   session->RefuseLinks(false);
+   if(not_listed)
+   {
+      SkipThisDir(&session==&source_session?source_relative_dir:target_relative_dir);
+      MirrorFinished();
+      set_state(FINISHING);
+      source_list_info=0;
+      target_list_info=0;
+      link_list_info=0;
+      DontAskAboutLinks();
+      return;
+   }
    if(fsx)
    {
-      *fsx=list_info->GetExcluded();
+      *fsx=excluded.borrow();
       (*fsx)->ExcludeDots();
    }
    list_info=0;
+   if(FileSet::FromTextLines(session->GetProto()))
+      set->MarkDoubtful();
    set->ExcludeDots(); // don't need .. and .
 }
 
@@ -1247,13 +1459,14 @@ int   MirrorJob::Do()
 	 }
 	 link_list_info->UseCache(false);   // the server is asked, as it is now
 	 link_list_info->Need(FileInfo::NAME|FileInfo::TYPE);
+	 link_session->RefuseLinks(AsksAboutLinks(link_session));
 	 link_list_info->Roll();
       }
       set_state(GETTING_LINK_LIST);
       m=MOVED;
       /*fallthrough*/
    case(GETTING_LINK_LIST):
-      HandleListInfo(link_list_info,target_links);
+      HandleListInfo(link_session,link_list_info,target_links);
       if(state!=GETTING_LINK_LIST)
 	 return MOVED;
       if(link_list_info)
@@ -1262,8 +1475,8 @@ int   MirrorJob::Do()
       goto pre_GETTING_BOTH_LISTS;
 
    case(GETTING_LIST_INFO):
-      HandleListInfo(source_list_info,source_set);
-      HandleListInfo(target_list_info,target_set,&target_set_excluded);
+      HandleListInfo(source_session,source_list_info,source_set);
+      HandleListInfo(target_session,target_list_info,target_set,&target_set_excluded);
       if(state!=GETTING_LIST_INFO)
 	 return MOVED;
       if(source_list_info || target_list_info)
@@ -1271,7 +1484,7 @@ int   MirrorJob::Do()
 
       MirrorFinished(); // leave room for transfers.
 
-      SkipLinkedDirs();
+      SkipEntries();
 
       if(FlagSet(DEPTH_FIRST) && source_set && !target_set)
       {
@@ -1320,7 +1533,7 @@ int   MirrorJob::Do()
 	 target_set->Merge(target_set_recursive);
 	 target_set_recursive=0;
       }
-      SkipLinkedDirs();	   // in what --scan-all-first has merged
+      SkipEntries();	   // in what --scan-all-first has merged
       InitSets();
 
       to_transfer->CountBytes(&bytes_to_transfer);
@@ -1413,7 +1626,7 @@ int   MirrorJob::Do()
 	       // it. With --scan-all-first every directory counts as empty and
 	       // nothing is done; that stays so.
 	       if(FlagSet(NO_EMPTY_DIRS) && stats.dirs==0 && only_dirs
-	       && !(linked_dirs && !FlagSet(SCAN_ALL_FIRST)))
+	       && !(skipped_below && !FlagSet(SCAN_ALL_FIRST)))
 	       {
 		  if(parent_mirror)
 		     parent_mirror->ExcludeEmptyDir(target_relative_dir);
@@ -1504,7 +1717,10 @@ int   MirrorJob::Do()
 	       if(recursion_mode==RECURSION_NEVER)
 		  j->Rmdir();
 	       else
+	       {
 		  j->Recurse();
+		  j->GuardListedPaths();  // the name is from a listing
+	       }
 	    }
 	 }
 	 const char *target_name_rel=dir_file(target_relative_dir,file->name);
@@ -1557,6 +1773,8 @@ int   MirrorJob::Do()
 	 if(target && target->filetype==file->DIRECTORY && file->filetype==file->DIRECTORY
 	 && target->mode==(file->mode&~mode_mask) && (target->mode&0200))
 	    continue;
+	 if(!MayChangeMode(file,file->name))
+	    continue;
 	 if(script)
 	 {
 	    ArgV args("chmod");
@@ -1574,6 +1792,11 @@ int   MirrorJob::Do()
 	    ChmodJob *cj=new ChmodJob(target_session->Clone(),
 				 file->mode&~mode_mask,a);
 	    a->CombineTo(cj->cmdline);
+	    if(!target_is_local)
+	       cj->GuardListedPaths();	// FISH is asked whether it is a link
+	    // with -L the listing does not tell, so that is no surprise
+	    if(FlagSet(RETR_SYMLINKS))
+	       cj->PassOverLinks();
 	    if(!verbose_report)
 	       cj->BeQuiet(); // chmod is not supported on all servers; be quiet.
 	    JobStarted(cj);
@@ -1724,7 +1947,10 @@ int   MirrorJob::Do()
 	 stats.Reset();
 	 source_set=0;
 	 target_set=0;
-	 linked_dirs=0;
+	 left_alone=0;
+	 skipped_below=false;
+	 kept_modes=0;
+	 replaced_links=0;
 	 goto pre_GETTING_LIST_INFO;
       }
       /*fallthrough*/
@@ -1757,6 +1983,7 @@ MirrorJob::MirrorJob(MirrorJob *parent,
    create_target_dir=true;
    no_target_dir=false;
    target_dir_listed=false;
+   skipped_below=false;
    link_redirections=0;
    remove_this_source_dir=false;
 
@@ -1829,6 +2056,7 @@ MirrorJob::MirrorJob(MirrorJob *parent,
 
 MirrorJob::~MirrorJob()
 {
+   DontAskAboutLinks();
    if(script && script_needs_closing)
       fclose(script);
 }

@@ -29,6 +29,7 @@ TreatFileJob::TreatFileJob(FileAccess *s,ArgV *a)
    : FinderJob(s), args(a)
 {
    quiet=false;
+   pass_over_links=false;
    failed=file_count=0;
    Need(FileInfo::NAME);
 
@@ -79,7 +80,8 @@ TreatFileJob::prf_res TreatFileJob::ProcessFile(const char *d,const FileInfo *fi
    curr=0;
    if(res<0 && Guarded() && strstr(session->StrError(res),LFTP_LINK_REFUSED))
    {
-      SkipEntry(dir_file(d,fi->name),_("skipped, it is a symbolic link"));
+      if(!pass_over_links)
+	 SkipEntry(dir_file(d,fi->name),_("skipped, it is a symbolic link"));
       DoNotDescend();
       session->Close();
       return PRF_OK;

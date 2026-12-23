@@ -127,6 +127,7 @@ struct Server {
    Server()
    {
       ftp.allow_stor = true;
+      ftp.chmod_follows = true;
       ftp.tree.AddFile(OUTSIDE "/keep", "outside keep");
       ftp.tree.AddFile(OUTSIDE "/extra", "outside extra");
       ftp.tree.AddFile(OUTSIDE "/sub/inner", "outside inner");
@@ -710,6 +711,265 @@ static void test_honest_link()
    check_no_error();
 }
 
+// --- "mirror" does not act on a doubtful entry, nor change a mode through a link ---
+
+#define SKIPPED ": skipped, the listing leaves what it is in doubt\n"
+#define NOT_CHANGED ": mode not changed, the listing leaves what it is in doubt\n"
+
+static unsigned mode_of(const Server &srv, const char *path)
+{
+   const MockNode *n = srv.ftp.tree.Find(path);
+   return n ? n->mode : 0;
+}
+
+// A local file in the source of an upload, with this mode.
+static void make_mode_file(const char *path, const char *content, unsigned mode)
+{
+   make_file(path, content);
+   CHECK(chmod(in_work(path), mode) == 0);
+}
+
+// What is said of add_forged(): the split link line is in doubt under both names.
+static void check_forged_names(bool split)
+{
+   check_err(split ? "mirror: x" SKIPPED "mirror: x -> " SKIPPED : "mirror: x" SKIPPED);
+}
+
+// -e onto a target with a forged directory line over a link: from a local tree
+// ("-R") or from the server. The source has no "x", which -e would remove, or
+// has one, which mirror would enter.
+static void test_mirror_forged_target(const char *flags, bool upload, bool has_x, bool split)
+{
+   new_case(upload ? (has_x ? "mirror-up-x" : "mirror-up") : (has_x ? "mirror-copy-x" : "mirror-copy"), flags);
+   Server srv;
+   add_forged(srv, split);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/stale", "stale");
+   xstring args;
+   if(upload) {
+      make_dir("src");
+      make_file("src/new", "new");
+      if(has_x) {
+         make_dir("src/x");
+         make_file("src/x/new", "new in x");
+      }
+      args.vset("-R -e ", flags, " src t", NULL);
+   } else {
+      srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+      if(has_x)
+         srv.ftp.tree.AddFile(HOME_DIR "/s/x/new", "new in x");
+      args.vset("-e ", flags, " ", srv.Url(), "/s ", srv.Url(), "/t", NULL);
+   }
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/stale"));
+   CHECK(srv.Holds(HOME_DIR "/t/new", "new"));
+   check_forged_names(split);
+}
+
+// The forged directory is in the source: --Remove-source-files removes nothing
+// behind the link, and -e keeps what the target has under the skipped name.
+static void test_mirror_forged_source(const char *flags, bool split)
+{
+   new_case("mirror-source", flags);
+   Server srv;
+   add_forged(srv, split);
+   make_dir("got");
+   make_dir("got/x");
+   make_file("got/x/mine", "mine");
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset(flags, " t got", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(exists("got/keep"));
+   CHECK(!exists("got/x/keep"));
+   CHECK(exists("got/x/mine"));
+   CHECK(exists("got/stale") == (strstr(flags, "-e") == 0));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/keep") == (strstr(flags, "--Remove-source-files") == 0));
+   check_forged_names(split);
+}
+
+// The link "a -> b" is listed as a link "a", and the link " d" is not shown, as
+// when a listing loses its leading space: a directory of the source with such a
+// name, which the target does not show, is left alone.
+static void test_mirror_other_name(const char *flags)
+{
+   new_case("mirror-other-name", flags);
+   make_dir("src");
+   make_dir("src/a -> b");
+   make_file("src/a -> b/new", "new");
+   make_dir("src/ d");
+   make_file("src/ d/new", "new");
+   make_file("src/top", "top");
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/a -> b", OUTSIDE);
+   srv.ftp.tree.AddLink(HOME_DIR "/t/ d", OUTSIDE)->hidden = true;
+
+   xstring args;
+   args.vset("-R -e ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.IsLink(HOME_DIR "/t/a -> b"));
+   CHECK(srv.Holds(HOME_DIR "/t/top", "top"));
+   xstring err;
+   read_file("err", err);
+   CHECK(strstr(err, "mirror: a -> b" SKIPPED) != 0);
+   CHECK(strstr(err, "mirror:  d" SKIPPED) != 0);
+}
+
+// A server's chmod follows a link. A source file over a link to a directory,
+// which is not removed, fails to upload, and its mode is not set.
+static void test_chmod_dir_link(const char *flags, bool deny_dele)
+{
+   new_case(deny_dele ? "chmod-kept-dir-link" : "chmod-dir-link", flags);
+   make_dir("src");
+   make_mode_file("src/x", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/x", OUTSIDE);
+   srv.ftp.deny_dele = deny_dele;
+   xstring args;
+   args.vset("-R ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(mode_of(srv, OUTSIDE) == 0755);
+}
+
+// A link to a file is written through, when it is overwritten or the server
+// does not remove it: the mode of what it points to stays.
+static void test_chmod_file_link(const char *flags, bool deny_dele)
+{
+   new_case(deny_dele ? "chmod-kept-link" : "chmod-overwritten-link", flags);
+   make_dir("src");
+   make_mode_file("src/f", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+   srv.ftp.deny_dele = deny_dele;
+   xstring args;
+   args.vset("-R ", flags, " src t", NULL);
+   CHECK(mirror(srv, args));
+   CHECK(mode_of(srv, OUTSIDE "/keep") == 0644);
+}
+
+// A link which the transfer replaces gets the mode of the source.
+static void test_chmod_replaced_link(const char *flags)
+{
+   new_case("chmod-replaced-link", flags);
+   make_dir("src");
+   make_mode_file("src/f", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+   xstring args;
+   args.vset("-R ", flags, " src t", NULL);
+   CHECK(mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(!srv.IsLink(HOME_DIR "/t/f"));
+   CHECK(mode_of(srv, HOME_DIR "/t/f") == 0600);
+   check_no_error();
+}
+
+// Without -e a source directory goes into a link to a directory, whose mode
+// stays.
+static void test_chmod_followed_dir(const char *flags)
+{
+   new_case("chmod-followed-dir", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/new", "new");
+   CHECK(chmod(in_work("src/d"), 0750) == 0);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/d", OUTSIDE);
+   xstring args;
+   args.vset("-R ", flags, " src t", NULL);
+   CHECK(mirror(srv, args));
+   CHECK(srv.Holds(OUTSIDE "/new", "new"));
+   CHECK(mode_of(srv, OUTSIDE) == 0755);
+   check_no_error();
+}
+
+// A leading space can be lost on the way: no mode is set for such a name.
+static void test_mirror_leading_space()
+{
+   new_case("mirror-leading-space", "");
+   make_dir("src");
+   make_mode_file("src/ f", "f", 0600);
+   make_mode_file("src/g", "g", 0600);
+   Server srv;
+   CHECK(!mirror(srv, "-R src t"));
+   CHECK(srv.Holds(HOME_DIR "/t/ f", "f"));
+   CHECK(mode_of(srv, HOME_DIR "/t/ f") == 0644);
+   CHECK(mode_of(srv, HOME_DIR "/t/g") == 0600);
+   check_err("mirror:  f" NOT_CHANGED);
+}
+
+// --- a proxy which does not tell the target of a link ---
+
+#define PROXY_SETTINGS SETTINGS "set ftp:proxy http://127.0.0.1:%d; "
+
+static void add_bare_link(MockHttpServer &http, const char *path, const char *target)
+{
+   http.tree.AddLink(path, target)->no_target = true;
+}
+
+// Such a link is listed as a file or directory: -e and "rm -r" leave it alone.
+static void test_proxy_bare_link(const char *flags)
+{
+   new_case("proxy-bare-link", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/new", "new");
+   MockHttpServer http;
+   http.tree.AddDir("/t");
+   http.tree.AddFile("/outside/extra", "extra");
+   add_bare_link(http, "/t/d", "../outside");
+
+   xstring cmd;
+   cmd.setf(PROXY_SETTINGS "mirror -R -e %s src ftp://host/t", http.Port(), flags);
+   CHECK(!run_lftp(cmd, 0, 0, &http));
+   CHECK(http.tree.Has("/outside/extra"));
+   CHECK(!http.tree.Has("/outside/new"));
+   CHECK(http.Count("/t/d/") == 0);
+   check_err("mirror: d" SKIPPED);
+}
+
+static void test_proxy_bare_link_rm()
+{
+   new_case("proxy-bare-link-rm", "");
+   MockHttpServer http;
+   http.tree.AddDir("/t");
+   http.tree.AddFile("/outside/extra", "extra");
+   add_bare_link(http, "/t/d", "../outside");
+
+   xstring cmd;
+   cmd.setf(PROXY_SETTINGS "rm -r ftp://host/t", http.Port());
+   CHECK(!run_lftp(cmd, 0, 0, &http));
+   CHECK(http.tree.Has("/outside/extra"));
+   CHECK(http.tree.Has("/t/d"));
+   CHECK(http.Count("DELETE ") == 0);
+   xstring err;
+   read_file("err", err);
+   CHECK(strstr(err, "/d: skipped, the listing leaves what it is in doubt\n") != 0);
+}
+
+// A plain download takes it for the file which it is listed as, and asks for
+// it, as before. (The mock does not follow the link.)
+static void test_proxy_bare_link_download()
+{
+   new_case("proxy-bare-link-download", "");
+   MockHttpServer http;
+   http.tree.AddDir("/t");
+   http.tree.AddFile("/outside/extra", "extra");
+   add_bare_link(http, "/t/f", "../outside/extra");
+
+   xstring cmd;
+   cmd.setf(PROXY_SETTINGS "mirror ftp://host/t got", http.Port());
+   CHECK(!run_lftp(cmd, 0, 0, &http));
+   CHECK(http.Count("GET ftp://host/t/f") > 0);
+   check_err("mirror: Access failed: 404 Not Found (f)\n");
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -800,6 +1060,31 @@ int main(int argc, char **argv)
    test_rm_arrow_name();
    test_chmod_leading_space();
    test_honest_link();
+   for(size_t i = 0; i < sizeof(some) / sizeof(some[0]); i++) {
+      for(int up = 0; up < 2; up++) {
+         test_mirror_forged_target(some[i], up != 0, false, false);
+         test_mirror_forged_target(some[i], up != 0, true, false);
+      }
+      test_mirror_other_name(some[i]);
+      test_chmod_followed_dir(some[i]);
+   }
+   test_mirror_forged_target("", true, false, true);
+   test_mirror_forged_target("", true, true, true);
+   test_mirror_forged_source("--Remove-source-files", false);
+   test_mirror_forged_source("--Remove-source-files --depth-first", true);
+   test_mirror_forged_source("-e", false);
+   test_mirror_forged_source("-e --scan-all-first", true);
+   test_chmod_dir_link("--overwrite", false);
+   test_chmod_dir_link("", true);
+   test_chmod_file_link("--overwrite", false);
+   test_chmod_file_link("", true);
+   test_chmod_replaced_link("");
+   test_chmod_replaced_link("-e");
+   test_mirror_leading_space();
+   test_proxy_bare_link("");
+   test_proxy_bare_link("--depth-first");
+   test_proxy_bare_link_rm();
+   test_proxy_bare_link_download();
 
    const pid_t rm = fork();
    if(rm == 0) {

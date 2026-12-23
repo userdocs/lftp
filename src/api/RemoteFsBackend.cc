@@ -206,6 +206,17 @@ ApiStatus RemoteFsBackend::StartMutation(const FsMutation &m)
       allowed = CheckAddressable(m.path2, "to");
    if(!allowed.ok())
       return allowed;
+   // An FTP listing can drop a leading space, so that the link " f" reads as "f" and a
+   // forged line stands for it (FileInfo::DoubtfulMode). FTP has no way to ask; FISH is
+   // asked below.
+   if(m.kind == FsMutation::CHANGE_MODE && FileSet::FromTextLines(fa->GetProto())
+      && strcmp(fa->GetProto(), "fish") != 0) {
+      xstring parent, leaf;
+      fs_split(m.path, parent, leaf);
+      if(leaf.length() > 0 && leaf[0] == ' ')
+         return ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL,
+            "the listing does not tell what a name that starts with a space is: its mode is not changed", "path");
+   }
    fa->SetCwd(origin);
    // A server's chmod follows a symbolic link, whatever a listing said before.
    fa->RefuseLinks(m.kind == FsMutation::CHANGE_MODE);

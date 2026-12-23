@@ -1193,6 +1193,10 @@ info_done:
 	 fi->SetSymlink(info.sym_link);
       else
 	 fi->SetType(info.is_directory ? fi->DIRECTORY : fi->NORMAL);
+      // A link whose target a proxy does not tell is listed as what it is not,
+      // and no check of links would see it: a change does not rely on it.
+      if(info.is_sym_link && !info.sym_link)
+	 fi->ambiguous=true;
       if(info.nlink>0)
 	 fi->SetNlink(info.nlink);
       if(info.user[0])

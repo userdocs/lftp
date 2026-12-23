@@ -426,7 +426,7 @@ class MockFtpServer {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          const MockNode *n = tree.Find(path);
-         if(n && !n->IsDir() && tree.Remove(path))
+         if(!deny_dele && n && !n->IsDir() && tree.Remove(path))
             Reply(c, "250 deleted");
          else
             Refuse(c, "cannot delete");
@@ -468,6 +468,8 @@ class MockFtpServer {
          unsigned long mode = strtoul(arg + 6, &end, 8);
          xstring path;
          mock_ftp_path(end && *end ? end + 1 : "", c.user.get(), c.cwd.get(), path);
+         if(chmod_follows)
+            tree.Follow(path, path);
          MockNode *n = tree.Find(path);
          if(n) {
             n->mode = static_cast<unsigned>(mode & 07777);
@@ -612,6 +614,8 @@ public:
    int max_clients;        // further connections are refused with 421; 0: no limit
    int refused;            // how many were
    bool allow_stor;        // STOR is taken; without it, "502"
+   bool chmod_follows;     // SITE CHMOD of a link changes what it points to, as servers do
+   bool deny_dele;         // DELE is refused
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
@@ -624,6 +628,8 @@ public:
       max_clients = 0;
       refused = 0;
       allow_stor = false;
+      chmod_follows = false;
+      deny_dele = false;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);

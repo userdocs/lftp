@@ -6,11 +6,11 @@
 # or (at your option) any later version. See the file COPYING.
 
 # A FISH listing is text from "ls", and a name with a line break prints lines of
-# its own. "rm -r" and "chmod -R" must not act on the word of such a line: an
-# entry which the listing leaves in doubt is skipped with an error, and below
-# the path the user named the server is asked whether a directory is a symbolic
-# link before it is entered or its mode is changed. ftp-mirror-links does the
-# first part over FTP.
+# its own. "rm -r", "chmod -R" and a "mirror" which deletes, removes its source
+# or changes modes must not act on the word of such a line: an entry which the
+# listing leaves in doubt is skipped with an error, and below the path the user
+# named the server is asked whether a directory is a symbolic link before it is
+# entered or its mode is changed. ftp-mirror-links does the first part over FTP.
 #
 # The "server" is a fish: session whose "ssh" is a local shell. Every case has a
 # fresh directory of its own, with a tree "outside" which must not change.
@@ -363,6 +363,199 @@ grep -F "#LIST" "$c/log" > /dev/null || bad "no log of the listings"
 grep -x -F "tree/x/" "$c/out.txt" > /dev/null || { bad "find changed"; cat "$c/out.txt"; }
 lines 0
 
+# mirror. "$c/src" is its source where that is local or another tree of the
+# server, "$c/got" the target of a download.
+has() { # <path> <contents>
+   if [ ! -f "$1" ]; then bad "${1#"$c"/} is missing"
+   elif [ "$(cat "$1")" != "$2" ]; then bad "${1#"$c"/} holds '$(cat "$1")', not '$2'"
+   fi
+}
+in_doubt='skipped, the listing leaves what it is in doubt'
+
+# -e: the forged directory is in the target. The source has no "x", which -e
+# would remove, or has one, which mirror would enter.
+for way in upload copy; do
+   for has_x in no yes; do
+      new_case "mirror -e, $way, source has x: $has_x"
+      forged "$t"
+      file "$c/src/new" new
+      file "$t/stale" stale
+      [ $has_x = no ] || file "$c/src/x/new" "new in x"
+      from=src
+      [ $way = upload ] || from=$url/src
+      run failed "cd /; mirror -R -e $from $url/tree"
+      [ $way = upload ] || run failed "cd /; mirror -e $from $url/tree"
+      untouched
+      still_linked "$t/x"
+      said "mirror: x: $in_doubt"
+      has "$t/new" new
+      gone "$t/stale"
+   done
+done
+
+# --Remove-source-files: the forged directory is in the source.
+new_case "mirror --Remove-source-files, forged line"
+forged "$t"
+run failed "mirror --Remove-source-files tree got"
+untouched
+still_linked "$t/x"
+gone "$t/keep"
+has "$c/got/keep" keep
+[ ! -e "$c/got/x/keep" ] || bad "a file behind the link was fetched"
+said "mirror: x: $in_doubt"
+
+# A download with -e: what is skipped on the source is not missing there.
+new_case "mirror -e, forged line in the source"
+forged "$t"
+file "$c/got/x/mine" mine
+file "$c/got/stale" stale
+run failed "mirror -e tree got"
+untouched
+has "$c/got/x/mine" mine
+has "$c/got/keep" keep
+[ ! -e "$c/got/x/keep" ] || bad "a file behind the link was fetched"
+gone "$c/got/stale"
+said "mirror: x: $in_doubt"
+
+# A link listed as a directory, with no second line: only the server can tell.
+for has_x in no yes; do
+   for flags in "" --depth-first --scan-all-first; do
+      new_case "mirror -R -e $flags, link listed as a directory, source has x: $has_x"
+      file "$t/stale" stale
+      link "$t"
+      fake_ls "$link_as_dir"
+      file "$c/src/new" new
+      [ $has_x = no ] || file "$c/src/x/new" "new in x"
+      run failed "mirror -R -e $flags src $url/tree"
+      untouched
+      still_linked "$t/x"
+      has "$t/new" new
+      gone "$t/stale"
+      grep -E "^(mirror: x|rm: \./x): $linkdir\$" "$c/err.txt" > /dev/null || {
+	 bad "x not skipped:"; cat "$c/err.txt"; }
+   done
+done
+
+for flags in "" --depth-first --scan-all-first --Remove-source-dirs; do
+   new_case "mirror --Remove-source-files $flags, link listed as a directory"
+   file "$t/d/keep" keep
+   link "$t/d"
+   fake_ls "$link_as_dir"
+   run failed "mirror --Remove-source-files $flags tree got"
+   untouched
+   still_linked "$t/d/x"
+   gone "$t/d/keep"
+   has "$c/got/d/keep" keep
+   [ ! -e "$c/got/d/x/keep" ] || bad "a file behind the link was fetched"
+   said "mirror: d/x: $linkdir"
+done
+
+# A directory with nothing but the skipped one is not an empty one, which -e would
+# then remove.
+new_case "mirror -R -e --no-empty-dirs, only a skipped directory"
+link "$t/a"
+fake_ls "$link_as_dir"
+file "$c/src/a/x/new" new
+file "$c/src/top" top
+run failed "mirror -R -e --no-empty-dirs src $url/tree"
+untouched
+still_linked "$t/a/x"
+has "$t/top" top
+
+new_case "mirror -e, link listed as a directory in the source"
+link "$t"
+fake_ls "$link_as_dir"
+file "$c/got/x/mine" mine
+run failed "mirror -e tree got"
+has "$c/got/x/mine" mine
+[ ! -e "$c/got/x/keep" ] || bad "a file behind the link was fetched"
+said "mirror: x: $linkdir"
+
+# Modes. A source file or directory meets a link on the target, which the
+# listing shows as it is, or as something else. Nothing behind it is changed.
+for flags in "" --overwrite; do
+   new_case "mirror -R $flags, source file over a link to a directory"
+   chmod 700 "$o" || exit 1
+   link "$t"
+   file "$c/src/x" data
+   chmod 644 "$c/src/x"
+   run failed "mirror -R --overwrite $flags src $url/tree"
+   mode "$o" rwx------
+done
+
+for listed in "as it is" "as a directory" "as a file"; do
+   new_case "mirror -R, source directory over a link listed $listed"
+   chmod 700 "$o" || exit 1
+   link "$t"
+   file "$c/src/x/new" new
+   chmod 750 "$c/src/x"
+   case $listed in
+   "as it is") run ok "mirror -R src $url/tree" ;;
+   "as a directory") fake_ls "$link_as_dir"; run failed "mirror -R src $url/tree" ;;
+   "as a file") fake_ls 's/^l\(.*\) -> .*$/-\1/'; run failed "mirror -R src $url/tree" ;;
+   esac
+   mode "$o" rwx------
+   still_linked "$t/x"
+   # without -e the link is followed, as before
+   has "$o/new" new
+done
+
+# --flat puts the files in the top directory of the target, which only the top
+# mirror lists, with --depth-first after the transfers below it.
+for flags in "" --depth-first --scan-all-first; do
+   new_case "mirror -R --flat $flags, a link in the target"
+   file "$c/src/d/new" new
+   chmod 600 "$c/src/d/new"
+   : > "$o/target"
+   chmod 644 "$o/target"
+   ln -s "$o/target" "$t/new" || exit 1
+   run ok "mirror -R --flat --overwrite $flags src $url/tree"
+   mode "$o/target" rw-r--r--
+done
+
+# A link "a -> b" is listed as a link "a", and a leading space can be lost: a
+# directory of such a name which the target does not show is left alone by -e.
+new_case "mirror -R -e, a link listed under another name"
+ln -s "$o" "$t/a -> b" || exit 1
+file "$c/src/a -> b/new" new
+file "$c/src/ d/new" new
+file "$c/src/top" top
+run failed "mirror -R -e src $url/tree"
+untouched
+said "mirror: a -> b: $in_doubt"
+said "mirror:  d: $in_doubt"
+has "$t/top" top
+gone "$t/ d"
+
+# An honest tree with a link is mirrored as before, both ways.
+new_case "mirror, honest trees"
+file "$t/d/f" f
+file "$t/a b/.hidden" h
+ln -s "$o/keep" "$t/d/l" || exit 1
+run ok "mirror -e tree got && mirror -R -e got $url/tree && mirror --Remove-source-files tree got2"
+untouched
+has "$c/got/d/f" f
+has "$c/got2/a b/.hidden" h
+[ -h "$c/got/d/l" ] || bad "the link is not mirrored"
+lines 0
+
+# Only a mirror which deletes, removes its source or changes modes asks.
+new_case "mirror, downloading"
+file "$t/d/e/f" f
+link "$t/d"
+run ok "debug -o $c/log 5; mirror tree got"
+grep -F '[ -h' "$c/log" && bad "a download asks about links"
+grep -F "#LIST" "$c/log" > /dev/null || bad "no log of the listings"
+lines 0
+
+# What is skipped for its name can be renamed, and then removed or changed.
+new_case "rename, then rm -r"
+file "$t/a -> b/f" f
+file "$t/ d/f" f
+run failed "rm -r tree"
+run ok "mv 'tree/a -> b' tree/ab && mv 'tree/ d' tree/d && chmod -R 700 tree && rm -r tree"
+gone "$t"
+
 echo "lftp ran $ran times"
-[ "$ran" -ge 26 ] || { echo "FAIL: lftp has not run"; exit 1; }
+[ "$ran" -ge 59 ] || { echo "FAIL: lftp has not run"; exit 1; }
 exit $failed

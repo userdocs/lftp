@@ -833,6 +833,7 @@ FileCopyPeer::FileCopyPeer(dir_t m) : IOBuffer(m)
    range_limit=FILE_END;
    removing=false;
    file_removed=false;
+   remove_refused=false;
    temp_file=false;
    do_mkdir=false;
    use_cache=true;
@@ -896,6 +897,7 @@ int FileCopyPeerFA::Do()
       {
 	 removing=false;
 	 file_removed=true;
+	 remove_refused=(res<0);
 	 session->Close();
 	 Suspend();
 	 m=MOVED;

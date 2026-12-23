@@ -221,6 +221,9 @@ l1	l	lx	.
 -R,	--recursive	change files and directories recursively
 .TE
 .RE
+.PP
+With \-R some entries are skipped, see \fBmirror\fP below; over FTP and FISH
+links are left alone.
 .P
 .BR close " [" \-a "]"
 .PP
@@ -837,6 +840,38 @@ them only when LIST command is used with \-a option. In such case try to use
 .PP
 The recursion modes `newer' and `missing' conflict with \-\-scan\-all\-first,
 \-\-depth\-first, \-\-no\-empty\-dirs and setting mirror:no\-empty\-dirs=true.
+.PP
+\fBSkipped entries.\fP
+An FTP or FISH listing is text, which a file name with a line break can forge,
+and it does not show every name as it is. So `rm \-r', `chmod \-R' and a
+mirror which deletes or removes source files skip an entry there with an error,
+and the exit status is nonzero, when:
+a name which is not a link holds ` \-> ';
+a name ends in ` \->';
+a directory (for a change of mode, anything but a link) has a name which starts
+with a space;
+the listing has one name twice as two kinds of thing.
+mirror \-e also skips a source directory with such a name which the target does
+not show, and a mirror sets no mode of such a name.
+A link whose target the listing of an HTTP proxy does not tell is skipped too.
+A skipped entry stays on both sides, and so do the directories which hold it.
+Below the path you have named, FISH is also asked whether a directory is a
+symbolic link before anything is changed in it. `chmod \-R' and mirror do not
+set the mode of a link which the listing shows.
+The rules hold for the path you name to `rm \-r' or `chmod \-R' too: rename it
+first, e.g. `mv "a \-> b" ab', which renames the entry itself, and then remove
+or change it.
+.PP
+With \-e a directory of a remote target (or of a local one with \-L) which is a
+symbolic link is skipped with an error, and so is one whose type the server does
+not tell (FTP servers whose `LIST' lftp cannot read, SFTP servers without type
+bits); without \-e the link is followed. \-\-overwrite writes through a link to
+a file on the target.
+.PP
+In the output of \-\-script a command which would hold a control character is
+left out with a `#' note and a nonzero exit status, and messages written to the
+script's stream are `#' comments. With `\-\-log=\- 2>&1' the errors of the
+sub-jobs are not, so do not run such a log unread.
 
 .B mkdir
 .RB "[" \-p "] "
@@ -1162,6 +1197,8 @@ Same as `put \-c'.
 Remove remote files.  Does not expand wildcards, use \fBmrm\fR for
 that. \-r is for recursive directory remove. Be careful, if something goes
 wrong you can lose files. \-f suppress error messages.
+With \-r some entries are skipped, see \fBmirror\fP above; \-f does not hide
+that.
 
 .B rmdir
 \fIdir(s)\fP

@@ -105,11 +105,38 @@ private:
 
    void	 HandleFile(FileInfo *);
 
+   // Entries which are not acted on: see SkipEntries().
+   Ref<FileSet> left_alone;	     // their names: they are in no set
+   bool skipped_below;		     // there is one here or below
+   Ref<FileSet> kept_modes;	     // directories whose mode stays
+   bool GuardsSource() const;
+   bool GuardsTarget() const;
+   bool AsksAboutLinks(const FileAccessRef& session) const;
+   void DontAskAboutLinks();
+   void SomethingSkipped();
+   void LeaveAlone(const char *name,const char *rel_dir,const char *why);
+   void SkipThisDir(const char *rel_dir);
+   void SkipDoubtfulIn(const Ref<FileSet>& set,const FileAccessRef& session,
+      const char *rel_dir,const FileSet *only=0);
+   void SkipDoubtful();
+   void SkipEntries();
+
+   // No mode is changed through a link, unless a transfer has replaced it.
+   struct Replacement
+   {
+      const class CopyJob *job;
+      xstring_c name;
+      Replacement(const CopyJob *j,const char *n) : job(j), name(n) {}
+   };
+   RefArray<Replacement> replacing;  // transfers onto a link of the target
+   Ref<FileSet> replaced_links;	     // the links which have been replaced
+   const FileInfo *ModeEntry(const char *name) const;
+   bool MayChangeMode(const FileInfo *file,const char *name);
+
    // With -e a directory is not entered through a link on the target.
    FileAccessRef link_session;	     // a look at the target, apart from the transfer
    SMTaskRef<ListInfo> link_list_info;
    Ref<FileSet> target_links;	     // what it saw: links are shown as links
-   Ref<FileSet> linked_dirs;	     // the directories which are skipped
    bool target_dir_listed;	     // the parent's listing shows the target directory
    int link_redirections;
    bool SkipsLinkedDirs() const;
@@ -200,7 +227,8 @@ private:
    void HandleChdir(FileAccessRef& session, int &redirections);
    void HandleListInfoCreation(const FileAccessRef& session,SMTaskRef<ListInfo>& list_info,
 	    const char *relative_dir);
-   void HandleListInfo(SMTaskRef<ListInfo>& list_info,Ref<FileSet>& set,Ref<FileSet> *fsx=0);
+   void HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>& list_info,
+	    Ref<FileSet>& set,Ref<FileSet> *fsx=0);
 
    void MirrorStarted();
    void MirrorFinished();

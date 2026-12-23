@@ -3944,6 +3944,45 @@ static bool run_failed(const ScanRun &r, lftp_api_err_t code, long ok, long fail
       CHECK(cond); \
    } while(0)
 
+static void s_chmod(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, const char *mode,
+                    const char *path2 = 0);
+
+// A server's chmod follows a link, and an FTP listing can drop a leading space: the link " f" is
+// then read as "f", and a line for a file " f" may be forged. The mode of such a name is not
+// changed, over FTP; a FISH server is asked itself.
+static void test_ftp_chmod_leading_space()
+{
+   MockFtpServer srv;
+   srv.chmod_follows = true;
+   srv.tree.AddFile("/home/alice/a.txt", "a", 0640);
+   srv.tree.AddLink("/home/alice/ f", "a.txt")->hidden = true;
+   srv.tree.AddRaw("/home/alice", " f");   // listed as a plain file
+   srv.tree.AddFile("/home/alice/dir/ g", "g", 0640);
+   srv.tree.AddFile("/home/alice/dir/h", "h", 0640);
+   RemoteFixture f;
+   f.servers.ftp = &srv;
+   xstring url, sid;
+   ftp_url(srv, "alice", "goodpass", url);
+   open_session(f, url, sid);
+   static const char *const modes[] = { "600", "g+w" };
+   for(size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+      MutCall c = m_chmod(f, sid, " f", modes[i]);
+      CHECK_CALL(modes[i], c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   }
+   const MockNode *a = srv.tree.Find("/home/alice/a.txt");
+   CHECK(a != 0 && (a->mode & 07777) == 0640 && !ftp_command(srv, "SITE"));
+   ScanRun r;
+   s_chmod(f, sid, r, "dir", "700");
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED
+                   && has_error(r, "dir/ g", LFTP_API_ERR_REMOTE_PROTOCOL));
+   const MockNode *g = srv.tree.Find("/home/alice/dir/ g");
+   const MockNode *h = srv.tree.Find("/home/alice/dir/h");
+   CHECK(g != 0 && (g->mode & 07777) == 0640);
+   CHECK(h != 0 && (h->mode & 07777) == 0700);
+   assert(f.sessions.CloseSession(sid, true).ok());
+   f.fs.ReleaseSession(sid, true);
+}
+
 static void s_rm(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, bool patterns, bool recursive,
                  long max_entries = 0, const char *path2 = 0)
 {
@@ -3961,7 +4000,7 @@ static void s_rm(RemoteFixture &f, const char *sid, ScanRun &r, const char *path
 }
 
 static void s_chmod(RemoteFixture &f, const char *sid, ScanRun &r, const char *path, const char *mode,
-                    const char *path2 = 0)
+                    const char *path2)
 {
    const char *paths[2] = { path, path2 };
    lftp_api_fs_chmod_params_t p;
@@ -10120,6 +10159,7 @@ int main(int argc, char **argv)
    RUN(test_http_move_bytes);
    RUN(test_http_rm_unlisted_collection_message);
    RUN(test_remote_chmod_refuses_symlinks);
+   RUN(test_ftp_chmod_leading_space);
    RUN(test_remote_ln_keeps_link_text);
    RUN(test_mkdir_parents_types);
    RUN(test_hidden_links_are_not_changed);
