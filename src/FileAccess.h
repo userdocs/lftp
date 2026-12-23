@@ -222,8 +222,9 @@ public:
    void MarkListEnd(bool y=true) { mark_list_end=y; }
    void RefuseLinks(bool y=true) { refuse_links=y; }
    bool LinksRefused() const { return refuse_links; }
-   // For the API's clones too; only FISH reads it. A rename or a link asks the
-   // server about its target in the same command and fails with NO_ACCESS and
+   // For the API's clones too. HTTP sends "Overwrite: F" with a rename under
+   // GUARD_ABSENT. FISH: a rename or a link asks the server about its target in
+   // the same command and fails with NO_ACCESS and
    // LFTP_TARGET_REFUSED: GUARD_ABSENT, when the target exists in any form;
    // GUARD_PLAIN_FILE, when it exists and is not a plain file (a directory, a
    // link). Copied by Clone().
