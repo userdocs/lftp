@@ -980,7 +980,6 @@ static void test_proxy_bare_link_download()
    check_err("mirror: Access failed: 404 Not Found (f)\n");
 }
 
-// The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 // --- --flat, patterns and --Remove-source-files ---
 
 #define NOTHING_REMOVED "mirror: nothing is removed: with --flat not every name of the source is known\n"
@@ -1123,10 +1122,15 @@ static void test_excluded_source_below(const char *pattern)
 
    xstring args;
    args.vset("-e --no-empty-dirs ", pattern, " s got", NULL);
-   CHECK(!mirror(srv, args));
+   // With -i nothing in "x" is to be fetched: all of it is left alone, without a doubt to tell of.
+   const bool alone = !strncmp(pattern, "-i", 2);
+   CHECK(mirror(srv, args) == alone);
    CHECK(exists("got/x/d/mine.txt"));
    CHECK(exists("got/new.txt"));
-   check_err("mirror: x/d" SKIPPED);
+   if(alone)
+      check_no_error();
+   else
+      check_err("mirror: x/d" SKIPPED);
 }
 
 // With --flat a sub-directory that is not listed, or not entered, leaves names unknown.
@@ -1510,7 +1514,7 @@ static void test_mirror_all_rejected()
 }
 
 #define KEPT_FILE ": skipped, a listing with lines which were not understood does not replace a local file\n"
-#define NAMED_MARKED ": skipped, the listing which names it has lines which were not understood\n"
+#define NAMED_MARKED ": skipped, the listing of its directory has lines which were not understood\n"
 
 static mode_t local_mode(const char *path)
 {
@@ -1691,6 +1695,369 @@ static void test_honest_mlsd()
    check_no_error();
 }
 
+// --- what "mirror -e" does not see is not missing ---
+
+// A directory "a" of the source holds only the directory "b", which is not
+// listed or is left out as unreadable. It is not an empty one, which
+// --no-empty-dirs would leave out and -e would then remove from the target.
+static void test_empty_dirs_unlisted(const char *how)
+{
+   new_case("empty-dirs", how);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   const bool noaccess = !strncmp(how, "noaccess", 8);
+   if(!strcmp(how, "noaccess-files"))
+      srv.ftp.tree.AddFile(HOME_DIR "/s/a/secret", "secret", 0);
+   else {
+      srv.ftp.tree.AddDir(HOME_DIR "/s/a/b", noaccess ? 0 : 0755);
+      srv.ftp.tree.AddFile(HOME_DIR "/s/a/b/f", "f");
+   }
+   if(!strcmp(how, "cwd"))
+      srv.ftp.deny_cwd.set(HOME_DIR "/s/a/b");
+   if(!strcmp(how, "list"))
+      srv.ftp.deny_path.set(HOME_DIR "/s/a/b");
+   make_dir("got");
+   make_dir("got/a");
+   // what the target has of what is not seen
+   const char *kept = "got/a/secret";
+   if(strcmp(how, "noaccess-files")) {
+      make_dir("got/a/b");
+      kept = "got/a/b/f";
+   }
+   make_file(kept, "mine");
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset("-e --no-empty-dirs ", noaccess ? "--skip-noaccess " : "", "s got", NULL);
+   CHECK(mirror(srv, args) == noaccess);
+   CHECK(exists(kept));
+   CHECK(exists("got/new"));
+   CHECK(!exists("got/stale"));
+}
+
+// A directory which has nothing in it is still left out, and removed by -e.
+static void test_empty_dirs_left_out(const char *flags)
+{
+   new_case("empty-dirs-left-out", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   srv.ftp.tree.AddDir(HOME_DIR "/s/empty");
+   srv.ftp.tree.AddDir(HOME_DIR "/s/a/b");
+   srv.ftp.tree.AddDir(HOME_DIR "/s/made");
+   make_dir("got");
+   make_dir("got/empty");
+   make_dir("got/a");
+
+   xstring args;
+   args.vset("-e --no-empty-dirs ", flags, " s got", NULL);
+   CHECK(mirror(srv, args));
+   CHECK(exists("got/new"));
+   CHECK(!exists("got/empty"));
+   CHECK(!exists("got/a"));
+   CHECK(!exists("got/made"));
+   check_no_error();
+}
+
+// A directory "a" with files, none of which is to be transferred: it is neither
+// made nor removed, nor is anything in it. "a/b" is such a directory one level down.
+static void test_empty_dirs_filtered(const char *flags, bool there)
+{
+   new_case(there ? "empty-dirs-filtered there" : "empty-dirs-filtered", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/a/b/long.txt", "more than one byte", strstr(flags, "noaccess") ? 0 : 0644);
+   make_dir("got");
+   if(there) {
+      make_dir("got/a");
+      make_dir("got/a/b");
+      make_file("got/a/b/long.txt", "mine");
+   }
+   make_file("got/stale", "stale");
+
+   xstring args;
+   args.vset("--no-empty-dirs ", flags, " s got", NULL);
+   CHECK(mirror(srv, args));
+   CHECK(exists("got/new"));
+   CHECK(exists("got/stale") == !strstr(flags, "-e "));
+   CHECK(exists("got/a") == there);
+   CHECK(exists("got/a/b/long.txt") == there);
+   check_no_error();
+}
+
+// --only-existing: the files of "a" are up to date.
+static void test_empty_dirs_same()
+{
+   new_case("empty-dirs-same", "");
+   make_dir("src");
+   make_dir("src/a");
+   make_file("src/a/f", "f");
+   make_file("src/top", "new top");
+   make_dir("got");
+   make_dir("got/a");
+   make_file("got/a/f", "f");
+   make_file("got/a/stale", "stale");
+   make_file("got/top", "old");
+   CHECK(run_lftp(SETTINGS "mirror -e --no-empty-dirs --only-existing --ignore-time file:src got"));
+   CHECK(exists("got/a/f"));
+   CHECK(!exists("got/a/stale"));
+}
+
+// With --flat the names in a directory which is left out are not known.
+static void test_flat_unreadable_dir(const char *how)
+{
+   new_case("flat-unlisted-dir", how);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   srv.ftp.tree.AddDir(HOME_DIR "/s/a/b", !strcmp(how, "noaccess") ? 0 : 0755);
+   srv.ftp.tree.AddFile(HOME_DIR "/s/a/b/f", "f");
+   if(!strcmp(how, "cwd"))
+      srv.ftp.deny_cwd.set(HOME_DIR "/s/a/b");
+   if(!strcmp(how, "list"))
+      srv.ftp.deny_path.set(HOME_DIR "/s/a/b");
+   make_dir("got");
+   make_file("got/f", "f");
+
+   mirror(srv, "--flat -e --skip-noaccess s got");
+   CHECK(exists("got/f"));
+   CHECK(exists("got/new"));
+}
+
+// An unreadable file is in the source: its copy stays, and the rest is removed.
+static void test_flat_unreadable_file()
+{
+   new_case("flat-unreadable-file", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/a/secret", "secret", 0);
+   make_dir("got");
+   make_file("got/secret", "secret");
+   make_file("got/stale", "stale");
+
+   CHECK(mirror(srv, "--flat -e --skip-noaccess s got"));
+   CHECK(exists("got/secret"));
+   CHECK(!exists("got/stale"));
+   check_no_error();
+}
+
+// The honest "e/x" shares its name with the doubtful "d/x": with --flat it is
+// not fetched either, and that is said.
+static void test_flat_same_name()
+{
+   new_case("flat-same-name", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s/d", "0\r\ndrwxr-xr-x   1 owner group 4096 Jan  1  2020 x");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/x", "d x");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/e/x", "e x");
+   make_dir("got");
+   make_file("got/x", "mine");
+
+   CHECK(!mirror(srv, "--flat -e s got"));
+   CHECK(is_local_file("got/x", "mine"));
+   CHECK(said("mirror: d/x" SKIPPED));
+   CHECK(said("mirror: e/x: not transferred, with --flat another entry of this name is skipped\n"));
+}
+
+// --- --flat and --loop ---
+
+// The next round of --loop goes into the sub-directories again: what the first
+// one fetched from them is not missing.
+static void test_flat_loop(const char *flags)
+{
+   new_case("flat-loop", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "f");
+   make_file("src/top", "top");
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror --flat -e --loop --parallel=3 ", flags, " file:src got", NULL);
+   CHECK(run_lftp(cmd));
+   xstring out;
+   read_file("out", out);
+   CHECK(strstr(out, "Retrying mirror...") != 0);
+   CHECK(exists("got/f"));
+   CHECK(exists("got/top"));
+}
+
+// Two files of one name: the loop ends, with the same one in every round.
+static void test_flat_loop_same_name()
+{
+   new_case("flat-loop-same-name", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_file("src/d/x", "x");
+   make_file("src/e/x", "another x");
+   CHECK(run_lftp(SETTINGS "mirror --flat --loop --parallel=3 file:src got"));
+   CHECK(exists("got/x"));
+   CHECK(said("not transferred, with --flat another file has this name"));
+}
+
+// The second round would find the source empty: everything would be lost.
+static void test_loop_move_delete(const char *flags)
+{
+   new_case("loop-move-delete", flags);
+   make_dir("src");
+   make_file("src/f", "f");
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror -e --loop --parallel=3 ", flags, " file:src got", NULL);
+   CHECK(!run_lftp(cmd));
+   CHECK(exists("src/f") || exists("got/f"));
+   CHECK(said("--loop with --delete does not go with"));
+}
+
+// With --only-existing too the sub-directories of the source are looked into:
+// -e removes no copy of a file which one of them has.
+static void test_flat_only_existing()
+{
+   new_case("flat-only-existing", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "new f");
+   make_file("src/d/g", "g");
+   make_dir("got");
+   make_file("got/f", "old");
+   make_file("got/stale", "stale");
+
+   CHECK(run_lftp(SETTINGS "mirror --flat -e --only-existing file:src got"));
+   CHECK(exists("got/f"));
+   CHECK(!exists("got/g"));
+   CHECK(!exists("got/stale"));
+}
+
+// --transfer-all has no set of the files which are the same.
+static void test_flat_transfer_all(const char *flags)
+{
+   new_case("flat-transfer-all", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "f");
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror --flat --transfer-all ", flags, " file:src got", NULL);
+   CHECK(run_lftp(cmd));
+   CHECK(exists("got/f"));
+}
+
+// The next round of --loop removes no source file which the last one removed.
+static void test_loop_remove_source(const char *flags)
+{
+   new_case("loop-remove-source", flags);
+   make_dir("src");
+   make_file("src/f", "f");
+   CHECK(symlink("f", in_work("src/l")) == 0);
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror --Remove-source-files --loop --parallel=3 ", flags, " file:src got", NULL);
+   CHECK(run_lftp(cmd));
+   xstring out;
+   read_file("out", out);
+   CHECK(strstr(out, "Retrying mirror...") != 0);
+   CHECK(!exists("src/f"));
+   CHECK(!exists("src/l"));
+   CHECK(exists("got/f"));
+   check_no_error();
+}
+
+// The listing of the target has a rejected line until "new" is uploaded. The
+// next round of --loop lists it anew, and sets the modes again.
+static void mend_listing(MockFtpServer &ftp, const char *line)
+{
+   if(strncmp(line, "STOR ", 5) || !strstr(line, "new"))
+      return;
+   ftp.tree.Remove(HOME_DIR "/t/0\r\njunk");
+   ftp.on_line = 0;
+   make_mode_file("src/second", "second", 0600);
+}
+
+static void test_loop_marked()
+{
+   new_case("loop-marked", "");
+   make_dir("src");
+   make_mode_file("src/new", "new", 0600);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\njunk");
+   srv.ftp.on_line = mend_listing;
+
+   CHECK(mirror(srv, "-R --ignore-time --loop --parallel=3 src t"));
+   CHECK(mode_of(srv, HOME_DIR "/t/new") == 0644);
+   CHECK(mode_of(srv, HOME_DIR "/t/second") == 0600);
+   check_err("mirror: ." PARTIAL_LINE);
+}
+
+// The first round replaces the link "f" of the target and sets the mode. Before
+// the next one the link is there again, and the server no longer removes it:
+// its mode stays. The third round finds the two sides alike.
+static int relink_step;
+
+static void relink(MockFtpServer &ftp, const char *line)
+{
+   if(relink_step == 0 && !strncmp(line, "SITE CHMOD ", 11)) {
+      relink_step = 1;
+      make_mode_file("src/f", "longer data", 0600);
+   } else if(relink_step == 1 && !strncmp(line, "LIST", 4)) {
+      relink_step = 2;
+      CHECK(ftp.tree.Remove(HOME_DIR "/t/f"));
+      ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+      ftp.deny_dele = true;
+   } else if(relink_step == 2 && !strncmp(line, "LIST", 4)) {
+      relink_step = 3;
+      CHECK(ftp.tree.Remove(HOME_DIR "/t/f"));
+      ftp.tree.AddFile(HOME_DIR "/t/f", "longer data");
+   }
+}
+
+static void test_loop_replaced_link()
+{
+   new_case("loop-replaced-link", "");
+   make_dir("src");
+   make_mode_file("src/f", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+   relink_step = 0;
+   srv.ftp.on_line = relink;
+
+   mirror(srv, "-R --ignore-time --loop --parallel=3 src t");
+   CHECK(relink_step == 3);
+   CHECK(mode_of(srv, OUTSIDE "/keep") == 0644);
+}
+
+// --- a link below the top directory, and --scan-all-first ---
+
+static void test_chmod_nested_link(const char *flags)
+{
+   new_case("chmod-nested-link", flags);
+   make_dir("src");
+   make_dir("src/a");
+   make_mode_file("src/a/f", "data", 0600);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/a/f", OUTSIDE "/keep");
+   xstring args;
+   args.vset("-R --overwrite ", flags, " src t", NULL);
+   mirror(srv, args);
+   CHECK(mode_of(srv, OUTSIDE "/keep") == 0644);
+}
+
+// The link "tree/sub/l" of the SFTP mock points to "keep/precious".
+static void test_sftp_nested_mode(const char *flags)
+{
+   new_case("sftp-nested-mode", flags);
+   make_dir("src");
+   make_dir("src/sub");
+   make_mode_file("src/sub/l", "data", 0600);
+   xstring log_path, cmd, log;
+   log_path.set(in_work("sftp.log"));
+   cmd.vset(SETTINGS "set sftp:connect-program \"'", self_path, "' --mock-sftp 'links,", log_path.get(),
+            "'\"; open sftp://test:pw@mock; mirror -R -e --overwrite ", flags, " src tree", NULL);
+   run_lftp(cmd);
+   read_file("sftp.log", log);
+   CHECK(strstr(log, "REMOVE tree/stale\n") != 0 || strstr(log, "REMOVE /home/test/tree/stale\n") != 0);
+   const bool changed = strstr(log, "SETSTAT tree/sub/l\n") != 0 || strstr(log, "SETSTAT /home/test/tree/sub/l\n") != 0
+                        || strstr(log, "SETSTAT ./sub/l\n") != 0 || strstr(log, "SETSTAT sub/l\n") != 0;
+   CHECK(!changed);
+   if(changed)
+      fprintf(stderr, "%s", log.get());
+}
+
+// The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
    const char *path = getenv("LFTP_MODULE_PATH");
@@ -1876,6 +2243,41 @@ int main(int argc, char **argv)
    test_named_unlisted("chmod -R 700 t/x");
    test_mirror_all_rejected();
    test_honest_mlsd();
+   const char *const unlisted[] = { "cwd", "list", "noaccess", "noaccess-files" };
+   for(size_t i = 0; i < sizeof(unlisted) / sizeof(unlisted[0]); i++)
+      test_empty_dirs_unlisted(unlisted[i]);
+   test_empty_dirs_left_out("");
+   test_empty_dirs_left_out("--skip-noaccess");
+   for(size_t i = 0; i < 3; i++)
+      test_flat_unreadable_dir(unlisted[i]);
+   test_flat_unreadable_file();
+   test_flat_same_name();
+   const char *const filters[] = { "--size-range=1-5", "-x long", "--skip-noaccess" };
+   for(size_t i = 0; i < sizeof(filters) / sizeof(filters[0]); i++) {
+      xstring flags;
+      for(int there = 0; there < 2; there++) {
+         test_empty_dirs_filtered(filters[i], there != 0);
+         flags.vset("-e ", filters[i], NULL);
+         test_empty_dirs_filtered(flags, there != 0);
+      }
+   }
+   test_empty_dirs_same();
+   test_flat_loop("");
+   test_flat_loop_same_name();
+   test_loop_move_delete("--Remove-source-files");
+   test_loop_move_delete("--Remove-source-dirs");
+   test_loop_move_delete("--Move");
+   test_flat_only_existing();
+   test_flat_transfer_all("");
+   test_flat_transfer_all("-e");
+   test_loop_remove_source("");
+   test_loop_remove_source("--transfer-all");
+   test_loop_marked();
+   test_loop_replaced_link();
+   test_chmod_nested_link("--scan-all-first");
+   test_chmod_nested_link("-e --scan-all-first");
+   test_chmod_nested_link("-e -L --scan-all-first");
+   test_sftp_nested_mode("--scan-all-first");
 
    const pid_t rm = fork();
    if(rm == 0) {

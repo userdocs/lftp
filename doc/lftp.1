@@ -72,6 +72,8 @@ ftp-over-http-proxy protocol. It can be used automatically instead of FTP
 if ftp:proxy is set to `http://proxy[:port]'. Fish is a protocol working
 over an ssh connection to a unix account. SFtp is a protocol implemented
 in SSH2 as SFTP subsystem.
+FTP and FISH refuse to send a name which contains a line break (the error
+reads `name contains a line break').
 .PP
 Besides FTP-like protocols, lftp has support for BitTorrent protocol
 as `torrent' command. Seeding is also supported.
@@ -720,7 +722,8 @@ T}
 execute the command if anything has been changed
 T}
 	\-\-loop	T{
-repeat mirror until no changes found
+repeat mirror until no changes found. It is refused together with \-\-delete and
+a \-\-Remove\-source option: the second round would remove what the first moved.
 T}
 \-i \fIRX\fP,	\-\-include=\fIRX\fP	T{
 include matching files

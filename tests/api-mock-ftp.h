@@ -304,6 +304,8 @@ class MockFtpServer {
       xstring entry;
       entry.setf("c%d %s\n", c.ordinal, line);
       log.append(entry);
+      if(on_line)
+         on_line(*this, line);
       if(hold_verb.length() > 0 && !strncasecmp(line, hold_verb.get(), hold_verb.length())) {
          held_line.set(line);   // answered when Release() is called
          held_ordinal = c.ordinal;
@@ -379,7 +381,7 @@ class MockFtpServer {
          xstring target;
          mock_ftp_path(line[3] == 0 ? mock_home(c.user.get()) : arg, c.user.get(), c.cwd.get(), target);
          tree.Follow(target, target);   // a link to a directory is entered, as servers do
-         if(c.logged_in && tree.IsDir(target.get())) {
+         if(c.logged_in && tree.IsDir(target.get()) && !(deny_cwd.length() > 0 && target.eq(deny_cwd))) {
             c.cwd.set(target.get());
             Reply(c, "250 directory changed");
          } else {
@@ -667,6 +669,8 @@ public:
    bool no_mdtm;           // MDTM is not implemented
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
    xstring deny_path;      // LIST of this one directory is refused
+   xstring deny_cwd;       // CWD to this one directory is refused
+   void (*on_line)(MockFtpServer &, const char *);   // told of each command before it is answered
    xstring names_only;     // LIST of this one directory gives names and no types
    xstring pwd_text;       // what PWD answers instead of the working directory
    xstring stall_verb;     // a command that starts like this is never answered
@@ -698,6 +702,7 @@ public:
       mlsd = false;
       nlst_names = false;
       follow_parents = false;
+      on_line = 0;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);

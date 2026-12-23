@@ -25,6 +25,7 @@
 #include "Job.h"
 #include "PatternSet.h"
 #include "misc.h"
+#include "xmap.h"
 
 class MirrorJob : public Job
 {
@@ -82,8 +83,11 @@ private:
    Ref<FileSet> new_files_set;
    Ref<FileSet> to_rm_src;
    void InitSets(); // deduce above sets from source_set and target_set
+   void ExcludeUnaccessible();
    void ExcludeEmptyDir(const char *target_rel_dir);
    bool only_dirs;  // to_transfer (or to_mkdir) contains directories only
+   bool unreadable_dirs;	     // --skip-noaccess has left out a directory
+   bool SomethingLeftOut() const;
 
    void RemoveSourceLater(const FileInfo *fi) {
       if(!remove_source_files || InMarked(fi->name))
@@ -129,6 +133,8 @@ private:
    Ref<FileSet> flat_excluded;	     // not removed; `longname' is the source's
    bool flat_unknown;		     // a source directory is not read: nothing is removed
    void KeepSkippedFlat();
+   xmap_p<xstring> flat_chosen;	     // --loop: base name -> the source file of that name
+   void ChooseFlat();
 
    // A listing with lines which its parser rejected (FileSet::HasRejectedLines)
    // may miss names and name a link as a directory. Where one is, and below,
@@ -158,6 +164,7 @@ private:
    FileAccessRef link_session;	     // a look at the target, apart from the transfer
    SMTaskRef<ListInfo> link_list_info;
    Ref<FileSet> target_links;	     // what it saw: links are shown as links
+   Ref<FileSet> target_links_below;  // --scan-all-first, in the root: those below it
    bool target_dir_listed;	     // the parent's listing shows the target directory
    int link_redirections;
    bool SkipsLinkedDirs() const;
@@ -201,6 +208,7 @@ private:
    int	 root_transfer_count;
 
    unsigned flags;
+   unsigned first_round_flags;	     // those which a round changes, for --loop
    recursion_mode_t recursion_mode;
    int	 max_error_count;
 

@@ -733,6 +733,60 @@ skip:
    return;
 }
 
+// --skip-noaccess. What is left out here is not missing: with --flat the names
+// in a directory are not known.
+void MirrorJob::ExcludeUnaccessible()
+{
+   const int count=to_transfer->count();
+   int dirs=0,dirs_left=0;
+   to_transfer->Count(&dirs,NULL,NULL,NULL);
+   to_transfer->ExcludeUnaccessible(source_session->GetUser());
+   if(to_transfer->count()==count)
+      return;
+   to_transfer->Count(&dirs_left,NULL,NULL,NULL);
+   if(dirs_left==dirs)
+      return;
+   unreadable_dirs=true;
+   if(FlagSet(TARGET_FLAT))
+      root_mirror->flat_unknown=true;
+}
+
+// --no-empty-dirs: nothing here is to be transferred. Whether the source has
+// something nevertheless, which was skipped, or left out by a pattern, a date,
+// a size or its mode.
+bool MirrorJob::SomethingLeftOut() const
+{
+   if(skipped_below || unreadable_dirs)
+      return true;
+   if(source_set_excluded && source_set_excluded->count()>0 && !FlagSet(DELETE_EXCLUDED))
+      return true;
+   int dirs=0;
+   source_set->Count(&dirs,NULL,NULL,NULL);
+   return dirs<source_set->count();
+}
+
+// --flat --loop: of several source files with one base name the same one is
+// taken in every round. They would replace each other, and the loop never end.
+void MirrorJob::ChooseFlat()
+{
+   to_transfer->rewind();
+   for(FileInfo *file=to_transfer->curr(); file; file=to_transfer->next())
+   {
+      const xstring& base=xstring::get_tmp(basename_ptr(file->name));
+      const xstring *chosen=flat_chosen.lookup(base);
+      if(!chosen)
+      {
+	 flat_chosen.add(base,new xstring(file->name.get()));
+	 continue;
+      }
+      if(chosen->eq(file->name))
+	 continue;
+      eprintf("mirror: %s: %s\n",printable(file->name).get(),
+	 _("not transferred, with --flat another file has this name"));
+      to_transfer->SubtractCurr();
+   }
+}
+
 void  MirrorJob::InitSets()
 {
    if(FlagSet(TARGET_FLAT) && !parent_mirror && target_set)
@@ -793,7 +847,7 @@ void  MirrorJob::InitSets()
    }
 
    if(skip_noaccess)
-      to_transfer->ExcludeUnaccessible(source_session->GetUser());
+      ExcludeUnaccessible();
 
    new_files_set=new FileSet(to_transfer);
    new_files_set->SubtractAny(target_set);
@@ -820,10 +874,13 @@ void  MirrorJob::InitSets()
       source_set->Unsort();
       to_transfer->UnsortFlat();
       to_transfer->SubtractDirs();
-      same->UnsortFlat();
+      if(same)	   // not with --transfer-all
+	 same->UnsortFlat();
       to_mkdir->Empty();
       new_files_set->UnsortFlat();
       KeepSkippedFlat();
+      if(FlagSet(LOOP))
+	 ChooseFlat();
    }
    // Modes, and source files to remove. Here `same' has the whole paths with
    // --flat too, which tell the directory of a file.
@@ -847,6 +904,13 @@ void  MirrorJob::InitSets()
    } else {
       to_transfer->Count(&dir_count,NULL,NULL,NULL);
       only_dirs = (dir_count==to_transfer->count());
+      // With --only-existing the target is listed by now: a directory whose
+      // files are up to date is not an empty one.
+      int same_dirs=0;
+      if(same)
+	 same->Count(&same_dirs,NULL,NULL,NULL);
+      if(target_set && same && same_dirs<same->count())
+	 only_dirs=false;
    }
 }
 
@@ -882,10 +946,14 @@ bool MirrorJob::NeedLinkList() const
 
 const FileInfo *MirrorJob::FindTargetEntry(const char *name) const
 {
-   if(target_links)
-      return target_links->FindByName(name);
    const FileInfo *f=0;
-   if(target_set)
+   if(target_links)
+      f=target_links->FindByName(name);
+   // A look for links has one directory. With --scan-all-first the root mirror
+   // also has the entries below it, by the whole path.
+   if(!f && target_links_below)
+      f=target_links_below->FindByName(name);
+   if(!f && target_set)
       f=target_set->FindByName(name);
    if(!f && target_set_excluded)
       f=target_set_excluded->FindByName(name);
@@ -1159,7 +1227,16 @@ void MirrorJob::SkipEntries()
 // With --flat, after the root mirror has the sets of all directories.
 void MirrorJob::KeepSkippedFlat()
 {
-   remove_base_names(to_transfer.get_non_const(),flat_kept.get());
+   // An honest file which shares its name with a skipped entry is not fetched.
+   to_transfer->rewind();
+   for(FileInfo *file=to_transfer->curr(); file && flat_kept; file=to_transfer->next())
+   {
+      if(!flat_kept->FindByName(basename_ptr(file->name)))
+	 continue;
+      eprintf("mirror: %s: %s\n",printable(file->name).get(),
+	 _("not transferred, with --flat another entry of this name is skipped"));
+      to_transfer->SubtractCurr();
+   }
    remove_base_names(same.get_non_const(),flat_kept.get());
    remove_base_names(to_rm_mismatched.get_non_const(),flat_kept.get());
    if(!FlagSet(DELETE))
@@ -1334,6 +1411,7 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
       {
 	 eprintf("mirror: %s\n",session->StrError(res));
 	 stats.error_count++;
+	 SomethingSkipped();
 	 if(FlagSet(TARGET_FLAT))
 	    root_mirror->flat_unknown=true;
 	 MirrorFinished();
@@ -1407,7 +1485,7 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
 	    JobStarted(mkj);
 	 }
       }
-      remove_this_source_dir=false;
+      SomethingSkipped();
       if(FlagSet(TARGET_FLAT))
 	 root_mirror->flat_unknown=true;
       eprintf("mirror: %s\n",session->StrError(res));
@@ -1469,6 +1547,7 @@ void MirrorJob::HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>&
    {
       eprintf("mirror: %s\n",list_info->ErrorText());
       stats.error_count++;
+      SomethingSkipped();
       if(FlagSet(TARGET_FLAT))
 	 root_mirror->flat_unknown=true;
       MirrorFinished();
@@ -1526,6 +1605,7 @@ int   MirrorJob::Do()
    case(INITIAL_STATE):
       remove_this_source_dir=(remove_source_dirs && source_dir.last_char()!='/'
 	 && !marked_listing);
+      first_round_flags=flags&(DEPTH_FIRST|NO_RECURSION);
       if(!strcmp(target_dir,".") || !strcmp(target_dir,"..") || (FlagSet(SCAN_ALL_FIRST) && parent_mirror))
 	 create_target_dir=false;
 
@@ -1644,7 +1724,8 @@ int   MirrorJob::Do()
       if(!source_set)
 	 HandleListInfoCreation(source_session,source_list_info,source_relative_dir);
       if(!target_set && !create_target_dir
-      && (!FlagSet(DEPTH_FIRST) || FlagSet(ONLY_EXISTING))
+      // --flat enters the directories of the source depth first only.
+      && (!FlagSet(DEPTH_FIRST) || (FlagSet(ONLY_EXISTING) && !FlagSet(TARGET_FLAT)))
       && !(FlagSet(TARGET_FLAT) && parent_mirror))
 	 HandleListInfoCreation(target_session,target_list_info,target_relative_dir);
       if(state!=GETTING_LIST_INFO)
@@ -1732,6 +1813,13 @@ int   MirrorJob::Do()
 	       root_mirror->target_set_excluded->Merge(target_set_excluded);
 	    else
 	       root_mirror->target_set_excluded=target_set_excluded.borrow();
+	 }
+	 if(target_links) {
+	    target_links->PrependPath(target_relative_dir);
+	    if(root_mirror->target_links_below)
+	       root_mirror->target_links_below->Merge(target_links);
+	    else
+	       root_mirror->target_links_below=target_links.borrow();
 	 }
 	 root_mirror->stats.dirs++;
 	 transfer_count++; // parent mirror will decrement it.
@@ -1835,13 +1923,16 @@ int   MirrorJob::Do()
 
 	       // if we have not created any subdirs and there are only subdirs,
 	       // then the directory would be empty - skip it.
-	       // A skipped directory must not make it empty, or -e would remove
-	       // it. With --scan-all-first every directory counts as empty and
+	       // Where something was left out it is not empty in the source: it
+	       // is not made, and -e does not remove it either.
+	       // With --scan-all-first every directory counts as empty and
 	       // nothing is done; that stays so.
 	       if(FlagSet(NO_EMPTY_DIRS) && stats.dirs==0 && only_dirs
-	       && !(skipped_below && !FlagSet(SCAN_ALL_FIRST)))
+	       && (parent_mirror || !skipped_below || FlagSet(SCAN_ALL_FIRST)))
 	       {
-		  if(parent_mirror)
+		  if(parent_mirror && !FlagSet(SCAN_ALL_FIRST) && SomethingLeftOut())
+		     parent_mirror->LeaveAlone(basename_ptr(target_relative_dir),0,0);
+		  else if(parent_mirror)
 		     parent_mirror->ExcludeEmptyDir(target_relative_dir);
 		  goto pre_FINISHING_FIX_LOCAL;
 	       }
@@ -2169,8 +2260,15 @@ int   MirrorJob::Do()
 	 marked_dirs=0;
 	 flat_marked=false;
 	 skipped_below=false;
+	 unreadable_dirs=false;
 	 kept_modes=0;
 	 replaced_links=0;
+	 target_links_below=0;
+	 to_rm_src=0;
+	 same=0;
+	 // depth first has cleared and set these
+	 SetFlags(DEPTH_FIRST|NO_RECURSION,false);
+	 SetFlags(first_round_flags,true);
 	 goto pre_GETTING_LIST_INFO;
       }
       /*fallthrough*/
@@ -2204,6 +2302,7 @@ MirrorJob::MirrorJob(MirrorJob *parent,
    no_target_dir=false;
    target_dir_listed=false;
    skipped_below=false;
+   unreadable_dirs=false;
    flat_unknown=false;
    marked_listing=false;
    flat_marked=false;
@@ -2211,6 +2310,7 @@ MirrorJob::MirrorJob(MirrorJob *parent,
    remove_this_source_dir=false;
 
    flags=0;
+   first_round_flags=0;
    recursion_mode=RECURSION_ALWAYS;
    max_error_count=0;
 
@@ -3024,6 +3124,14 @@ CMD(mirror)
    && (flags&MirrorJob::DEPTH_FIRST)) {
       eprintf("%s: --recursion-mode=%s conflicts with other specified options\n",
 	 args->a0(),recursion_mode);
+      return 0;
+   }
+
+   // The second round would find the source empty, and remove what the first moved.
+   if((flags&MirrorJob::LOOP) && (flags&MirrorJob::DELETE)
+   && (remove_source_files || remove_source_dirs)) {
+      eprintf("%s: %s\n",args->a0(),
+	 _("--loop with --delete does not go with removing the source files"));
       return 0;
    }
 

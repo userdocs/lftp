@@ -181,7 +181,7 @@ int FinderJob::Do()
 	 if(stack.count()==1 && top.fset->HasRejectedLines() && f->TypeIs(f->DIRECTORY))
 	 {
 	    SkipEntry(dir_file(top.path,f->name),
-	       _("skipped, the listing which names it has lines which were not understood"));
+	       _("skipped, the listing of its directory has lines which were not understood"));
 	    Keep();
 	    PassEntry();
 	    return MOVED;

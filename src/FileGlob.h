@@ -106,9 +106,7 @@ class GenericGlob : public Glob
    SMTaskRef<Glob> updir_glob;
    SMTaskRef<ListInfo> li;
 
-public:
-   int	 Do();
-   const char *Status();
+protected:
    // At once, not when the garbage is collected: both use our session, and close
    // it, when the glob for the next pattern may be listing already.
    void PrepareToDie()
@@ -119,6 +117,10 @@ public:
       curr_dir=0;
       FileAccessOperation::PrepareToDie();
    }
+
+public:
+   int	 Do();
+   const char *Status();
 
    GenericGlob(FileAccess *session,const char *n_pattern);
 };

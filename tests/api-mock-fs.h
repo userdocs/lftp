@@ -1449,6 +1449,12 @@ class Server {
          tree.AddFile("/home/test/mv/m2", "new");
          tree.AddFile("/home/test/dest/m2", "old");
       }
+      if(!strcmp(mode, "links")) {
+         // a link to a file below the top directory of a tree
+         tree.AddFile("/home/test/tree/stale", "s");
+         tree.AddLink("/home/test/tree/sub/l", "../../keep/precious");
+         tree.AddFile("/home/test/keep/precious", "p");
+      }
       if(!strcmp(mode, "data")) {
          // files to read: bytes with NUL and CRLF, one that takes several READs, a "~" name
          xstring bytes;
@@ -1704,7 +1710,7 @@ public:
 // "<log file>.release" exists), "hidden" (the plain tree and a link `hl` to a.txt that
 // a listing leaves out), "special" (the plain tree with FIFOs, sockets and devices), "stall" (OPENDIR is never answered) or "data" (the
 // plain tree and files to read: bin.dat, big.dat, empty.dat and sub/~tilde),
-// optionally followed by
+// "links" (a tree with a link to a file in a sub-directory), optionally followed by
 // ",<log file>": the requests are appended there, one per line, with control
 // characters as \xNN.
 inline int mock_sftp_main(const char *mode)
