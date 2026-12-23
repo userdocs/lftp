@@ -810,6 +810,7 @@ void  MirrorJob::InitSets()
 
    if(FlagSet(DELETE_EXCLUDED) && target_set_excluded)
       to_rm->Merge(target_set_excluded);
+   to_rm->SubtractAny(listed_names);
 
    to_transfer=new FileSet(source_set);
 
@@ -871,6 +872,8 @@ void  MirrorJob::InitSets()
 
    if(!FlagSet(DELETE))
       to_transfer->SubtractAny(to_rm_mismatched);
+   // no directory is removed for a name which the server reads another way
+   to_rm_mismatched->SubtractAny(listed_names);
 
    // what is replaced by another kind of thing is removed first
    SubtractMarked(to_rm_mismatched.get_non_const(),to_transfer.get_non_const());
@@ -1222,10 +1225,91 @@ void MirrorJob::SkipLinkedDirs()
    }
 }
 
+// Takes the entry `from' of `set' to `dest' under the name `to'.
+static void rename_entry(FileSet *set,const char *from,FileSet *dest,const char *to)
+{
+   if(!set || !dest || dest->FindByName(to))
+      return;
+   const FileInfo *old=set->FindByName(from);
+   if(!old)
+      return;
+   FileInfo *fi=new FileInfo(*old);
+   fi->SetName(to);
+   set->SubtractByName(from);
+   dest->Add(fi);
+}
+
+// An upload of the source entry `1~2' may be listed as `1-2' (the same file to
+// the server): unless the names are matched, -e removes what has been sent. Two
+// source entries which the server lists under one name would replace each
+// other: the one which is listed otherwise is skipped.
+void MirrorJob::MatchListedNames()
+{
+   listed_names=0;
+   if(target_is_local || !source_set)
+      return;
+   // With --flat the target has base names, and no directory of the source.
+   const bool flat=FlagSet(TARGET_FLAT);
+   FileSet other;	// source names which are listed otherwise, `longname' says how
+   xstring buf;
+   for(int i=0; i<source_set->count(); i++)
+   {
+      const FileInfo *file=(*source_set)[i];
+      if(flat && file->TypeIs(file->DIRECTORY))
+	 continue;
+      const char *base=basename_ptr(file->name);
+      const char *listed=target_session->ListedName(base,buf);
+      if(!strcmp(listed,base))
+	 continue;
+      // the directories above are as they were sent
+      xstring path;
+      if(!flat)
+	 path.nset(file->name,base-file->name.get());
+      path.append(listed);
+      FileInfo *fi=new FileInfo(file->name);
+      fi->SetLongName(path);
+      other.Add(fi);
+   }
+   if(!other.count())
+      return;
+   FileSet taken;	// the names on the target which the source has
+   for(int i=0; i<source_set->count(); i++)
+   {
+      const FileInfo *file=(*source_set)[i];
+      if(!other.FindByName(file->name) && !(flat && file->TypeIs(file->DIRECTORY)))
+	 taken.Add(new FileInfo(flat?basename_ptr(file->name):file->name.get()));
+   }
+   for(int i=0; i<other.count(); i++)
+   {
+      const char *source_name=other[i]->name;
+      const char *name=(flat?basename_ptr(source_name):source_name);
+      const char *listed=other[i]->longname;
+      if(taken.FindByName(listed))
+      {
+	 LeaveAlone(source_name,source_relative_dir,
+	    _("skipped, the server lists another entry under the same name"));
+	 continue;
+      }
+      taken.Add(new FileInfo(listed));
+      rename_entry(target_set.get_non_const(),listed,
+	 target_set.get_non_const(),name);
+      // the source has it, so the patterns do not leave it out
+      rename_entry(target_set_excluded.get_non_const(),listed,
+	 target_set.get_non_const(),name);
+      rename_entry(target_links.get_non_const(),listed,
+	 target_links.get_non_const(),name);
+      if(!listed_names)
+	 listed_names=new FileSet();
+      listed_names->Add(new FileInfo(name));
+      listed_names->Add(new FileInfo(listed));
+   }
+}
+
 // The entries which are not acted on are taken out of every set, so that they
 // stay on both sides: a skipped one never counts as missing on the source.
 void MirrorJob::SkipEntries()
 {
+   MatchListedNames();
    SkipDoubtful();
    SkipLinkedDirs();
    if(!left_alone)

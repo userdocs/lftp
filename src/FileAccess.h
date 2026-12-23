@@ -254,6 +254,9 @@ public:
    // Drop credentials this object's site has left in process-wide caches
    // other than LsCache (see HttpAuth). Empty unless a protocol keeps any.
    virtual void ForgetCredentials() {}
+   // How the server lists an entry which `name` (no slash) is sent for: the
+   // name itself, unless the protocol translates names. `buf` holds another one.
+   virtual const char *ListedName(const char *name,xstring & /*buf*/) const { return name; }
 
    const char *GetVisualProto() const { return vproto?vproto.get():GetProto(); }
    void SetVisualProto(const char *p) { vproto.set(p); }

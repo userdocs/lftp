@@ -883,4 +883,169 @@ pre=
 worked
 cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
 
+# A name with "'" holds where "\" does not survive: JOHAB and CP1361 have none.
+for cs in JOHAB CP1361; do
+   honest $cs "it's a;pwn-now" "it's a;pwn-now"
+done
+
+# A decoder may join a letter and its accent (CP1258): the name is listed in
+# fewer characters than it was sent in. Nothing of it may be dropped, though.
+for pair in "$(printf 'e\314\201x') $(printf '\303\251x')" \
+      "$(printf '\303\252\314\201') $(printf '\341\272\277')"; do
+   honest CP1258 "${pair% *}" "$(sent CP1258 "${pair% *}")" "${pair#* }"
+done
+case_name="CP1258 unheld"
+fresh
+run_cs CP1258 "put $dir/local/file -o \"$(printf 'e\314\201')$tag\""
+[ "$status" != 0 ] || fail "exit status 0"
+says_unheld
+untouched
+
+# mirror -R: the server lists some names otherwise than they were sent. What it
+# lists is the entry of the source: it is not removed, not taken for another
+# thing, and a link there is seen.
+# on_server <charset> <file below up> <content>
+on_server() {
+   has "up/$(sent $1 "$2")" "$3"
+}
+mapped_tree() {
+   fresh
+   # (the target is there: --depth-first does not make it in time over FISH)
+   mkdir "$dir/root/up" "$dir/local/tree" "$dir/local/tree/d〜"
+   echo one > "$dir/local/tree/1〜2.txt"
+   echo two > "$dir/local/tree/d〜/in − side"
+}
+mapped_there() {
+   on_server CP932 "1〜2.txt" one
+   on_server CP932 "d〜/in − side" two
+}
+for opt in "" --delete-first --scan-all-first --depth-first --no-empty-dirs \
+      "--delete-excluded -x ～" "--scan-all-first --delete-excluded -x ～"; do
+   case_name="mapped mirror -e $opt"
+   mapped_tree
+   for round in 1 2; do
+      run_cs CP932 "mirror -v -R -e $opt $dir/local/tree up"
+      worked
+      mapped_there
+   done
+   # what the source does not have is still removed
+   echo stale > "$dir/root/up/stale"
+   echo stale > "$dir/root/up/$(sent CP932 "d〜")/stale2"
+   run_cs CP932 "mirror -v -R -e $opt $dir/local/tree up"
+   worked
+   mapped_there
+   [ ! -e "$dir/root/up/stale" ] || fail "a file is not removed"
+   [ ! -e "$dir/root/up/$(sent CP932 "d〜")/stale2" ] || fail "a file below is not removed"
+done
+
+case_name="mapped mirror -e --flat"
+mapped_tree
+for round in 1 2 3; do
+   run_cs CP932 "mirror -v -R -e --flat $dir/local/tree up"
+   worked
+   on_server CP932 "1〜2.txt" one
+   on_server CP932 "in − side" two
+done
+
+case_name="SHIFT_JIS mirror -e"
+fresh
+mkdir "$dir/local/tree"
+echo one > "$dir/local/tree/a~b"
+for round in 1 2; do
+   run_cs SHIFT_JIS "mirror -v -R -e $dir/local/tree up"
+   worked
+   has "up/a~b" one
+done
+
+case_name="CP1258 mirror -e"
+fresh
+n=$(printf 'e\314\201')
+mkdir "$dir/local/tree" "$dir/local/tree/d$n"
+echo one > "$dir/local/tree/d$n/$n"
+for round in 1 2; do
+   run_cs CP1258 "mirror -v -R -e $dir/local/tree up"
+   worked
+   on_server CP1258 "d$n/$n" one
+done
+
+# A directory under the listed name of a file is not removed with its contents.
+for opt in "" --delete-first --scan-all-first; do
+   case_name="mapped directory in the way $opt"
+   fresh
+   mkdir "$dir/local/tree"
+   echo one > "$dir/local/tree/1〜2.txt"
+   mkdir "$dir/root/up" "$dir/root/up/$(sent CP932 "1〜2.txt")"
+   echo inner > "$dir/root/up/$(sent CP932 "1〜2.txt")/inner"
+   run_cs CP932 "mirror -v -R -e $opt $dir/local/tree up"
+   not_run
+   on_server CP932 "1〜2.txt/inner" inner
+done
+
+# A link under the listed name is not written through.
+for opt in "" -e; do
+   case_name="mapped link $opt"
+   fresh
+   mkdir "$dir/local/tree" "$dir/root/up"
+   echo longer-than-plain > "$dir/local/tree/1〜2.txt"
+   ln -s ../keep "$dir/root/up/$(sent CP932 "1〜2.txt")"
+   run_cs CP932 "mirror -v -R $opt $dir/local/tree up"
+   worked
+   untouched
+   on_server CP932 "1〜2.txt" longer-than-plain
+done
+
+# Two entries of the source that the server lists under one name would replace
+# each other, or remove each other's files with -e: one of them is skipped, and
+# with --Remove-source-files stays where it is.
+twins() {
+   fresh
+   mkdir "$dir/local/tree" "$dir/local/tree/$1" "$dir/local/tree/$2"
+   echo first > "$dir/local/tree/$1/1〜2.txt"
+   echo second-one > "$dir/local/tree/$2/1～2.txt"
+}
+kept_both() {
+   for content in first second-one; do
+      grep -r -x "$content" "$dir/local" "$dir/root" > /dev/null || fail "lost: $content"
+   done
+}
+says_twin() {
+   case $out in
+   *"another entry"*) ;;
+   *) fail "not said that one is skipped" ;;
+   esac
+   [ "$status" != 0 ] || fail "exit status 0"
+}
+case_name="twin directories"
+twins "d〜" "d～"
+for round in 1 2; do
+   run_cs CP932 "mirror -v -R -e $dir/local/tree up"
+   not_run
+   says_twin
+   on_server CP932 "d～/1～2.txt" second-one
+done
+for opt in "" --flat; do
+   case_name="twin files, --Remove-source-files $opt"
+   twins s t
+   if [ -z "$opt" ]; then
+      mv "$dir/local/tree/s/1〜2.txt" "$dir/local/tree/t/"
+   fi
+   run_cs CP932 "mirror -v -R --Remove-source-files $opt $dir/local/tree up"
+   not_run
+   says_twin
+   kept_both
+done
+
+# "#" does not survive every charset: ISO646-GB has a pound sign at its place,
+# and what follows is run then, unless it is quoted. A session can get that
+# charset while it runs. "cd" to a directory that has been listed sends nothing,
+# so the next command starts with a "#CWD" line. No reply can be read after the
+# change: the command fails, but it has been sent.
+case_name="ISO646-GB working directory"
+fresh
+mkdir "$dir/root/x;pwn-now"
+pre="set file:charset utf-8; set net:timeout 3;"
+run "cd \"x;pwn-now\"; cls -1; cd ..; cd \"x;pwn-now\"; set fish:charset ISO646-GB; cat f"
+pre=
+not_run
+
 exit $failed

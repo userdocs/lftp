@@ -136,6 +136,7 @@ public:
    ~Fish();
 
    const char *GetProto() const { return "fish"; }
+   const char *ListedName(const char *name,xstring &buf) const;
 
    FileAccess *Clone() const { return new Fish(this); }
    static FileAccess *New();

@@ -259,8 +259,9 @@ int Fish::Do()
 	 {
 	    xstring e;
 	    EncodeName(cwd,e);
+	    // "#" is no comment in every charset: what follows is quoted
 	    Send("#CWD %s\n"
-		 "cd %s; echo '### 000'\n",cwd.path.get(),e.get());
+		 "cd %s; echo '### 000'\n",e.get(),e.get());
 	    PushExpect(EXPECT_CWD);
 	    PushDirectory(cwd);
 	 }
@@ -489,38 +490,45 @@ static void SingleQuote(const char *s,size_t len,size_t bare,bool dot_slash,xstr
    for(size_t i=bare; i<len; i++)
    {
       if(s[i]=='\'')
-	 out.append("'\\''");
+	 out.append("'\"'\"'");	 // "\" does not survive every charset
       else
 	 out.append(s[i]);
    }
    out.append('\'');
 }
 
-// True when `sent`, read in `charset`, is the characters of `name`, or others
-// which are written the same way: none was dropped, or became ASCII ("?" too).
+// True when no character of `name` is dropped or becomes ASCII ("?" too) in
+// `charset`, and each is read back as itself or as one which is written the same
+// way. `sent` is the name as written.
 static bool SameCharacters(const char *local,const char *charset,
 			   const char *name,const xstring &sent)
 {
    xstring a,b;
-   if(DataRecoder::Convert(local,"UCS-4LE",name,strlen(name),a)!=1
-   || DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)!=1
-   || a.length()!=b.length())
+   if(DataRecoder::Convert(local,"UCS-4LE",name,strlen(name),a)!=1)
       return false;
-   bool one_way=false;
+   if(DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)==1
+   && a.eq(b))
+      return true;
+   // One by one, as a decoder may join a letter and its accent (CP1258).
    for(size_t i=0; i<a.length(); i+=4)
    {
-      if(!memcmp(a+i,b+i,4))
-	 continue;
-      if(!(b[i]&0x80) && !b[i+1] && !b[i+2] && !b[i+3])
+      xstring bytes,back,again;
+      if(DataRecoder::Convert("UCS-4LE",charset,a+i,4,bytes)!=1
+      || DataRecoder::Convert(charset,"UCS-4LE",bytes,bytes.length(),back)!=1
+      || !back.length())
 	 return false;
-      one_way=true;
+      if(back.length()==4 && !memcmp(back,a+i,4))
+	 continue;
+      for(size_t j=0; j<back.length(); j+=4)
+      {
+	 if(!(back[j]&0x80) && !back[j+1] && !back[j+2] && !back[j+3])
+	    return false;
+      }
+      if(DataRecoder::Convert("UCS-4LE",charset,back,back.length(),again)!=1
+      || !again.eq(bytes))
+	 return false;
    }
-   if(!one_way)
-      return true;
-   // the name which a listing gives back has to be written the same way
-   xstring again;
-   return DataRecoder::Convert("UCS-4LE",charset,b,b.length(),again)==1
-      && again.eq(sent);
+   return true;
 }
 #endif //HAVE_ICONV
 
@@ -579,6 +587,33 @@ bool Fish::EncodeName(const char *name,xstring &out,bool ls_arg) const
    return false;
 #else
    return true;
+#endif //HAVE_ICONV
+}
+
+// The name as recv_buf reads what send_buf has written for it.
+const char *Fish::ListedName(const char *name,xstring &buf) const
+{
+#ifdef HAVE_ICONV
+   const char *charset=SendCharset();
+   if(!charset)
+      return name;
+   const char *local=ResMgr::Query("file:charset",0);
+   xstring sent;
+   if(DataRecoder::Convert(local,charset,name,strlen(name),sent)!=1)
+      return name;   // it is not sent
+   sent.append('\n');	 // a decoder can hold the last character back
+   DataRecoder listing(charset,local);
+   Buffer read;
+   listing.PutTranslated(&read,sent,sent.length());
+   const char *s;
+   int len;
+   read.Get(&s,&len);
+   if(len<1)
+      return name;
+   buf.nset(s,len-1);
+   return buf;
+#else
+   return name;
 #endif //HAVE_ICONV
 }
 

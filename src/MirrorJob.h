@@ -126,6 +126,12 @@ private:
    void SkipDoubtful();
    void SkipEntries();
 
+   // A target server can list a name otherwise than it was sent (FISH with
+   // fish:charset, see FileAccess::ListedName): the target's entry is given the
+   // source's name. None of these names, of either form, is removed.
+   Ref<FileSet> listed_names;
+   void MatchListedNames();
+
    // --flat, in the root mirror: the files of all source directories are side by
    // side in the top directory of the target, so what belongs to a skipped entry
    // is known there by its base name only.
