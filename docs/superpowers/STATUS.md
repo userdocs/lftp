@@ -12,10 +12,10 @@
 ## Current State
 
 - **Priority (set by the user):** The API and the CMake build come first. Alpine (Milestone 2b, Task 6) stays open but must not delay Milestone 3. The fully static binary comes after both.
-- **Last Completed Task:** Core fixes, Task 3 (`bb24f7fc`: no name from a listing can put a command into a `mirror` script), after Tasks 1 (`2b66f8e1`: names from a listing are never read as URLs; a heap overflow in `Buffer::Prepend` that a redirect could reach) and 2 (`8fd00893`: FTP and FISH refuse names with a line break). Milestone 4 is complete (`60a54249`); its rulings: `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
+- **Last Completed Task:** Core fixes, Task 5 (`cd0da7df`: every FISH listing ends with a random marker, `fish:use-list-marker`), after Task 3 (`bb24f7fc`: no name from a listing can put a command into a `mirror` script), after Tasks 1 (`2b66f8e1`: names from a listing are never read as URLs; a heap overflow in `Buffer::Prepend` that a redirect could reach) and 2 (`8fd00893`: FTP and FISH refuse names with a line break). Milestone 4 is complete (`60a54249`); its rulings: `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
 - **After Milestone 4:** small open points of Milestones 3 and 4 (`f0c0fe3c`); an HTTP `mv`/`mmv` without `overwrite` now sends `Overwrite: F`, so a target the server hides is kept if the server honours the header.
 - **After Milestone 3:** a cleanup round fixed the flaky `test_fish_no_command_injection`, PROPFIND listings that held the directory itself, and two gaps in `api.h` (`9c401be2`).
-- **Next Task Up:** Tasks 4 to 8 of the core fixes. Then stop: Milestone 5 and Alpine wait for the user's decisions. Nothing is pushed yet.
+- **Next Task Up:** Tasks 4, 6, 7 and 8 of the core fixes. Then stop: Milestone 5 and Alpine wait for the user's decisions. Nothing is pushed yet.
 - **Open, Not Blocking:** Milestone 2b, Task 6 (native Alpine builds) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
 - **Queued After the API and CMake Work:** Fully static musl binary (no dynamic dependencies), built on Alpine. Wanted by the user; no plan yet.
 - **Carry Forward (Milestone 3 review):**
@@ -34,7 +34,7 @@
   - Gate: the modular install is compared with Autotools by hand only. `$ORIGIN/../..` is checked for two modules only, an empty RPATH entry passes, and the consumer `ldd` check passes if no `liblftp` library is listed. `find -printf` and `stat -c` are GNU-only (Task 6).
 - **Review Minors (Milestone 2b, Task 5):** The sanitizer options and flags are repeated in `verify.sh`, `ci.yml` and `CMakePresets.json`, and nothing compares them. A modular build installed with another `--prefix` looks for modules under its configured prefix (the gate's modular consumer sets `LFTP_MODULE_PATH`); the README does not say so, nor that prefix `/usr` puts `lftp.conf` in `/etc`. `tidy-gate.sh` matches CMake's JSON text, so a format change would fail it. The CI `cmake` and `clang-tidy` jobs have not run on GitHub yet; their commands and package lists pass in a plain `ubuntu:26.04` container.
 - **Deferred Minor:** `lftp_api_bookmark_set` returns OK when the file could not be written, and lock contention blocks up to 5 s. Core `SFtp.cc`/`Fish.cc` still pass a host starting with `-` to `ssh` (the API refuses such hosts). Not masked: percent-encoded nested URLs (`next=ftp%3A%2F%2Fu%3Apw%40h`) and a lower-case percent-encoded echo of the session password. Milestone 1 C functions do not zero outputs on a NULL ctx.
-- **Latest Verification:** `bb24f7fc`: all gates PASS (static 20 tests/5 skips, modules 20/4, no-API 12/5, asan 20/5).
+- **Latest Verification:** `cd0da7df`: all gates PASS (static 20 tests/5 skips, modules 20/4, no-API 12/5, asan 20/5).
 
 ---
 

@@ -52,8 +52,8 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 5: FISH end marker for every session (topic 1; after Task 2)
 
-- [ ] The random end marker is on by default; a listing without it is an error, never a complete listing. Boolean setting `fish:use-list-marker` (default yes) turns it off; API operations always use the marker, and the API treats the setting as Tier 2.
-- [ ] Test: a file name holding `### 200` and `mirror -e` download; no local file is deleted. The switch works. Manual page.
+- [x] The random end marker is on by default; a listing without it is an error, never a complete listing. Boolean setting `fish:use-list-marker` (default yes) turns it off; API operations always use the marker, and the API treats the setting as Tier 2.
+- [x] Test: a file name holding `### 200` and `mirror -e` download; no local file is deleted. The switch works. Manual page.
 
 ### Task 6: Link checks and doubtful entries (topic 1; after Tasks 4 and 5)
 
