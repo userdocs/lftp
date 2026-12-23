@@ -1320,7 +1320,7 @@ void MirrorJob::MatchListedNames()
 	 // the target's entry has this name below
 	 if(!flat)
 	    LeaveAlone(name,0,0);
-	 else
+	 else if(target_set)	// else directories follow, which may send this name
 	 {
 	    if(!flat_kept)
 	       flat_kept=new FileSet();

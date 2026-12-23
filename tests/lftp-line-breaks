@@ -1214,6 +1214,16 @@ run_cs CP932 "mirror -v -R -e --flat -x '^t/1' $dir/local/tree up"
 not_run
 says_twin
 on_server CP932 "1～2.txt" the-third-one
+# The same with both twins in the top directory, which --flat reads first.
+case_name="excluded twin --flat, one more is sent, twins at the top"
+excluded_tree . --flat
+mkdir "$dir/local/tree/u"
+echo second-one > "$dir/local/tree/1～2.txt"
+echo the-third-one > "$dir/local/tree/u/1～2.txt"
+run_cs CP932 "mirror -v -R -e --flat -x '^1～' $dir/local/tree up"
+not_run
+says_twin
+on_server CP932 "1～2.txt" the-third-one
 
 # "#" does not survive every charset: ISO646-GB has a pound sign at its place,
 # and what follows is run then, unless it is quoted. A session can get that
