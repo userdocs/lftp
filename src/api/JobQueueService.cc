@@ -529,7 +529,7 @@ void JobQueueService::Trim()
    }
    // one record stays, also when it alone is over the memory
    while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes)) {
-      // the newest of a list of which only the oldest can go is what stays of it
+      // never the newest of `unstarted` or `finished`: a list of one stays
       Rec *r = 0;
       if(has_two(unstarted))
          r = unstarted.first_obj();

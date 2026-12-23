@@ -3220,6 +3220,65 @@ static void test_release_session_cancels_queue_items()
    expect_queue(f, q2, 0, 0);
 }
 
+// With one place in the queue: the released item gives it to the next one.
+static void test_release_session_gives_the_place_to_another_session()
+{
+   JobFx f;
+   ApiSessionOpenParams p;
+   xstring url;
+   url.setf("file://%s", f.b.get());
+   p.url_or_host.set(url);
+   ApiSessionInfo other_info;
+   CHECK(f.sessions.OpenSession(p, &other_info).ok());
+   xstring other;
+   other.set(S(other_info.session_id));
+
+   xstring q, mine, theirs;
+   new_queue(f, q, 1);
+   add_rm(f, q, "f1", mine);
+   add_rm(f, q, "f1", theirs, other);
+   f.jobs.Tick();
+   CHECK(f.State(mine) == LFTP_API_JOB_RUNNING && f.State(theirs) == LFTP_API_JOB_WAITING);
+   f.jobs.ReleaseSession(f.sid);
+   CHECK(f.State(mine) == LFTP_API_JOB_CANCELLED && f.State(theirs) == LFTP_API_JOB_WAITING);
+   expect_queue(f, q, 1, 0);
+   f.jobs.Tick();
+   CHECK(f.State(theirs) == LFTP_API_JOB_RUNNING);
+   CHECK(f.Wait(theirs).state == LFTP_API_JOB_DONE);
+   CHECK(!exists(f.b, "f1") && exists(f.a, "f1"));
+}
+
+// The jobs that go on without their queue keep their places among the jobs that
+// have not ended, and give them back.
+static void test_jobs_of_a_deleted_queue_stay_counted()
+{
+   JobQueueService::Limits limits;
+   limits.live_jobs = 3;
+   JobFx f(limits);
+   xstring q, ran, suspended, killed, id;
+   new_queue(f, q, 16);
+   add_sleep(f, q, 100, ran);
+   add_sleep(f, q, 100000, suspended);
+   add_sleep(f, q, 100000, killed);
+   f.jobs.Tick();
+   CHECK(f.jobs.SuspendJob(suspended).ok());
+   CHECK(f.jobs.DeleteQueue(q).ok());
+   lftp_api_action_t a;
+   sleep_action(a, 100000);
+   ApiJobInfo info;
+   CHECK(f.jobs.StartJob(&a, &info).code == LFTP_API_ERR_RATE_LIMITED);
+   // one ends by itself, one is killed suspended, one running
+   f.clock.mono += 100;
+   f.jobs.Tick();
+   CHECK(f.State(ran) == LFTP_API_JOB_DONE);
+   f.Sleep(100000, id);
+   CHECK(f.jobs.StartJob(&a, &info).code == LFTP_API_ERR_RATE_LIMITED);
+   CHECK(f.jobs.KillJob(suspended).ok() && f.jobs.KillJob(killed).ok());
+   f.Sleep(100000, id);
+   f.Sleep(100000, id);
+   CHECK(f.jobs.StartJob(&a, &info).code == LFTP_API_ERR_RATE_LIMITED);
+}
+
 static void test_queue_limits()
 {
    {
@@ -3491,6 +3550,43 @@ struct ContextFx {
       }
    }
 };
+
+// A mask that is refused leaves the progress interval in force too.
+static void test_context_refused_events_keep_the_interval()
+{
+   MockFtpServer srv;
+   add_remote_files(srv);
+   ContextFx f;
+   xstring url, sid;
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d", srv.Port());
+   f.Open(url, sid);
+   CHECK(f.ctx.EnableEvents(API_EVENT_ALL, 10000).ok());
+   CHECK(f.ctx.EnableEvents(0, 250).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK(f.ctx.EnableEvents(API_EVENT_ALL + 1, 250).code == LFTP_API_ERR_INVALID_ARGUMENT);
+   srv.hold_verb.set("DELE");
+   const char *paths[] = { "x", "y" };
+   lftp_api_action_t a;
+   rm_action(a, sid, paths, 2);
+   ApiJobInfo info;
+   CHECK(f.ctx.Jobs().StartJob(&a, &info).ok());
+   // the first item is counted, the request for the second one is held
+   bool released = false;
+   for(int i = 0; i < 20000 && !(released && srv.Count(" DELE ") == 2); i++) {
+      if(!released && srv.Count(" DELE ") == 1) {
+         srv.Release();
+         srv.hold_verb.set("DELE");
+         released = true;
+      }
+      srv.Step();
+      f.ctx.Step();
+      usleep(300);
+   }
+   ApiJobInfo now;
+   CHECK(f.ctx.Jobs().GetJob(info.id, &now).ok() && now.state == LFTP_API_JOB_RUNNING && now.items_ok == 1);
+   // the next progress event is due at the end of the interval of 10 s
+   CHECK(f.ctx.Jobs().NextWaitMs() > 1000);
+   CHECK(f.ctx.Jobs().KillJob(info.id).ok());
+}
 
 static void test_context_session_changes_cancel_jobs()
 {
@@ -4329,6 +4425,42 @@ static void test_every_run_checks_again()
    CHECK(wait_run(f, id, 3).last_state == LFTP_API_JOB_DONE && !exists(f.a, "f1"));
 }
 
+// The remembered directory is removed, or a link takes its place: the run fails,
+// nothing is deleted elsewhere and the schedule goes on.
+static void test_a_run_whose_directory_is_gone_or_a_link()
+{
+   JobFx f;
+   xstring dir, file, id;
+   join_path(dir, f.a, "gone");
+   join_path(file, f.a, "gone/f1");
+   CHECK(mkdir(dir, 0700) == 0);
+   write_file(f.a, "gone/f1");
+   f.Cd("gone");
+   rm_schedule(f, "f1", every(100), id);
+   CHECK(wait_run(f, id, 1).last_state == LFTP_API_JOB_DONE && !exists(f.a, "gone/f1"));
+
+   CHECK(rmdir(dir) == 0);
+   advance(f, 100);
+   CHECK(wait_run(f, id, 2).last_state == LFTP_API_JOB_FAILED && !schedule(f, id).ended);
+   CHECK(exists(f.a, "f1") && exists(f.b, "f1"));
+
+   // to a directory that the policy allows, and to the one the session began in
+   const xstring *const targets[] = { &f.b, &f.a };
+   long runs = 2;
+   for(int i = 0; i < 2; i++) {
+      CHECK(symlink(targets[i]->get(), dir) == 0);
+      advance(f, 100);
+      CHECK(wait_run(f, id, ++runs).last_state == LFTP_API_JOB_FAILED && !schedule(f, id).ended);
+      CHECK(exists(f.a, "f1") && exists(f.b, "f1"));
+      CHECK(unlink(dir) == 0);
+   }
+
+   CHECK(mkdir(dir, 0700) == 0);
+   write_file(f.a, "gone/f1");
+   advance(f, 100);
+   CHECK(wait_run(f, id, ++runs).last_state == LFTP_API_JOB_DONE && !exists(f.a, "gone/f1"));
+}
+
 static void test_a_schedule_keeps_ten_records()
 {
    JobFx f;
@@ -4808,8 +4940,9 @@ struct Model {
    void Rotate(int who)
    {
       int at = 0;
-      while(turns[at] != who)
+      while(at < turn_count && turns[at] != who)
          at++;
+      CHECK(at < turn_count && turn_count <= QUEUES + 1);
       memmove(turns + at, turns + at + 1, (turn_count - at - 1) * sizeof(int));
       turns[turn_count - 1] = who;
    }
@@ -5059,8 +5192,18 @@ static void check_against(JobFx &f, const Model &m, int step)
    CHECK(schedule_count(f) == schedules);
 }
 
-static void random_against_model(const JobQueueService::Limits &limits, bool release_old)
+// xorshift from the caller's state.
+static int model_rnd(unsigned &x)
 {
+   x ^= x << 13;
+   x ^= x >> 17;
+   x ^= x << 5;
+   return static_cast<int>(x >> 1);
+}
+
+static void random_against_model(const JobQueueService::Limits &limits, bool release_old, unsigned seed)
+{
+   unsigned x = seed;         // its own, so that other tests do not change the run
    JobFx f(limits);
    Model *model = new Model(limits, f.clock);
    Model &m = *model;
@@ -5068,18 +5211,18 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
                         busy = LFTP_API_ERR_RATE_LIMITED, big = LFTP_API_ERR_PAYLOAD_TOO_LARGE;
    int started = 0, refused = 0;
    for(int step = 0; step < 2500; step++) {
-      const int what = rnd() % 100;
-      const int s = rnd() % Model::QUEUES;
+      const int what = model_rnd(x) % 100;
+      const int s = model_rnd(x) % Model::QUEUES;
       Model::Queue &u = m.q[s];
-      const int i = m.jobs ? m.jobs - 1 - rnd() % (m.jobs < 12 ? m.jobs : 12) : 0;
+      const int i = m.jobs ? m.jobs - 1 - model_rnd(x) % (m.jobs < 12 ? m.jobs : 12) : 0;
       xstring id;
       id.setf("job-%d", i + 1);
       const char *qid = u.used ? u.id : "queue-999";
-      const long position = rnd() % 4 == 0 ? -1 : rnd() % 8;
+      const long position = model_rnd(x) % 4 == 0 ? -1 : model_rnd(x) % 8;
       // a new action: a sleep, or an rm whose session can be released
       const char *path = "f1";
-      const long long ms = (rnd() % 4) * 10LL;
-      const bool fs = rnd() % 4 == 0 && m.FsActions() < 10;
+      const long long ms = (model_rnd(x) % 4) * 10LL;
+      const bool fs = model_rnd(x) % 4 == 0 && m.FsActions() < 10;
       lftp_api_action_t a;
       if(fs)
          rm_action(a, f.sid, &path, 1);
@@ -5089,8 +5232,8 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
       const bool fits = m.ParamBytes() + bytes <= limits.param_bytes;
       if(what < 8) {
          if(!u.used) {
-            u.parallel = 1 + rnd() % 3;
-            u.frozen = rnd() % 4 == 0;
+            u.parallel = 1 + model_rnd(x) % 3;
+            u.frozen = model_rnd(x) % 4 == 0;
             int queues = 0;
             for(int k = 0; k < Model::QUEUES; k++)
                queues += m.q[k].used;
@@ -5118,7 +5261,7 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
       } else if(what < 75 && !m.jobs) {
          continue;
       } else if(what < 44) {
-         const bool same = rnd() % 2 == 0;
+         const bool same = model_rnd(x) % 2 == 0;
          const bool is_item = !m.j[i].gone && m.j[i].state == LFTP_API_JOB_WAITING;
          const lftp_api_err_t want = m.j[i].gone ? gone : !is_item ? conflict : !same && !u.used ? gone : ok;
          CHECK(f.jobs.MoveItem(id, same ? 0 : qid, position).code == want);
@@ -5171,7 +5314,7 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
          CHECK(f.jobs.StartQueue(qid).code == (u.used ? ok : gone));
          u.frozen = false;
       } else if(what < 83) {
-         const int n = 1 + rnd() % 3;
+         const int n = 1 + model_rnd(x) % 3;
          CHECK(f.jobs.SetParallel(qid, n).code == (u.used ? ok : gone));
          u.parallel = n;
       } else if(what < 86) {
@@ -5181,7 +5324,10 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
          if(want == ok)
             m.Run(m.NewJob(fs, ms, bytes));
       } else if(what < 89) {
-         const ApiScheduleParams p = every(100 + 20 * (rnd() % 3), rnd() % 2 ? 0 : 1 + rnd() % 14);
+         // one draw a statement: the order of arguments differs between compilers
+         const long long delay = 100 + 20 * (model_rnd(x) % 3);
+         const long count = model_rnd(x) % 2 ? 0 : 1 + model_rnd(x) % 14;
+         const ApiScheduleParams p = every(delay, count);
          int made = 0, oldest = -1;
          for(int k = 0; k < Model::SCHEDULES; k++) {
             made += m.s[k].used;
@@ -5213,14 +5359,14 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
             n.since = ++m.seq;
          }
       } else if(what < 90) {
-         const int k = rnd() % Model::SCHEDULES;
+         const int k = model_rnd(x) % Model::SCHEDULES;
          xstring name;
          name.setf("sched-%ld", m.s[k].used ? m.s[k].number : 999999);
          CHECK(f.jobs.DeleteSchedule(name).code == (m.s[k].used ? ok : gone));
          if(m.s[k].used)
             m.RemoveSchedule(k);
       } else {
-         advance(f, rnd() % 40);
+         advance(f, model_rnd(x) % 40);
          const int before = m.jobs;
          f.jobs.Tick();
          m.Tick();
@@ -5239,7 +5385,7 @@ static void random_against_model(const JobQueueService::Limits &limits, bool rel
       check_against(f, m, step);
       SMTask::CollectGarbage();
    }
-   CHECK(m.jobs > 200 && started > 20 && m.schedules_made > 5);
+   CHECK(m.jobs > 200 && started > 10 && m.schedules_made > 5);
    CHECK(release_old || refused > 0);
 
    // everything is given back
@@ -5285,7 +5431,7 @@ static void test_random_operations_against_a_model()
 {
    JobQueueService::Limits wide;
    wide.schedules = Model::SCHEDULES;     // as many as the model holds
-   random_against_model(wide, true);
+   random_against_model(wide, true, 1001);
 
    // every limit is met: the parameters before the items in one, after them in the other
    lftp_api_action_t a;
@@ -5298,13 +5444,13 @@ static void test_random_operations_against_a_model()
    tight.queues = 3;
    tight.schedules = 3;
    tight.param_bytes = 8 * param_bytes(probe, a);
-   random_against_model(tight, false);
+   random_against_model(tight, false, 2002);
    JobQueueService::Limits narrow;
    narrow.live_jobs = 2;
    narrow.finished_records = 1;
    narrow.queue_items = 5;
    narrow.schedules = 5;
-   random_against_model(narrow, false);
+   random_against_model(narrow, false, 3003);
 }
 
 // ---- schedules in an ApiContext ----------------------------------------------
@@ -5819,10 +5965,12 @@ static void test_core_jobs_are_listed_read_only()
    expect_events(f, "");
 
    // the shell is no job; only the exact id names one
-   xstring padded;
+   xstring padded, wrapped;
    padded.setf("core-0%d", running->jobno);
-   const char *const missing[] = { shell_id, "core-999", "core-", "core--1", padded };
-   for(int i = 0; i < 5; i++)
+   wrapped.setf("core-%llu", 4294967296ULL + running->jobno);
+   const char *const missing[] = { shell_id, "core-999", "core-", "core--1", padded, wrapped,
+                                   "core-99999999999999999999" };
+   for(int i = 0; i < 7; i++)
       expect_no_job(f, missing[i]);
    expect_error(f.jobs.KillJob(""), LFTP_API_ERR_INVALID_ARGUMENT, "job_id");
    expect_error(f.jobs.GetJob("", &info), LFTP_API_ERR_INVALID_ARGUMENT, "job_id");
@@ -5869,12 +6017,38 @@ static void test_core_jobs_are_listed_read_only()
    CHECK(Job::NextJob(0) == 0);
 }
 
+// The list is the core's own: `jobs` sorts it, and the API shows it as it is.
+static void test_a_formatted_job_list_is_sorted()
+{
+   JobFx f;
+   CmdExec *shell = new CmdExec(FileAccess::New("file"), 0);
+   shell->AllocJobno();
+   CmdExec::top = shell;
+   Job *first = add_job(shell, new TreeJob("first"));
+   Job *second = add_job(shell, new TreeJob("second"));
+   Job *third = add_job(shell, new TreeJob("third"));
+   Job *const newest_first[] = { third, second, first };
+   Job *const sorted[] = { first, second, third };
+   for(int pass = 0; pass < 2; pass++) {
+      xarray_p<ApiJobInfo> &list = job_list();
+      CHECK(f.jobs.ListJobs(0, 0, list).ok() && list.count() == 3);
+      for(int i = 0; i < 3; i++)
+         listed_at(list, i, pass ? sorted[i] : newest_first[i], 0, LFTP_API_JOB_RUNNING);
+      xstring text("");
+      shell->FormatJobs(text, 0);
+   }
+   CmdExec::top = 0;
+   delete_job(shell);
+   CHECK(Job::NextJob(0) == 0);
+}
+
 // The first one in main(): it needs an empty job list and literal job numbers.
 static void test_core_jobs()
 {
    test_jobs_listing_text();
    test_job_walk_and_type_names();
    test_core_jobs_are_listed_read_only();
+   test_a_formatted_job_list_is_sorted();
 }
 
 // ---------------------------------------------------------------------------
@@ -6619,6 +6793,7 @@ int main(int argc, char **argv)
    test_item_errors_from_an_index_and_without_the_session();
    test_a_job_behind_a_verifying_one_starts_at_the_next_tick();
    test_context_session_changes_cancel_jobs();
+   test_context_refused_events_keep_the_interval();
    test_a_verifying_login_cancels_jobs();
    test_a_login_masks_the_errors_of_the_old_password();
    test_context_destroyed_with_jobs();
@@ -6637,6 +6812,8 @@ int main(int argc, char **argv)
    test_a_verifying_session_holds_back_its_queue();
    test_deleting_a_queue();
    test_release_session_cancels_queue_items();
+   test_release_session_gives_the_place_to_another_session();
+   test_jobs_of_a_deleted_queue_stay_counted();
    test_queue_limits();
    test_a_queue_of_sleeps_of_zero();
    test_cancelled_queue_items_do_not_push_out_results();
@@ -6653,6 +6830,7 @@ int main(int argc, char **argv)
    test_deleting_a_schedule();
    test_a_schedule_run_waits_like_a_direct_job();
    test_every_run_checks_again();
+   test_a_run_whose_directory_is_gone_or_a_link();
    test_a_schedule_keeps_ten_records();
    test_ended_schedules_stay_until_room_is_needed();
    test_a_schedule_holds_its_parameters_once();

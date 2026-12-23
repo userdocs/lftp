@@ -888,12 +888,13 @@ void lftp_api_fs_data_free(void *data);
  * States: LFTP_API_JOB_WAITING, LFTP_API_JOB_RUNNING and
  * LFTP_API_JOB_SUSPENDED, then exactly one of DONE, FAILED or CANCELLED; an
  * ended job never changes again. A job is WAITING while there is no room for its
- * operation, or while its session is being verified; a directly started sleep
- * never waits. The start call does not start a file system job past an older one
- * that waits, but a later step can: a job whose session is VERIFYING does not
- * hold up the younger ones of other sessions. The start call may return a job
- * that is WAITING, RUNNING or has ended already. A FAILED job says why in
- * error_code and error_message.
+ * operation, while its session is being verified and, as returned by the start
+ * call, while an older file system job waits; a directly started sleep never
+ * waits. The start call does not start a file system job past an older one that
+ * waits, but a later step can: a job whose session is VERIFYING does not hold up
+ * the younger ones of other sessions. The start call may return a job that is
+ * WAITING, RUNNING or has ended already. A FAILED job says why in error_code and
+ * error_message.
  *
  * Numbers and times: -1 means unknown or not yet, never 0. created_ms, start_ms
  * and end_ms are milliseconds since the Epoch. items_ok and items_failed count
@@ -981,7 +982,8 @@ void lftp_api_fs_data_free(void *data);
  *                                                       in "... (+N more)"
  *   sleep duration_ms                       0 to 365    INVALID_ARGUMENT
  *                                           days
- *   jobs of one lftp_api_job_list() call    10000       max_count 0: up to 1000
+ *   jobs of one lftp_api_job_list() call    10000       a larger max_count counts
+ *                                                       as 10000; 0: up to 1000
  *
  * Operands and the fields of limits are bounded as for the filesystem
  * operations.
@@ -1069,7 +1071,9 @@ lftp_api_err_t lftp_api_job_get(
    lftp_api_ctx_t *ctx, const char *job_id, lftp_api_job_t **out_job);
 /* The API's jobs in order of creation, then those of the command line. offset
  * and max_count page through them: max_count 0 means up to 1000, one call
- * returns at most 10000, and an offset past the end gives an empty array. */
+ * returns at most 10000 (a larger max_count is not refused), and an offset past
+ * the end gives an empty array. A negative offset or max_count is
+ * INVALID_ARGUMENT. */
 lftp_api_err_t lftp_api_job_list(
    lftp_api_ctx_t *ctx, long offset, long max_count,
    lftp_api_job_t **out_items, size_t *out_count);
@@ -1136,8 +1140,9 @@ void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
  * or remove of a job of the command line. INVALID_ARGUMENT for an empty id, a
  * position below -1, a negative offset or max_count, and a name or "parallel"
  * outside the limits.
- * Otherwise lftp_api_queue_add() is refused as lftp_api_job_start() is, and by
- * the limits below. A name need not be unique.
+ * Otherwise lftp_api_queue_add() refuses an action as lftp_api_job_start() does
+ * (the number of jobs that have not ended does not refuse an item), and by the
+ * limits below. A name need not be unique.
  *
  * Limits (per context):
  *
@@ -1153,8 +1158,8 @@ void lftp_api_job_array_free(lftp_api_job_t *items, size_t count);
  *   name                                    256 bytes,  INVALID_ARGUMENT
  *                                           no control
  *                                           characters
- *   items of one lftp_api_queue_items()     10000       max_count 0: up to 1000
- *     call
+ *   items of one lftp_api_queue_items()     10000       a larger max_count counts
+ *     call                                              as 10000; 0: up to 1000
  *
  * Sealing: lftp_api_queue_create(), _delete(), _add(), _move(), _remove(),
  * _freeze(), _start() and _set_parallel() seal the policy, also when they are
@@ -1230,6 +1235,9 @@ void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
  *                                           is DONE, ..._WHILE_OK: ends after a
  *                                           run that FAILED
  *
+ * at_sec is 0 to LLONG_MAX/1000 and max_count 0 or more (negative values are
+ * INVALID_ARGUMENT, as is a larger at_sec).
+ *
  * at_sec follows the wall clock and delay_ms a monotonic one, so a change of
  * the clock makes no burst of runs.
  *
@@ -1262,8 +1270,9 @@ void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
  *
  * Refusals: NOT_FOUND for an unknown schedule or session id. INVALID_ARGUMENT
  * for a value outside the table and for an empty id. Otherwise
- * lftp_api_schedule_create() is refused as lftp_api_job_start() is, a session
- * that is VERIFYING included (CONFLICT), and by the limits below.
+ * lftp_api_schedule_create() is refused as lftp_api_job_start() is except for
+ * the limit on jobs (see the table), a session that is VERIFYING included
+ * (CONFLICT), and by the limits below.
  *
  * Limits (per context):
  *
@@ -1418,7 +1427,8 @@ void lftp_api_schedule_array_free(lftp_api_schedule_t *items, size_t count);
  * Arguments: "mask" is LFTP_API_EVENT_* bits, at least one and no others (for
  * enable and read); progress_interval_ms is 0 (500) or 250 to 10000; max_count
  * is 0 (up to 1000) to 10000; after_seq is at most the last number recorded.
- * Anything else is INVALID_ARGUMENT.
+ * Anything else is INVALID_ARGUMENT, a max_count above 10000 too (the lists of
+ * jobs, queue items and entries take it as 10000).
  *
  * Limits (per context):
  *

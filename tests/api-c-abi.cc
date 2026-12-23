@@ -3206,6 +3206,62 @@ static void test_m4_fs_job_owns_its_operation()
    lftp_api_ctx_destroy(ctx);
 }
 
+// Every item error and the job's error, without the password.
+static void check_masked_errors(const lftp_api_fs_item_error_t *errors, size_t count)
+{
+   for(size_t i = 0; i < count; i++) {
+      assert(contains(errors[i].path, "***") && !contains(errors[i].path, "S3ntinel"));
+      assert(errors[i].message[0] != '\0' && !contains(errors[i].message, "S3ntinel"));
+   }
+}
+
+// A job of a session with a password fails; the password is part of its operands.
+static void test_m4_fs_job_errors_hold_no_password()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_settings_set(ctx, "net:max-retries", 0, "1") == LFTP_API_OK);
+   assert(lftp_api_settings_set(ctx, "net:reconnect-interval-base", 0, "0") == LFTP_API_OK);
+   char sid[64], id[64], op_id[64];
+   open_url(ctx, "ftp://u:S3ntinel@127.0.0.1:1/", sid, sizeof(sid));   // nothing listens there
+   static const char *const secret_dirs[] = { "x-S3ntinel", "y-S3ntinel", "z-S3ntinel" };
+   lftp_api_job_t *job = start_job(ctx, mkdir_action(sid, secret_dirs, 3));
+   copy_text(id, sizeof(id), job->job_id);
+   copy_text(op_id, sizeof(op_id), job->op_id);
+   lftp_api_job_free(job);
+
+   // the operation's own errors can be read while the job runs
+   lftp_api_fs_item_error_t *errors = 0;
+   size_t count = 0;
+   bool seen = false;
+   for(int i = 0; i < 20000 && job_state(ctx, id) == LFTP_API_JOB_RUNNING; i++) {
+      assert(lftp_api_fs_op_errors(ctx, op_id, &errors, &count) == LFTP_API_OK);
+      check_masked_errors(errors, count);
+      seen = seen || count > 0;
+      lftp_api_fs_item_error_array_free(errors, count);
+      (void)lftp_api_ctx_step(ctx);
+      usleep(500);
+   }
+   assert(seen);
+
+   job = get_job(ctx, id);
+   assert(job->state == LFTP_API_JOB_FAILED && job->items_failed == 3);
+   assert(job->error_message[0] != '\0' && !contains(job->error_message, "S3ntinel"));
+   assert(!contains(job->label, "S3ntinel"));
+   lftp_api_job_free(job);
+   for(int closed = 0; closed < 2; closed++) {
+      assert(lftp_api_job_errors(ctx, id, &errors, &count) == LFTP_API_OK);
+      assert(count == 3);
+      check_masked_errors(errors, count);
+      lftp_api_fs_item_error_array_free(errors, count);
+      if(!closed)
+         assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
+   }
+   assert(lftp_api_settings_unset(ctx, "net:reconnect-interval-base", 0) == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "net:max-retries", 0) == LFTP_API_OK);
+   lftp_api_ctx_destroy(ctx);
+}
+
 // Changes on a file: session: one that works and one with item errors. The errors
 // outlive the job and the context.
 static void test_m4_fs_job_results()
@@ -4079,10 +4135,20 @@ static void test_m4_schedule_of_a_session()
                                             repeat_params(1000, 0, LFTP_API_REPEAT_ALWAYS));
    assert(!strcmp(s->type, "fs.mkdir") && !strcmp(s->session_id, sid));
    assert(contains(s->label, "mkdir") && contains(s->label, "***") && !contains(s->label, "S3ntinel"));
+   assert(lftp_api_events_enable(ctx, LFTP_API_EVENT_JOB_CREATED, 0) == LFTP_API_OK);
    (void)lftp_api_ctx_step(ctx);
    schedule_state state;
    read_schedule(ctx, s->schedule_id, &state);
    assert(state.runs == 1 && state.last_state == LFTP_API_JOB_RUNNING);
+   // the event of the run's creation carries its label
+   lftp_api_event_t *events = 0;
+   size_t count = 0;
+   unsigned long long next = 0, lost = 0;
+   assert(lftp_api_events_read(ctx, 0, LFTP_API_EVENT_JOB_CREATED, 0, &events, &count, &next, &lost)
+          == LFTP_API_OK);
+   assert(count == 1 && !strcmp(events[0].subject_id, state.last_job_id));
+   assert(contains(events[0].text, "***") && !contains(events[0].text, "S3ntinel"));
+   lftp_api_event_array_free(events, count);
    assert(lftp_api_session_close(ctx, sid, 1) == LFTP_API_OK);
    read_schedule(ctx, s->schedule_id, &state);
    assert(state.ended == 1 && state.last_state == LFTP_API_JOB_CANCELLED);
@@ -4362,6 +4428,7 @@ int main(int argc, char **argv)
    test_m4_sleep_job_life();
    test_m4_job_kill_suspend_resume();
    test_m4_fs_job_owns_its_operation();
+   test_m4_fs_job_errors_hold_no_password();
    test_m4_fs_job_results();
    test_m4_session_calls_cancel_jobs();
    test_m4_destroy_with_jobs();
