@@ -36,9 +36,9 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 2: Line breaks in names on FISH and FTP (topic 2)
 
-- [ ] Both protocols fail the operation with "name contains a line break" before anything is sent: directory, both file names, link text, information requests, login data on FTP. `\r` and `\n` count.
-- [ ] The FTP send layer refuses or drops a line break as a backstop.
-- [ ] Test: FISH and FTP, each entry point; no command runs, no wrong file is touched.
+- [x] Both protocols fail the operation with "name contains a line break" before anything is sent: directory, both file names, link text, information requests, login data on FTP. `\r` and `\n` count.
+- [x] The FTP send layer refuses or drops a line break as a backstop.
+- [x] Test: FISH and FTP, each entry point; no command runs, no wrong file is touched.
 
 ### Task 3: `mirror --script` (topic 4; after Task 1)
 
