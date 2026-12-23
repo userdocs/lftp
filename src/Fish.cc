@@ -375,7 +375,11 @@ bool Fish::HeldPlainEnd() const
 void Fish::DisconnectLL()
 {
    const bool plain_end=(timed_out && HeldPlainEnd());
-   const bool output_cut=(end_marker && mode==QUOTE_CMD && pos>0);
+   // Output of "quote" which has arrived, handed out or not, says that the
+   // command ran: it is not sent again.
+   const bool unread=(!RespQueueIsEmpty() && RespQueue[0]==EXPECT_QUOTE
+      && (decoded.Size()>0 || (recv_buf && recv_buf->Size()>0)));
+   const bool output_cut=(end_marker && mode==QUOTE_CMD && (data_given || unread));
    timed_out=false;
    data_ended=false;
    data_failed=false;
@@ -411,7 +415,7 @@ void Fish::Init()
    list_at_bol=true;
    listing_cut=LISTING_NOT_CUT;
    encode_file=true;
-   data_ended=data_failed=data_partial=timed_out=false;
+   data_ended=data_failed=data_partial=data_given=timed_out=false;
    reply_size=known_size=NO_SIZE;
 }
 
@@ -461,7 +465,7 @@ void Fish::Close()
    encode_file=true;
    super::Close();
    listing_cut=LISTING_NOT_CUT;	// after the Disconnect() above, which may set it
-   data_ended=data_failed=false;
+   data_ended=data_failed=data_given=false;
    reply_size=known_size=NO_SIZE;
    DropDecoded();
 }
@@ -949,7 +953,9 @@ void Fish::SendRetrieve(const char *e)
       data.setf("cat %s",e);
    }
    data_ended=data_failed=false;
-   data_partial=(pos>0 || limit!=FILE_END);
+   // pos can be 0 again after data: FileCopy takes a resume below 4096 for a
+   // server which cannot seek, and reads the file from its start once more.
+   data_partial=(pos>0 || limit!=FILE_END || data_given);
    reply_size=NO_SIZE;
    if(entity_size>known_size)
       known_size=entity_size;
@@ -1290,11 +1296,7 @@ int Fish::HandleReplies()
       {
 	 long long size_ll;
 	 if(1==sscanf(message,"%lld",&size_ll))
-	 {
-	    entity_size=reply_size=size_ll;
-	    if(opt_size)
-	       *opt_size=entity_size;
-	 }
+	    reply_size=size_ll;
       }
       else if(message && message[0]!='#')
       {
@@ -1305,17 +1307,23 @@ int Fish::HandleReplies()
 	    break;
 	 }
 	 if(fi->defined&fi->SIZE)
-	 {
-	    entity_size=reply_size=fi->size;
-	    if(opt_size)
-	       *opt_size=entity_size;
-	 }
+	    reply_size=fi->size;
 	 if(fi->defined&fi->DATE)
 	 {
 	    entity_date=fi->date;
 	    if(opt_date)
 	       *opt_date=entity_date;
 	 }
+      }
+      // Before the size is passed on: FileCopy takes a file of which it has that
+      // many bytes for complete, and asks for no more.
+      if(end_marker && ShorterThanBefore())
+	 break;
+      if(reply_size!=NO_SIZE)
+      {
+	 entity_size=reply_size;
+	 if(opt_size)
+	    *opt_size=entity_size;
       }
       state=FILE_RECV;
       break;
@@ -1395,20 +1403,24 @@ void Fish::CheckDownloadEnd()
       return;
    }
    if(reply_size!=NO_SIZE && real_pos<reply_size)
-   {
       SetError(FATAL,xstring::format(_("only %lld of the %lld bytes of the file arrived"),
 	 (long long)real_pos,(long long)reply_size));
-      return;
-   }
-   // The rest of a file, or a piece of it, goes with what is already there.
-   if(!data_partial || known_size==NO_SIZE)
-      return;
+}
+
+// The rest of a file, or a piece of it, goes with what is already there: a file
+// which became shorter is not taken for it.
+bool Fish::ShorterThanBefore()
+{
+   if(!data_partial || known_size==NO_SIZE || reply_size==NO_SIZE)
+      return false;
    off_t wanted=known_size;
    if(limit!=FILE_END && limit<wanted)
       wanted=limit;
-   if(reply_size!=NO_SIZE && reply_size<wanted)
-      SetError(FATAL,xstring::format(_("the file is shorter than it was: %lld bytes, %lld before"),
-	 (long long)reply_size,(long long)known_size));
+   if(reply_size>=wanted)
+      return false;
+   SetError(FATAL,xstring::format(_("the file is shorter than it was: %lld bytes, %lld before"),
+      (long long)reply_size,(long long)known_size));
+   return true;
 }
 
 void Fish::PushExpect(expect_t e)
@@ -1515,6 +1527,8 @@ int Fish::Read(Buffer *buf,int size)
 		     goto get_again;
 		  data_ended=true;
 		  state=WAITING;
+		  // what a small net:limit-rate has stopped follows the data
+		  recv_buf->Resume();
 		  if(HandleReplies()==MOVED)
 		     current->Timeout(0);
 	       }
@@ -1559,6 +1573,8 @@ int Fish::Read(Buffer *buf,int size)
 	 if(size1>0 && Decodes())
 	 {
 	    DecodeData(buf1,size1);
+	    // the decoder can hold what it has not given out, as half a character
+	    data_given=true;
 	    if(end_marker)
 	    {
 	       list_at_bol=(buf1[size1-1]=='\n');
@@ -1608,6 +1624,7 @@ int Fish::Read(Buffer *buf,int size)
 	 return DO_AGAIN;
       pos+=size;
       real_pos+=size;
+      data_given=true;
       rate_limit->BytesGot(size);
       TrySuccess();
       return size;

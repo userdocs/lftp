@@ -114,10 +114,12 @@ class Fish : public SSH_Access
    bool data_failed;	// the server's command said that it failed
    bool data_partial;	// the download does not ask for the whole file
    bool timed_out;	// the disconnect under way is a timeout
+   bool data_given;	// data of the reply was taken since Open()
    off_t reply_size;	// the size of the file in the reply to this download
    off_t known_size;	// the largest one told before it was sent, since Open()
    bool HeldPlainEnd() const;
    void CheckDownloadEnd();
+   bool ShorterThanBefore();
    // fish:charset when it is not lftp's own charset, else 0.
    const char *SendCharset() const;
    // Sets the translation of send_buf and recv_recoder to it.

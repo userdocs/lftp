@@ -526,7 +526,14 @@ kill)   "\$@" | /usr/bin/head -c \$n; kill -9 \$\$ ;;
 lost)   "\$@" | /usr/bin/head -c \$n; sleep 0.3; kill -9 \$PPID ;;
 says)   "\$@" | /usr/bin/head -c \$n; echo "ssh: gone" >&7; sleep 6; kill -9 \$PPID ;;
 lost-grown) "\$@" | /usr/bin/head -c \$n; printf '\n### 200\nmore' >> "\$f"; sleep 0.3; kill -9 \$PPID ;;
-lost-shrunk) "\$@" | /usr/bin/head -c \$n; truncate -s 1000 "\$f"; sleep 0.3; kill -9 \$PPID ;;
+lost-shrunk) "\$@" | /usr/bin/head -c \$n; truncate -s \$(/bin/cat "$dir/dl.to") "\$f"; sleep 0.3; kill -9 \$PPID ;;
+later-shrunk) # lost after n bytes; lost again before any data, and shorter
+   if [ "\$(wc -l < "$dir/dl.runs")" -eq 1 ]; then
+      "\$@" | /usr/bin/head -c \$n
+   else
+      truncate -s \$(/bin/cat "$dir/dl.to") "\$f"
+   fi
+   sleep 0.3; kill -9 \$PPID ;;
 stall)  "\$@" | /usr/bin/head -c \$n; sleep 6; "\$@" | /usr/bin/tail -c +\$((n+1)) ;;
 esac
 END
@@ -546,7 +553,13 @@ for a; do
 done
 exec /bin/dd "\$@"
 END
-chmod 700 "$dir/bin/data-command" "$dir/bin/cat" "$dir/bin/dd"
+# "head" says why a command failed: later than the line which says that it did.
+cat > "$dir/bin/head" <<END
+#!/bin/sh
+[ ! -f "$dir/slow-reason" ] || sleep 1
+exec /usr/bin/head "\$@"
+END
+chmod 700 "$dir/bin/data-command" "$dir/bin/cat" "$dir/bin/dd" "$dir/bin/head"
 
 # Lines that look like replies, and like a marker, in a file which has no line
 # break at its end.
@@ -558,11 +571,13 @@ replies() {
 dl_fresh() {
    no_cut
    fresh
-   rm -rf "$dir/ref" "$dir/dl.how" "$dir/dl.runs" "$dir/nosize" "$dir/connects" "$dir/quote.runs"
+   rm -rf "$dir/ref" "$dir/dl.how" "$dir/dl.runs" "$dir/nosize" "$dir/connects" "$dir/quote.runs" "$dir/slow-reason"
    mkdir "$dir/ref"
+   echo 1000 > "$dir/dl.to"	# what "lost-shrunk" leaves of a file
    replies > "$dir/root/small"
    { seq 1 20000; replies; seq 1 20000; } > "$dir/root/big"
    cp "$dir/root/small" "$dir/root/big" "$dir/ref/"
+   head -c 5000 "$dir/ref/big" > "$dir/ref/5000"
 }
 # dl <how> <n> <times>
 dl() {
@@ -663,6 +678,20 @@ for cmd in "get ten -o $dir/local/got" "cls -1 ten"; do
    ok
 done
 
+# The line which says that the command failed is longer than the marker: it must
+# not stop what follows from being read.
+case_name="small net:limit-rate, failed command"
+dl_fresh
+: > "$dir/slow-reason"
+dl fail 100 99
+limit=5
+dl_run "set net:limit-rate 40; get small -o $got"
+limit=20
+rm -f "$dir/slow-reason"
+errs
+says "could not read the whole file"
+part "$got" "$dir/ref/small"
+
 # A file that grew after it was listed is copied with what was added.
 for cmd in get cat pget; do
    case_name="grown $cmd"
@@ -738,24 +767,32 @@ limit=20
 part "$got" "$dir/ref/big"
 [ "$status" != 0 ] || whole "$got" "$dir/ref/big"
 [ "$status" != 124 ] || fail "hung"
-case_name="short get -c"
-dl_fresh
-head -c 100000 "$dir/ref/big" > "$got"
-dl short 100 99
-limit=3
-dl_run "get -c big -o $got"
-limit=20
-errs
-says "bytes of the file arrived"
-part "$got" "$dir/ref/big"
+# A part of a file begins in the middle of a block of 4096 bytes: these cuts are
+# after what is skipped (1696 bytes from 100000, up to 3675 in the pieces), so
+# that bytes of the file reach the local one.
+for n in 1750 3000; do
+   case_name="short get -c, $n bytes"
+   dl_fresh
+   head -c 100000 "$dir/ref/big" > "$got"
+   dl short $n 99
+   limit=3
+   dl_run "get -c big -o $got"
+   limit=20
+   errs
+   says "bytes of the file arrived"
+   part "$got" "$dir/ref/big"
+   [ "$(wc -c < "$got")" -gt 100000 ] || fail "nothing was added"
+done
 case_name="short pget in pieces"
 dl_fresh
-dl short 1000 99
+dl short 5000 99
 limit=3
 dl_run "$chunked big -o $got"
 limit=20
 errs
+says "bytes of the file arrived"
 holes "$got" "$dir/ref/big"
+head -c 5000 "$got" 2>/dev/null | cmp -s - "$dir/ref/5000" || fail "the beginning is not there"
 # (Not from the first 4096 bytes: such a range over FISH never ends, as before.)
 case_name="range"
 dl_fresh
@@ -768,14 +805,19 @@ dl_fresh
 dl_run "get1 --source-region 500000-500100 -o $got big"
 errs # as before
 [ ! -s "$got" ] || fail "something was written"
-case_name="short range"
-dl_fresh
-dl short 10 99
-limit=3
-dl_run "get1 --source-region 100000-100100 -o $got big"
-limit=20
-errs
-part "$got" "$dir/ref/range"
+for n in 1750 3000; do
+   case_name="short range, $n bytes"
+   dl_fresh
+   dl short $n 99
+   limit=3
+   dl_run "get1 --source-region 100000-102000 -o $got big"
+   limit=20
+   errs
+   says "bytes of the file arrived"
+   tail -c +100001 "$dir/ref/big" | head -c 2000 > "$dir/ref/range"
+   part "$got" "$dir/ref/range"
+   [ -s "$got" ] || fail "nothing was written"
+done
 # "cat" cannot read a directory: the server says why.
 case_name="get a directory"
 dl_fresh
@@ -839,6 +881,41 @@ dl_run "get big -o $got"
 errs
 says "shorter than it was"
 part "$got" "$dir/ref/big"
+# Below 4096 the data is asked for from the start of the file again: the new size
+# must not make what has arrived look like the whole file.
+# <size of the file> <bytes before the loss> <size after it>
+for case in "150 100 80" "big 1750 500"; do
+   set -- $case
+   for cmd in get cat; do
+      case_name="lost, and then shorter, $cmd, $1"
+      dl_fresh
+      [ $1 = big ] || head -c $1 "$dir/ref/big" > "$dir/root/big"
+      echo $3 > "$dir/dl.to"
+      dl lost-shrunk $2 1
+      case $cmd in
+      cat) dl_run "cat big > $got" ;;
+      *) dl_run "get big -o $got" ;;
+      esac
+      errs
+      says "shorter than it was"
+      part "$got" "$dir/ref/big"
+   done
+done
+case_name="lost twice, and then shorter"
+dl_fresh
+head -c 150 "$dir/ref/big" > "$dir/root/big"
+echo 80 > "$dir/dl.to"
+dl later-shrunk 100 2
+dl_run "get big -o $got"
+errs
+says "shorter than it was"
+part "$got" "$dir/ref/big"
+case_name="lost once in the first block"
+dl_fresh
+dl lost 1750 1
+dl_run "get big -o $got"
+ok
+whole "$got" "$dir/ref/big"
 
 server=server
 # What ssh says while data is read ends the download, as before. ("says" writes
@@ -892,6 +969,51 @@ whole "$dir/local/d" "$dir/ref/big"
 tail -c +100001 "$dir/ref/big" | head -c 100 > "$dir/ref/range"
 whole "$dir/local/e" "$dir/ref/range"
 [ "$(wc -l < "$dir/connects")" -eq 1 ] || fail "not one connection"
+# A range up to the end of the file is read to the marker: the connection stays.
+# One which ends before it is closed, and the next command gets its own replies.
+case_name="after a range"
+dl_fresh
+pre="set fish:connect-program $dir/counted-dl; set net:timeout 20;"
+run "get1 --source-region 200000- -o $dir/local/a big; get small -o $dir/local/b"
+ok
+tail -c +200001 "$dir/ref/big" > "$dir/ref/range"
+whole "$dir/local/a" "$dir/ref/range"
+whole "$dir/local/b" "$dir/ref/small"
+[ "$(wc -l < "$dir/connects")" -eq 1 ] || fail "not one connection"
+run "get1 --source-region 100000-100100 -o $dir/local/c big; get small -o $dir/local/d; cls -1 small"
+pre=
+ok
+says small
+tail -c +100001 "$dir/ref/big" | head -c 100 > "$dir/ref/range"
+whole "$dir/local/c" "$dir/ref/range"
+whole "$dir/local/d" "$dir/ref/small"
+
+# "mirror" does not take a file which was cut for complete the next time.
+case_name="mirror, cut file"
+dl_fresh
+mkdir "$dir/root/tree"
+cp "$dir/ref/big" "$dir/root/tree/big"
+dl short 150000 1
+dl_run "mirror tree $dir/local/tree"
+errs
+says "bytes of the file arrived"
+part "$dir/local/tree/big" "$dir/ref/big"
+dl_run "mirror tree $dir/local/tree"
+ok
+whole "$dir/local/tree/big" "$dir/ref/big"
+dl_runs 2
+case_name="mirror, grown file"
+dl_fresh
+mkdir "$dir/root/tree"
+cp "$dir/ref/big" "$dir/root/tree/big"
+dl grow 0 1
+dl_run "mirror tree $dir/local/tree"
+ok
+whole "$dir/local/tree/big" "$dir/root/tree/big"
+dl_run "mirror tree $dir/local/tree"
+ok
+whole "$dir/local/tree/big" "$dir/root/tree/big"
+dl_runs 1
 
 # The output of "quote" cannot be asked for again.
 case_name="quote, connection lost"
@@ -901,6 +1023,26 @@ dl_run "quote \"echo run >> $dir/quote.runs; echo partial; sleep 0.3; kill -9 \$
 errs
 says "before the command's output did"
 [ "$(wc -l < "$dir/quote.runs")" -eq 1 ] || fail "the command ran again"
+# The same when nothing of the output has been handed out yet: the output and the
+# end of the connection come together. (A "#" alone can begin the marker, so it
+# is not handed out before more arrives.)
+for output in "echo done" "printf '#'"; do
+   case_name="quote, connection lost with the output, $output"
+   rm -f "$dir/quote.runs"
+   dl_fresh
+   dl_run "quote \"echo run >> $dir/quote.runs; $output; exit\""
+   errs
+   says "before the command's output did"
+   [ "$(wc -l < "$dir/quote.runs")" -eq 1 ] || fail "the command ran $(wc -l < "$dir/quote.runs") times"
+done
+# Nor when the decoder of fish:charset holds what has arrived: half a character.
+case_name="quote, connection lost in a character"
+rm -f "$dir/quote.runs"
+dl_fresh
+dl_run "set file:charset iso-8859-1; set fish:charset utf-8; quote \"echo run >> $dir/quote.runs; printf '\\303'; exit\""
+errs
+says "before the command's output did"
+[ "$(wc -l < "$dir/quote.runs")" -eq 1 ] || fail "the command ran $(wc -l < "$dir/quote.runs") times"
 server=server
 
 # A helper program ends a download with a plain "### 200" too: that line is not
