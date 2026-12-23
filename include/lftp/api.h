@@ -1182,7 +1182,8 @@ typedef struct lftp_api_queue {
 } lftp_api_queue_t;
 
 /* name may be NULL; parallel 0 is 1; a frozen queue starts nothing until
- * lftp_api_queue_start(). */
+ * lftp_api_queue_start(). A password in a URL in the name is stored and
+ * returned as "***" (a name that this makes too long is cut to 256 bytes). */
 lftp_api_err_t lftp_api_queue_create(
    lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen, lftp_api_queue_t **out_queue);
 lftp_api_err_t lftp_api_queue_delete(lftp_api_ctx_t *ctx, const char *queue_id);

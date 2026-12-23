@@ -58,6 +58,11 @@ void api_redact_error_text(const char *raw, const char *password, xstring_c &out
 // The first half of api_redact_error_text(): the password alone is masked. False,
 // with out "***", when the text has to be dropped as a whole.
 bool api_mask_password(const char *raw, const char *password, xstring &out);
+// Masks the password of every URL in a text that is one token, such as a name:
+// a space or control character in it does not end a URL.
+void api_redact_token(const char *text, xstring_c &out);
+// At most max bytes of s, without splitting a UTF-8 character.
+void api_set_cut(xstring_c &out, const char *s, size_t max);
 
 // NO_FILE is NOT_FOUND; every other FileAccess::status, NO_ACCESS (the server
 // refused or failed, so nothing is known about the file) included, is

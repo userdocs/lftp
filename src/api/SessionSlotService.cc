@@ -1031,15 +1031,7 @@ ApiStatus SessionSlotService::RedactForSession(const char *session_id, const cha
       out.set("***");
       return ApiStatus::Ok();
    }
-   // The text is one token, so a space or control character in it does not end a
-   // URL: the URLs are masked in the encoded form, which has neither and comes
-   // back unchanged. Only this scan runs: one that stopped at a space would cut a
-   // password in two and leave its end for this one not to find.
-   xstring enc;
-   enc.set(url::encode(api_nz(masked.get()), URL_PATH_UNSAFE).get());
-   xstring red;
-   ApiPolicy::RedactEncodedToken(api_nz(enc.get()), red);
-   out.set(url::decode(api_nz(red.get())));
+   api_redact_token(masked.get(), out);
    return ApiStatus::Ok();
 }
 

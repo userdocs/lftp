@@ -231,6 +231,32 @@ void api_redact_error_text(const char *raw, const char *password, xstring_c &out
    out.set(red.length() > 0 ? red.get() : "");
 }
 
+void api_redact_token(const char *text, xstring_c &out)
+{
+   // The URLs are masked in the encoded form, which has no space or control
+   // character and comes back unchanged. Only this scan runs: one that stopped
+   // at a space would cut a password in two and leave its end for this one not
+   // to find.
+   xstring enc;
+   enc.set(url::encode(api_nz(text), URL_PATH_UNSAFE).get());
+   xstring red;
+   ApiPolicy::RedactEncodedToken(api_nz(enc.get()), red);
+   out.set(url::decode(api_nz(red.get())));
+}
+
+void api_set_cut(xstring_c &out, const char *s, size_t max)
+{
+   size_t n = strlen(s);
+   if(n > max) {
+      // a character has at most three continuation bytes
+      size_t back = 0;
+      while(back < 3 && (static_cast<unsigned char>(s[max - back]) & 0xC0) == 0x80)
+         back++;
+      n = max - back;
+   }
+   out.nset(s, static_cast<int>(n));
+}
+
 lftp_api_err_t api_map_access_error(int res)
 {
    return res == FileAccess::NO_FILE ? LFTP_API_ERR_NOT_FOUND : LFTP_API_ERR_REMOTE_PROTOCOL;

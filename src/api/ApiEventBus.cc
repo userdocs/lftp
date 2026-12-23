@@ -71,20 +71,6 @@ ApiEvent &ApiEvent::operator=(const ApiEvent &other)
    return *this;
 }
 
-// At most max bytes of s, without splitting a UTF-8 character.
-static void set_cut(xstring_c &out, const char *s, size_t max)
-{
-   size_t n = strlen(s);
-   if(n > max) {
-      // a character has at most three continuation bytes
-      size_t back = 0;
-      while(back < 3 && (static_cast<unsigned char>(s[max - back]) & 0xC0) == 0x80)
-         back++;
-      n = max - back;
-   }
-   out.nset(s, static_cast<int>(n));
-}
-
 static long long wall_clock_ms()
 {
    struct timespec ts;
@@ -183,8 +169,8 @@ void ApiEventBus::Publish(const ApiEvent &e)
    n->ev.type = e.type;
    n->ev.seq = ++last_seq;
    n->ev.time_ms = wall_clock_ms();
-   set_cut(n->ev.subject_id, api_nz(e.subject_id.get()), MAX_SUBJECT);
-   set_cut(n->ev.text, api_nz(e.text.get()), MAX_TEXT);
+   api_set_cut(n->ev.subject_id, api_nz(e.subject_id.get()), MAX_SUBJECT);
+   api_set_cut(n->ev.text, api_nz(e.text.get()), MAX_TEXT);
    n->ev.bytes_done = e.bytes_done;
    n->ev.bytes_total = e.bytes_total;
    n->ev.rate_bps = e.rate_bps;

@@ -2759,6 +2759,57 @@ static void test_queues_are_created_listed_and_deleted()
    CHECK(f.jobs.CreateQueue("", 0, false, &info).ok());
 }
 
+// A queue's name is kept for as long as the queue: a password of a URL in it is
+// masked before it is stored.
+static void test_queue_names_hold_no_password()
+{
+   static const struct { const char *given, *shown; } rows[] = {
+      { "backup of ftp://bob:S3ntinel@host/", "backup of ftp://bob:***@host/" },
+      { "ftp://bob:S3nti nel@host/", "ftp://bob:***@host/" },
+      { "ftp://bob:S3n/ti nel@host/dir", "ftp://bob:***@host/dir" },
+      { "ftp://a:S3ntinel@h1/ ftp://b:S3ntinel2@h2/", "ftp://a:***@h1/ ftp://b:***@h2/" },
+      { "ftp://a:S3ntinel@h1 sftp://b:S3nti nel@h2", "ftp://a:***@h1 sftp://b:***@h2" },
+      // no password in a URL: byte for byte
+      { "night: a@b 50% %41 +1 #2 ?x;y&<z> \"q\" [v] {w} \\ \xc3\xa9",
+        "night: a@b 50% %41 +1 #2 ?x;y&<z> \"q\" [v] {w} \\ \xc3\xa9" },
+      { "from ftp://bob@host/a b to file:/tmp/x", "from ftp://bob@host/a b to file:/tmp/x" },
+   };
+   const int count = sizeof(rows) / sizeof(rows[0]);
+   JobFx f;
+   ApiQueueInfo info;
+   for(int i = 0; i < count; i++) {
+      CHECK(f.jobs.CreateQueue(rows[i].given, 1, false, &info).ok());
+      CHECK(!strcmp(S(info.name), rows[i].shown));
+      CHECK(f.jobs.GetQueue(info.id, &info).ok() && !strcmp(S(info.name), rows[i].shown));
+   }
+   xarray_p<ApiQueueInfo> &list = queue_list();
+   CHECK(f.jobs.ListQueues(list).ok() && list.count() == count);
+   for(int i = 0; i < count; i++)
+      CHECK(!strcmp(S(list[i]->name), rows[i].shown));
+
+   // "***" is longer than a short password: the stored name keeps the limit too,
+   // and no character is split
+   xstring name, want;
+   name.set("ftp://u:p@");
+   append_times(name, "h", 246);
+   want.set("ftp://u:***@");
+   append_times(want, "h", 244);
+   CHECK(name.length() == 256 && f.jobs.CreateQueue(name, 1, false, &info).ok());
+   CHECK(!strcmp(S(info.name), want));
+   name.set("ftp://u:p@");
+   append_times(name, "h", 243);
+   name.append("\xc3\xa9h");
+   want.set("ftp://u:***@");
+   append_times(want, "h", 243);
+   CHECK(name.length() == 256 && f.jobs.CreateQueue(name, 1, false, &info).ok());
+   CHECK(!strcmp(S(info.name), want));
+   // the caller's text is what the limit refuses
+   name.set("ftp://u:");
+   append_times(name, "p", 250);
+   name.append("@h/");
+   expect_error(f.jobs.CreateQueue(name, 1, false, &info), LFTP_API_ERR_INVALID_ARGUMENT, "name");
+}
+
 // The ids of the jobs that went to RUNNING since `cursor`, in order.
 static void add_started(JobFx &f, unsigned long long &cursor, xstring &out)
 {
@@ -6969,6 +7020,7 @@ int main(int argc, char **argv)
    test_observers();
    test_context_setting_events();
    test_queues_are_created_listed_and_deleted();
+   test_queue_names_hold_no_password();
    test_queue_items_run_in_order();
    test_queue_items_move_delete_and_kill();
    test_a_queue_item_keeps_its_directory();

@@ -3748,6 +3748,33 @@ static void test_m4_queue_life()
    lftp_api_job_free(done);
 }
 
+// A password of a URL in a queue's name is not returned.
+static void test_m4_queue_names_hold_no_password()
+{
+   static const struct { const char *given, *shown; } rows[] = {
+      { "ftp://bob:S3ntinel@host/", "ftp://bob:***@host/" },
+      { "ftp://bob:S3nti nel@host/", "ftp://bob:***@host/" },
+      { "ftp://a:S3ntinel@h1/ ftp://b:S3ntinel2@h2/", "ftp://a:***@h1/ ftp://b:***@h2/" },
+      { "nightly copy, a@b 50% #1", "nightly copy, a@b 50% #1" },
+   };
+   const size_t rows_count = sizeof(rows) / sizeof(rows[0]);
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   for(size_t i = 0; i < rows_count; i++) {
+      lftp_api_queue_t *q = 0;
+      assert(lftp_api_queue_create(ctx, rows[i].given, 1, 0, &q) == LFTP_API_OK);
+      assert(!strcmp(q->name, rows[i].shown));
+      lftp_api_queue_free(q);
+   }
+   lftp_api_queue_t *queues = 0;
+   size_t count = 0;
+   assert(lftp_api_queue_list(ctx, &queues, &count) == LFTP_API_OK && count == rows_count);
+   for(size_t i = 0; i < count; i++)
+      assert(!strcmp(queues[i].name, rows[i].shown));
+   lftp_api_queue_array_free(queues, count);
+   lftp_api_ctx_destroy(ctx);
+}
+
 // File system items: the session calls cancel what waits, and a context can be
 // destroyed with queued and running items.
 static void test_m4_queue_fs_items()
@@ -4436,6 +4463,7 @@ int main(int argc, char **argv)
    test_m4_queue_calls_seal();
    test_m4_queue_refusals();
    test_m4_queue_life();
+   test_m4_queue_names_hold_no_password();
    test_m4_queue_fs_items();
    test_m4_schedule_null_guards_and_free_helpers();
    test_m4_schedule_calls_seal();

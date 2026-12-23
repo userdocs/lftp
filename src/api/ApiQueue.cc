@@ -152,11 +152,13 @@ ApiStatus JobQueueService::CreateQueue(const char *name, int parallel, bool froz
       return api_bad_arg("parallel is not 1 to 16", "parallel");
    if(queues.count() >= limits.queues)
       return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many queues", "name");
+   xstring_c shown;
+   api_redact_token(text, shown);
    ApiQueue *q = new ApiQueue;
    xstring id;
    id.setf("queue-%lu", ++last_queue_id);
    q->id.set(id);
-   q->name.set(text);
+   api_set_cut(q->name, shown, max_queue_name);   // "***" may have made it longer
    q->parallel = parallel ? parallel : 1;
    q->frozen = frozen;
    queues.append(q);
