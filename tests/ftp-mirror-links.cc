@@ -443,6 +443,53 @@ static void test_missing_local(const char *flags)
    check_no_error();
 }
 
+// The source tells no types; with -L the target's link counts as a directory,
+// so that "d" of the source would be entered as one.
+static void test_no_types_local(const char *flags)
+{
+   new_case("no-types-local", flags);
+   Server srv;
+   srv.ftp.tree.AddDir(HOME_DIR "/s");
+   srv.ftp.tree.AddDir(HOME_DIR "/s/d");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/new", "new");
+   srv.ftp.names_only.set(HOME_DIR "/s");
+   make_dir("t");
+   make_dir("outside");
+   make_file("outside/extra", "extra");
+   CHECK(symlink("../outside", in_work("t/d")) == 0);
+
+   xstring args;
+   args.vset("-e -L ", flags, " s ", work_dir.get(), "/t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("outside/extra"));
+   CHECK(!exists("outside/new"));
+   check_named("d");
+}
+
+// FTP through an HTTP proxy: the proxy's listing shows links.
+static void test_ftp_proxy(const char *flags)
+{
+   new_case("ftp-proxy", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/new", "new");
+   MockHttpServer http;
+   http.tree.AddDir("/t");
+   http.tree.AddDir("/outside");
+   http.tree.AddFile("/outside/extra", "extra");
+   http.tree.AddLink("/t/d", "../outside");
+
+   xstring cmd;
+   cmd.setf(SETTINGS "set ftp:proxy http://127.0.0.1:%d; mirror -R -e %s src ftp://host/t", http.Port(), flags);
+   CHECK(!run_lftp(cmd, 0, 0, &http));
+   CHECK(http.tree.Has("/outside/extra"));
+   CHECK(!http.tree.Has("/outside/new"));
+   CHECK(http.Count("/t/d/") == 0);
+   if(http.Count("/t/d/") != 0)
+      fprintf(stderr, "%s", http.log.get());
+   check_named("d");
+}
+
 // The listing shows the link as one: --recursion=missing does not count it as
 // an existing directory and would enter it.
 static void test_missing_link(const char *flags)
@@ -614,6 +661,9 @@ int main(int argc, char **argv)
    test_followed_file_links("--depth-first");
    test_missing_local("");
    test_missing_link("");
+   test_no_types_local("");
+   test_ftp_proxy("");
+   test_ftp_proxy("--depth-first");
    test_http_listed_once("-L");
    test_sftp("");
    test_sftp("-x ^dl$");

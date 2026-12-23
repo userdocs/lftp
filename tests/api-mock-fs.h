@@ -623,7 +623,10 @@ class MockHttpServer {
          xstring esc;
          Escape(k->name.get(), esc);
          xstring line;
-         if(k->IsDir() && !k->noslash)
+         if(k->kind == MockNode::LINK_NODE)    // as squid shows it for ftp://
+            line.setf("<a href=\"%s\">%s</a> Jan  1  2020 -> <A HREF=\"%s\">%s</A>\n", esc.get(), k->name.get(),
+                      k->content.get(), k->content.get());
+         else if(k->IsDir() && !k->noslash)
             line.setf("<a href=\"%s/\">%s/</a>                 01-Jan-2020 00:00      -\n", esc.get(), k->name.get());
          else
             line.setf("<a href=\"%s\">%s</a>                 01-Jan-2020 00:00 %6d\n", esc.get(), k->name.get(),

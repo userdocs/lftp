@@ -810,13 +810,14 @@ bool MirrorJob::SkipsLinkedDirs() const
 // The listing of the target shows what is a link in it. Another look is needed
 // where the target is listed only after its directories have been entered
 // (--depth-first), and where that listing does not show all links: -L follows
-// them, and SFTP leaves excluded entries out. An HTTP listing never shows one.
+// them, and SFTP leaves excluded entries out. The listing of an HTTP server never shows
+// one; that of a proxy for FTP (hftp) can.
 bool MirrorJob::NeedLinkList() const
 {
    if(!SkipsLinkedDirs() || target_is_local)
       return false;
    const char *proto=target_session->GetProto();
-   if(!strcmp(proto,"http") || !strcmp(proto,"https") || !strcmp(proto,"hftp"))
+   if(!strcmp(proto,"http") || !strcmp(proto,"https"))
       return false;
    if(FlagSet(RETR_SYMLINKS) || !strcmp(proto,"sftp"))
       return true;
@@ -1734,6 +1735,7 @@ int   MirrorJob::Do()
 	 stats.Reset();
 	 source_set=0;
 	 target_set=0;
+	 linked_dirs=0;
 	 goto pre_GETTING_LIST_INFO;
       }
       /*fallthrough*/
