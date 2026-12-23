@@ -252,6 +252,40 @@ bool may_be_split_user_spec(const char *spec, const char *next)
    return colon && strncmp(colon, "://", 3) != 0;
 }
 
+// [user@]host[:port][/path] in plain characters, an IPv6 address or a URL (whose
+// password redact_alias_token() masks).
+bool is_plain_site(const char *s)
+{
+   if(strstr(s, "://"))
+      return true;
+   static const char name_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+   static const char ipv6_chars[] = "0123456789abcdefABCDEF:.[]";
+   const char *colon = strchr(s, ':');
+   if(colon && strchr(colon + 1, ':') && s[strspn(s, ipv6_chars)] == 0)
+      return true;
+   size_t n = strspn(s, name_chars);
+   if(n > 0 && s[n] == '@') {
+      s += n + 1;
+      n = strspn(s, name_chars);
+   }
+   if(n == 0)
+      return false;
+   s += n;
+   if(*s == ':') {
+      n = strspn(s + 1, "0123456789");
+      if(n == 0)
+         return false;
+      s += n + 1;
+   }
+   if(*s != '/')
+      return *s == 0;
+   while(*s == '/' || *s == '~') {
+      s++;
+      s += strspn(s, name_chars);
+   }
+   return *s == 0;
+}
+
 // `-u` / `--user` argument: mask everything after the first ',' or ':'.
 void mask_user_spec(const char *spec, xstring &out)
 {
@@ -286,21 +320,24 @@ bool is_known_plain_command(const char *cmd)
 void redact_open_args(TokList &t, bool &fail)
 {
    int n = t.count();
-   // open takes one site. A second positional argument can be the rest of a
-   // password split by a space, and one with ',' the password of -u "my user,pw".
-   // Not seen without a site: "-u alice,pa ss", "-u alice pw", "--password
-   // pa ss" and "--password=pa ss" show the end, which cannot be told from a host name.
+   // open takes one site. After an option with a user or a password, another
+   // argument can be the rest of a password split by a space ("my user,pw" too), so
+   // it is shown only when it is shaped like a site. What stays visible is a rest of
+   // that shape: "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s".
+   bool secret = false;
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
       if(s[0] != '-') {
-         if(++positional > 1 || strchr(s, ',')) {
+         if(++positional > 1 || strchr(s, ',') || (secret && !is_plain_site(s))) {
             fail = true;
             return;
          }
          redact_alias_token(s, t[i]->out, fail);
          continue;
       }
+      if((s[1] == 'u') || !strncmp(s, "--user", 6) || !strncmp(s, "--password", 10))
+         secret = true;
       if(!strcmp(s, "-u") || !strcmp(s, "--user")) {
          if(i + 1 >= n) {
             fail = true;
@@ -322,6 +359,10 @@ void redact_open_args(TokList &t, bool &fail)
          t[i]->out.set("-u");
          t[i]->out.append(m);
       } else if(!strncmp(s, "--user=", 7)) {
+         if(i + 1 < n && may_be_split_user_spec(s + 7, t[i + 1]->text.get())) {
+            fail = true;
+            return;
+         }
          xstring m;
          mask_user_spec(s + 7, m);
          t[i]->out.set("--user=");
