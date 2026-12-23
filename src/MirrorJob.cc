@@ -810,12 +810,15 @@ bool MirrorJob::SkipsLinkedDirs() const
 // The listing of the target shows what is a link in it. Another look is needed
 // where the target is listed only after its directories have been entered
 // (--depth-first), and where that listing does not show all links: -L follows
-// them, and SFTP leaves excluded entries out.
+// them, and SFTP leaves excluded entries out. An HTTP listing never shows one.
 bool MirrorJob::NeedLinkList() const
 {
    if(!SkipsLinkedDirs() || target_is_local)
       return false;
-   if(FlagSet(RETR_SYMLINKS) || !strcmp(target_session->GetProto(),"sftp"))
+   const char *proto=target_session->GetProto();
+   if(!strcmp(proto,"http") || !strcmp(proto,"https") || !strcmp(proto,"hftp"))
+      return false;
+   if(FlagSet(RETR_SYMLINKS) || !strcmp(proto,"sftp"))
       return true;
    return !target_set
       && (create_target_dir || (FlagSet(DEPTH_FIRST) && !FlagSet(ONLY_EXISTING)));
@@ -875,17 +878,31 @@ void MirrorJob::SkipLinkedDirs()
       source_set->rewind();
       for(FileInfo *file=source_set->curr(); file; file=source_set->next())
       {
-	 // an entry of unknown type may be a directory
-	 if(file->Has(file->TYPE) && file->filetype!=file->DIRECTORY)
+	 const FileInfo *old=target_set?target_set->FindByName(file->name):0;
+	 // --recursion=missing does not enter it anyway (InitSets)
+	 const bool missing_only=(recursion_mode==RECURSION_MISSING
+	    && file->TypeIs(file->DIRECTORY) && old && old->TypeIs(old->DIRECTORY));
+	 if(!file->Has(file->TYPE))
+	 {
+	    // HandleFile takes it for what the target has under its name
+	    if(!old && target_set_excluded)
+	       old=target_set_excluded->FindByName(file->name);
+	    if(!old || !old->TypeIs(old->DIRECTORY))
+	       continue;
+	 }
+	 else if(file->filetype!=file->DIRECTORY)
 	    continue;
 	 if(linked_dirs && linked_dirs->FindByName(file->name))
 	    continue;
 	 const char *why=LinkedTarget(file->name);
 	 if(!why)
 	    continue;
-	 eprintf("mirror: %s: %s\n",
-	    printable(dir_file(target_relative_dir,file->name)).get(),why);
-	 stats.error_count++;
+	 if(!missing_only)
+	 {
+	    eprintf("mirror: %s: %s\n",
+	       printable(dir_file(target_relative_dir,file->name)).get(),why);
+	    stats.error_count++;
+	 }
 	 if(!linked_dirs)
 	    linked_dirs=new FileSet();
 	 linked_dirs->Add(new FileInfo(file->name));

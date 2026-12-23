@@ -21,7 +21,8 @@
 // may meet a symbolic link of the same name on the target, and the server
 // follows it on CWD: with -e the directory is skipped with an error, without -e
 // the link is followed. lftp runs as a child against the FTP mock, which is
-// stepped here meanwhile. lftp-mirror-links does the same over FISH.
+// stepped here meanwhile; the SFTP mock is this program run as ssh.
+// lftp-mirror-links does the same over FISH.
 
 #include <config.h>
 #include <limits.h>
@@ -42,6 +43,7 @@ static xstring case_name;
    } while(0)
 
 static char lftp_path[PATH_MAX];
+static char self_path[PATH_MAX];
 static xstring top_dir;    // every case has a directory of its own below it
 static xstring work_dir;   // the current directory of lftp
 static int case_number;
@@ -154,13 +156,16 @@ struct Server {
    const char *Url() const { return xstring::format("ftp://127.0.0.1:%d", ftp.Port()); }
 };
 
-// Runs "mirror <args>" from the login directory; true when mirror succeeded.
-// Its standard error is in "err".
-static bool mirror(Server &srv, const char *args)
+#define SETTINGS "set net:max-retries 1; set net:timeout 30; set cache:enable no; " \
+                 "set ftp:use-fxp no; set xfer:log no; "
+
+// Runs lftp with these commands and steps the servers meanwhile; true when it
+// succeeded. Its standard error is in "err".
+static bool run_lftp(const char *cmd_text, MockFtpServer *ftp = 0, MockFtpServer *ftp2 = 0,
+                     MockHttpServer *http = 0)
 {
    xstring cmd;
-   cmd.vset("set net:max-retries 1; set net:timeout 30; set cache:enable no; set ftp:use-fxp no; "
-            "set xfer:log no; open ", srv.Url(), "; mirror ", args, NULL);
+   cmd.set(cmd_text);
    const pid_t pid = fork();
    CHECK(pid >= 0);
    if(pid == 0) {
@@ -184,11 +189,33 @@ static bool mirror(Server &srv, const char *args)
          CHECK(!"lftp did not end");
          break;
       }
-      srv.ftp.Step();
+      if(ftp)
+         ftp->Step();
+      if(ftp2)
+         ftp2->Step();
+      if(http)
+         http->Step();
       usleep(1000);
    }
    CHECK(WIFEXITED(status) && WEXITSTATUS(status) < 126);
    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// Runs "mirror <args>" from the login directory of the server.
+static bool mirror(Server &srv, const char *args)
+{
+   xstring cmd;
+   cmd.vset(SETTINGS "open ", srv.Url(), "; mirror ", args, NULL);
+   return run_lftp(cmd, &srv.ftp);
+}
+
+static void check_no_error()
+{
+   xstring err;
+   read_file("err", err);
+   CHECK(err.length() == 0);
+   if(err.length() > 0)
+      fprintf(stderr, "%s", err.get());
 }
 
 // One error line, and no other, names the skipped directory.
@@ -354,6 +381,166 @@ static void test_link_removed(const char *flags)
    CHECK(srv.Holds(HOME_DIR "/t/file", "data"));
 }
 
+// Listings which give no types: an entry of the source without one is a file,
+// unless the target has a directory of its name.
+static void test_no_types_update(const char *flags)
+{
+   new_case("no-types-update", flags);
+   Server src, dst;
+   src.ftp.tree.AddFile(HOME_DIR "/s/f", "new data");
+   dst.ftp.tree.AddFile(HOME_DIR "/t/f", "old");
+   src.ftp.names_only.set(HOME_DIR "/s");
+   dst.ftp.names_only.set(HOME_DIR "/t");
+
+   xstring from, to, cmd;
+   from.set(src.Url());
+   to.set(dst.Url());
+   cmd.vset(SETTINGS "mirror -e ", flags, " ", from.get(), "/s ", to.get(), "/t", NULL);
+   CHECK(run_lftp(cmd, &src.ftp, &dst.ftp));
+   CHECK(dst.Holds(HOME_DIR "/t/f", "new data"));
+   check_no_error();
+}
+
+// -L: a link to a file has no type in the listing of either side. It replaces a
+// link of the target; nothing is entered. (The mock reads a link as its text.)
+static void test_followed_file_links(const char *flags)
+{
+   new_case("followed-file-links", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/real", "data");
+   srv.ftp.tree.AddLink(HOME_DIR "/s/f", "real");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+
+   xstring args;
+   args.vset("-e -L ", flags, " ", srv.Url(), "/s ", srv.Url(), "/t", NULL);
+   CHECK(mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/f"));
+   CHECK(!srv.IsLink(HOME_DIR "/t/f"));
+   CHECK(srv.Holds(HOME_DIR "/t/real", "data"));
+   check_no_error();
+}
+
+// --recursion=missing does not enter a directory which the target shows as one,
+// also when that is a followed link: nothing to report.
+static void test_missing_local(const char *flags)
+{
+   new_case("missing-local", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/new", "new");
+   make_dir("t");
+   make_dir("outside");
+   make_file("outside/extra", "extra");
+   CHECK(symlink("../outside", in_work("t/d")) == 0);
+
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror -e -L --recursion=missing ", flags, " file:", work_dir.get(), "/src ",
+            work_dir.get(), "/t", NULL);
+   CHECK(run_lftp(cmd));
+   CHECK(exists("outside/extra"));
+   CHECK(!exists("outside/new"));
+   check_no_error();
+}
+
+// The listing shows the link as one: --recursion=missing does not count it as
+// an existing directory and would enter it.
+static void test_missing_link(const char *flags)
+{
+   new_case("missing-link", flags);
+   make_source("d");
+   Server srv;
+   make_target(srv, "d");
+
+   xstring args;
+   args.vset("-R -e --recursion=missing ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.IsLink(HOME_DIR "/t/d"));
+   check_named("d");
+   check_rest(srv);
+}
+
+// An HTTP listing shows no links: the target is listed once, also with -L.
+static void test_http_listed_once(const char *flags)
+{
+   new_case("http-listed-once", flags);
+   make_dir("src");
+   make_dir("src/d");
+   MockHttpServer http;
+   http.tree.AddDir("/t/d");
+
+   xstring cmd;
+   cmd.setf(SETTINGS "mirror -R -e %s src http://127.0.0.1:%d/t", flags, http.Port());
+   CHECK(run_lftp(cmd, 0, 0, &http));
+   const int count = http.Count("GET /t/ HTTP");
+   CHECK(count == 1);
+   if(count != 1)
+      fprintf(stderr, "%s", http.log.get());
+   check_no_error();
+}
+
+// Runs "mirror -R -e" from src, which has an empty directory "dl", onto "tree"
+// of the SFTP mock, where "dl" is a link to "../keep". The requests of all the
+// connections are in `log`.
+static bool mirror_sftp(const char *flags, xstring &log)
+{
+   make_dir("src");
+   make_dir("src/dl");
+   xstring log_path, cmd;
+   log_path.set(in_work("sftp.log"));
+   cmd.vset(SETTINGS "set sftp:connect-program \"'", self_path, "' --mock-sftp 'tree,", log_path.get(),
+            "'\"; open sftp://test:pw@mock; mirror -R -e ", flags, " src tree", NULL);
+   const bool ok = run_lftp(cmd);
+   read_file("sftp.log", log);
+   // the mirror has run
+   CHECK(strstr(log, "REMOVE /home/test/tree/f1\n") != 0 || strstr(log, "REMOVE tree/f1\n") != 0);
+   return ok;
+}
+
+// No request changes "keep", or "dl" and what is below it.
+static void check_behind_link(const xstring &log)
+{
+   static const char *const changes[] = { "REMOVE ", "RMDIR ", "SETSTAT ", "MKDIR ", "RENAME ", "SYMLINK ",
+                                          "OPEN " };
+   xstring rest;
+   rest.set(log);
+   bool clean = true;
+   for(const char *line = strtok(rest.get_non_const(), "\n"); line; line = strtok(0, "\n")) {
+      for(size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+         if(strncmp(line, changes[i], strlen(changes[i])))
+            continue;
+         const size_t n = strlen(line);
+         if(strstr(line, "keep") || strstr(line, "dl/") || (n >= 2 && !strcmp(line + n - 2, "dl")))
+            clean = false;
+      }
+   }
+   CHECK(clean);
+   if(!clean)
+      fprintf(stderr, "%s", log.get());
+}
+
+static void test_sftp(const char *flags)
+{
+   new_case("sftp", flags);
+   xstring log;
+   CHECK(!mirror_sftp(flags, log));
+   check_behind_link(log);
+   check_named("dl");
+}
+
+// -L: SFTP shows the followed link as a directory, which --recursion=missing
+// does not enter.
+static void test_sftp_missing(const char *flags)
+{
+   new_case("sftp-missing", flags);
+   xstring args, log;
+   args.vset("-L --recursion=missing ", flags, NULL);
+   CHECK(mirror_sftp(args, log));
+   check_behind_link(log);
+   check_no_error();
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -374,8 +561,14 @@ static void absolute_module_path()
    setenv("LFTP_MODULE_PATH", result, 1);
 }
 
-int main()
+int main(int argc, char **argv)
 {
+   if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
+      return mock_sftp_main(argv[2]);
+   if(argc < 1 || !realpath(argv[0], self_path)) {
+      perror("realpath");
+      return 1;
+   }
    if(!realpath("../src/lftp", lftp_path)) {
       fprintf(stderr, "no lftp binary: ../src/lftp\n");
       return 1;
@@ -415,6 +608,17 @@ int main()
    test_linked_top("-L");
    test_link_removed("-L");
    test_link_removed("--delete-first");
+   test_no_types_update("");
+   test_no_types_update("--depth-first");
+   test_followed_file_links("");
+   test_followed_file_links("--depth-first");
+   test_missing_local("");
+   test_missing_link("");
+   test_http_listed_once("-L");
+   test_sftp("");
+   test_sftp("-x ^dl$");
+   test_sftp("--depth-first");
+   test_sftp_missing("");
 
    const pid_t rm = fork();
    if(rm == 0) {
