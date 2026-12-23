@@ -20,8 +20,9 @@
 // A single-threaded non-blocking loopback FTP server over a MockTree, for the
 // API tests. It speaks the commands lftp uses to log in, change directories,
 // list (PASV and LIST), read (REST, RETR, SIZE, MDTM) and change files (DELE,
-// RMD, MKD, RNFR/RNTO, SITE CHMOD, SITE LINK, SITE SYMLINK). A test calls
-// Step() while it drives the scheduler.
+// RMD, MKD, RNFR/RNTO, SITE CHMOD, SITE LINK, SITE SYMLINK), and takes a file
+// (STOR) if the test sets allow_stor. A test calls Step() while it drives the
+// scheduler.
 
 #ifndef API_MOCK_FTP_H
 #define API_MOCK_FTP_H
@@ -43,6 +44,7 @@ struct MockClient {
    bool xfer_pending;    // a transfer was announced with 150 and waits for its data connection
    xstring payload;
    xstring rnfr;
+   xstring store_path;   // the file a STOR writes; its data collects in `payload`
    long long rest;
    MockClient()
       : fd(-1), ordinal(0), logged_in(false), closing(false), pasv_fd(-1), data_fd(-1), xfer_pending(false), rest(0)
@@ -134,6 +136,7 @@ class MockFtpServer {
       c.pasv_fd = -1;
       c.xfer_pending = false;
       c.payload.set("");
+      c.store_path.set("");
    }
    void Drop(MockClient &c)
    {
@@ -233,7 +236,10 @@ class MockFtpServer {
          if(kids[i]->hidden)
             continue;               // a file that exists but that LIST does not show
          xstring line;
-         ListLine(kids[i], line);
+         if(names_only.length() > 0 && !strcmp(path.get(), names_only.get()))
+            line.vset(kids[i]->name.get(), "\r\n", NULL);
+         else
+            ListLine(kids[i], line);
          out.append(line);
       }
       return true;
@@ -379,6 +385,14 @@ class MockFtpServer {
             c.rest = 0;
             (void)StartTransfer(c, data);
          }
+      } else if(c.logged_in && allow_stor && !strncasecmp(line, "STOR ", 5)) {
+         xstring path;
+         mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         tree.Follow(path, path);   // a link is written through, as servers do
+         if(tree.IsDir(path))
+            Refuse(c, "is a directory");
+         else if(StartTransfer(c, xstring::get_tmp("")))
+            c.store_path.set(path);
       } else if(c.logged_in && !strncasecmp(line, "SIZE ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
@@ -543,6 +557,18 @@ class MockFtpServer {
       }
       if(!c.xfer_pending || c.data_fd < 0 || stall_data)
          return;
+      if(c.store_path.length() > 0) {
+         if(mock_recv_all(c.data_fd, c.payload))
+            return;                 // more is to come
+         MockNode *n = tree.Find(c.store_path);
+         if(n)
+            n->content.nset(c.payload.get(), static_cast<int>(c.payload.length()));
+         else
+            tree.AddFile(c.store_path, c.payload.get());
+         CloseData(c);
+         Reply(c, "226 Transfer complete");
+         return;
+      }
       if(!mock_send_some(c.data_fd, c.payload)) {
          CloseData(c);
          Reply(c, "426 connection closed");
@@ -577,6 +603,7 @@ public:
    bool no_mdtm;           // MDTM is not implemented
    bool deny_dir_list;     // LIST of a directory is refused (550); the entry of a file is still given
    xstring deny_path;      // LIST of this one directory is refused
+   xstring names_only;     // LIST of this one directory gives names and no types
    xstring pwd_text;       // what PWD answers instead of the working directory
    xstring stall_verb;     // a command that starts like this is never answered
    xstring hold_verb;      // a command that starts like this waits for Release()
@@ -584,6 +611,7 @@ public:
    bool hold_in_order;     // with hold_verb: nothing later on that connection is answered first
    int max_clients;        // further connections are refused with 421; 0: no limit
    int refused;            // how many were
+   bool allow_stor;        // STOR is taken; without it, "502"
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
@@ -595,6 +623,7 @@ public:
       reject_pass = false;
       max_clients = 0;
       refused = 0;
+      allow_stor = false;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);

@@ -65,6 +65,31 @@ static xstring& printable(const char *s)
    return p;
 }
 
+// Removes from the set the entries of these names and what is below them.
+static void remove_trees(FileSet *set,const FileSet *names)
+{
+   if(!set)
+      return;
+   set->rewind();
+   for(FileInfo *file=set->curr(); file; file=set->next())
+   {
+      xstring path;
+      path.set(file->name);
+      for(;;)
+      {
+	 if(names->FindByName(path))
+	 {
+	    set->SubtractCurr();
+	    break;
+	 }
+	 const char *slash=strrchr(path,'/');
+	 if(!slash)
+	    break;
+	 path.truncate(slash-path.get());
+      }
+   }
+}
+
 // The only writer of the script. lftp syntax cannot quote a line break, so a
 // name with one would end the command and start another one. A line with any
 // control character is left out.
@@ -137,6 +162,15 @@ xstring& MirrorJob::FormatStatus(xstring& s,int v,const char *tab)
 
    case(MAKE_TARGET_DIR):
       s.appendf("\tmkdir `%s' [%s]\n",printable(target_dir).get(),target_session->CurrentStatus());
+      break;
+
+   case(CHANGING_DIR_LINKS):
+      s.appendf("\tcd `%s' [%s]\n",printable(target_dir).get(),link_session->CurrentStatus());
+      break;
+
+   case(GETTING_LINK_LIST):
+      if(link_list_info)
+	 s.appendf("\t%s\n",link_list_info->Status());
       break;
 
    case(CHANGING_DIR_SOURCE):
@@ -218,6 +252,15 @@ void  MirrorJob::ShowRunStatus(const SMTaskRef<StatusLine>& s)
 
    case(MAKE_TARGET_DIR):
       s->Show("mkdir `%s' [%s]",printable(target_dir).get(),target_session->CurrentStatus());
+      break;
+
+   case(CHANGING_DIR_LINKS):
+      s->Show("cd `%s' [%s]",printable(target_dir).get(),link_session->CurrentStatus());
+      break;
+
+   case(GETTING_LINK_LIST):
+      if(link_list_info)
+	 s->Show("%s",link_list_info->Status());
       break;
 
    case(CHANGING_DIR_SOURCE):
@@ -555,6 +598,8 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	 mj->target_relative_dir.set(target_name_rel);
 
 	 mj->create_target_dir=create_target_subdir;
+	 const FileInfo *entry=FindTargetEntry(file->name);
+	 mj->target_dir_listed=(entry && entry->TypeIs(entry->DIRECTORY));
 
 	 if(verbose_report>=3) {
 	    if(FlagSet(SCAN_ALL_FIRST))
@@ -756,6 +801,106 @@ void  MirrorJob::InitSets()
    }
 }
 
+bool MirrorJob::SkipsLinkedDirs() const
+{
+   // --flat and --recursion=never enter no directory of the target.
+   return FlagSet(DELETE) && !FlagSet(TARGET_FLAT) && recursion_mode!=RECURSION_NEVER;
+}
+
+// The listing of the target shows what is a link in it. Another look is needed
+// where the target is listed only after its directories have been entered
+// (--depth-first), and where that listing does not show all links: -L follows
+// them, and SFTP leaves excluded entries out.
+bool MirrorJob::NeedLinkList() const
+{
+   if(!SkipsLinkedDirs() || target_is_local)
+      return false;
+   if(FlagSet(RETR_SYMLINKS) || !strcmp(target_session->GetProto(),"sftp"))
+      return true;
+   return !target_set
+      && (create_target_dir || (FlagSet(DEPTH_FIRST) && !FlagSet(ONLY_EXISTING)));
+}
+
+const FileInfo *MirrorJob::FindTargetEntry(const char *name) const
+{
+   if(target_links)
+      return target_links->FindByName(name);
+   const FileInfo *f=0;
+   if(target_set)
+      f=target_set->FindByName(name);
+   if(!f && target_set_excluded)
+      f=target_set_excluded->FindByName(name);
+   return f;
+}
+
+// Why the directory `name' of the target must not be entered, or null.
+const char *MirrorJob::LinkedTarget(const char *name) const
+{
+   if(target_is_local)
+   {
+      // Without -L mirror replaces a link by a directory before anything below
+      // it. --script replaces nothing, and with --scan-all-first its script has
+      // no command which would.
+      if(!FlagSet(RETR_SYMLINKS) && !(script_only && FlagSet(SCAN_ALL_FIRST)))
+	 return 0;
+      const char *path=dir_file(target_dir,name);
+      struct stat st;
+      if(lstat(path,&st)==-1 || !S_ISLNK(st.st_mode)
+      || stat(path,&st)==-1 || !S_ISDIR(st.st_mode))
+	 return 0;
+   }
+   else
+   {
+      const FileInfo *f=FindTargetEntry(name);
+      if(!f)
+	 return 0;
+      // it may be a link
+      if(!f->Has(f->TYPE) || f->filetype==f->UNKNOWN)
+	 return _("directory skipped, the type of the target is unknown");
+      if(f->filetype!=f->SYMLINK)
+	 return 0;
+   }
+   return _("directory skipped, the target is a symbolic link");
+}
+
+// With -e nothing is uploaded, deleted or changed through a link on the target:
+// what is behind it is not part of the target tree. The directory is taken out
+// of every set, so the link itself stays too, and the source keeps its files.
+void MirrorJob::SkipLinkedDirs()
+{
+   if(!SkipsLinkedDirs())
+      return;
+   if(source_set)
+   {
+      source_set->rewind();
+      for(FileInfo *file=source_set->curr(); file; file=source_set->next())
+      {
+	 // an entry of unknown type may be a directory
+	 if(file->Has(file->TYPE) && file->filetype!=file->DIRECTORY)
+	    continue;
+	 if(linked_dirs && linked_dirs->FindByName(file->name))
+	    continue;
+	 const char *why=LinkedTarget(file->name);
+	 if(!why)
+	    continue;
+	 eprintf("mirror: %s: %s\n",
+	    printable(dir_file(target_relative_dir,file->name)).get(),why);
+	 stats.error_count++;
+	 if(!linked_dirs)
+	    linked_dirs=new FileSet();
+	 linked_dirs->Add(new FileInfo(file->name));
+	 // the source directories above it are not empty
+	 for(MirrorJob *mj=this; mj; mj=mj->parent_mirror)
+	    mj->remove_this_source_dir=false;
+      }
+   }
+   if(!linked_dirs)
+      return;
+   remove_trees(source_set.get_non_const(),linked_dirs.get());
+   remove_trees(target_set.get_non_const(),linked_dirs.get());
+   remove_trees(target_set_excluded.get_non_const(),linked_dirs.get());
+}
+
 void MirrorJob::ExcludeEmptyDir(const char *target_rel_dir)
 {
    source_set->SubtractByName(basename_ptr(target_rel_dir));
@@ -829,6 +974,14 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
 	 }
       }
    cd_err_normal:
+      // No such directory on the target: nothing in it can be a link. One which
+      // the parent's listing shows has to be entered, though.
+      if(&session==&link_session && res==FA::NO_FILE && !target_dir_listed)
+      {
+	 target_links=new FileSet();
+	 session->Close();
+	 return;
+      }
       if(session==target_session && (script_only || FlagSet(SCAN_ALL_FIRST)))
       {
 	 char *dir=alloca_strdup(session->GetFile());
@@ -917,6 +1070,7 @@ void MirrorJob::HandleListInfo(SMTaskRef<ListInfo>& list_info, Ref<FileSet>& set
       set_state(FINISHING);
       source_list_info=0;
       target_list_info=0;
+      link_list_info=0;
       return;
    }
    set=list_info->GetResult();
@@ -1042,6 +1196,17 @@ int   MirrorJob::Do()
       target_dir.set(target_session->GetCwd().GetDirectory());
 
    pre_GETTING_LIST_INFO:
+      target_links=0;
+      if(NeedLinkList())
+      {
+	 link_session=target_session->Clone();
+	 link_session->Chdir(target_dir);
+	 link_redirections=0;
+	 link_session->Roll();
+	 set_state(CHANGING_DIR_LINKS);
+	 return MOVED;
+      }
+   pre_GETTING_BOTH_LISTS:
       set_state(GETTING_LIST_INFO);
       m=MOVED;
       if(!source_set)
@@ -1056,6 +1221,39 @@ int   MirrorJob::Do()
 	 target_list_info=0;
       }
       return m;	  // give time to other tasks
+   case(CHANGING_DIR_LINKS):
+      HandleChdir(link_session,link_redirections);
+      if(state!=CHANGING_DIR_LINKS)
+	 return MOVED;
+      if(link_session->IsOpen())
+	 return m;
+      if(!target_links)	   // else there is no directory
+      {
+	 link_list_info=link_session->MakeListInfo();
+	 if(!link_list_info)
+	 {
+	    eprintf(_("mirror: protocol `%s' is not suitable for mirror\n"),
+		     link_session->GetProto());
+	    MirrorFinished();
+	    set_state(FINISHING);
+	    return MOVED;
+	 }
+	 link_list_info->UseCache(false);   // the server is asked, as it is now
+	 link_list_info->Need(FileInfo::NAME|FileInfo::TYPE);
+	 link_list_info->Roll();
+      }
+      set_state(GETTING_LINK_LIST);
+      m=MOVED;
+      /*fallthrough*/
+   case(GETTING_LINK_LIST):
+      HandleListInfo(link_list_info,target_links);
+      if(state!=GETTING_LINK_LIST)
+	 return MOVED;
+      if(link_list_info)
+	 return m;
+      link_session=0;
+      goto pre_GETTING_BOTH_LISTS;
+
    case(GETTING_LIST_INFO):
       HandleListInfo(source_list_info,source_set);
       HandleListInfo(target_list_info,target_set,&target_set_excluded);
@@ -1065,6 +1263,8 @@ int   MirrorJob::Do()
 	 return m;
 
       MirrorFinished(); // leave room for transfers.
+
+      SkipLinkedDirs();
 
       if(FlagSet(DEPTH_FIRST) && source_set && !target_set)
       {
@@ -1113,6 +1313,7 @@ int   MirrorJob::Do()
 	 target_set->Merge(target_set_recursive);
 	 target_set_recursive=0;
       }
+      SkipLinkedDirs();	   // in what --scan-all-first has merged
       InitSets();
 
       to_transfer->CountBytes(&bytes_to_transfer);
@@ -1201,7 +1402,11 @@ int   MirrorJob::Do()
 
 	       // if we have not created any subdirs and there are only subdirs,
 	       // then the directory would be empty - skip it.
-	       if(FlagSet(NO_EMPTY_DIRS) && stats.dirs==0 && only_dirs)
+	       // A skipped directory must not make it empty, or -e would remove
+	       // it. With --scan-all-first every directory counts as empty and
+	       // nothing is done; that stays so.
+	       if(FlagSet(NO_EMPTY_DIRS) && stats.dirs==0 && only_dirs
+	       && !(linked_dirs && !FlagSet(SCAN_ALL_FIRST)))
 	       {
 		  if(parent_mirror)
 		     parent_mirror->ExcludeEmptyDir(target_relative_dir);
@@ -1543,6 +1748,8 @@ MirrorJob::MirrorJob(MirrorJob *parent,
 
    create_target_dir=true;
    no_target_dir=false;
+   target_dir_listed=false;
+   link_redirections=0;
    remove_this_source_dir=false;
 
    flags=0;

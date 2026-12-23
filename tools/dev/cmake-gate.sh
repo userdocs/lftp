@@ -205,7 +205,7 @@ build_preset static
 bash tools/dev/compare-sources.sh
 # Assertions must be live: a false one has to abort.
 if grep -q -- -DNDEBUG build/static/build.ninja; then die "build/static defines NDEBUG"; fi
-run_tests static 20 "$skips_common module1"
+run_tests static 22 "$skips_common module1"
 
 # Modules: shared libraries and one module per protocol and command.
 build_preset modules
@@ -215,7 +215,7 @@ done
 check_shared_names build/modules/src build/modules/src
 [ -f build/modules/tests/.libs/module1.so ] || die "build/modules/tests/.libs/module1.so was not built"
 if grep -q -- -DNDEBUG build/modules/build.ninja; then die "build/modules defines NDEBUG"; fi
-run_tests modules 20 "$skips_common"
+run_tests modules 22 "$skips_common"
 ctest --test-dir build/modules -R '^module1$' > ctest-module1.txt 2>&1 || die "module1 failed in build/modules"
 grep -q 'Passed' ctest-module1.txt || die "module1 did not pass in build/modules"
 # lftp must start and exit cleanly with every module loaded, alone and together.
@@ -231,10 +231,10 @@ build/modules/src/lftp -c "$all exit" > module-run.txt 2>&1 \
   || { cat module-run.txt; die "lftp exits with an error after loading every module"; }
 unset LFTP_MODULE_PATH
 
-# No API: no archive, and 12 tests.
+# No API: no archive, and 14 tests.
 build_preset noapi
 test ! -e build/noapi/src/liblftp-api.a || die "build/noapi has liblftp-api.a"
-run_tests noapi 12 "$skips_common module1"
+run_tests noapi 14 "$skips_common module1"
 
 # AddressSanitizer and UBSan (clang): the tests run with the preset's
 # ASAN_OPTIONS and UBSAN_OPTIONS. The code must really be instrumented: an
@@ -247,7 +247,7 @@ for o in src/CMakeFiles/lftp.dir/lftp.cc.o tests/CMakeFiles/api-c-abi.dir/api-c-
   grep -q ' U __ubsan_handle_' nm-asan.txt || die "build/asan/$o is not compiled with UBSan"
 done
 if grep -q -- -DNDEBUG build/asan/build.ninja; then die "build/asan defines NDEBUG"; fi
-run_tests asan 20 "$skips_common module1"
+run_tests asan 22 "$skips_common module1"
 
 # TLS variants: configure and build only.
 build_variant openssl -DLFTP_TLS=openssl -DLFTP_BUILD_TESTS=OFF

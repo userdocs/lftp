@@ -1,0 +1,382 @@
+#!/bin/sh
+
+# This file is part of lftp. It is free software: you can redistribute it
+# and/or modify it under the terms of the GNU General Public License as
+# published by the Free Software Foundation, either version 3 of the License,
+# or (at your option) any later version. See the file COPYING.
+
+# "mirror -e" deletes what the source does not have. A directory of the source
+# may meet a symbolic link of the same name on the target. Going through it
+# changes a tree which is not the target, so with -e the directory is skipped
+# with an error; without -e the link is followed. ftp-mirror-links does the
+# same over FTP.
+#
+# The "server" is a fish: session whose "ssh" is a local shell. Every case has
+# a fresh tree of its own, with a tree "outside" which must not change.
+
+lftp=$(cd ../src && pwd)/lftp
+[ -x "$lftp" ] || { echo "no lftp binary: $lftp"; exit 1; }
+
+# The cases run in other directories, so the module path must be absolute.
+if [ -n "$LFTP_MODULE_PATH" ]; then
+   path=
+   IFS=:
+   for dir in $LFTP_MODULE_PATH; do
+      [ -d "$dir" ] && path="$path${path:+:}$(cd "$dir" && pwd)"
+   done
+   unset IFS
+   LFTP_MODULE_PATH=$path
+   export LFTP_MODULE_PATH
+fi
+
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+LC_ALL=C
+export LC_ALL
+unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+unset http_proxy no_proxy
+umask 022
+failed=0
+ran=0
+number=0
+
+new_case() {
+   name=$1
+   number=$((number + 1))
+   c=$tmp/$number
+   s=$c/src	# the source of the mirror
+   t=$c/out	# its target
+   o=$c/outside	# what a link on the target leads to
+   HOME=$c/home
+   export HOME
+   mkdir -p "$s" "$t" "$o" "$HOME" || exit 1
+   printf '#!/bin/sh\necho FISH:\nexec /bin/sh\n' > "$c/rsh" || exit 1
+   chmod 755 "$c/rsh"
+   echo "set fish:connect-program $c/rsh; set net:max-retries 1; set xfer:log no" > "$HOME/.lftprc"
+   url=fish://localhost$c
+}
+
+# file <path> <contents>: create a file and its directories.
+file() {
+   mkdir -p "$(dirname "$1")" && echo "$2" > "$1" || exit 1
+}
+
+bad() {
+   echo "FAIL $name: $*"
+   failed=1
+}
+
+# The tree behind the link: old dates, so that every change shows.
+outside() {
+   file "$o/keep" "outside keep"
+   file "$o/extra" "outside extra"
+   file "$o/sub/inner" "outside inner"
+   find "$o" -depth -exec touch -t 200001010000 {} + || exit 1
+   snapshot > "$c/before"
+}
+snapshot() {
+   (cd "$o" && find . -exec ls -ld {} + | sort -k 9 && find . -type f | sort | xargs cat)
+}
+untouched() {
+   snapshot > "$c/after" 2>&1
+   cmp -s "$c/before" "$c/after" || {
+      bad "the tree behind the link has changed:"
+      diff "$c/before" "$c/after"
+   }
+}
+
+# A source directory $1 which meets a link to "outside" on the target.
+linked() {
+   outside
+   file "$s/$1/new" new
+   file "$s/$1/keep" "source keep"
+   file "$s/$1/sub/deep" deep
+   chmod 750 "$s/$1"
+   mkdir -p "$(dirname "$t/$1")" && ln -s "$o" "$t/$1" || exit 1
+}
+# What else there is to do, so that the rest goes on.
+rest() {
+   file "$s/other/file" other
+   file "$s/top" top
+   mkdir -p "$t/other"
+   file "$t/stale" stale
+   file "$t/top" older
+}
+
+still_linked() {
+   if [ ! -h "$t/$1" ]; then bad "$1 is no longer a link"
+   elif [ "$(readlink "$t/$1")" != "$o" ]; then bad "$1 points elsewhere"
+   fi
+}
+
+has() { # <path> <contents>
+   if [ ! -f "$1" ]; then bad "${1#"$c"/} is missing"
+   elif [ "$(cat "$1")" != "$2" ]; then bad "${1#"$c"/} holds '$(cat "$1")', not '$2'"
+   fi
+}
+gone() {
+   [ ! -e "$1" ] && [ ! -h "$1" ] || bad "${1#"$c"/} is still there"
+}
+
+# mirror <ok|failed> <arguments>: run mirror and check how it ended.
+mirror() {
+   want=$1
+   shift
+   (cd "$c" && timeout 60 "$lftp" -c "source $HOME/.lftprc; mirror $* && echo mirror-ok || echo mirror-failed") \
+      > "$c/out.txt" 2> "$c/err.txt"
+   ran=$((ran + 1))
+   grep "^mirror-$want\$" "$c/out.txt" > /dev/null || {
+      bad "mirror did not end as '$want':"
+      cat "$c/out.txt" "$c/err.txt"
+   }
+}
+
+# One error line, and no other, names the skipped directory.
+named() { # <name>
+   n=$(grep -c "^mirror: $1: " "$c/err.txt")
+   if [ "$n" != 1 ] || [ "$(grep -c . "$c/err.txt")" != 1 ]; then
+      bad "not one error line for $1:"
+      cat "$c/err.txt"
+   fi
+}
+
+# Upload with -e, in every way mirror walks a tree.
+for flags in "" --delete-first --depth-first --no-empty-dirs --scan-all-first \
+   --overwrite --Remove-source-files --Remove-source-dirs \
+   -L "-L --depth-first" "-L --scan-all-first" "-L --delete-first" --delete-excluded \
+   --only-existing "--depth-first --only-existing" --parallel=3 --loop \
+   '-x ^d$' '-x ^d$ --depth-first' '-x ^d$ --delete-excluded'
+do
+   new_case "reverse $flags"
+   linked d
+   rest
+   mirror failed "-R -e $flags $s $url/out"
+   untouched
+   still_linked d
+   named d
+   has "$t/top" top
+   gone "$t/stale"
+   case $flags in
+   *--only-existing*) ;;
+   *) has "$t/other/file" other ;;
+   esac
+   case $flags in
+   *--Remove-source-*)
+      has "$s/d/new" new
+      has "$s/d/keep" "source keep"
+      has "$s/d/sub/deep" deep
+      gone "$s/other/file"
+      ;;
+   esac
+done
+
+# --no-empty-dirs with --scan-all-first takes every directory for an empty one
+# and does nothing. A skipped directory must not change that, or -e would
+# remove the directories of the target.
+new_case "reverse --no-empty-dirs --scan-all-first"
+linked d
+rest
+file "$t/other/file" "old other"
+mirror failed "-R -e --no-empty-dirs --scan-all-first $s $url/out"
+untouched
+still_linked d
+named d
+has "$t/other/file" "old other"
+has "$t/stale" stale
+
+# The same one level down.
+for flags in "" --depth-first --no-empty-dirs --scan-all-first "-L --scan-all-first"
+do
+   new_case "nested $flags"
+   linked a/d
+   rest
+   mirror failed "-R -e $flags $s $url/out"
+   untouched
+   still_linked a/d
+   named a/d
+   has "$t/other/file" other
+   gone "$t/stale"
+done
+
+# A directory with nothing but the skipped one is not an empty directory, which
+# --no-empty-dirs would leave out and -e would then remove.
+for flags in --no-empty-dirs "--no-empty-dirs --scan-all-first"
+do
+   new_case "only a link $flags"
+   outside
+   mkdir -p "$s/a/d" "$t/a" && ln -s "$o" "$t/a/d" || exit 1
+   file "$s/top" top
+   mirror failed "-R -e $flags $s $url/out"
+   untouched
+   still_linked a/d
+   named a/d
+done
+
+# --flat enters no directory of the target.
+new_case "reverse --flat"
+linked d
+rest
+mirror ok "-R -e --flat $s $url/out"
+untouched
+has "$t/new" new
+
+# A link to nothing and a link to a file are links too.
+new_case "dangling"
+outside
+file "$s/d/new" new
+file "$s/f/new" new
+ln -s "$c/nowhere" "$t/d" || exit 1
+ln -s "$o/keep" "$t/f" || exit 1
+mirror failed "-R -e $s $url/out"
+untouched
+[ "$(grep -c '^mirror: [df]: ' "$c/err.txt")" = 2 ] || { bad "not both named:"; cat "$c/err.txt"; }
+gone "$c/nowhere"
+
+# A link which the source does not have, or has a file for, is removed, not
+# what it points to; -L shows it as a directory.
+for flags in "" -L --delete-first "-L --scan-all-first"
+do
+   new_case "extra link $flags"
+   outside
+   file "$s/top" top
+   file "$s/file" data
+   ln -s "$o" "$t/gone" || exit 1
+   ln -s "$o" "$t/file" || exit 1
+   mirror ok "-R -e $flags $s $url/out"
+   untouched
+   gone "$t/gone"
+   has "$t/file" data
+done
+
+# The script has nothing of the skipped directory, and running it changes
+# nothing behind the link.
+for opt in --log --script
+do
+   for flags in "" --depth-first --scan-all-first
+   do
+      new_case "$opt $flags"
+      linked d
+      rest
+      mirror failed "-R -e $flags $opt=$c/script $s $url/out"
+      untouched
+      grep -E "out/d(/| |\"|\$)" "$c/script" && bad "the script names the skipped directory"
+      grep "other" "$c/script" > /dev/null || bad "the script has nothing of the rest"
+      (cd "$c" && timeout 60 "$lftp" -c "source $HOME/.lftprc; source $c/script") > "$c/script-out" 2>&1
+      untouched
+      still_linked d
+   done
+done
+
+# Server to server. Nothing is left to download here: a download over FISH
+# leaks in the ls parser, which the sanitizer build would report as an error
+# line. ftp-mirror-links does server to server with downloads.
+for flags in "" --depth-first --scan-all-first
+do
+   new_case "server to server $flags"
+   linked d
+   file "$t/stale" stale
+   mirror failed "-e $flags $url/src $url/out"
+   untouched
+   still_linked d
+   named d
+   gone "$t/stale"
+done
+
+# Without -e the link is followed, and nothing is deleted.
+for flags in "" --depth-first --scan-all-first -L
+do
+   new_case "without -e $flags"
+   linked d
+   rest
+   mirror ok "-R $flags $s $url/out"
+   still_linked d
+   has "$o/new" new
+   has "$o/sub/deep" deep
+   has "$o/extra" "outside extra"
+   has "$t/stale" stale
+done
+
+# The top directory, which the user names, may be a link.
+for flags in "" --depth-first --scan-all-first -L
+do
+   new_case "linked top $flags"
+   file "$s/d/new" new
+   file "$c/real/stale" stale
+   file "$c/real/d/stale" stale
+   rmdir "$t" && ln -s "$c/real" "$t" || exit 1
+   mirror ok "-R -e $flags $s $url/out"
+   has "$c/real/d/new" new
+   gone "$c/real/stale"
+   gone "$c/real/d/stale"
+done
+
+# A target, or a directory in it, which does not exist yet is made.
+for flags in --depth-first --no-empty-dirs --scan-all-first -L "-L --no-empty-dirs"
+do
+   new_case "new target $flags"
+   file "$s/new" new
+   mirror ok "-R -e $flags $s $url/out/made"
+   has "$t/made/new" new
+   new_case "new directory $flags"
+   file "$s/d/new" new
+   mirror ok "-R -e $flags $s $url/out"
+   has "$t/d/new" new
+done
+
+# A local target: without -L the link is replaced by a directory, as before.
+for flags in "" --delete-first --depth-first --no-empty-dirs --scan-all-first
+do
+   new_case "local $flags"
+   linked d
+   rest
+   mirror ok "-e $flags file:$s $t"
+   untouched
+   [ -d "$t/d" ] && [ ! -h "$t/d" ] || bad "d is not a directory"
+   has "$t/d/new" new
+   gone "$t/stale"
+done
+
+# With -L a local link to a directory counts as that directory.
+for flags in "" --delete-first --depth-first --no-empty-dirs --scan-all-first --Remove-source-files
+do
+   new_case "local -L $flags"
+   linked d
+   rest
+   mirror failed "-e -L $flags file:$s $t"
+   untouched
+   still_linked d
+   named d
+   has "$t/other/file" other
+   gone "$t/stale"
+   case $flags in
+   --Remove-source-files) has "$s/d/new" new ;;
+   esac
+done
+
+new_case "local without -e"
+linked d
+mirror ok "-L file:$s $t"
+still_linked d
+has "$o/new" new
+has "$o/extra" "outside extra"
+
+# --script runs nothing, so it removes no link and its script, must not go
+# through one.
+for flags in "" --depth-first --scan-all-first "-L"
+do
+   new_case "local --script $flags"
+   linked d
+   rest
+   (cd "$c" && timeout 60 "$lftp" -c "source $HOME/.lftprc; mirror -e $flags --script=$c/script file:$s $t") \
+      > "$c/out.txt" 2> "$c/err.txt"
+   ran=$((ran + 1))
+   untouched
+   (cd "$c" && timeout 60 "$lftp" -c "source $HOME/.lftprc; source $c/script") > "$c/script-out" 2>&1
+   untouched
+done
+
+echo "mirror ran $ran times"
+[ "$ran" -ge 77 ] || { echo "FAIL: lftp has not run"; exit 1; }
+exit $failed

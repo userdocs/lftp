@@ -43,6 +43,8 @@ private:
       MAKE_TARGET_DIR,
       CHANGING_DIR_SOURCE,
       CHANGING_DIR_TARGET,
+      CHANGING_DIR_LINKS,
+      GETTING_LINK_LIST,
       GETTING_LIST_INFO,
       WAITING_FOR_TRANSFER,
       TARGET_REMOVE_OLD,
@@ -102,6 +104,19 @@ private:
    }
 
    void	 HandleFile(FileInfo *);
+
+   // With -e a directory is not entered through a link on the target.
+   FileAccessRef link_session;	     // a look at the target, apart from the transfer
+   SMTaskRef<ListInfo> link_list_info;
+   Ref<FileSet> target_links;	     // what it saw: links are shown as links
+   Ref<FileSet> linked_dirs;	     // the directories which are skipped
+   bool target_dir_listed;	     // the parent's listing shows the target directory
+   int link_redirections;
+   bool SkipsLinkedDirs() const;
+   bool NeedLinkList() const;
+   const FileInfo *FindTargetEntry(const char *name) const;
+   const char *LinkedTarget(const char *name) const;
+   void SkipLinkedDirs();
 
    bool create_target_dir;
    bool	no_target_dir;	   // target directory does not exist (for script_only)
