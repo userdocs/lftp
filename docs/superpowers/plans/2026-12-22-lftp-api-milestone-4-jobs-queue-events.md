@@ -293,6 +293,16 @@ The limits on running operations and result memory from Milestone 3 still apply.
 
 ---
 
+## Changes Made During the Work
+
+Where these differ from the design decisions above, these and the comments in `api.h` hold. The rulings with their reasons are in the ledger of this plan.
+
+- **D4, D8 (records):** at the global limits, ended records go in this order: jobs cancelled before they started, runs of schedules, the rest; oldest first in each group. The newest never-started record and the newest run always stay.
+- **D6 (events):** besides `job.progress`, only the last `setting.changed` of each setting stays in the ring. An hftp session with a user name may never be reported as connected.
+- **D8 (limits):** at 256 schedules a new one replaces the schedule that ended first; `RATE_LIMITED` only while none has ended. The 256 jobs that have not ended include direct jobs that wait, but not queue items that wait.
+- **D8 (turns):** at the limit of jobs a due schedule makes at most one run per turn, taking turns with the queues.
+- **Task 2A:** validate-only creates no operation, id or connection, but makes a temporary clone object.
+
 ## Carry Forward
 
 - The spec's `lftp_api_poll_fds()` (5.1) is not in this milestone. It needs access to core's private poll sets (`SMTask::block`, `PollVec`). Plan it with Milestone 7; until then a caller steps the context on a timer.
