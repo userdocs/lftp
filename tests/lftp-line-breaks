@@ -9,6 +9,7 @@
 # which keeps a name with a line break from ending a listing.
 
 lftp=../src/lftp
+pre=	# settings that a case needs before "open"
 dir=$(mktemp -d) || exit 1
 trap 'rm -rf "$dir"' EXIT
 HOME=$dir/home
@@ -45,7 +46,7 @@ fresh() {
 
 run() {
    out=$(timeout 60 $lftp -c "set fish:connect-program $dir/server; set net:max-retries 1;
-      set xfer:log no; open fish://u:x@localhost; $1" 2>&1)
+      set xfer:log no; $pre open fish://u:x@localhost; $1" 2>&1)
    status=$?
 }
 
@@ -203,6 +204,15 @@ for set in fish:use-list-marker fish:use-list-marker/localhost; do
    esac
 done
 
+# What was listed with the setting off may be cut: turned on again, none of it
+# is taken from the cache.
+case_name=setting-on-again
+run "set fish:use-list-marker no; cls -1 tree; set fish:use-list-marker yes; echo again; cls -1 tree"
+case $out in
+*again*tree/c*) ;;
+*) fail "a listing cached with the setting off was used" ;;
+esac
+
 # A real failure keeps its error.
 case_name=no-such-directory
 run "cls nope/"
@@ -236,7 +246,9 @@ chmod 700 "$dir/helper" "$dir/dropper"
 # run_with <connect program> <lftp commands>
 run_with() {
    rm -f "$dir/sent"
-   run "set fish:connect-program $dir/$1; set net:timeout 2; set net:reconnect-interval-base 1; $2"
+   pre="set fish:connect-program $dir/$1; set net:timeout 2; set net:reconnect-interval-base 1;"
+   run "$2"
+   pre=
 }
 
 # How many lines of the output name the setting.
@@ -250,6 +262,7 @@ echo local > "$dir/local/tree/only-here"
 run_with helper "ls tree; ls tree; mirror -e tree $dir/local/tree"
 [ "$status" != 0 ] || fail "exit status 0"
 [ "$(named)" = 3 ] || fail "not three errors that name the setting"
+[ "$(echo "$out" | grep -c 'removes a protection')" = 3 ] || fail "turning it off is not called a risk"
 [ "$(grep -c '^#LIST ' "$dir/sent")" = 3 ] || fail "not asked for three times"
 [ -f "$dir/local/tree/only-here" ] || fail "a local file was deleted"
 
@@ -262,9 +275,180 @@ case_name=ssh-message-no-marker
 run_with dropper "ls tree"
 [ "$status" != 0 ] || fail "exit status 0"
 case $out in
-*"ssh: gone"*) ;;
-*) fail "what ssh said is lost" ;;
+*"ssh: gone; the connection ended before the listing did"*) ;;
+*) fail "what ssh said, or that the listing was cut, is lost" ;;
 esac
-[ "$(named)" != 0 ] || fail "the setting is not named"
+[ "$(named)" = 0 ] || fail "a lost connection is not a case for the setting"
+
+# A connection that is lost in the middle of a listing, or times out, or is taken
+# over by another session: nothing of the listing has been used, and it is asked
+# for again from its start, at most three times. "ls" has printed data by then
+# and fails. The "ls" of the server cuts the listing of one directory.
+cat > "$dir/bin/ls" <<END
+#!/bin/sh
+if [ "\$1" != -lLd ] && [ -f "$dir/cut.dir" ] && [ "\$PWD" = "\$(cat "$dir/cut.dir")" ]; then
+   echo run >> "$dir/cut.runs"
+   if [ "\$(wc -l < "$dir/cut.runs")" -le "\$(cat "$dir/cut.times")" ]; then
+      lines=\$(cat "$dir/cut.lines")
+      /bin/ls "\$@" | head -n "\$lines"
+      case \$(cat "$dir/cut.how") in
+      kill) sleep 0.3; kill -9 \$PPID ;;
+      stall) sleep 3; /bin/ls "\$@" | tail -n +\$((lines+1)) ;;
+      plain) echo '### 200'; sleep 3 ;;	# as a helper program ends it
+      esac
+      exit 0
+   fi
+fi
+exec /bin/ls "\$@"
+END
+# As "server", and nothing is said about a shell that is killed.
+printf '#!/bin/sh\necho FISH:\ncd "%s/root" || exit 1\nPATH="%s/bin:$PATH"\nexec 7>&2 2>/dev/null\n(exec /bin/sh)\n' \
+   "$dir" "$dir" > "$dir/quiet"
+chmod 700 "$dir/bin/ls" "$dir/quiet"
+
+# cut_listing <directory below root> <kill|stall|plain> <how many times> <lines that arrive>
+cut_listing() {
+   rm -f "$dir/cut.runs"
+   echo "$dir/root/$1" > "$dir/cut.dir"
+   echo "$2" > "$dir/cut.how"
+   echo "$3" > "$dir/cut.times"
+   echo "$4" > "$dir/cut.lines"
+}
+no_cut() {
+   rm -f "$dir/cut.dir" "$dir/cut.runs"
+}
+runs() {
+   [ "$(wc -l < "$dir/cut.runs")" -"$1" "$2" ] || fail "the listing was sent $(wc -l < "$dir/cut.runs") times"
+}
+says_cut() {
+   case $out in
+   *"the connection ended before the listing did"*) ;;
+   *) fail "not said that the listing was cut" ;;
+   esac
+   [ "$(named)" = 0 ] || fail "a lost connection is not a case for the setting"
+}
+
+# Two directories below "tree", with files in "slow" that only the server has
+# and one that both have, so "mirror -e" from the server deletes nothing.
+slow_tree() {
+   fresh
+   mkdir "$dir/root/tree" "$dir/root/tree/other" "$dir/root/tree/slow"
+   mkdir "$dir/local/tree" "$dir/local/tree/other" "$dir/local/tree/slow"
+   for f in other/o slow/b slow/c slow/d; do
+      echo "$f" > "$dir/root/tree/$f"
+   done
+   cp -p "$dir/root/tree/other/o" "$dir/local/tree/other/o"
+   cp -p "$dir/root/tree/slow/d" "$dir/local/tree/slow/d"
+}
+mirrored() {
+   for f in other/o slow/b slow/c slow/d; do
+      cmp -s "$dir/root/tree/$f" "$dir/local/tree/$f" || fail "$f is not in the local tree"
+   done
+   case $out in
+   *"Removing old"*) fail "a local file was deleted" ;;
+   esac
+}
+
+# "total", ".", "..", "b" arrive of "slow".
+for how in kill stall; do
+   case_name="mirror-$how-once"
+   slow_tree
+   cut_listing tree/slow $how 1 4
+   run_with quiet "mirror -v -e tree $dir/local/tree"
+   [ "$status" = 0 ] || fail "the mirror failed"
+   mirrored
+   runs eq 2
+done
+
+# A foreground command takes the only connection from a mirror in the background.
+case_name=mirror-takeover
+slow_tree
+cut_listing tree/slow stall 1 4
+run "set net:connection-limit 1; set net:reconnect-interval-base 1
+mirror -v -e tree $dir/local/tree &
+!while [ ! -f $dir/cut.runs ]; do sleep 0.1; done; sleep 0.5
+cls -1 keep
+wait all"
+[ "$status" = 0 ] || fail "exit status $status"
+case $out in
+*keep*) ;;
+*) fail "the other command did not run" ;;
+esac
+mirrored
+runs eq 2
+
+case_name=mirror-killed-always
+slow_tree
+cut_listing tree/slow kill 99 4
+run_with quiet "mirror -v -e tree $dir/local/tree"
+[ "$status" != 0 ] || fail "exit status 0"
+says_cut
+runs eq 4
+[ -f "$dir/local/tree/slow/d" ] || fail "a local file was deleted"
+
+# A file really named so, with more of the listing after it, is not the end that a
+# helper program sends.
+case_name=plain-line-within
+slow_tree
+echo x > "$dir/root/tree/slow/a${nl}### 200"
+cut_listing tree/slow kill 1 6
+run_with quiet "cls -1 tree/slow/"
+[ "$status" = 0 ] || fail "the listing failed"
+case $out in
+*tree/slow/d*) ;;
+*) fail "the listing is not whole" ;;
+esac
+runs eq 2
+
+case_name=ls-killed
+slow_tree
+cut_listing tree/slow kill 99 4
+run_with quiet "cd tree/slow; ls"
+[ "$status" != 0 ] || fail "exit status 0"
+says_cut
+runs eq 1
+
+# A glob over several directories ends at the first listing that is not whole:
+# "mrm" removes nothing and "mget" gets nothing of that pattern. A directory that
+# cannot be entered, here a link to nowhere, is passed over as before.
+dirs_tree() {
+   fresh
+   mkdir "$dir/root/tree" "$dir/root/tree/d1" "$dir/root/tree/d2" "$dir/root/tree/d3"
+   for f in d1/a d1/b d2/c d3/e; do
+      echo "$f" > "$dir/root/tree/$f"
+   done
+   ln -s nowhere "$dir/root/tree/d0"
+}
+all_there() {
+   for f in d1/a d1/b d2/c d3/e; do
+      [ -f "$dir/root/tree/$f" ] || fail "$f was removed"
+   done
+}
+# <name of the case> <directory that is cut> <how> <command run in "tree">
+glob_cut() {
+   case_name=$1
+   dirs_tree
+   cut_listing "$2" "$3" 99 4
+   run_with quiet "cd tree; $4"
+   [ "$status" != 0 ] || fail "exit status 0"
+   all_there
+}
+
+glob_cut mrm-unmarked-first tree/d1 plain "mrm */*"
+[ "$(named)" = 1 ] || fail "the error does not name the setting"
+glob_cut mrm-killed-first tree/d1 kill "mrm */*"
+says_cut
+runs eq 4
+glob_cut mrm-parent-cut tree plain "mrm */* d2/*"
+glob_cut mget-unmarked-first tree/d1 plain "mget -d -O $dir/local/got */*"
+[ "$(find "$dir/local/got" -type f 2>/dev/null)" = "" ] || fail "a part of the files was copied"
+[ "$(named)" = 1 ] || fail "the error does not name the setting"
+
+case_name=mrm-dangling-link
+dirs_tree
+no_cut
+run "cd tree; mrm */*"
+[ "$status" = 0 ] || fail "exit status $status"
+[ "$(find "$dir/root/tree" -type f)" = "" ] || fail "not everything was removed"
 
 exit $failed

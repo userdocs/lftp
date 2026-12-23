@@ -102,6 +102,9 @@ class Fish : public SSH_Access
    // connection, like RespQueue.
    xstring list_marker;
    bool list_at_bol;	// the listing data handed out so far ends a line
+   xstring list_tail;	// the last bytes of the listing data handed out
+   listing_cut_t listing_cut;
+   void ListingCutShort(const char *said);
    void SendList(const char *ls,const char *e);
    void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
    void MakeListMarker();
@@ -133,6 +136,7 @@ public:
 
    void Close();
    const char *CurrentStatus();
+   listing_cut_t ListingCut() const { return listing_cut; }
 
    void Reconfig(const char *name=0);
 

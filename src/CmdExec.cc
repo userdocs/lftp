@@ -476,6 +476,18 @@ int CmdExec::Do()
 	    if(status_line)
 	       status_line->Clear();
 	    eprintf("%s: %s\n",args->getarg(0),glob->ErrorText());
+	    // The command is not run on a part of the names: it may delete.
+	    if(glob->Incomplete())
+	    {
+	       glob=0;
+	       args_glob=0;
+	       RevertToSavedSession();
+	       builtin=BUILTIN_NONE;
+	       redirections=0;
+	       beep_if_long();
+	       exit_code=1;
+	       return MOVED;
+	    }
 	 }
 	 else if(glob->Done())
 	 {

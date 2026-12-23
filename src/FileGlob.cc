@@ -276,6 +276,7 @@ int GenericGlob::Do()
       if(updir_glob->Error())
       {
 	 SetError(updir_glob->ErrorText());
+	 incomplete=updir_glob->Incomplete();
 	 updir_glob=0;
 	 done=true;
 	 return MOVED;
@@ -297,6 +298,16 @@ int GenericGlob::Do()
    {
       if(!li->Done() && !li->Error())
 	 return m;
+
+      // A directory that cannot be listed is passed over, but one whose listing
+      // was cut ends the glob: what it has found is not all there is.
+      if(li->Error() && li->Incomplete())
+      {
+	 SetError(li->ErrorText());
+	 incomplete=true;
+	 li=0;
+	 return MOVED;
+      }
 
       if(li->Done() && !li->Error())
       {

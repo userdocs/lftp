@@ -40,15 +40,34 @@
 // What the server answers a chmod of a symbolic link under RefuseLinks().
 static const char link_refused[]="lftp: the mode of a symbolic link is not changed";
 
-// What the command line is told about a listing that did not come to its end:
-// a server with a helper program of its own never sends the marker.
-#define NO_END_MARKER _("the listing ended without its end marker (see the fish:use-list-marker setting)")
+// What the command line is told about a listing that did not come to its end.
+#define LISTING_INTERRUPTED_TEXT _("the connection ended before the listing did")
+// A server with a helper program of its own never sends the marker.
+#define NO_END_MARKER _("the listing ended without its end marker (for a server with a helper program of its own, " \
+   "fish:use-list-marker off accepts it, but removes a protection)")
+// How long a line "### 200" is, as such a program ends a listing.
+static const size_t PLAIN_END_LEN=8;
 
 // Whether a listing sent now ends with a token of its own. The API's clones
 // always ask for it, whatever the setting says.
 bool Fish::UsesListMarker() const
 {
    return mark_list_end || ResMgr::QueryBool("fish:use-list-marker",hostname);
+}
+
+// Sets the error of a command line's listing that was cut short after some of
+// its data; `said` is what ssh had to say about it, or null. Data that ends with
+// a plain "### 200" line is what a helper program sends (or a name that looks
+// so, with the connection lost right after it). Anything else was interrupted.
+void Fish::ListingCutShort(const char *said)
+{
+   const bool unmarked=list_tail.ends_with("\n### 200\n") || list_tail.eq("### 200\n");
+   listing_cut=unmarked?LISTING_UNMARKED:LISTING_INTERRUPTED;
+   xstring why;
+   if(said)
+      why.vset(said,"; ",NULL);
+   why.append(unmarked?NO_END_MARKER:LISTING_INTERRUPTED_TEXT);
+   SetError(FATAL,why);
 }
 
 void Fish::GetBetterConnection(int level)
@@ -334,7 +353,12 @@ void Fish::DisconnectLL()
    // The end marker has not arrived: what was handed out is not the whole listing,
    // and a new one cannot go on where it stopped.
    if(list_marker && (mode==LONG_LIST || mode==LIST) && pos>0)
-      SetError(FATAL,mark_list_end?"the connection ended before the listing did":NO_END_MARKER);
+   {
+      if(mark_list_end)
+	 SetError(FATAL,"the connection ended before the listing did");
+      else if(!Error())
+	 ListingCutShort(0);
+   }
    list_marker.set(0);
    EmptyRespQueue();
    EmptyPathQueue();
@@ -350,6 +374,7 @@ void Fish::Init()
    max_send=0;
    eof=false;
    list_at_bol=true;
+   listing_cut=LISTING_NOT_CUT;
 }
 
 Fish::Fish() : SSH_Access("FISH:")
@@ -397,6 +422,7 @@ void Fish::Close()
    eof=false;
    encode_file=true;
    super::Close();
+   listing_cut=LISTING_NOT_CUT;	// after the Disconnect() above, which may set it
 }
 
 void Fish::Send(const char *format,...)
@@ -625,6 +651,7 @@ void Fish::SendList(const char *ls,const char *e)
    if(marked)
    {
       list_at_bol=true;
+      list_tail.set("");
       MakeListMarker();
    }
    Send("#LIST %s\n"
@@ -714,11 +741,7 @@ int Fish::HandleReplies()
 	    if(listing && mark_list_end)
 	       SetError(FATAL,e);
 	    else if(listing && list_marker && pos>0)
-	    {
-	       xstring why;
-	       why.vset(e.get(),"; ",NO_END_MARKER,NULL);
-	       SetError(FATAL,why);
-	    }
+	       ListingCutShort(e);
 	    else
 	       SetError(NO_FILE,e);
 	    if(pty_recv_buf)
@@ -1074,6 +1097,15 @@ int Fish::Read(Buffer *buf,int size)
       if(size>size1)
 	 size=size1;
       const bool ends_line=(size>0 && buf1[size-1]=='\n');   // before the buffers move
+      if(list_marker && size>0)
+      {
+	 // one byte more than the plain end line: it must start a line
+	 const size_t keep=PLAIN_END_LEN+1;
+	 const size_t n=(size_t(size)<keep?size:keep);
+	 list_tail.append(buf1+size-n,n);
+	 if(list_tail.length()>keep)
+	    list_tail.set_substr(0,list_tail.length()-keep,"");
+      }
       size=buf->MoveDataHere(recv_buf,size);
       if(size<=0)
 	 return DO_AGAIN;
@@ -1226,6 +1258,9 @@ bool Fish::SameLocationAs(const FileAccess *fa)	const
 void Fish::Reconfig(const char *name)
 {
    super::Reconfig(name);
+   // What was listed with the setting off may have been cut short by a name.
+   if(!xstrcmp(name,"fish:use-list-marker"))
+      cache->ForgetSite(this);
    if(!xstrcmp(name,"fish:charset") && recv_buf && send_buf)
    {
       if(!IsSuspended())

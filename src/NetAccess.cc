@@ -516,6 +516,17 @@ do_again:
    {
       if(ubuf->Error())
       {
+	 // Nothing of an interrupted listing has been handed on: it is asked for
+	 // again from its start. The session waits to reconnect as before any
+	 // retry. The count is our own: Close() starts net:max-retries over.
+	 const FA::listing_cut_t cut=session->ListingCut();
+	 if(cut==FA::LISTING_INTERRUPTED && cut_retries<3)
+	 {
+	    cut_retries++;
+	    ubuf=0;
+	    session->Close();
+	    return MOVED;
+	 }
 	 int ec=session->GetErrorCode();
 	 FileAccess::cache->Add(session,"",mode,ec,ubuf);
 	 if(mode==FA::MP_LIST)
@@ -525,6 +536,7 @@ do_again:
 	    m=MOVED;
 	    goto do_again;
 	 }
+	 incomplete=(cut!=FA::LISTING_NOT_CUT);
 	 SetError(ubuf->ErrorText(),ec);
 	 ubuf=0;
 	 return MOVED;
@@ -716,7 +728,7 @@ bool GenericParseListInfo::ResolveRedirect(const FileInfo *fi)
 
 GenericParseListInfo::GenericParseListInfo(FileAccess *s,const char *p)
    : ListInfo(s,p), redir_resolution(false), redir_count(0),
-     max_redir(ResMgr::Query("xfer:max-redirections",0))
+     max_redir(ResMgr::Query("xfer:max-redirections",0)), cut_retries(0)
 {
    get_time_for_dirs=true;
    can_get_prec_time=true;

@@ -187,6 +187,11 @@ protected:
    bool get_time_for_dirs;
    bool can_get_prec_time;
 
+private:
+   int cut_retries;	// how often an interrupted listing was asked for again
+
+protected:
+
    virtual FileSet *Parse(const char *buf,int len)
       { return session->ParseLongList(buf,len); }
 

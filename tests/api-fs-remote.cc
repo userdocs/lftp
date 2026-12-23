@@ -5278,64 +5278,84 @@ static void test_fish_guard_controls()
    read_text(log_path, text);
    (void)fprintf(stderr, "commands of the API session:\n%s\n", text.get());
 
-   // the command line's session
-   assert(unlink(log_path) == 0);
+   // the command line's session, with fish:use-list-marker on and then off
    assert(mkdir(d.sub("fish-root/cli"), 0700) == 0);
    write_file(d.sub("fish-root/cli/f"), "f");
    write_file(d.sub("fish-root/cli/g"), "g");
    assert(mkfifo(d.sub("fish-root/cli/p"), 0644) == 0);
    assert(mkdir(d.sub("fish-root/cli/dir"), 0700) == 0);
    assert(symlink("dir", d.sub("fish-root/cli/ld")) == 0);
-   {
-      RemoteFixture f;
-      SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockclihost"));
-      CHECK(fa.get() != 0);
-      fa->Open("cli", FileAccess::LONG_LIST);
-      Buffer got;
-      int res = -1;
-      long total = 0;
-      for(int i = 0; i < PUMP_LIMIT && res != 0; i++) {
-         pump(f);
-         res = fa->Read(&got, 4096);
-         CHECK(res >= 0 || res == FileAccess::DO_AGAIN);
-         if(res > 0)
-            total += res;
+   for(int off = 0; off < 2; off++) {
+      if(off) {
+         (void)ResMgr::Set("fish:use-list-marker", 0, "no");
+         write_file(d.sub("fish-root/cli/g"), "g");
+         assert(unlink(d.sub("fish-root/cli/g2")) == 0 && unlink(d.sub("fish-root/cli/h")) == 0);
+         assert(unlink(d.sub("fish-root/cli/s")) == 0);
+         // a connection of the first pass may be used again, and writes on there
+         assert(truncate(log_path, 0) == 0);
+      } else {
+         assert(unlink(log_path) == 0);
       }
-      CHECK(res == 0 && total > 0);
-      fa->Close();
-      fa->Chmod("cli/f", 0640);
-      res = FileAccess::IN_PROGRESS;
-      for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
-         pump(f);
-         res = fa->Done();
+      {
+         RemoteFixture f;
+         SMTaskRef<FileAccess> fa(FileAccess::New("fish", "mockclihost"));
+         CHECK(fa.get() != 0);
+         fa->Open("cli", FileAccess::LONG_LIST);
+         Buffer got;
+         int res = -1;
+         long total = 0;
+         for(int i = 0; i < PUMP_LIMIT && res != 0; i++) {
+            pump(f);
+            res = fa->Read(&got, 4096);
+            CHECK(res >= 0 || res == FileAccess::DO_AGAIN);
+            if(res > 0)
+               total += res;
+         }
+         CHECK(res == 0 && total > 0);
+         fa->Close();
+         fa->Chmod("cli/f", 0640);
+         res = FileAccess::IN_PROGRESS;
+         for(int i = 0; i < PUMP_LIMIT && res == FileAccess::IN_PROGRESS; i++) {
+            pump(f);
+            res = fa->Done();
+         }
+         CHECK(res == FileAccess::OK);
+         fa->Close();
+         // rename and link
+         CHECK(finish_change(f, fa.get_non_const(), "cli/g", "cli/g2", FileAccess::RENAME) == FileAccess::OK);
+         CHECK(finish_change(f, fa.get_non_const(), "cli/g2", "cli/h", FileAccess::LINK) == FileAccess::OK);
+         CHECK(finish_change(f, fa.get_non_const(), "g2", "cli/s", FileAccess::SYMLINK) == FileAccess::OK);
+         // the command line's look at a listing: the FIFO is not in it
+         FileAccessRef ref(FileAccess::New("fish", "mockclihost"));
+         GetFileInfo *plain = new GetFileInfo(ref, "cli", false);
+         plain->DontPrependPath();
+         SMTaskRef<ListInfo> all(plain);
+         finish_list(f, all.get_non_const());
+         CHECK(!all->Error());
+         Ref<FileSet> files(all.Cast<GetFileInfo>()->GetResult());
+         CHECK(files.get() && files->FindByName("f") && !files->FindByName("p"));
+         all.unset();
+         SMTaskRef<ListInfo> one(new GetFileInfo(ref, "cli/p", true));
+         finish_list(f, one.get_non_const());
+         CHECK(one->Error());
       }
-      CHECK(res == FileAccess::OK);
-      fa->Close();
-      // rename and link
-      CHECK(finish_change(f, fa.get_non_const(), "cli/g", "cli/g2", FileAccess::RENAME) == FileAccess::OK);
-      CHECK(finish_change(f, fa.get_non_const(), "cli/g2", "cli/h", FileAccess::LINK) == FileAccess::OK);
-      CHECK(finish_change(f, fa.get_non_const(), "g2", "cli/s", FileAccess::SYMLINK) == FileAccess::OK);
-      // the command line's look at a listing: the FIFO is not in it
-      FileAccessRef ref(FileAccess::New("fish", "mockclihost"));
-      GetFileInfo *plain = new GetFileInfo(ref, "cli", false);
-      plain->DontPrependPath();
-      SMTaskRef<ListInfo> all(plain);
-      finish_list(f, all.get_non_const());
-      CHECK(!all->Error());
-      Ref<FileSet> files(all.Cast<GetFileInfo>()->GetResult());
-      CHECK(files.get() && files->FindByName("f") && !files->FindByName("p"));
-      all.unset();
-      SMTaskRef<ListInfo> one(new GetFileInfo(ref, "cli/p", true));
-      finish_list(f, one.get_non_const());
-      CHECK(one->Error());
+      read_text(log_path, text);
+      const char *list_line = "#LIST cli\nls -la cli; echo '### 200";
+      const char *sent = strstr(text.get(), list_line);
+      CHECK(sent != 0);
+      if(sent && !off) {   // marked, as the API's: a token of 32 hex digits
+         sent += strlen(list_line);
+         CHECK(sent[0] == ' ' && strspn(sent + 1, "0123456789abcdef") == 32 && !strncmp(sent + 33, "'\n", 2));
+      } else if(sent) {
+         CHECK(!strncmp(sent + strlen(list_line), "'\n", 2));
+      }
+      CHECK(strstr(text.get(), "#CHMOD 0640 cli/f\nchmod 0640 cli/f; echo '### 000'\n") != 0);
+      CHECK(strstr(text.get(), "#RENAME cli/g cli/g2\nmv cli/g cli/g2; echo '### 000'\n") != 0);
+      CHECK(strstr(text.get(), "#LINK cli/g2 cli/h\nln cli/g2 cli/h; echo '### 000'\n") != 0);
+      CHECK(strstr(text.get(), "#SYMLINK g2 cli/s\nln -s g2 cli/s; echo '### 000'\n") != 0);
+      CHECK(!strstr(text.get(), "[ -h ") && !strstr(text.get(), "if "));
    }
-   read_text(log_path, text);
-   CHECK(strstr(text.get(), "#LIST cli\nls -la cli; echo '### 200 ") != 0);   // marked, as the API's
-   CHECK(strstr(text.get(), "#CHMOD 0640 cli/f\nchmod 0640 cli/f; echo '### 000'\n") != 0);
-   CHECK(strstr(text.get(), "#RENAME cli/g cli/g2\nmv cli/g cli/g2; echo '### 000'\n") != 0);
-   CHECK(strstr(text.get(), "#LINK cli/g2 cli/h\nln cli/g2 cli/h; echo '### 000'\n") != 0);
-   CHECK(strstr(text.get(), "#SYMLINK g2 cli/s\nln -s g2 cli/s; echo '### 000'\n") != 0);
-   CHECK(!strstr(text.get(), "[ -h ") && !strstr(text.get(), "if "));
+   (void)ResMgr::Set("fish:use-list-marker", 0, static_cast<const char *>(0));
 
    // a guarded session: a "/" at the end of the target does not pass the guard
    assert(unlink(log_path) == 0);

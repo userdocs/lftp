@@ -341,6 +341,16 @@ public:
 
    int GetErrorCode() { return error_code; }
 
+   // Why the listing behind the error is not the whole one, where the protocol
+   // says it: only FISH does, for the command line.
+   enum listing_cut_t
+   {
+      LISTING_NOT_CUT,
+      LISTING_INTERRUPTED,	// the connection stopped it: it may be asked again
+      LISTING_UNMARKED,		// it ended, but without its end marker
+   };
+   virtual listing_cut_t ListingCut() const { return LISTING_NOT_CUT; }
+
    enum status
    {
       IN_PROGRESS=1,	// is returned only by *Status() or Done()
@@ -516,6 +526,8 @@ protected:
    xstring error_text;
    // FileAccess::status behind error_text; FileAccess::OK when unknown.
    int error_code;
+   // The error is of a listing that did not come to its end.
+   bool incomplete;
    void SetError(const char *,int code=FileAccess::OK);
    void SetErrorCached(const char *,int code=FileAccess::OK);
 
@@ -525,7 +537,8 @@ protected:
 
 public:
    FileAccessOperation(FileAccess *s)
-      : session(s), done(false), error_code(FileAccess::OK), use_cache(true) {}
+      : session(s), done(false), error_code(FileAccess::OK), incomplete(false),
+	use_cache(true) {}
 
    virtual int Do() = 0;
    bool Done() { return done; }
@@ -533,6 +546,8 @@ public:
    const char *ErrorText() { return error_text; }
    // The status behind ErrorText(), or FileAccess::OK when none is known.
    int ErrorCode() const { return error_code; }
+   // What was found before the error is then not all there is.
+   bool Incomplete() const { return incomplete; }
 
    virtual const char *Status() = 0;
 

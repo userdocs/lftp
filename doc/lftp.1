@@ -1635,7 +1635,13 @@ bash is installed.
 .BR fish:use-list-marker \ (boolean)
 when true (default), lftp ends each directory listing with a line that holds a
 random token, so that no file name can look like the end of the listing. A
-listing that does not come to that line is an error. Turn it off only for a
+listing that does not come to that line is never used. This differs from
+earlier versions, and from the setting turned off, where a listing that a
+timeout, a lost connection or another session taking over the connection has
+interrupted goes on where it stopped: here it is asked for again from its
+start, at most three times, and then fails. `ls' has printed a part of it by
+then and fails at once. A wildcard stops at such a listing with an error, and
+`glob' and `mrm' do not run their command. Turn the setting off only for a
 server which answers with a helper program of its own that does not send the
 line: every listing fails there, at the latest after net:timeout. With the
 setting off, ``### '' anywhere in a listing ends it. Whoever can create files

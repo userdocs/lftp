@@ -83,6 +83,7 @@ public:
    FileSet *GetResult(bool mark_url_names=true);
    bool Done()  { return glob->Done(); }
    bool Error() { return glob->Error(); }
+   bool Incomplete() const { return glob->Incomplete(); }
    const char *ErrorText() { return glob->ErrorText(); }
    const char *Status() { return glob->Status(); }
 
