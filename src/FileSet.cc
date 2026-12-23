@@ -402,13 +402,13 @@ void FileSet::Sort(sort_e newsort, bool casefold, bool reverse)
 
    if(newsort==BYNAME_FLAT && sort_mode!=BYNAME_FLAT)
    {
-      // save original paths to longname, store basename to name,
+      // save original paths to longname, store basename (as a listing has it) to name,
       // sort files array according to short names
       for(int i=0; i<fnum; i++)
       {
 	 Ref<FileInfo> const& fi=files[i];
 	 fi->longname.move_here(fi->name);
-	 fi->name.set(basename_ptr(fi->longname));
+	 fi->name.set(listing_name(basename_ptr(fi->longname)));
       }
       files.qsort(files_sort_name);
    }

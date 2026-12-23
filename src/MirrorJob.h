@@ -127,9 +127,11 @@ private:
    void SkipEntries();
 
    // A target server can list a name otherwise than it was sent (FISH with
-   // fish:charset, see FileAccess::ListedName): the target's entry is given the
-   // source's name. None of these names, of either form, is removed.
-   Ref<FileSet> listed_names;
+   // fish:charset, see FileAccess::ListedName). The listing of the target is
+   // given the names of the source before anything else looks at it.
+   Ref<FileSet> listed_names;	     // of all the source has: `longname' is how it is listed, rank 1: excluded
+   Ref<FileSet> renamed;	     // the target's entries which got another name
+   void NoteListedNames();
    void MatchListedNames();
 
    // --flat, in the root mirror: the files of all source directories are side by

@@ -498,18 +498,24 @@ static void SingleQuote(const char *s,size_t len,size_t bare,bool dot_slash,xstr
 }
 
 // True when no character of `name` is dropped or becomes ASCII ("?" too) in
-// `charset`, and each is read back as itself or as one which is written the same
-// way. `sent` is the name as written.
+// `charset`, and what is read back for the name is written the same way: the
+// name in a listing has to reach the file. `sent` is the name as written.
 static bool SameCharacters(const char *local,const char *charset,
 			   const char *name,const xstring &sent)
 {
    xstring a,b;
    if(DataRecoder::Convert(local,"UCS-4LE",name,strlen(name),a)!=1)
       return false;
-   if(DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)==1
-   && a.eq(b))
+   if(DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)!=1)
+      return false;
+   if(a.eq(b))
       return true;
-   // One by one, as a decoder may join a letter and its accent (CP1258).
+   // A decoder may join a letter and its accent (CP1258), and the letter it
+   // makes of them may have a byte of its own.
+   xstring whole;
+   if(DataRecoder::Convert("UCS-4LE",charset,b,b.length(),whole)!=1 || !whole.eq(sent))
+      return false;
+   // one by one, as the lengths can differ
    for(size_t i=0; i<a.length(); i+=4)
    {
       xstring bytes,back,again;
@@ -599,8 +605,9 @@ const char *Fish::ListedName(const char *name,xstring &buf) const
       return name;
    const char *local=ResMgr::Query("file:charset",0);
    xstring sent;
-   if(DataRecoder::Convert(local,charset,name,strlen(name),sent)!=1)
-      return name;   // it is not sent
+   if(HasLineBreak(name,charset) || !EncodeName(name,sent)
+   || DataRecoder::Convert(local,charset,name,strlen(name),sent)!=1)
+      return name;   // it is not sent, or not translated
    sent.append('\n');	 // a decoder can hold the last character back
    DataRecoder listing(charset,local);
    Buffer read;
@@ -678,7 +685,7 @@ void Fish::SendArrayInfoRequests()
       if(fi->need)
       {
 	 Send("#INFO %s\n"
-	      "ls -lLd %s; echo '### 200'\n",fi->name.get(),e.get());
+	      "ls -lLd %s; echo '### 200'\n",e.get(),e.get());
 	 PushExpect(EXPECT_INFO);
       }
    }

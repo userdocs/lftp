@@ -48,6 +48,9 @@ const char *url_file(const char *url,const char *file);
 // "./name" if the file name would be read as a URL ("file:x", "bm:x"), else
 // name itself. For names which come from a directory listing.
 const char *non_url_name(const char *name);
+// The name of an entry as listings have it: "./~x" for `~x', since "~x" alone
+// means a home directory. `base' has no slash.
+const char *listing_name(const char *base);
 
 // A name for a message: control characters show as `?'. Temporary storage.
 xstring& printable(const char *s);

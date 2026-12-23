@@ -119,6 +119,11 @@ const char *non_url_name(const char *name)
    return xstring::cat("./",name,NULL);
 }
 
+const char *listing_name(const char *base)
+{
+   return base[0]=='~' ? xstring::cat("./",base,NULL).get() : base;
+}
+
 xstring& printable(const char *s)
 {
    xstring& p=xstring::get_tmp(s);

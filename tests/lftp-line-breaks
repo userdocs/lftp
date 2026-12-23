@@ -889,17 +889,28 @@ for cs in JOHAB CP1361; do
 done
 
 # A decoder may join a letter and its accent (CP1258): the name is listed in
-# fewer characters than it was sent in. Nothing of it may be dropped, though.
-for pair in "$(printf 'e\314\201x') $(printf '\303\251x')" \
-      "$(printf '\303\252\314\201') $(printf '\341\272\277')"; do
-   honest CP1258 "${pair% *}" "$(sent CP1258 "${pair% *}")" "${pair#* }"
-done
-case_name="CP1258 unheld"
+# fewer characters than it was sent in. When the letter which is listed is
+# written the same way, that name reaches the file too.
+joined_name=$(printf '\303\252\314\201')
+joined_listed=$(printf '\341\272\277')
+honest CP1258 "$joined_name" "$(sent CP1258 "$joined_name")" "$joined_listed"
+case_name="CP1258 listed name"
 fresh
-run_cs CP1258 "put $dir/local/file -o \"$(printf 'e\314\201')$tag\""
-[ "$status" != 0 ] || fail "exit status 0"
-says_unheld
-untouched
+echo one > "$dir/root/$(sent CP1258 "$joined_name")"
+run_cs CP1258 "rm \"$joined_listed\""
+worked
+[ ! -e "$dir/root/$(sent CP1258 "$joined_name")" ] || fail "not removed"
+# e with an accent is listed as the letter which has a byte of its own: that name
+# is another file. And nothing may be dropped.
+for n in "$(printf 'e\314\201x')" "$joined_name$tag" "$(printf 'e\314\201')$tag"; do
+   case_name="CP1258 unheld $n"
+   fresh
+   run_cs CP1258 "put $dir/local/file -o \"$n\""
+   [ "$status" != 0 ] || fail "exit status 0"
+   says_unheld
+   untouched
+   [ "$(ls "$dir/root" | wc -l)" = 2 ] || fail "a file was made"
+done
 
 # mirror -R: the server lists some names otherwise than they were sent. What it
 # lists is the entry of the source: it is not removed, not taken for another
@@ -959,13 +970,119 @@ done
 
 case_name="CP1258 mirror -e"
 fresh
-n=$(printf 'e\314\201')
+n=$joined_name
 mkdir "$dir/local/tree" "$dir/local/tree/d$n"
 echo one > "$dir/local/tree/d$n/$n"
 for round in 1 2; do
    run_cs CP1258 "mirror -v -R -e $dir/local/tree up"
    worked
    on_server CP1258 "d$n/$n" one
+done
+
+# A name with "~" at its start has "./" in the listings, and the overline which
+# SHIFT_JIS reads for it has not. With --flat the base names lost the "./".
+for cs in SHIFT_JIS ""; do
+   for opt in "" --flat --scan-all-first --depth-first; do
+      [ -n "$cs" ] || [ "$opt" = --flat ] || continue
+      case_name="$cs tilde mirror -e $opt"
+      fresh
+      mkdir "$dir/root/up" "$dir/local/tree" "$dir/local/tree/d"
+      echo one > "$dir/local/tree/~\$x.doc"
+      echo two > "$dir/local/tree/d/~\$y.doc"
+      sub=d/
+      [ "$opt" != --flat ] || sub=
+      for round in 1 2; do
+	 run_cs "$cs" "mirror -v -R -e $opt $dir/local/tree up"
+	 worked
+	 has "up/~\$x.doc" one
+	 has "up/$sub~\$y.doc" two
+      done
+      run_cs "$cs" "mirror -v -R -e --Remove-source-files $opt $dir/local/tree up"
+      worked
+      has "up/~\$x.doc" one
+      has "up/$sub~\$y.doc" two
+      [ ! -e "$dir/local/tree/~\$x.doc" ] || fail "the source file is still there"
+   done
+done
+
+# What a pattern leaves out of the source is there: the target's file stays,
+# unless --delete-excluded takes it, as with any other name.
+for opt in "" --scan-all-first --depth-first --flat; do
+   case_name="mapped excluded $opt"
+   mapped_tree
+   echo three > "$dir/local/tree/plain"
+   run_cs CP932 "mirror -v -R $opt $dir/local/tree up"
+   worked
+   echo stale > "$dir/root/up/stale"
+   run_cs CP932 "mirror -v -R -e $opt -x 〜 $dir/local/tree up"
+   worked
+   on_server CP932 "1〜2.txt" one
+   has up/plain three
+   [ ! -e "$dir/root/up/stale" ] || fail "a file is not removed"
+   run_cs CP932 "mirror -v -R -e $opt --delete-excluded -x 1〜 $dir/local/tree up"
+   worked
+   [ ! -e "$dir/root/up/$(sent CP932 "1〜2.txt")" ] || fail "--delete-excluded did not remove it"
+   has up/plain three
+done
+
+# What is skipped stays on the target in every pass: a directory whose target is a
+# link, and a file which a listing leaves in doubt (" -> ").
+for opt in "" --scan-all-first --depth-first --no-empty-dirs; do
+   case_name="mapped skipped directory $opt"
+   mapped_tree
+   mkdir "$dir/root/else"
+   echo inner > "$dir/root/else/inner"
+   ln -s ../else "$dir/root/up/$(sent CP932 "d〜")"
+   run_cs CP932 "mirror -v -R -e $opt $dir/local/tree up"
+   not_run
+   on_server CP932 "1〜2.txt" one
+   [ -h "$dir/root/up/$(sent CP932 "d〜")" ] || fail "the link is not there"
+   has else/inner inner
+   [ "$(ls "$dir/root/else")" = inner ] || fail "written through the link"
+done
+for opt in "" --flat; do
+   case_name="mapped doubtful $opt"
+   mapped_tree
+   echo three > "$dir/local/tree/3〜 -> 4"
+   echo three > "$dir/root/up/$(sent CP932 "3〜 -> 4")"
+   for round in 1 2; do
+      run_cs CP932 "mirror -v -R -e --Remove-source-files $opt $dir/local/tree up"
+      not_run
+      on_server CP932 "3〜 -> 4" three
+   done
+done
+
+# The source is a FISH server too, whose names are not translated: an excluded
+# entry in doubt keeps its name on a flat target.
+case_name="mapped excluded doubtful --flat"
+fresh
+mkdir "$dir/root/up" "$dir/root/src" "$dir/root/src/d"
+echo one > "$dir/root/src/d/1〜 -> 2"
+echo two > "$dir/root/src/plain"
+echo old > "$dir/root/up/$(sent CP932 "1〜 -> 2")"
+pre="set file:charset utf-8; set fish:charset/target CP932;"
+for round in 1 2; do
+   run "mirror -v -e --flat -x '^d/1' fish://u:x@source/~/src fish://u:x@target/~/up"
+   not_run
+   on_server CP932 "1〜 -> 2" old
+   has up/plain two
+done
+pre=
+
+# The source file is not removed for a file on the target which another name
+# stands for: iconv drops a tag (U+E0061) without a word, and the name is refused.
+for opt in "" --flat; do
+   case_name="refused name, --Remove-source-files $opt"
+   fresh
+   bad=a$(printf '\363\240\201\241')
+   mkdir "$dir/local/tree" "$dir/root/up"
+   echo one > "$dir/local/tree/$bad"
+   echo two > "$dir/root/up/a"
+   touch -r "$dir/local/tree/$bad" "$dir/root/up/a"
+   run_cs CP932 "mirror -v -R --Remove-source-files $opt $dir/local/tree up"
+   not_run
+   [ "$(cat "$dir/local/tree/$bad" 2>&1)" = one ] || fail "the source file is gone"
+   has up/a two
 done
 
 # A directory under the listed name of a file is not removed with its contents.
@@ -1003,6 +1120,15 @@ twins() {
    echo first > "$dir/local/tree/$1/1〜2.txt"
    echo second-one > "$dir/local/tree/$2/1～2.txt"
 }
+# A pattern which leaves one of them out does not change that.
+case_name="twin files, one excluded"
+twins s s2
+mv "$dir/local/tree/s2/1～2.txt" "$dir/local/tree/s/"
+run_cs CP932 "mirror -v -R -e --Remove-source-files -x ～ $dir/local/tree up"
+not_run
+[ -f "$dir/local/tree/s/1〜2.txt" ] && [ -f "$dir/local/tree/s/1～2.txt" ] ||
+   fail "a source file is gone"
+
 kept_both() {
    for content in first second-one; do
       grep -r -x "$content" "$dir/local" "$dir/root" > /dev/null || fail "lost: $content"
@@ -1045,6 +1171,16 @@ fresh
 mkdir "$dir/root/x;pwn-now"
 pre="set file:charset utf-8; set net:timeout 3;"
 run "cd \"x;pwn-now\"; cls -1; cd ..; cd \"x;pwn-now\"; set fish:charset ISO646-GB; cat f"
+pre=
+not_run
+
+# The size and date of a file are asked for in its directory ("#INFO"), which
+# needs no "cd" here: "#INFO" is the first line after the change.
+case_name="ISO646-GB file information"
+fresh
+echo up > "$dir/root/x;pwn-now"
+pre="set file:charset utf-8; set net:timeout 3;"
+run "cls -1; set fish:charset ISO646-GB; reput $dir/local/file -o \"x;pwn-now\""
 pre=
 not_run
 
