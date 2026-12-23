@@ -9,3 +9,9 @@ api-policy
 api-settings
 api-c-abi
 api-jobs
+api-bookmarks-cache
+api-sessions
+api-fs-local
+api-fs-remote
+proto-line-breaks
+mirror-http
