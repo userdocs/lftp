@@ -279,6 +279,19 @@ static void test_alias_redaction()
    { "open -p 2121 host", "open -p 2121 host", 0, 0, 0 },
    { "open alice@host:21", "open alice@host:21", 0, 0, 0 },
    { "open  -p  2121   host", "open  -p  2121   host", 0, 0, 0 },
+   // a password split by a space (core drops the quotes of the alias value)
+   { "get ftp://u:12 34@h/x", "***", "34", 0, 0 },
+   { "open ftp://u:12 34@h/x", "***", "34", 0, 0 },
+   { "get ftp://u: pw@h/x", "***", "pw", 0, 0 },
+   { "open ftp://u: pw@h/x", "***", "pw", 0, 0 },
+   { "get ftp://bob@corp.com:s3 cret@h/x", "***", "cret", 0, 0 },
+   { "open ftp://bob@corp.com:s3 cret@h/x", "***", "cret", 0, 0 },
+   { "get ftp://u:p@w x@h/y", "***", "w x", 0, 0 },
+   { "open ftp://u:p@w x@h/y", "***", "w x", 0, 0 },
+   // open takes one site: more than one positional argument is not understood
+   { "open -u alice,pa ss host", "***", "ss", 0, 0 },
+   { "connect -u alice,pa ss host", "***", "ss", 0, 0 },
+   { "open -p 21 host other", "***", "other", 0, 0 },
    };
 
    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

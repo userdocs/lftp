@@ -276,16 +276,16 @@ bool is_known_plain_command(const char *cmd)
 void redact_open_args(TokList &t, bool &fail)
 {
    int n = t.count();
+   // open takes one site. A second positional argument can be the rest of a
+   // password split by a space. "-u alice,pa ss" without a site is not seen:
+   // "ss" cannot be told from a host name.
+   int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
       if(s[0] != '-') {
-         if(!strchr(s, '@') && strchr(s, ':')) {
-            for(int j = i + 1; j < n; j++) {
-               if(strchr(t[j]->text.get(), '@')) {
-                  fail = true;
-                  return;
-               }
-            }
+         if(++positional > 1) {
+            fail = true;
+            return;
          }
          redact_alias_token(s, t[i]->out, fail);
          continue;
@@ -391,6 +391,18 @@ void redact_alias_value(const char *value, xstring &out)
 
    bool fail = false;
    int n = t.count();
+   // A password split by a space: ':' in one argument, '@' in a later one.
+   // The first argument of set is the setting name, which has its own ':'.
+   bool has_colon = false;
+   for(int i = strcasecmp(cmd, "set") ? 1 : 2; i < n; i++) {
+      const char *s = t[i]->text.get();
+      if(has_colon && strchr(s, '@')) {
+         out.set("***");
+         return;
+      }
+      if(strchr(s, ':'))
+         has_colon = true;
+   }
    if(!strcasecmp(cmd, "user") || !strcasecmp(cmd, "login")) {
       for(int i = 1; i < n && !fail; i++) {
          if(i == 1)

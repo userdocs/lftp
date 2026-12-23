@@ -2656,7 +2656,7 @@ static void test_redact_for_session()
       { 1, "ftp://[u:pa/ss@h/p", "ftp://[u:***@h/p" },
       { 1, "ftp://[x]:pa/ss@h", "ftp://[x]:***@h" },
       { 1, "ftp://[::1]:pa/ss@h", "ftp://[:***@h" },
-      { 1, "ftp://[a::?]/c@h", "ftp://[a:***@h" },   // encoded, "?" is "%3F": no zone
+      { 1, "ftp://[a::?]/c@h", "ftp://[a:***@h" },   // encoded text is never tested for IPv6
       { 1, "ftp://[a::[x]/c@h", "ftp://[a:***@h" },
       { 1, "x-s3cr3t-y", "x-***-y" },
       { 1, "ftp://alice:s3cr3t@h/p", "ftp://alice:***@h/p" },

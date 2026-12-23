@@ -731,9 +731,10 @@ bool ApiPolicy::IsIpv6Authority(const char *s, size_t len)
 // stop_at_break is set, at whitespace/control characters; '#', '?', ';', quotes
 // and brackets are valid password bytes. The password ends at the last '@'.
 // Without credentials only "scheme://" is emitted and scanning resumes at the
-// authority start, so nested and adjacent URLs are still found. In `encoded`
-// text (url::encode()d) no authority is taken for an IPv6 address: there the
-// brackets and the '%' look the same as such bytes in a password.
+// authority start, so nested and adjacent URLs are still found. Raw text keeps
+// the older exemption for an IPv6 address. `encoded` (url::encode()d) text has
+// none: there the brackets and the '%' look the same as such bytes in a
+// password.
 static void redact_scheme_urls(const char *s, size_t n, bool stop_at_break, xstring &out, bool encoded = false)
 {
    size_t i = 0;
