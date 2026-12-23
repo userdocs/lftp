@@ -47,8 +47,8 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 4: Linked target directory in `mirror -R` (topic 1b; after Task 3)
 
-- [ ] With `-e` the directory is skipped with an error and the rest goes on; without `-e` it is followed as today.
-- [ ] Test on FISH and FTP: the link's target is unchanged with `-e`.
+- [x] With `-e` the directory is skipped with an error and the rest goes on; without `-e` it is followed as today.
+- [x] Test on FISH and FTP: the link's target is unchanged with `-e`.
 
 ### Task 5: FISH end marker for every session (topic 1; after Task 2)
 
