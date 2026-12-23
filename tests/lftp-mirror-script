@@ -265,6 +265,28 @@ grep '^#' "$c/out" > /dev/null && bad "a comment without a script on the stream"
 (cd "$w" && "$lftp" -c "mirror --script=$c/script 'file:$r/no' $w/out2") > "$c/out" 2> "$c/err"
 grep '^mirror: ' "$c/err" > /dev/null || bad "the error message has changed"
 
+# A name of standard output or error is that stream: two offsets into one file
+# would overwrite each other.
+new_case dev-stdout
+file "$r/plain" 1
+file "$r/d/f" 2
+(cd "$w" && "$lftp" -c "mirror -vvv --script=/dev/stdout file:$r $w/out") > "$c/out" 2> "$c/err"
+said "Transferring file \`plain'" "$c/out"
+said "Transferring file \`d/f'" "$c/out"
+for f in plain d/f; do
+   n=$(grep -c "^get -O .* file:$r/$f\$" "$c/out")
+   [ "$n" = 1 ] || bad "the command for $f is $n times in the script"
+done
+comments_only "$c/out"
+new_case dev-stderr
+file "$r/$evil/f" 1
+file "$r/plain" 2
+(cd "$w" && "$lftp" -c "mirror --script=/dev/stderr file:$r $w/out") > "$c/out" 2> "$c/err"
+grep -x -F "$note" "$c/err" > /dev/null || bad "the note is missing"
+said "mirror: a name holds" "$c/err"
+grep "^get -O .* file:$r/plain\$" "$c/err" > /dev/null || bad "a command is missing"
+comments_only "$c/err"
+
 # On a terminal the progress messages show '?' too. This needs script(1) of
 # util-linux.
 if script --version 2>/dev/null | grep util-linux > /dev/null; then
@@ -276,6 +298,9 @@ if script --version 2>/dev/null | grep util-linux > /dev/null; then
    grep 'a?!touch pwned-get #' "$c/out" > /dev/null || bad "no '?' on a terminal"
    grep '^!' "$c/out" > /dev/null && bad "a line break was printed to a terminal"
    has "$w/out/$evil/f" evil
+else
+   name=terminal
+   bad "script(1) of util-linux is missing"
 fi
 
 # Names without control characters are written byte for byte as before.

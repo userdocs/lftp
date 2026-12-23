@@ -70,14 +70,23 @@ static xstring& printable(const char *s)
 // control character is left out.
 void MirrorJob::ScriptLine(const char *line)
 {
-   if(has_control_char(line))
+   const bool omit=has_control_char(line);
+   fprintf(script,"%s\n",omit?
+      "# mirror: a command is omitted here: a name holds a control character":line);
+   // No half of a line may stay in the buffer: what is written to standard
+   // error would come before the rest, when that is the same file.
+   fflush(script);
+   if(omit)
    {
-      fputs("# mirror: a command is omitted here: a name holds a control character\n",script);
       eprintf("mirror: %s\n",_("a name holds a control character, a command is omitted from the script"));
       root_mirror->script_error_count++;
-      return;
    }
-   fprintf(script,"%s\n",line);
+}
+
+static bool is_file_of(const struct stat& s,FILE *f)
+{
+   struct stat o;
+   return fstat(fileno(f),&o)==0 && s.st_dev==o.st_dev && s.st_ino==o.st_ino;
 }
 
 // Messages of mirror may go to the script's stream: with --script=- and
@@ -85,9 +94,8 @@ void MirrorJob::ScriptLine(const char *line)
 // message is a comment, so that no name in it runs a command.
 bool MirrorJob::ScriptIsOn(FILE *f) const
 {
-   struct stat s,o;
-   return script && fstat(fileno(script),&s)==0 && fstat(fileno(f),&o)==0
-      && s.st_dev==o.st_dev && s.st_ino==o.st_ino;
+   struct stat s;
+   return script && fstat(fileno(script),&s)==0 && is_file_of(s,f);
 }
 
 // Hides Job::eprintf, for the messages of mirror itself.
@@ -95,15 +103,17 @@ void MirrorJob::eprintf(const char *fmt,...)
 {
    va_list v;
    va_start(v,fmt);
-   xstring& text=xstring::vformat(fmt,v);
+   xstring text;
+   text.vsetf(fmt,v);
    va_end(v);
+   // Job::eprintf clears the status line and the prompt first.
    if(!ScriptIsOn(stderr))
    {
-      fputs(text,stderr);
+      Job::eprintf("%s",text.get());
       return;
    }
    text.chomp();
-   fprintf(stderr,"# %s\n",printable(text).get());
+   Job::eprintf("# %s\n",printable(text).get());
 }
 
 xstring& MirrorJob::FormatStatus(xstring& s,int v,const char *tab)
@@ -126,29 +136,29 @@ xstring& MirrorJob::FormatStatus(xstring& s,int v,const char *tab)
       break;
 
    case(MAKE_TARGET_DIR):
-      s.appendf("\tmkdir `%s' [%s]\n",target_dir.get(),target_session->CurrentStatus());
+      s.appendf("\tmkdir `%s' [%s]\n",printable(target_dir).get(),target_session->CurrentStatus());
       break;
 
    case(CHANGING_DIR_SOURCE):
    case(CHANGING_DIR_TARGET):
       if(target_session->IsOpen())
-	 s.appendf("\tcd `%s' [%s]\n",target_dir.get(),target_session->CurrentStatus());
+	 s.appendf("\tcd `%s' [%s]\n",printable(target_dir).get(),target_session->CurrentStatus());
       if(source_session->IsOpen())
-	 s.appendf("\tcd `%s' [%s]\n",source_dir.get(),source_session->CurrentStatus());
+	 s.appendf("\tcd `%s' [%s]\n",printable(source_dir).get(),source_session->CurrentStatus());
       break;
 
    case(GETTING_LIST_INFO):
       if(target_list_info)
       {
 	 if(target_relative_dir)
-	    s.appendf("\t%s: %s\n",target_relative_dir.get(),target_list_info->Status());
+	    s.appendf("\t%s: %s\n",printable(target_relative_dir).get(),target_list_info->Status());
 	 else
 	    s.appendf("\t%s\n",target_list_info->Status());
       }
       if(source_list_info)
       {
 	 if(source_relative_dir)
-	    s.appendf("\t%s: %s\n",source_relative_dir.get(),source_list_info->Status());
+	    s.appendf("\t%s: %s\n",printable(source_relative_dir).get(),source_list_info->Status());
 	 else
 	    s.appendf("\t%s\n",source_list_info->Status());
       }
@@ -832,7 +842,12 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
       {
 	 // create target dir even if failed to cd to source dir.
 	 if(script)
-	    ScriptLine(xstring::cat("mkdir ",target_session->GetFileURL(target_dir).get(),NULL));
+	 {
+	    ArgV args("mkdir");
+	    args.Append(target_session->GetFileURL(target_dir));
+	    xstring_ca cmd(args.CombineQuoted());
+	    ScriptLine(cmd);
+	 }
 	 if(!script_only)
 	 {
 	    ArgV *a=new ArgV("mkdir");
@@ -1139,7 +1154,12 @@ int   MirrorJob::Do()
 	 if(!file->TypeIs(file->DIRECTORY))
 	    continue;
 	 if(script)
-	    ScriptLine(xstring::cat("mkdir ",target_session->GetFileURL(file->name).get(),NULL));
+	 {
+	    ArgV args("mkdir");
+	    args.Append(target_session->GetFileURL(file->name));
+	    xstring_ca cmd(args.CombineQuoted());
+	    ScriptLine(cmd);
+	 }
 	 if(!script_only)
 	 {
 	    ArgV *a=new ArgV("mkdir");
@@ -1487,7 +1507,7 @@ int   MirrorJob::Do()
       {
 	 PrintStatus(0,"");
 	 if(ScriptIsOn(stdout))
-	    fputs("# ",stdout);
+	    printf("# ");
 	 printf(_("Retrying mirror...\n"));
 	 stats.Reset();
 	 source_set=0;
@@ -1740,18 +1760,23 @@ bool MirrorJob::Statistics::HaveSomethingDone(unsigned flags)
 const char *MirrorJob::SetScriptFile(const char *n)
 {
    script_name.set(n);
-   if(strcmp(n,"-"))
+   script_needs_closing=false;
+   // A name of standard output or error, as /dev/stdout, means that stream:
+   // opened again, a file would have two offsets, one overwriting the other.
+   // It is not opened then, which would truncate it too.
+   struct stat s;
+   const bool found=strcmp(n,"-") && stat(n,&s)==0;
+   if(!strcmp(n,"-") || (found && is_file_of(s,stdout)))
+      script=stdout;
+   else if(found && is_file_of(s,stderr))
+      script=stderr;
+   else
    {
       script=fopen(n,"w");
       if(!script)
 	 return xstring::format("%s: %s",n,strerror(errno));
       setvbuf(script,NULL,_IOLBF,0);
       script_needs_closing=true;
-   }
-   else
-   {
-      script=stdout;
-      script_needs_closing=false;
    }
    return 0;
 }
