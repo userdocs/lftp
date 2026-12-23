@@ -57,9 +57,9 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 6: Link checks and doubtful entries (topic 1; after Tasks 4 and 5)
 
-- [ ] `rm -r`, `chmod -R` and a `mirror` that deletes, removes sources or changes modes check below the start path: `[ -h ]` on FISH, entries whose type is in doubt are skipped with an error on FISH and FTP. The rules move from `RemoteFsBackend` to `FileSet`; the API uses the moved ones, unchanged in effect.
-- [ ] The leading-space rule covers plain files for `chmod`.
-- [ ] Test: a forged directory line over a link with `rm -r`, `chmod -R`, `mirror -e`, `mirror --Remove-source-files`.
+- [x] `rm -r`, `chmod -R` and a `mirror` that deletes, removes sources or changes modes check below the start path: `[ -h ]` on FISH, entries whose type is in doubt are skipped with an error on FISH and FTP. The rules move from `RemoteFsBackend` to `FileSet`; the API uses the moved ones, unchanged in effect.
+- [x] The leading-space rule covers plain files for `chmod`.
+- [x] Test: a forged directory line over a link with `rm -r`, `chmod -R`, `mirror -e`, `mirror --Remove-source-files`.
 
 ### Task 7: FTP listings with rejected lines (topic 1; after Task 6)
 
