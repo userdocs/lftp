@@ -382,22 +382,36 @@ inline int mock_listen_any(int *port)
 
 // The same, on a port that this process has not had before. lftp takes a server on the port
 // of an earlier one for the same site, and remembers its home directory and listings.
+// The ports are taken in turn from below the range that the system chooses from: left to
+// itself it offers only a part of that range, which a long test uses up.
 inline int mock_listen(int *port)
 {
-   static bool used[65536];
-   int fd = mock_listen_any(port);
-   // each repeat stays open until the end, so that the system chooses another port
-   int repeats[64];
-   int n = 0;
-   while(used[*port]) {
-      assert(n < 64);
-      repeats[n++] = fd;
-      fd = mock_listen_any(port);
+   const int first = 10000, count = 22000;
+   static int offset = -1;
+   static int taken = 0;
+   if(offset < 0)
+      offset = static_cast<int>(getpid() % count * 7919L % count);   // tests run at the same time
+   for(; taken < count; taken++) {
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      assert(fd >= 0);
+      int one = 1;
+      assert(setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      *port = first + (offset + taken) % count;
+      sa.sin_port = htons(static_cast<uint16_t>(*port));
+      if(bind(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) == 0 && listen(fd, 8) == 0) {
+         assert(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+         taken++;
+         return fd;
+      }
+      assert(errno == EADDRINUSE);
+      close(fd);
    }
-   while(n > 0)
-      close(repeats[--n]);
-   used[*port] = true;
-   return fd;
+   assert(!"every port was used");
+   return -1;
 }
 
 // Reads what is there into `in`. False when the peer is gone.
