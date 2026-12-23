@@ -98,16 +98,16 @@ class Fish : public SSH_Access
    xstring message;
 
    // The line that ends the listing whose reply is next in RespQueue, when it has
-   // a token of its own (see FileAccess::MarkListEnd); null otherwise. It belongs
-   // to the connection, like RespQueue.
+   // a token of its own (see UsesListMarker); null otherwise. It belongs to the
+   // connection, like RespQueue.
    xstring list_marker;
    bool list_at_bol;	// the listing data handed out so far ends a line
    void SendList(const char *ls,const char *e);
    void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
    void MakeListMarker();
    int ListDataSize(const char *b,int len,bool *full) const;
-   // A listing that is whole only when its own end marker has arrived.
-   bool MarkedListing() const { return mark_list_end && (mode==LONG_LIST || mode==LIST); }
+   // A listing sent with a marker is whole only when that marker has arrived.
+   bool UsesListMarker() const;
 
    bool	 eof;
    bool	 encode_file;

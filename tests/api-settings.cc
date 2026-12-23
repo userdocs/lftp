@@ -350,6 +350,16 @@ static void test_unlocked_tier2_policy()
 
    // Tier 3 remains blocked
    assert(svc.Set("sftp:connect-program", 0, "/bin/false").code == LFTP_API_ERR_POLICY_DENIED);
+
+   // The FISH end marker is a Tier 2 setting, also under a shortened name.
+   ApiPolicy closed;
+   closed.Seal();
+   SettingsService guarded(closed);
+   assert(guarded.Set("fish:use-list-marker", 0, "no").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(guarded.Set("fish:use-list", "host", "no").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(guarded.Unset("fish:use-list-marker", 0).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.Get("fish:use-list-marker", 0, &entry).ok());
+   assert(entry.tier == LFTP_API_TIER_2_SENSITIVE_FS_TLS && !strcmp(entry.effective_value, "yes"));
 }
 
 static void test_proxy_settings_refuse_bookmark_and_slot_references()

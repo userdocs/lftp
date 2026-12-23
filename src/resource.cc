@@ -384,6 +384,7 @@ static ResType lftp_vars[] = {
    {"fish:shell",		 "/bin/sh",0,0},
    {"fish:connect-program",	 "ssh -a -x",0,0},
    {"fish:charset",		 "",	  ResMgr::CharsetValidate,0},
+   {"fish:use-list-marker",	 "yes",	  ResMgr::BoolValidate,0},
 
    {"color:dir-colors",		 "",	  0,ResMgr::NoClosure},
 

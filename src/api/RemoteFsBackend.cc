@@ -187,7 +187,10 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
    g->DontPrependPath();
    g->SeeSpecial();
    g->Need(need);
-   g->UseCache(!refresh && !for_change);
+   // With fish:use-list-marker off, what the command line left in the cache may be
+   // a listing that a file name has cut short: none of it is read here then.
+   g->UseCache(!refresh && !for_change
+               && (strcmp(proto, "fish") != 0 || ResMgr::QueryBool("fish:use-list-marker", fa->GetHostName())));
    if(name_from_server && itself)
       g->NameFromServer();
    name_from_server = false;

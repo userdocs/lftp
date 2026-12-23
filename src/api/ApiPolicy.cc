@@ -261,6 +261,7 @@ lftp_api_tier_t ApiPolicy::ClassifySetting(const char *canonical_name)
    || strcmp(canonical_name, "ssl:priority") == 0
    || strcmp(canonical_name, "log:file") == 0
    || strcmp(canonical_name, "xfer:log-file") == 0
+   || strcmp(canonical_name, "fish:use-list-marker") == 0   // off: a file name can end a listing
    || strncmp(canonical_name, "api:", 4) == 0) {
       return LFTP_API_TIER_2_SENSITIVE_FS_TLS;
    }

@@ -229,9 +229,11 @@ public:
    // its URL has this object's own protocol, host and port. Copied by Clone().
    void RestrictRedirects(bool y=true) { restrict_redirects=y; }
    bool RedirectsRestricted() const { return restrict_redirects; }
-   // For the API's clones; off for the command line. Only FISH reads them.
+   // For the API's clones. Only FISH reads them.
    // MarkListEnd: the line that ends a listing carries a token of its own, new
-   // for each listing, so that no name in the listing can end it.
+   // for each listing, so that no name in the listing can end it. The command
+   // line does the same unless fish:use-list-marker is off; the API's clones do
+   // it whatever that setting says.
    // RefuseLinks: the server is asked before a listing and before a chmod, and a
    // symbolic link is not listed (the reply is empty) and its mode not changed.
    // Both are copied by Clone(); LsCache keeps no listing made under RefuseLinks.

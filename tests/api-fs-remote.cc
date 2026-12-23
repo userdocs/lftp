@@ -4691,6 +4691,32 @@ static void test_fish_end_marker()
    }
 }
 
+// The setting that turns the marker off is for the command line: the API marks its
+// listings whatever it says, and takes none from the cache then.
+static void test_fish_end_marker_whatever_setting()
+{
+   Dirs d;
+   fish_marker_tree(d);
+   xstring script;
+   make_fish_script(d, d.sub("fish-root"), script);
+   set_fish_program(script);
+   (void)ResMgr::Set("fish:use-list-marker", 0, "no");
+   {
+      RemoteFixture f;
+      xstring sid, id;
+      open_mock_verified(f, "fish", sid);
+      // a listing in the cache may have been made without the marker
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      const long count = done.entry_count;
+      write_file(d.sub("fish-root/later"), "x");
+      done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == count + 1);
+      check_whole_listing(f, sid, d);
+      close_session(f, sid);
+   }
+   (void)ResMgr::Set("fish:use-list-marker", 0, static_cast<const char *>(0));
+}
+
 // Rewrites the script of make_fish_script_with_ls: the shell's parent says nothing about
 // its end (a real ssh does not print "Killed"), and only `says`, where it is not empty,
 // reaches the terminal then, as ssh reports a lost connection.
@@ -5304,7 +5330,7 @@ static void test_fish_guard_controls()
       CHECK(one->Error());
    }
    read_text(log_path, text);
-   CHECK(strstr(text.get(), "#LIST cli\nls -la cli; echo '### 200'\n") != 0);
+   CHECK(strstr(text.get(), "#LIST cli\nls -la cli; echo '### 200 ") != 0);   // marked, as the API's
    CHECK(strstr(text.get(), "#CHMOD 0640 cli/f\nchmod 0640 cli/f; echo '### 000'\n") != 0);
    CHECK(strstr(text.get(), "#RENAME cli/g cli/g2\nmv cli/g cli/g2; echo '### 000'\n") != 0);
    CHECK(strstr(text.get(), "#LINK cli/g2 cli/h\nln cli/g2 cli/h; echo '### 000'\n") != 0);
@@ -10091,6 +10117,7 @@ int main(int argc, char **argv)
    RUN(test_fish_server_refuses_linked_directories);
    RUN(test_fish_chmod_never_follows);
    RUN(test_fish_end_marker);
+   RUN(test_fish_end_marker_whatever_setting);
    RUN(test_fish_cut_listing_is_an_error);
    RUN(test_fish_dropped_listing);
    RUN(test_fish_dropped_cd);

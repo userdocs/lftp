@@ -110,6 +110,7 @@ static void test_tier_classification_and_seal() {
    assert(ApiPolicy::ClassifySetting("sftp:server-program") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("fish:connect-program") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("fish:shell") == LFTP_API_TIER_3_HOST_EXEC);
+   assert(ApiPolicy::ClassifySetting("fish:use-list-marker") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
    assert(ApiPolicy::ClassifySetting("xfer:verify-command") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("module:path") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("dns:use-fork") == LFTP_API_TIER_3_HOST_EXEC);
@@ -131,6 +132,7 @@ static void test_tier_classification_and_seal() {
 
    assert(p.CheckSettingWrite("sftp:connect-program", 0, "/bin/evil").code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("ssl:verify-certificate", 0, "no").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(p.CheckSettingWrite("fish:use-list-marker", "host", "no").code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("api:token-file", 0, "/tmp/tok").code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("net:max-retries", 0, "5").ok());
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, "").ok());
@@ -142,6 +144,7 @@ static void test_tier_classification_and_seal() {
    assert(unlocked.AllowsTlsTrustMutation());
    assert(unlocked.AllowsHostExec());
    assert(unlocked.CheckSettingWrite("ssl:verify-certificate", 0, "no").ok());
+   assert(unlocked.CheckSettingWrite("fish:use-list-marker", "host", "no").ok());
    assert(unlocked.CheckSettingWrite("sftp:connect-program", 0, "/usr/bin/ssh").ok());
    // api:* writes remain hard-denied even when Tier 2 & Tier 3 are enabled
    assert(unlocked.CheckSettingWrite("api:token-file", 0, "/tmp/tok").code == LFTP_API_ERR_POLICY_DENIED);

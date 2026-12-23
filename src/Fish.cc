@@ -40,6 +40,17 @@
 // What the server answers a chmod of a symbolic link under RefuseLinks().
 static const char link_refused[]="lftp: the mode of a symbolic link is not changed";
 
+// What the command line is told about a listing that did not come to its end:
+// a server with a helper program of its own never sends the marker.
+#define NO_END_MARKER _("the listing ended without its end marker (see the fish:use-list-marker setting)")
+
+// Whether a listing sent now ends with a token of its own. The API's clones
+// always ask for it, whatever the setting says.
+bool Fish::UsesListMarker() const
+{
+   return mark_list_end || ResMgr::QueryBool("fish:use-list-marker",hostname);
+}
+
 void Fish::GetBetterConnection(int level)
 {
    for(FA *fo=FirstSameSite(); fo!=0; fo=NextSameSite(fo))
@@ -245,7 +256,7 @@ int Fish::Do()
 	    break;
       }
       // A listing with an end marker of its own is read with no reply ahead of it.
-      if(mark_list_end && (mode==LONG_LIST || mode==LIST) && !RespQueueIsEmpty())
+      if((mode==LONG_LIST || mode==LIST) && !RespQueueIsEmpty() && UsesListMarker())
 	 break;
       SendMethod();
       if(mode==LONG_LIST || mode==LIST || mode==QUOTE_CMD)
@@ -323,7 +334,7 @@ void Fish::DisconnectLL()
    // The end marker has not arrived: what was handed out is not the whole listing,
    // and a new one cannot go on where it stopped.
    if(list_marker && (mode==LONG_LIST || mode==LIST) && pos>0)
-      SetError(FATAL,"the connection ended before the listing did");
+      SetError(FATAL,mark_list_end?"the connection ended before the listing did":NO_END_MARKER);
    list_marker.set(0);
    EmptyRespQueue();
    EmptyPathQueue();
@@ -608,15 +619,16 @@ void Fish::SendList(const char *ls,const char *e)
       e=path;
       guard.vset("[ -h ",e," ] || ",NULL);
    }
-   // Without mark_list_end nothing is waiting for a marker here: a marked listing
-   // that is still being drained keeps its own.
-   if(mark_list_end)
+   // Without a marker of its own nothing is waiting for one here: a marked
+   // listing that is still being drained keeps its own.
+   const bool marked=UsesListMarker();
+   if(marked)
    {
       list_at_bol=true;
       MakeListMarker();
    }
    Send("#LIST %s\n"
-	"%s%s %s; echo '%s'\n",e,guard.get(),ls,e,mark_list_end?list_marker.get():"### 200");
+	"%s%s %s; echo '%s'\n",e,guard.get(),ls,e,marked?list_marker.get():"### 200");
    PushExpect(EXPECT_DIR);
    real_pos=0;
 }
@@ -696,8 +708,19 @@ int Fish::HandleReplies()
 	    xstring &e=xstring::get_tmp(err,eol-err);
 	    LogError(0,"%s",e.get());
 	    // NO_FILE would say that there is nothing to list; a marked listing is
-	    // still unfinished here, and ssh may be reporting a lost connection.
-	    SetError(MarkedListing()?FATAL:NO_FILE,e);
+	    // still unfinished here, and ssh may be reporting a lost connection. The
+	    // command line has handed out a part of it when pos is not 0.
+	    const bool listing=(mode==LONG_LIST || mode==LIST);
+	    if(listing && mark_list_end)
+	       SetError(FATAL,e);
+	    else if(listing && list_marker && pos>0)
+	    {
+	       xstring why;
+	       why.vset(e.get(),"; ",NO_END_MARKER,NULL);
+	       SetError(FATAL,why);
+	    }
+	    else
+	       SetError(NO_FILE,e);
 	    if(pty_recv_buf)
 	       pty_recv_buf->Skip(eol-err+1);
 	    return MOVED;

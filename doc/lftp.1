@@ -1632,6 +1632,16 @@ use specified shell on server side. Default is /bin/sh. On some systems,
 that but it has to reconnect. Set it to /bin/bash for such systems if
 bash is installed.
 .TP
+.BR fish:use-list-marker \ (boolean)
+when true (default), lftp ends each directory listing with a line that holds a
+random token, so that no file name can look like the end of the listing. A
+listing that does not come to that line is an error. Turn it off only for a
+server which answers with a helper program of its own that does not send the
+line: every listing fails there, at the latest after net:timeout. With the
+setting off, ``### '' anywhere in a listing ends it. Whoever can create files
+on the server can then cut a listing short, and `mirror \-e' deletes local
+files which the listing no longer shows.
+.TP
 .BR ftp:acct \ (string)
 Send this string in ACCT command after login. The result is ignored.
 The closure for this setting has format \fIuser@host\fP.
