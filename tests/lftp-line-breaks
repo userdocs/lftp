@@ -525,6 +525,7 @@ fail)   "\$@" | /usr/bin/head -c \$n; echo "\$f: Input/output error" >&2; exit 1
 kill)   "\$@" | /usr/bin/head -c \$n; kill -9 \$\$ ;;
 lost)   "\$@" | /usr/bin/head -c \$n; sleep 0.3; kill -9 \$PPID ;;
 says)   "\$@" | /usr/bin/head -c \$n; echo "ssh: gone" >&7; sleep 6; kill -9 \$PPID ;;
+lost-grown) "\$@" | /usr/bin/head -c \$n; printf '\n### 200\nmore' >> "\$f"; sleep 0.3; kill -9 \$PPID ;;
 lost-shrunk) "\$@" | /usr/bin/head -c \$n; truncate -s 1000 "\$f"; sleep 0.3; kill -9 \$PPID ;;
 stall)  "\$@" | /usr/bin/head -c \$n; sleep 6; "\$@" | /usr/bin/tail -c +\$((n+1)) ;;
 esac
@@ -818,6 +819,19 @@ dl lost 0 99
 dl_run "get big -o $got"
 errs
 part "$got" "$dir/ref/big"
+# All has arrived but not the end marker.
+case_name="lost after the data"
+dl_fresh
+dl lost 1000000 1
+dl_run "get small -o $got"
+ok
+whole "$got" "$dir/ref/small"
+case_name="lost, and then longer"
+dl_fresh
+dl lost-grown 150000 1
+dl_run "get big -o $got"
+ok
+whole "$got" "$dir/root/big"
 case_name="lost, and then shorter"
 dl_fresh
 dl lost-shrunk 150000 1
@@ -1304,6 +1318,101 @@ run "cd \"x;pwn-now\"; cls -1; cd ..; put $dir/local/data -o up; cd \"x;pwn-now\
 pre=
 worked
 cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
+
+# Nor is the data of a download translated: its size on the server counts the
+# server's own bytes, and replies are looked for in what the server sends.
+# get_data <charset> — "data" on the server; "get -c" has its first bytes
+get_data() {
+   head -c 5000 "$dir/root/data" > "$dir/local/rest"
+   run_cs "$1" "set net:timeout 10; get data -o $dir/local/got; cat data > $dir/local/cat; get -c data -o $dir/local/rest"
+   worked
+   for f in got cat rest; do
+      cmp -s "$dir/root/data" "$dir/local/$f" ||
+	 fail "$f is not the file: $(cat "$dir/local/$f" 2>/dev/null | wc -c) of $(wc -c < "$dir/root/data") bytes"
+   done
+}
+# lines <text>: many of them, with lines like replies between
+lines() {
+   i=0
+   while [ $i -lt 600 ]; do
+      printf '%s %d\n### 200\n' "$1" $i
+      i=$((i+1))
+   done
+}
+# longer in utf-8 than in CP932, shorter than in GB18030
+for pair in "growing CP932 ポソ～ゼ" "shrinking GB18030 ¥¥¥¥¥¥¥¥"; do
+   set -- $pair
+   case_name="download, $1 in translation"
+   fresh
+   lines "$3" | iconv -f UTF-8 -t $2 > "$dir/root/data"
+   get_data $2
+done
+case_name="download, all bytes"
+fresh
+i=0
+while [ $i -lt 256 ]; do
+   printf "\\$(printf %o $i)"
+   i=$((i+1))
+done > "$dir/local/bytes"
+for i in $(seq 40); do cat "$dir/local/bytes"; done > "$dir/root/data"
+get_data SHIFT_JIS
+
+# The output of "quote" and a listing are still read as fish:charset says, also
+# where they hold lines like replies.
+case_name="quote decoded"
+fresh
+printf 'ポソ\n### 200\n～ゼ' > "$dir/local/wanted"
+iconv -f UTF-8 -t CP932 "$dir/local/wanted" > "$dir/root/data"
+run_cs CP932 "quote cat data > $dir/local/got"
+worked
+cmp -s "$dir/local/wanted" "$dir/local/got" || fail "the output is not decoded and whole"
+# a decoder can hold the last character back
+case_name="quote, last character held by the decoder"
+fresh
+run_cs CP1258 "quote printf xyz > $dir/local/got"
+worked
+[ "$(cat "$dir/local/got")" = xyz ] || fail "the output is not whole"
+case_name="listing decoded"
+fresh
+echo x > "$dir/root/$(sent CP932 ポソ)"
+run_cs CP932 "ls; cls -1"
+worked
+[ "$(echo "$out" | grep -c 'ポソ')" = 2 ] || fail "not listed decoded"
+
+# So is what the server says about a command which fails.
+case_name="message decoded"
+fresh
+run_cs CP932 "cd ポソ"
+[ "$status" != 0 ] || fail "exit status 0"
+case $out in
+*"cd to "*"root/ポソ"*) ;;
+*) fail "the message is not decoded" ;;
+esac
+
+# What ssh says is local text: it is not decoded.
+cat > "$dir/says" <<END
+#!/bin/sh
+echo FISH:
+cd "$dir/root" || exit 1
+while IFS= read -r line; do
+   case \$line in
+   'cd '*) echo 'é cerrado' >&2; sleep 1; exit ;;
+   esac
+   printf '%s\n' "\$line"
+done | /bin/sh
+END
+chmod 700 "$dir/says"
+case_name="ssh message, fish:charset"
+fresh
+mkdir "$dir/root/sub"
+pre="set fish:connect-program $dir/says; set file:charset utf-8; set fish:charset CP932;"
+run "cd sub"
+pre=
+[ "$status" != 0 ] || fail "exit status 0"
+case $out in
+*"é cerrado"*) ;;
+*) fail "the message is not as ssh wrote it" ;;
+esac
 
 # A name with "'" holds where "\" does not survive: JOHAB and CP1361 have none.
 for cs in JOHAB CP1361; do

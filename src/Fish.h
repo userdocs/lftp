@@ -107,6 +107,7 @@ class Fish : public SSH_Access
    xstring list_tail;	// the last bytes of the listing data handed out
    listing_cut_t listing_cut;
    void ListingCutShort(const char *said);
+   void KeepListTail(const char *b,int len);
 
    // The data of a marked reply has been handed out; its last lines are read.
    bool data_ended;
@@ -119,8 +120,20 @@ class Fish : public SSH_Access
    void CheckDownloadEnd();
    // fish:charset when it is not lftp's own charset, else 0.
    const char *SendCharset() const;
-   // Sets the translation of send_buf and recv_buf to it.
+   // Sets the translation of send_buf and recv_recoder to it.
    void SetupTranslation();
+   // recv_buf holds what the server sends as it is: the size of a file counts
+   // those bytes. Lines of replies, listings and the output of "quote" are
+   // decoded as they are taken from it; the data of a file is not.
+#ifdef HAVE_ICONV
+   Ref<DataRecoder> recv_recoder;
+#endif
+   Buffer decoded;	// listing or output, not yet handed out
+   bool Decodes() const;	// what Read() hands out now
+   void DecodeData(const char *b,int len);
+   bool FinishDecoding();
+   void DecodeLine(xstring &s);
+   void DropDecoded();
    // Makes `out` the word which names `name` in a command. It is written in
    // lftp's charset: send_buf translates the whole command. False, with `out` a
    // word that names nothing, when fish:charset cannot hold the name. `ls_arg`

@@ -356,6 +356,21 @@ int DataRecoder::Convert(const char *from_code,const char *to_code,const char *s
    res.set_length(res.length());
    return done;
 }
+void DataRecoder::Finish(Buffer *target)
+{
+   if(Size()>0)
+   {
+      target->Put("?");
+      Empty();
+   }
+   if(!backend_translate)
+      return;
+   size_t room=64;
+   char *const space=target->GetSpace(room);
+   char *out=space;
+   iconv(backend_translate,0,0,&out,&room);
+   target->SpaceAdd(out-space);
+}
 void DataRecoder::ResetTranslation()
 {
    Empty();

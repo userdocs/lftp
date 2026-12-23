@@ -151,6 +151,9 @@ class DataRecoder : public DataTranslator
 public:
    void PutTranslated(Buffer *dst,const char *buf,int size);
    void ResetTranslation();
+   // Writes what is held back at the end of the input: a character which the
+   // decoder might have joined with the next one, "?" for an incomplete one.
+   void Finish(Buffer *dst);
    DataRecoder(const char *from_code,const char *to_code,bool translit=true);
    ~DataRecoder();
 

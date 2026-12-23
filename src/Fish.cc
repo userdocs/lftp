@@ -394,6 +394,7 @@ void Fish::DisconnectLL()
    else if(output_cut && !Error())
       SetError(FATAL,OUTPUT_CUT);
    end_marker.set(0);
+   DropDecoded();
    EmptyRespQueue();
    EmptyPathQueue();
    state=DISCONNECTED;
@@ -462,6 +463,7 @@ void Fish::Close()
    listing_cut=LISTING_NOT_CUT;	// after the Disconnect() above, which may set it
    data_ended=data_failed=false;
    reply_size=known_size=NO_SIZE;
+   DropDecoded();
 }
 
 void Fish::Send(const char *format,...)
@@ -486,22 +488,81 @@ const char *Fish::SendCharset() const
 
 // send_buf translates what SendCharset() says, which EncodeName() counts on.
 // Both charsets and the host the closures are for can change under a connection.
+// recv_buf is never translated, see recv_recoder.
 void Fish::SetupTranslation()
 {
    const char *charset=SendCharset();
    if(charset)
    {
       send_buf->SetTranslation(charset,false);
-      recv_buf->SetTranslation(charset,true);
+#ifdef HAVE_ICONV
+      recv_recoder=new DataRecoder(charset,ResMgr::Query("file:charset",0),true);
+#endif
    }
    else
    {
       // SetTranslation() would leave the old translator in place
       if(send_buf->GetTranslator())
 	 send_buf->SetTranslator(0);
-      if(recv_buf->GetTranslator())
-	 recv_buf->SetTranslator(0);
+#ifdef HAVE_ICONV
+      recv_recoder=0;
+#endif
    }
+}
+
+bool Fish::Decodes() const
+{
+#ifdef HAVE_ICONV
+   // the data of a file is left as it is
+   return recv_recoder && mode!=RETRIEVE;
+#else
+   return false;
+#endif
+}
+
+// More of a listing or of the output of "quote".
+void Fish::DecodeData(const char *b,int len)
+{
+#ifdef HAVE_ICONV
+   recv_recoder->PutTranslated(&decoded,b,len);
+#endif
+}
+
+// True when the end of a listing or of the output has brought something more.
+bool Fish::FinishDecoding()
+{
+#ifdef HAVE_ICONV
+   if(!Decodes())
+      return false;
+   recv_recoder->Finish(&decoded);
+#endif
+   return decoded.Size()>0;
+}
+
+// A line of a reply in lftp's own charset. Each line stands for itself.
+void Fish::DecodeLine(xstring &s)
+{
+#ifdef HAVE_ICONV
+   if(!recv_recoder)
+      return;
+   Buffer out;
+   recv_recoder->ResetTranslation();
+   recv_recoder->PutTranslated(&out,s,s.length());
+   recv_recoder->Finish(&out);
+   const char *b;
+   int len;
+   out.Get(&b,&len);
+   s.nset(b,len);
+#endif
+}
+
+void Fish::DropDecoded()
+{
+   decoded.Empty();
+#ifdef HAVE_ICONV
+   if(recv_recoder)
+      recv_recoder->ResetTranslation();
+#endif
 }
 
 #ifdef HAVE_ICONV
@@ -638,7 +699,7 @@ bool Fish::EncodeName(const char *name,xstring &out,bool ls_arg) const
 #endif //HAVE_ICONV
 }
 
-// The name as recv_buf reads what send_buf has written for it.
+// The name as a listing is read when send_buf has written it.
 const char *Fish::ListedName(const char *name,xstring &buf) const
 {
 #ifdef HAVE_ICONV
@@ -1100,11 +1161,25 @@ int Fish::HandleReplies()
       if(entity_size==NO_SIZE)
 	 return m;
    }
-   recv_buf->Put(pty_recv_buf->Get(),pty_recv_buf->Size()); // join the messages.
-   pty_recv_buf->Skip(pty_recv_buf->Size());
-   if(recv_buf->Size()<5)
+   const char *b=0;
+   int s=0;
+   const char *eol=0;
+   if(recv_buf->Size()>=5)
    {
-   hup:
+      recv_buf->Get(&b,&s);
+      eol=(const char*)memchr(b,'\n',s);
+   }
+   // What ssh says goes with the reply too. It is local text, not in fish:charset.
+   bool from_ssh=false;
+   if(!eol)
+   {
+      pty_recv_buf->Get(&b,&s);
+      if(b && s>0)
+	 eol=(const char*)memchr(b,'\n',s);
+      from_ssh=(eol!=0);
+   }
+   if(!eol)
+   {
       if(recv_buf->Error())
       {
 	 Disconnect();
@@ -1124,21 +1199,13 @@ int Fish::HandleReplies()
       return m;
    }
 
-   const char *b;
-   int s;
-   recv_buf->Get(&b,&s);
-   const char *eol=(const char*)memchr(b,'\n',s);
-   if(!eol)
-   {
-      if(recv_buf->Eof() || recv_buf->Error())
-	 goto hup;
-      return m;
-   }
-
    m=MOVED;
    s=eol-b+1;
    line.nset(b,s-1);
-   recv_buf->Skip(s);
+   if(from_ssh)
+      pty_recv_buf->Skip(s);
+   else
+      recv_buf->Skip(s);
 
    int code=-1;
    // The reply to the "ls" of a download comes before what the marker ends.
@@ -1161,6 +1228,8 @@ int Fish::HandleReplies()
       if(sscanf(line+4,"%3d",&code)!=1)
 	 code=-1;
    }
+   if(!from_ssh)
+      DecodeLine(line);
 
    LogRecv(ReplyLogPriority(code),line);
    if(code==-1)
@@ -1388,6 +1457,19 @@ const char *memstr(const char *mem,size_t len,const char *str)
    return 0;
 }
 
+// The last bytes of a listing: whether a plain "### 200" line ends it.
+void Fish::KeepListTail(const char *b,int len)
+{
+   if(mode!=LIST && mode!=LONG_LIST)
+      return;
+   // one byte more than the plain end line: it must start a line
+   const size_t keep=PLAIN_END_LEN+1;
+   const size_t n=(size_t(len)<keep?len:keep);
+   list_tail.append(b+len-n,n);
+   if(list_tail.length()>keep)
+      list_tail.set_substr(0,list_tail.length()-keep,"");
+}
+
 int Fish::Read(Buffer *buf,int size)
 {
    if(Error())
@@ -1400,67 +1482,90 @@ int Fish::Read(Buffer *buf,int size)
    {
       const char *buf1;
       int size1;
+      bool pending;
    get_again:
-      if(recv_buf->Size()==0 && recv_buf->Error())
-      {
-	 Disconnect();
-	 return DO_AGAIN;
-      }
-      recv_buf->Get(&buf1,&size1);
-      if(buf1==0) // eof
-      {
-	 Disconnect();
-	 return DO_AGAIN;
-      }
-      if(size1==0)
-	 return DO_AGAIN;
-      if(end_marker)
-      {
-	 bool full;
-	 size1=MarkedDataSize(buf1,size1,&full);
-	 if(size1==0)
-	 {
-	    if(full)
-	    {
-	       data_ended=true;
-	       state=WAITING;
-	       if(HandleReplies()==MOVED)
-		  current->Timeout(0);
-	    }
-	    else if(recv_buf->Eof())
-	       Disconnect();
-	    return DO_AGAIN;
-	 }
-      }
-      else if(entity_size!=NO_SIZE && real_pos<entity_size)
-      {
-	 if(real_pos+size1>entity_size)
-	    size1=entity_size-real_pos;
-      }
+      // what has been decoded goes first
+      pending=(decoded.Size()>0);
+      if(pending)
+	 decoded.Get(&buf1,&size1);
       else
       {
-	 const char *end=memstr(buf1,size1,"### ");
-	 if(end)
+	 if(recv_buf->Size()==0 && recv_buf->Error())
 	 {
-	    size1=end-buf1;
+	    Disconnect();
+	    return DO_AGAIN;
+	 }
+	 recv_buf->Get(&buf1,&size1);
+	 if(buf1==0) // eof
+	 {
+	    Disconnect();
+	    return DO_AGAIN;
+	 }
+	 if(size1==0)
+	    return DO_AGAIN;
+	 if(end_marker)
+	 {
+	    bool full;
+	    size1=MarkedDataSize(buf1,size1,&full);
 	    if(size1==0)
 	    {
-	       state=WAITING;
-	       if(HandleReplies()==MOVED)
-		  current->Timeout(0);
+	       if(full)
+	       {
+		  if(FinishDecoding())
+		     goto get_again;
+		  data_ended=true;
+		  state=WAITING;
+		  if(HandleReplies()==MOVED)
+		     current->Timeout(0);
+	       }
+	       else if(recv_buf->Eof())
+		  Disconnect();
 	       return DO_AGAIN;
 	    }
+	 }
+	 else if(entity_size!=NO_SIZE && real_pos<entity_size)
+	 {
+	    if(real_pos+size1>entity_size)
+	       size1=entity_size-real_pos;
 	 }
 	 else
 	 {
-	    for(int j=0; j<3; j++)
-	       if(size1>0 && buf1[size1-1]=='#')
-		  size1--;
-	    if(size1==0 && recv_buf->Eof())
+	    const char *end=memstr(buf1,size1,"### ");
+	    if(end)
 	    {
-	       Disconnect();
-	       return DO_AGAIN;
+	       size1=end-buf1;
+	       if(size1==0)
+	       {
+		  if(FinishDecoding())
+		     goto get_again;
+		  state=WAITING;
+		  if(HandleReplies()==MOVED)
+		     current->Timeout(0);
+		  return DO_AGAIN;
+	       }
 	    }
+	    else
+	    {
+	       for(int j=0; j<3; j++)
+		  if(size1>0 && buf1[size1-1]=='#')
+		     size1--;
+	       if(size1==0 && recv_buf->Eof())
+	       {
+		  Disconnect();
+		  return DO_AGAIN;
+	       }
+	    }
+	 }
+	 if(size1>0 && Decodes())
+	 {
+	    DecodeData(buf1,size1);
+	    if(end_marker)
+	    {
+	       list_at_bol=(buf1[size1-1]=='\n');
+	       KeepListTail(buf1,size1);
+	    }
+	    recv_buf->Skip(size1);
+	    goto get_again;
 	 }
       }
 
@@ -1476,27 +1581,31 @@ int Fish::Read(Buffer *buf,int size)
 	 off_t to_skip=pos-real_pos;
 	 if(to_skip>size1)
 	    to_skip=size1;
-	 list_at_bol=(buf1[to_skip-1]=='\n');
-	 recv_buf->Skip(to_skip);
+	 if(pending)
+	    decoded.Skip(to_skip);
+	 else
+	 {
+	    list_at_bol=(buf1[to_skip-1]=='\n');
+	    recv_buf->Skip(to_skip);
+	 }
 	 real_pos+=to_skip;
 	 goto get_again;
       }
       if(size>size1)
 	 size=size1;
-      const bool ends_line=(size>0 && buf1[size-1]=='\n');   // before the buffers move
-      if(end_marker && size>0 && (mode==LIST || mode==LONG_LIST))
+      if(pending)
+	 size=buf->MoveDataHere(&decoded,size);
+      else
       {
-	 // one byte more than the plain end line: it must start a line
-	 const size_t keep=PLAIN_END_LEN+1;
-	 const size_t n=(size_t(size)<keep?size:keep);
-	 list_tail.append(buf1+size-n,n);
-	 if(list_tail.length()>keep)
-	    list_tail.set_substr(0,list_tail.length()-keep,"");
+	 const bool ends_line=(size>0 && buf1[size-1]=='\n');   // before the buffers move
+	 if(end_marker && size>0)
+	    KeepListTail(buf1,size);
+	 size=buf->MoveDataHere(recv_buf,size);
+	 if(size>0)
+	    list_at_bol=ends_line;
       }
-      size=buf->MoveDataHere(recv_buf,size);
       if(size<=0)
 	 return DO_AGAIN;
-      list_at_bol=ends_line;
       pos+=size;
       real_pos+=size;
       rate_limit->BytesGot(size);
