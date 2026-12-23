@@ -428,6 +428,31 @@ type_keys "open file:$r\ncat fil\ta > got\n"
 ok
 has "$w/got" r2
 
+# After a TAB that changes nothing, the next one shows the matches: their marked
+# names are not in the listing.
+new_case tab-remote-twice
+file "$r/file:x" r1
+file "$r/filea" r2
+type_keys "open file:$r\ncat fil\t\t\ta > got\n"
+ok
+has "$w/got" r2
+
+new_case tab-put-twice
+file "$w/file:x" l1
+file "$w/filea" l2
+type_keys "open file:$r\nput fil\t\t\ta\n"
+ok
+has "$r/filea" l2
+
+# No name here is a bookmark, but a bare "bm:" would be completed with one.
+new_case tab-remote-bookmark
+file "$r/bm:1" r1
+file "$r/bm:2" r2
+file "$s/1" site
+type_keys "bookmark add work file:$s/\nopen file:$r\ncat b\t\t1 > got\n"
+ok
+has "$w/got" r1
+
 new_case tab-put
 file "$w/file:up" up
 file "$w/up" not-this

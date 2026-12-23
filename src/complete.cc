@@ -621,8 +621,10 @@ static void mark_url_matches(char **matches)
       }
    }
    const char *name=non_url_name(matches[0]);
-   // A prefix such as "bm:" is not a URL, but becomes one with the next letter.
-   if(name==matches[0] && marked && strchr(name,':'))
+   // A prefix such as "bm:" is not a URL, but becomes one with the next letter,
+   // and the next TAB would complete it with a bookmark of the user.
+   if(name==matches[0] && ((marked && strchr(name,':'))
+	 || !strncasecmp(name,"bm:",3) || !strncasecmp(name,"slot:",5)))
       name=xstring::cat("./",name,NULL);
    if(name!=matches[0])
    {
@@ -1341,7 +1343,11 @@ extern "C" void completion_display_list (char **matches, int len)
       FileSet tmp;
       for(int i = 1; i <= len; i++) {
 	 FileInfo *fi = glob_res->FindByName(matches[i]);
-	 assert(fi);
+	 // see mark_url_matches; the names in glob_res are the plain ones.
+	 if(!fi && !strncmp(matches[i],"./",2))
+	    fi = glob_res->FindByName(matches[i]+2);
+	 if(!fi)
+	    continue;
 	 tmp.Add(new FileInfo(*fi));
       }
 
