@@ -252,21 +252,23 @@ bool may_be_split_user_spec(const char *spec, const char *next)
    return colon && strncmp(colon, "://", 3) != 0;
 }
 
-// [user@]host[:port][/path] in plain characters, an IPv6 address or a URL (whose
-// password redact_alias_token() masks).
+const char plain_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
+
+bool is_plain_word(const char *s)
+{
+   return *s && s[strspn(s, plain_chars)] == 0;
+}
+
+// [user@]host[:port][/path] in plain characters, or [IPv6 address][:port]. Not a
+// URL: the end of a password can hold "://" as well.
 bool is_plain_site(const char *s)
 {
-   if(strstr(s, "://"))
-      return true;
-   static const char name_chars[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-";
-   static const char ipv6_chars[] = "0123456789abcdefABCDEF:.[]";
-   const char *colon = strchr(s, ':');
-   if(colon && strchr(colon + 1, ':') && s[strspn(s, ipv6_chars)] == 0)
-      return true;
-   size_t n = strspn(s, name_chars);
+   if(s[0] == '[')
+      return !strchr(s, '%') && ApiPolicy::IsIpv6Authority(s, strlen(s));
+   size_t n = strspn(s, plain_chars);
    if(n > 0 && s[n] == '@') {
       s += n + 1;
-      n = strspn(s, name_chars);
+      n = strspn(s, plain_chars);
    }
    if(n == 0)
       return false;
@@ -281,7 +283,7 @@ bool is_plain_site(const char *s)
       return *s == 0;
    while(*s == '/' || *s == '~') {
       s++;
-      s += strspn(s, name_chars);
+      s += strspn(s, plain_chars);
    }
    return *s == 0;
 }
@@ -322,9 +324,12 @@ void redact_open_args(TokList &t, bool &fail)
    int n = t.count();
    // open takes one site. After an option with a user or a password, another
    // argument can be the rest of a password split by a space ("my user,pw" too), so
-   // it is shown only when it is shaped like a site. What stays visible is a rest of
-   // that shape: "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s".
+   // it is shown only in the plain form of a site, not as a URL, and the value of a
+   // later option only as a plain word. What stays visible is a rest of that form:
+   // "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s", "pa -p ss".
    bool secret = false;
+   bool have_user = false;
+   bool have_password = false;
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
@@ -336,8 +341,15 @@ void redact_open_args(TokList &t, bool &fail)
          redact_alias_token(s, t[i]->out, fail);
          continue;
       }
-      if((s[1] == 'u') || !strncmp(s, "--user", 6) || !strncmp(s, "--password", 10))
-         secret = true;
+      const bool user_option = s[1] == 'u' || !strncmp(s, "--user", 6);
+      const bool password_option = !strncmp(s, "--password", 10);
+      if((user_option && have_user) || (password_option && have_password)) {
+         fail = true;
+         return;
+      }
+      have_user = have_user || user_option;
+      have_password = have_password || password_option;
+      secret = have_user || have_password;
       if(!strcmp(s, "-u") || !strcmp(s, "--user")) {
          if(i + 1 >= n) {
             fail = true;
@@ -377,13 +389,18 @@ void redact_open_args(TokList &t, bool &fail)
       } else if(!strncmp(s, "--password=", 11)) {
          t[i]->out.set("--password=***");
       } else if(!strcmp(s, "-p") || !strcmp(s, "--port") || !strcmp(s, "-s") || !strcmp(s, "--slot")) {
-         if(i + 1 >= n || t[i + 1]->text.get()[0] == '-') {
+         if(i + 1 >= n || t[i + 1]->text.get()[0] == '-'
+            || (secret && !is_plain_word(t[i + 1]->text.get()))) {
             fail = true;
             return;
          }
          redact_alias_token(t[i + 1]->text.get(), t[i + 1]->out, fail);
          i++;
       } else if(!strncmp(s, "--port=", 7) || !strncmp(s, "--slot=", 7)) {
+         if(secret && !is_plain_word(s + 7)) {
+            fail = true;
+            return;
+         }
          redact_alias_token(s, t[i]->out, fail);
       } else if(!strcmp(s, "-B") || !strcmp(s, "--no-bookmark") || !strcmp(s, "-d")
              || !strcmp(s, "--debug") || !strcmp(s, "--env-password")) {
