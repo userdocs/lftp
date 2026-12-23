@@ -4255,6 +4255,25 @@ static void test_ftp_rejected_lines()
    close_session(f, sid);
 }
 
+// A single chmod takes the type of the name from its parent's listing: a marked
+// one may call a link a directory.
+static void test_ftp_rejected_lines_single_chmod()
+{
+   MockFtpServer srv;
+   srv.chmod_follows = true;
+   majority_tree(srv);
+   RemoteFixture f;
+   xstring sid;
+   open_alice(f, srv, sid);
+   const MockNode *keep = srv.tree.Find("/home/alice/keep");
+   CHECK(keep != 0);
+   const unsigned mode = keep ? keep->mode : 0;
+   MutCall c = m_chmod(f, sid, "t/x", "700");
+   CHECK_CALL("t/x", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(!ftp_command(srv, "SITE") && keep && keep->mode == mode);
+   close_session(f, sid);
+}
+
 static void test_ftp_recursive_protects_the_home()
 {
    for(int i = 0; i < 6; i++) {
@@ -10277,6 +10296,7 @@ int main(int argc, char **argv)
    RUN(test_ftp_recursive_rm);
    RUN(test_ftp_recursive_refusals);
    RUN(test_ftp_rejected_lines);
+   RUN(test_ftp_rejected_lines_single_chmod);
    RUN(test_ftp_recursive_protects_the_home);
    RUN(test_ftp_mmv);
    RUN(test_sftp_recursive);

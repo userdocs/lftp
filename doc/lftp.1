@@ -876,12 +876,20 @@ target can make mirror remove a source file which it has not transferred.
 An FTP listing in which lftp does not understand every line may miss names, and
 may show a link as a directory: forged lines which outnumber the true ones make
 lftp read the whole listing in their format. `rm \-r' and `chmod \-R' then do
-nothing below such a directory, say so and exit with a nonzero status. A mirror
+nothing below such a directory, say so and exit with a nonzero status. They
+also refuse a directory which you name, e.g. with `glob \-a rm \-r *', when the
+listing of the directory which holds it is such a one; to remove or change what
+is in it, `cd' into it and name its contents there (a directory among them has
+to be entered in the same way). A mirror
 still transfers files there and below, but removes nothing on either side and
 sets no mode, says so in one line, and counts an error if it was asked to remove
-something. With \-e that does not keep a transfer from going through a link
-which such a listing hides or shows as a directory. A server whose `LIST' lftp
-cannot read at all is treated in the same way.
+something. Nor does it replace a local file by a directory or a link which such
+a listing names; that is an error. With \-e the mark does not keep a transfer
+from going through a link which such a listing hides or shows as a directory.
+A server whose `LIST' lftp cannot read at all is treated in the same way.
+With \-\-depth\-first (also \-\-no\-empty\-dirs) and without \-e a directory
+of the target is listed after its sub-directories: below one with such a listing
+modes may have been set and source files removed before it is seen.
 .PP
 With \-e a directory of a remote target (or of a local one with \-L) which is a
 symbolic link is skipped with an error, and so is one whose type the server does

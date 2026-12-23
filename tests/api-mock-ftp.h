@@ -425,6 +425,8 @@ class MockFtpServer {
       } else if(c.logged_in && !strncasecmp(line, "RETR ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         if(follow_parents)
+            tree.FollowParent(path, path);
          const MockNode *n = tree.Find(path);
          if(!n || n->IsDir() || n->kind == MockNode::SPECIAL_NODE) {
             Refuse(c, "No such file");
@@ -448,6 +450,8 @@ class MockFtpServer {
       } else if(c.logged_in && !strncasecmp(line, "SIZE ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         if(follow_parents)
+            tree.FollowParent(path, path);
          const MockNode *n = tree.Find(path);
          if(!n || n->IsDir() || n->kind == MockNode::SPECIAL_NODE) {
             Refuse(c, "not a plain file");
@@ -459,6 +463,8 @@ class MockFtpServer {
       } else if(c.logged_in && !strncasecmp(line, "MDTM ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         if(follow_parents)
+            tree.FollowParent(path, path);
          const MockNode *n = tree.Find(path);
          if(no_mdtm) {
             Reply(c, "502 MDTM is not implemented");
@@ -477,6 +483,8 @@ class MockFtpServer {
       } else if(c.logged_in && !strncasecmp(line, "DELE ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         if(follow_parents)
+            tree.FollowParent(path, path);
          const MockNode *n = tree.Find(path);
          if(!deny_dele && n && !n->IsDir() && tree.Remove(path))
             Reply(c, "250 deleted");
@@ -485,6 +493,8 @@ class MockFtpServer {
       } else if(c.logged_in && !strncasecmp(line, "RMD ", 4)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
+         if(follow_parents)
+            tree.FollowParent(path, path);
          xarray<MockNode *> kids;
          if(tree.IsDir(path) && tree.Children(path, kids) == 0 && tree.Remove(path))
             Reply(c, "250 removed");
@@ -670,6 +680,7 @@ public:
    bool deny_dele;         // DELE is refused
    bool mlsd;              // FEAT names MLST, and MLSD is answered
    bool nlst_names;        // NLST gives names alone (else it gives what LIST gives)
+   bool follow_parents;    // RETR, SIZE, MDTM, DELE and RMD go through linked directories, as servers do
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),
@@ -686,6 +697,7 @@ public:
       deny_dele = false;
       mlsd = false;
       nlst_names = false;
+      follow_parents = false;
       log.set("");
       g_mock_log = &log;
       listen_fd = mock_listen(&port_number);

@@ -582,6 +582,13 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	 {
 	    create_target_subdir=false;
 	 }
+	 // before --script is written: the sub-mirror would put a `rm' there
+	 if(target_is_local && InMarked(file->name)
+	 && (FlagSet(RETR_SYMLINKS)?stat:lstat)(target_name,&st)!=-1 && !S_ISDIR(st.st_mode))
+	 {
+	    KeepLocalFile(target_name_rel);
+	    goto skip;
+	 }
 	 if(target_is_local && !script_only)
 	 {
 	    if((FlagSet(RETR_SYMLINKS)?stat:lstat)(target_name,&st)!=-1)
@@ -672,6 +679,14 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	    break;
 	 }
 
+	 // (a directory too: remove() takes an empty one)
+	 struct stat st;
+	 if(InMarked(file->name) && lstat(target_name,&st)!=-1)
+	 {
+	    KeepLocalFile(target_name_rel);
+	    goto skip;
+	 }
+
 	 if(script)
 	 {
 	    ArgV args("shell");
@@ -685,7 +700,6 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	       goto skip;
 	 }
 
-	 struct stat st;
 	 if(lstat(target_name,&st)!=-1)
 	 {
 	    Report(_("Removing old local file `%s'"),target_name_rel);
@@ -796,7 +810,6 @@ void  MirrorJob::InitSets()
    // what is replaced by another kind of thing is removed first
    SubtractMarked(to_rm_mismatched.get_non_const(),to_transfer.get_non_const());
    SubtractMarked(to_rm.get_non_const());
-   SubtractMarked(same.get_non_const());     // modes, and source files to remove
    if(FlagSet(TARGET_FLAT) && flat_marked)
    {
       to_rm->Empty();
@@ -812,6 +825,9 @@ void  MirrorJob::InitSets()
       new_files_set->UnsortFlat();
       KeepSkippedFlat();
    }
+   // Modes, and source files to remove. Here `same' has the whole paths with
+   // --flat too, which tell the directory of a file.
+   SubtractMarked(same.get_non_const());
 
    const char *sort_by=ResMgr::Query("mirror:sort-by",0);
    bool desc=strstr(sort_by,"-desc");
@@ -1213,6 +1229,13 @@ bool MirrorJob::InMarked(const char *name) const
    return false;
 }
 
+void MirrorJob::KeepLocalFile(const char *rel_name)
+{
+   eprintf("mirror: %s: %s\n",printable(rel_name).get(),
+      _("skipped, a listing with lines which were not understood does not replace a local file"));
+   stats.error_count++;
+}
+
 // Takes the entries in a marked directory out of `set', and their names out of `also'.
 void MirrorJob::SubtractMarked(FileSet *set,FileSet *also) const
 {
@@ -1243,7 +1266,9 @@ const FileInfo *MirrorJob::ModeEntry(const char *name) const
 // or may be, one.
 bool MirrorJob::MayChangeMode(const FileInfo *file,const char *name)
 {
-   if(InMarked(name) || (kept_modes && kept_modes->FindByName(name)))
+   // With --flat `name' is the base name, and `longname' has the path.
+   const char *path=(FlagSet(TARGET_FLAT) && file->longname)?file->longname.get():name;
+   if(InMarked(path) || (kept_modes && kept_modes->FindByName(name)))
       return false;
    const FileInfo *old=ModeEntry(name);
    if(old && old->TypeIs(old->SYMLINK))
@@ -1499,7 +1524,8 @@ int   MirrorJob::Do()
    switch(state)
    {
    case(INITIAL_STATE):
-      remove_this_source_dir=(remove_source_dirs && source_dir.last_char()!='/');
+      remove_this_source_dir=(remove_source_dirs && source_dir.last_char()!='/'
+	 && !marked_listing);
       if(!strcmp(target_dir,".") || !strcmp(target_dir,"..") || (FlagSet(SCAN_ALL_FIRST) && parent_mirror))
 	 create_target_dir=false;
 

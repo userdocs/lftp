@@ -132,12 +132,14 @@ private:
 
    // A listing with lines which its parser rejected (FileSet::HasRejectedLines)
    // may miss names and name a link as a directory. Where one is, and below,
-   // files are transferred, and nothing is removed or has its mode changed.
+   // files are transferred, and nothing is removed or has its mode changed, nor
+   // is a local file replaced by a directory or a link.
    bool marked_listing;		     // of this directory, or of one above
    Ref<FileSet> marked_dirs;	     // --scan-all-first, in the root: such directories below it
    bool flat_marked;		     // --flat, in the root: nothing is removed from the target
    void NoteRejectedLines(const FileSet *set,const char *rel_dir);
    bool InMarked(const char *name) const;
+   void KeepLocalFile(const char *rel_name);
    void SubtractMarked(FileSet *set,FileSet *also=0) const;
 
    // No mode is changed through a link, unless a transfer has replaced it.

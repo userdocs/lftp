@@ -656,6 +656,12 @@ bool FsMutateOperation::StageChmodParent()
    }
    if(ParentIsNoDirectory("path") || ParentListingRefused())
       return true;
+   // Such a listing may call a link a directory, and chmod follows links.
+   if(look_set->HasRejectedLines()) {
+      ItemFail(ApiStatus::Error(LFTP_API_ERR_REMOTE_PROTOCOL,
+         "the listing has lines which were not understood: the mode is not changed", "path"));
+      return true;
+   }
    for(int i = 0; i < look_set->count(); i++) {
       const FileInfo &fi = *(*look_set)[i];
       if(fi.name && !strcmp(fi.name, leaf))

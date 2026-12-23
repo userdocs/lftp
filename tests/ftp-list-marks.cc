@@ -85,6 +85,13 @@ static const char *const honest_other[] = {
    // facts in another order, and a device
    "type=dir; d\r\ntype=dir; e\r\nsize=1;type=file; a\r\nperm=el;type=dir; f\r\n"
       "type=OS.unix=chr-4/1;UNIX.mode=0600; console\r\n",
+   // a symbolic link as RFC 3659 has it, with and without the target
+   "type=dir; d\r\ntype=OS.unix=slink:/pub/a b;unique=1; l\r\ntype=OS.unix=slink;unique=2; m\r\n",
+   // the total of `ls' in other languages, which may not be ASCII
+   "insgesamt 12\r\n-rw-r--r--   1 lav root 1 Feb  2  2020 a\r\n",
+   "insgesamt 4,0K\r\n-rw-r--r--   1 lav root 1 Feb  2  2020 a\r\n",
+   "\xd0\xb8\xd1\x82\xd0\xbe\xd0\xb3\xd0\xbe 8\r\n-rw-r--r--   1 lav root 1 Feb  2  2020 a\r\n",
+   "\xe7\x94\xa8\xe9\x87\x8f 0\r\n",
    0
 };
 
@@ -100,6 +107,16 @@ static const char *const rejected[] = {
    UNIX_LINE "junk\r\n",
    "sh: ls: not found\r\n" UNIX_LINE,
    "total 5 files\r\n" UNIX_LINE,
+   "insgesamt=12\r\n" UNIX_LINE,
+   "size 12;\r\n" UNIX_LINE,
+   "x1 12\r\n" UNIX_LINE,
+   "junk 12b4\r\n" UNIX_LINE,
+   // the last line has no end: it is not read
+   UNIX_LINE "-rw-r--r--   1 lav root 1 Feb  2  2020 cut",
+   UNIX_LINE "lrwxrwxrwx",
+   "-rw-r--r--   1 lav root 1 Feb  2  2020 cut",
+   // a target which holds "; " cannot be told from the name
+   "type=dir; d\r\ntype=dir; e\r\ntype=OS.unix=slink:a; b;unique=1; l\r\n",
    // forged lines in the majority: the real ones are dropped
    UNIX_LINE DOS_LINES LINK_LINE,
    "type=file;size=1; real\r\n" DOS_LINES "type=OS.unix=symlink; x\r\n",
@@ -148,6 +165,19 @@ int main()
       check_listing(ftp, honest_other[i], false);
    for(int i = 0; rejected[i]; i++)
       check_listing(ftp, rejected[i], true);
+
+   // the RFC 3659 form of a link is a link, with its target
+   const char *slink="type=OS.unix=slink:/pub/a b;unique=1; l\r\ntype=OS.unix=slink; m\r\n";
+   int slink_err=0;
+   FileSet *links=ftp->ParseLongList(slink, strlen(slink), &slink_err);
+   CHECK(links && slink_err == 0 && links->count() == 2);
+   if(links && links->count() == 2) {
+      const FileInfo *l = links->FindByName("l");
+      const FileInfo *m = links->FindByName("m");
+      CHECK(l && l->TypeIs(l->SYMLINK) && l->Has(l->SYMLINK_DEF) && !strcmp(l->symlink, "/pub/a b"));
+      CHECK(m && m->TypeIs(m->SYMLINK) && !m->Has(m->SYMLINK_DEF));
+   }
+   delete links;
 
    // no line is understood, and no parser is chosen
    xstring junk;

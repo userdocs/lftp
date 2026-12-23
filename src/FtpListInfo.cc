@@ -61,16 +61,20 @@ FileSet *FtpListInfo::Parse(const char *buf,int len)
 }
 
 // A line which a server adds to a listing and which names no file: blank, the
-// "total" of `ls', the header of a STAT reply.
+// "total" of `ls' in any language, the header of a STAT reply.
 static bool IsNoEntryLine(const char *line)
 {
    if(!line[strspn(line," \t")])
       return true;
    if(!strncasecmp(line,"Status of ",10))
       return true;
-   if(strncmp(line,"total ",6))
+   // one word of letters, which may not be ASCII, and a number
+   const char *s=line;
+   while(is_ascii_alpha(*s) || (*s&0x80))
+      s++;
+   if(s==line || *s!=' ')
       return false;
-   const char *s=line+6+strspn(line+6," ");
+   s+=strspn(s," ");
    if(!is_ascii_digit(*s))
       return false;
    s+=strspn(s,"0123456789.,");
@@ -123,6 +127,8 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
    int *best_err2=&err[1];
 
    const char *tz=Query("timezone",hostname);
+
+   bool cut_line=false;	 // the last line has no end, and is not read
 
    for(;;)
    {
@@ -189,6 +195,12 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
 	    delete info;
       }
    }
+   if(len>0)
+   {
+      line.nset(buf,len);
+      line.chomp('\r');
+      cut_line=!IsNoEntryLine(line);
+   }
    if(!the_set)
    {
       i=best_err1-err;
@@ -201,7 +213,7 @@ leave:
 	 delete set[i];
    if(err_ret && the_err)
       *err_ret=*the_err;
-   if(the_set && rejected[the_set-set])
+   if(the_set && (rejected[the_set-set] || cut_line))
       (*the_set)->SetRejectedLines();
    return the_set?*the_set:0;
 }
@@ -783,6 +795,7 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
    FileInfo::type type=FileInfo::UNKNOWN;
    int perms=-1;
    bool special=false;
+   const char *link_target=0;
 
    char *space=strstr(line,"; ");
    if(space) {
@@ -814,6 +827,14 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
       if(!strcasecmp(tok,"Type=OS.unix=symlink"))
       {
 	 type=FileInfo::SYMLINK;
+	 continue;
+      }
+      // the form of RFC 3659, with the target after a colon
+      if(!strncasecmp(tok,"Type=OS.unix=slink",18) && (!tok[18] || tok[18]==':'))
+      {
+	 type=FileInfo::SYMLINK;
+	 if(tok[18] && tok[19])
+	    link_target=tok+19;
 	 continue;
       }
       if(!strncasecmp(tok,"Type=OS.unix=",13))
@@ -883,6 +904,9 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
    }
    if(name==0 || !*name)
       ERR;
+   // A target which holds "; " was taken for the end of the facts.
+   if(link_target && strstr(name,"; "))
+      ERR;
    if(type==FileInfo::UNKNOWN)
    {
       if(!special)
@@ -899,6 +923,8 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
 	 fi->SetSize(size);
       fi->SetType(type);
    }
+   if(link_target)
+      fi->SetSymlink(link_target);
    if(date!=NO_DATE)
       fi->SetDate(date,0);
    if(perms!=-1)

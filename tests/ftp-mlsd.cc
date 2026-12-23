@@ -3,7 +3,7 @@
 #include <ftpclass.h>
 #include <stdio.h>
 
-const int COUNT=79;
+const int COUNT=81;
 char data[]=
 "modify=20160506140233;perm=adfrw;size=25859;type=file;UNIX.group=10267;UNIX.mode=0644; class-wp-comments-list-table.php\r\n"
 "modify=20160506140233;perm=adfrw;size=5718;type=file;UNIX.group=10267;UNIX.mode=0644; comment.php\r\n"
@@ -84,6 +84,9 @@ char data[]=
 "modify=20160506140233;perm=adfrw;size=22416;type=file;UNIX.group=10267;UNIX.mode=0644; class-wp-media-list-table.php\r\n"
 "modify=20160506140233;perm=adfrw;size=15813;type=file;UNIX.group=10267;UNIX.mode=0644; class-wp-users-list-table.php\r\n"
 "modify=20160506140233;perm=adfrw;size=88433;type=file;UNIX.group=10267;UNIX.mode=0644; upgrade.php\r\n"
+// symbolic links as RFC 3659 has them
+"modify=20160506140233;perm=adfr;type=OS.unix=slink:/wp/index.php;unique=1; index-link\r\n"
+"modify=20160506140233;perm=adfr;type=OS.unix=slink;unique=2; other-link\r\n"
 ;
 
 int main()

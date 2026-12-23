@@ -175,6 +175,17 @@ int FinderJob::Do()
       if(guard_changes && maxdepth!=0 && !(depth_first && depth_done))
       {
 	 const FileInfo *f=top.fset->curr();
+	 // A named path is looked up in the listing of its directory (stack[0]).
+	 // One with rejected lines may call a link a directory, and it may be
+	 // where a `glob' has the name from: nothing is entered on its word.
+	 if(stack.count()==1 && top.fset->HasRejectedLines() && f->TypeIs(f->DIRECTORY))
+	 {
+	    SkipEntry(dir_file(top.path,f->name),
+	       _("skipped, the listing which names it has lines which were not understood"));
+	    Keep();
+	    PassEntry();
+	    return MOVED;
+	 }
 	 if(f->ambiguous || (TextListing() && InDoubt(f)))
 	 {
 	    SkipEntry(dir_file(top.path,f->name),_("skipped, the listing leaves what it is in doubt"));

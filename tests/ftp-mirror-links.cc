@@ -129,6 +129,7 @@ struct Server {
    {
       ftp.allow_stor = true;
       ftp.chmod_follows = true;
+      ftp.follow_parents = true;
       ftp.tree.AddFile(OUTSIDE "/keep", "outside keep");
       ftp.tree.AddFile(OUTSIDE "/extra", "outside extra");
       ftp.tree.AddFile(OUTSIDE "/sub/inner", "outside inner");
@@ -1508,6 +1509,146 @@ static void test_mirror_all_rejected()
    CHECK(said("mirror: ." PARTIAL_LINE));
 }
 
+#define KEPT_FILE ": skipped, a listing with lines which were not understood does not replace a local file\n"
+#define NAMED_MARKED ": skipped, the listing which names it has lines which were not understood\n"
+
+static mode_t local_mode(const char *path)
+{
+   struct stat st;
+   CHECK(lstat(in_work(path), &st) == 0);
+   return st.st_mode & 07777;
+}
+
+static bool is_local_file(const char *path, const char *content)
+{
+   struct stat st;
+   if(lstat(in_work(path), &st) != 0 || !S_ISREG(st.st_mode))
+      return false;
+   xstring got;
+   read_file(path, got);
+   return got.eq(content);
+}
+
+// --flat puts the files of all directories side by side and sorts them by base
+// name: those of a marked directory still keep their mode and stay in the source.
+static void test_flat_majority_source(const char *flags)
+{
+   new_case("flat-majority-down", flags);
+   const mode_t mask = umask(022);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/good/g", "g");
+   srv.ftp.tree.Find(HOME_DIR "/s/good/g")->mode = 0600;
+   srv.ftp.tree.Find(OUTSIDE "/keep")->mode = 0600;
+   srv.TakeSnapshot();
+   add_majority(srv, HOME_DIR "/s/t", false);
+   make_dir("got");
+
+   xstring args;
+   args.vset("--flat ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(local_mode("got/g") == 0600);
+   CHECK(exists("got/keep") && local_mode("got/keep") == 0644);
+   // again: what the target has already is removed from the source
+   (void)mirror(srv, args);
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/t/x"));
+   CHECK(local_mode("got/keep") == 0644);
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/good/g") == !strstr(flags, "--Remove-source-files"));
+   umask(mask);
+}
+
+// No directory below a marked one is removed from the source.
+static void test_majority_source_dirs(const char *flags)
+{
+   new_case("majority-source-dirs", flags);
+   Server srv;
+   srv.ftp.tree.AddDir(OUTSIDE "/empty");
+   srv.TakeSnapshot();
+   srv.ftp.tree.AddFile(HOME_DIR "/s/good/g", "g");
+   add_majority(srv, HOME_DIR "/s/t", false);
+
+   xstring args;
+   args.vset("--Remove-source-dirs ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/t/x"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/s/good"));
+}
+
+// A marked listing which calls a name a directory or a link does not replace a
+// local file of that name, without -e either.
+static void test_majority_local_file(const char *flags)
+{
+   new_case("majority-local-file", flags);
+   Server srv;
+   add_majority(srv, HOME_DIR "/s/t", false);
+   make_dir("got");
+   make_dir("got/t");
+   make_file("got/t/x", "mine");
+
+   xstring args;
+   args.vset(flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   srv.CheckUntouched();
+   CHECK(is_local_file("got/t/x", "mine"));
+   CHECK(said("mirror: t/x" KEPT_FILE));
+}
+
+static void test_marked_local_link(const char *flags)
+{
+   new_case("marked-local-link", flags);
+   Server srv;
+   srv.ftp.nlst_names = true;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s", "0\r\njunk");
+   srv.ftp.tree.AddLink(HOME_DIR "/s/ln", "elsewhere");
+   make_dir("got");
+   make_file("got/ln", "mine");
+
+   xstring args;
+   args.vset(flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(is_local_file("got/ln", "mine"));
+   CHECK(said("mirror: ln" KEPT_FILE));
+}
+
+// --script writes no command which would do it either.
+static void test_marked_local_script(const char *flags)
+{
+   new_case("marked-local-script", flags);
+   Server srv;
+   srv.ftp.nlst_names = true;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s", "0\r\njunk");
+   srv.ftp.tree.AddLink(HOME_DIR "/s/ln", "elsewhere");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/f", "f");
+   make_dir("got");
+   make_file("got/ln", "mine");
+   make_file("got/d", "mine too");
+
+   xstring args;
+   args.vset("--script=plan ", flags, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   xstring plan;
+   read_file("plan", plan);
+   CHECK(!strstr(plan, "ln -s") && !strstr(plan, "rm "));
+   CHECK(said("mirror: ln" KEPT_FILE));
+   CHECK(said("mirror: d" KEPT_FILE));
+}
+
+// "x" is named to rm or chmod after it was read in the marked listing: the
+// look for the named path gets the same listing.
+static void test_named_majority(const char *cmd, const char *line)
+{
+   new_case("named-majority", cmd);
+   Server srv;
+   add_majority(srv, HOME_DIR "/t", false);
+   CHECK(!command(srv, cmd));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(said(line));
+}
+
 // An honest server, over MLSD: nothing is marked.
 static void test_honest_mlsd()
 {
@@ -1698,6 +1839,20 @@ int main(int argc, char **argv)
    test_mirror_majority_below("--flat");
    test_mirror_majority_below("-i . ");
    test_majority_modes_only();
+   test_flat_majority_source("");
+   test_flat_majority_source("--Remove-source-files");
+   test_majority_source_dirs("");
+   test_majority_source_dirs("--depth-first");
+   const char *const replacing[] = { "", "--depth-first", "--scan-all-first", "--no-empty-dirs" };
+   for(size_t i = 0; i < sizeof(replacing) / sizeof(replacing[0]); i++) {
+      test_majority_local_file(replacing[i]);
+      test_marked_local_link(replacing[i]);
+      test_marked_local_script(replacing[i]);
+   }
+   test_named_majority("glob -a rm -r t/*", "t/x" NAMED_MARKED);
+   test_named_majority("glob -d rm -r t/*", "t/x" NAMED_MARKED);
+   test_named_majority("rm -rf t/x", "t/x" NAMED_MARKED);
+   test_named_majority("chmod -R 700 t/x", "t/x" NAMED_MARKED);
    test_mirror_all_rejected();
    test_honest_mlsd();
 
