@@ -527,13 +527,12 @@ void JobQueueService::Trim()
          Delete(r);
       }
    }
-   // one record stays, also when it alone is over the memory
-   while(finished_jobs > 1 && (finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes)) {
-      // never the newest of `unstarted` or `finished`: a list of one stays
+   // the newest of each list stays, also when they are over the limits
+   while(finished_jobs > limits.finished_records || finished_bytes > limits.record_bytes) {
       Rec *r = 0;
       if(has_two(unstarted))
          r = unstarted.first_obj();
-      else if(scheduled.get_next() != &scheduled)
+      else if(has_two(scheduled))
          r = scheduled.first_obj();
       else if(has_two(finished))
          r = finished.first_obj();

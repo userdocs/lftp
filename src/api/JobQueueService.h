@@ -177,8 +177,7 @@ private:
    void End(Rec *r, lftp_api_job_state_t state, const ApiStatus &st);
    void Delete(Rec *r);
    // Drops finished records over the limits: in the order of the three lists, in
-   // each the oldest first. The newest of `unstarted` and of `finished` stay, and
-   // one record always does.
+   // each the oldest first. The newest of each list stays.
    void Trim();
    void SetState(Rec *r, lftp_api_job_state_t state);
    void Publish(ApiEventType type, const Rec *r, const char *text);

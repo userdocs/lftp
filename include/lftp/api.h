@@ -954,14 +954,13 @@ void lftp_api_fs_data_free(void *data);
  * than 1000 ended jobs, or they and their item errors take more than 16 MiB,
  * records are dropped until they fit: first those of jobs that were CANCELLED
  * before they started, then those of the other runs of schedules, then the rest;
- * in each group the one that ended first goes first. Not dropped for room are
- * the newest of the first group, so that a job that was just cancelled can be
- * read, and the newest of the rest; one record always stays. So while the rest
- * fill the limit, the record of a run is gone as soon as it ends, and the
- * 16 MiB can be passed by the one small record of the first group. A record that
- * is too large by itself is kept without its item errors (the counts stay). A
- * job that has not ended is never dropped. Of the finished runs of one schedule
- * only the newest 10 stay.
+ * in each of these three groups the one that ended first goes first. The one
+ * that ended last in each group is not dropped for room, so that a job that was
+ * just cancelled, the run that ended last (of all schedules) and the result that
+ * came last can be read; these three can together pass the 16 MiB. A record
+ * that is too large by itself is kept without its item errors (the counts stay).
+ * A job that has not ended is never dropped. Of the finished runs of one
+ * schedule only the newest 10 stay.
  *
  * Limits (per context):
  *
@@ -1246,9 +1245,11 @@ void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
  * those of the creation, as under "Jobs". A run that has to wait is one run;
  * the next one follows after it has ended. A run that is refused (by the
  * policy, or for its directory) is FAILED and fails alone: its record says why
- * and the schedule goes on as "stop" says. With LFTP_API_REPEAT_ALWAYS it is
- * made again, delay_ms (at least 100 ms) after each failure, until max_count or
- * a delete; many such schedules can overwrite the event ring within seconds.
+ * (of the ended runs of all schedules only the last one is sure not to be
+ * dropped for room, see "Jobs") and the schedule goes on as "stop" says. With
+ * LFTP_API_REPEAT_ALWAYS it is made again, delay_ms (at least 100 ms) after
+ * each failure, until max_count or a delete; many such schedules can overwrite
+ * the event ring within seconds.
  *
  * End: a schedule ends after its one run; a "repeat" after max_count runs, by
  * "stop", or when a run is CANCELLED, as by lftp_api_job_kill().
@@ -1258,7 +1259,8 @@ void lftp_api_queue_array_free(lftp_api_queue_t *items, size_t count);
  * "repeat" goes on. An ended schedule makes no more jobs and stays listed, with
  * "ended" 1, until it is deleted or its place is needed. A delete makes a
  * WAITING run CANCELLED; a RUNNING or SUSPENDED one goes on and keeps the id in
- * schedule_id, which then names no schedule. The records of its runs stay.
+ * schedule_id, which then names no schedule. The records of its runs stay, as
+ * records of runs (see "Jobs").
  *
  * What lftp_api_schedule_list() returns: "runs" counts the jobs made so far.
  * last_job_id is the job of the last run, "" before the first; its record may
