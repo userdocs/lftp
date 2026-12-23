@@ -68,4 +68,4 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 8: Review and handoff
 
-- [ ] Whole-branch review, all gates, `STATUS.md`, `upstream-reports.md` complete.
+- [x] Whole-branch review, all gates, `STATUS.md`, `upstream-reports.md` complete.
