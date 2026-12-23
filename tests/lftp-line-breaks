@@ -563,6 +563,16 @@ charset_cases() {
    has "up/$s2" two
    has "up/$s3" three
 
+   case_name="$cs mv-chmod-ln-mkdir"
+   fresh
+   echo one > "$dir/root/f"
+   run_cs $cs "mv f \"$n1\"; chmod 600 \"$n1\"; ln -s \"$n1\" \"$n2\"; mkdir \"$n3\""
+   worked
+   has "$s1" one
+   [ "$(stat -c %a "$dir/root/$s1" 2>&1)" = 600 ] || fail "mode not changed"
+   [ "$(readlink "$dir/root/$s2")" = "$s1" ] || fail "no link"
+   [ -d "$dir/root/$s3" ] || fail "no directory"
+
    # names that the server lists
    listed_tree() {
       fresh
@@ -657,6 +667,47 @@ run_cs SHIFT_JIS "rm \"a‾b\""
 worked
 [ ! -e "$dir/root/a~b" ] || fail "not removed"
 
+# glibc's CP932 writes these, and reads the bytes back as other characters of
+# the same kind: the name is sent, and listed with those.
+for pair in "〜 ～" "− －" "‖ ∥" "¢ ￠" "£ ￡" "¬ ￢" "— ―"; do
+   n="1${pair% *}2.txt"
+   listed="1${pair#* }2.txt"
+   case_name="CP932 one-way $n"
+   fresh
+   echo data > "$dir/local/$n"
+   run_cs CP932 "put \"$dir/local/$n\"; cls -1; cat \"$n\""
+   worked
+   has "$(sent CP932 "$n")" data
+   case $out in
+   *"$listed"*data*) ;;
+   *) fail "not listed or not read" ;;
+   esac
+done
+all="w〜−‖¢£¬—"
+honest CP932 "$all" "$(sent CP932 "$all")" "w～－∥￠￡￢―"
+
+# Its bytes for the yen sign and the overline are "\" and "~", and read back so.
+for bad in "kee¥" "kee‾"; do
+   case_name="CP932 unheld $bad"
+   fresh
+   run_cs CP932 "put $dir/local/file -o \"$bad\""
+   [ "$status" != 0 ] || fail "exit status 0"
+   says_unheld
+   untouched
+   [ "$(ls "$dir/root" | wc -l)" = 2 ] || fail "a file was made"
+done
+
+# A name that SHIFT_JIS lists with the overline goes back as it was, also one
+# that starts with it.
+case_name=shift-jis-listed-tilde
+fresh
+mkdir "$dir/root/tree"
+echo one > "$dir/root/tree/~\$x.doc"
+run_cs SHIFT_JIS "mirror tree $dir/local/tree; rm -r tree"
+worked
+[ "$(cat "$dir/local/tree/‾\$x.doc" 2>&1)" = one ] || fail "not copied"
+[ ! -e "$dir/root/tree" ] || fail "the tree is still there"
+
 # A character that the charset lacks, or that iconv drops without a word (a
 # language tag, U+E0001): nothing is sent for such a name.
 smile=$(printf '\360\237\230\200')
@@ -696,5 +747,99 @@ echo one > "$dir/local/$n1"
 run_cs CP932 "cls -1; set fish:charset utf-8; put \"$dir/local/$n1\""
 worked
 has "$n1" one
+
+# A name of ASCII can change in translation too, and with it the "\" that
+# quotes it: from SHIFT_JIS, that byte is the yen sign, and JOHAB and CP1361
+# have none. The name is then quoted as other names are. utf-8 to SHIFT_JIS
+# leaves it as it is.
+# run_pair <file:charset> <fish:charset> <lftp commands>
+run_pair() {
+   pre="set file:charset $1; set fish:charset $2;"
+   run "$3"
+   pre=
+}
+n='a;pwn-now'
+for pair in "SHIFT_JIS utf-8" "utf-8 JOHAB" "utf-8 CP1361" "utf-8 SHIFT_JIS"; do
+   set -- $pair
+
+   case_name="$1-$2 put"
+   fresh
+   echo one > "$dir/local/$n"
+   run_pair $1 $2 "put \"$dir/local/$n\""
+   worked
+   has "$n" one
+
+   case_name="$1-$2 mirror-reverse"
+   fresh
+   mkdir "$dir/local/tree" "$dir/local/tree/$n"
+   echo one > "$dir/local/tree/$n/$n"
+   run_pair $1 $2 "mirror -R $dir/local/tree up"
+   worked
+   has "up/$n/$n" one
+
+   ascii_tree() {
+      fresh
+      mkdir "$dir/root/tree" "$dir/root/tree/$n"
+      echo one > "$dir/root/tree/$n/$n"
+   }
+   case_name="$1-$2 mirror"
+   ascii_tree
+   run_pair $1 $2 "mirror tree $dir/local/tree"
+   worked
+   [ "$(cat "$dir/local/tree/$n/$n" 2>&1)" = one ] || fail "not copied"
+
+   case_name="$1-$2 rm-r"
+   ascii_tree
+   run_pair $1 $2 "rm -r tree"
+   worked
+   [ ! -e "$dir/root/tree" ] || fail "the tree is still there"
+
+   case_name="$1-$2 ls-argument"
+   fresh
+   echo one > "$dir/root/$n"
+   run_pair $1 $2 "ls -l \"$n\""
+   worked
+   case $out in
+   *"$n"*) ;;
+   *) fail "not listed" ;;
+   esac
+
+   case_name="$1-$2 rm"
+   run_pair $1 $2 "rm \"$n\""
+   worked
+   [ ! -e "$dir/root/$n" ] || fail "not removed"
+
+   case_name="$1-$2 mv-chmod-ln-mkdir"
+   fresh
+   echo one > "$dir/root/f"
+   run_pair $1 $2 "mv f \"$n\"; chmod 600 \"$n\"; ln -s \"$n\" \"l$n\"; mkdir \"d$n\""
+   worked
+   has "$n" one
+   [ "$(stat -c %a "$dir/root/$n" 2>&1)" = 600 ] || fail "mode not changed"
+   [ "$(readlink "$dir/root/l$n")" = "$n" ] || fail "no link"
+   [ -d "$dir/root/d$n" ] || fail "no directory"
+done
+
+# A session takes over the idle connection of one to the same host written in
+# another case, which closure settings tell apart: what it quotes for has to be
+# what the connection translates to.
+printf '#!/bin/sh\necho >> "%s/connects"\nexec "%s/server"\n' "$dir" "$dir" > "$dir/counted"
+chmod 700 "$dir/counted"
+n1=ポpwn-now
+# takeover <host whose closure sets fish:charset> <the name on the server>
+takeover() {
+   case_name="takeover, fish:charset/$1"
+   fresh
+   rm -f "$dir/connects"
+   echo one > "$dir/local/$n1"
+   pre="set fish:connect-program $dir/counted; set file:charset utf-8; set fish:charset/$1 CP932;"
+   run "cls -1; open fish://u:x@LOCALHOST; put \"$dir/local/$n1\""
+   pre=
+   worked
+   [ "$(wc -l < "$dir/connects")" -eq 1 ] || fail "the connection was not taken over"
+   has "$2" one
+}
+takeover localhost "$n1"
+takeover LOCALHOST "$(sent CP932 "$n1")"
 
 exit $failed

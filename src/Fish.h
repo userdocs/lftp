@@ -107,6 +107,8 @@ class Fish : public SSH_Access
    void ListingCutShort(const char *said);
    // fish:charset when it is not lftp's own charset, else 0.
    const char *SendCharset() const;
+   // Sets the translation of send_buf and recv_buf to it.
+   void SetupTranslation();
    // Makes `out` the word which names `name` in a command. It is written in
    // lftp's charset: send_buf translates the whole command. False, with `out` a
    // word that names nothing, when fish:charset cannot hold the name. `ls_arg`

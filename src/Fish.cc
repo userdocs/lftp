@@ -147,7 +147,6 @@ int Fish::Do()
    && rate_limit==0)
       rate_limit=new RateLimit(hostname);
 
-   const char *charset;
    switch(state)
    {
    case DISCONNECTED:
@@ -225,12 +224,7 @@ int Fish::Do()
       if(!received_greeting)
 	 return m;
 
-      charset=ResMgr::Query("fish:charset",hostname);
-      if(charset && *charset)
-      {
-	 send_buf->SetTranslation(charset,false);
-	 recv_buf->SetTranslation(charset,true);
-      }
+      SetupTranslation();
 
       Send("#FISH\n"
 	   "TZ=GMT;export TZ;LC_ALL=C;export LC_ALL;"
@@ -332,6 +326,8 @@ int Fish::Do()
 void Fish::MoveConnectionHere(Fish *o)
 {
    super::MoveConnectionHere(o);
+   // the host of this session can be in another case: closures tell them apart
+   SetupTranslation();
    rate_limit=o->rate_limit.borrow();
    path_queue.MoveHere(o->path_queue);
    RespQueue.move_here(o->RespQueue);
@@ -445,30 +441,52 @@ const char *Fish::SendCharset() const
    return charset;
 }
 
-#ifdef HAVE_ICONV
-// The word which a shell reads as the bytes of `s`, whatever they are.
-static void SingleQuote(const char *s,size_t len,bool ls_arg,xstring &out)
+// send_buf translates what SendCharset() says, which EncodeName() counts on.
+// Both charsets and the host the closures are for can change under a connection.
+void Fish::SetupTranslation()
 {
-   size_t i=0;
-   out.set("");
-   if(ls_arg)
+   const char *charset=SendCharset();
+   if(charset)
    {
-      // "~" and "~name" ahead of a "/" stay bare: the shell expands them
-      if(len && s[0]=='~')
-      {
-	 for(i=1; i<len && (is_ascii_alnum(s[i]) || strchr("._-",s[i])); i++)
-	    ;
-	 if(i<len && s[i]!='/')
-	    i=0;
-	 out.nset(s,i);
-	 if(i>0 && i==len)
-	    return;
-      }
+      send_buf->SetTranslation(charset,false);
+      recv_buf->SetTranslation(charset,true);
    }
-   else if(len && (s[0]=='-' || s[0]=='~'))
-      out.set("./");	 // as shell_encode() has it
+   else
+   {
+      // SetTranslation() would leave the old translator in place
+      if(send_buf->GetTranslator())
+	 send_buf->SetTranslator(0);
+      if(recv_buf->GetTranslator())
+	 recv_buf->SetTranslator(0);
+   }
+}
+
+#ifdef HAVE_ICONV
+// The length of "~" or "~name" ahead of a "/", which the shell expands only
+// when it is not quoted.
+static size_t TildeLength(const char *s,size_t len)
+{
+   if(!len || s[0]!='~')
+      return 0;
+   size_t i=1;
+   while(i<len && (is_ascii_alnum(s[i]) || strchr("._-",s[i])))
+      i++;
+   return (i==len || s[i]=='/') ? i : 0;
+}
+
+// The word which a shell reads as the bytes of `s`, whatever they are, but for
+// the first `bare` of them, which are left as they are.
+static void SingleQuote(const char *s,size_t len,size_t bare,bool dot_slash,xstring &out)
+{
+   if(bare>len)
+      bare=len;
+   out.nset(s,bare);
+   if(bare && bare==len)
+      return;
+   if(dot_slash)
+      out.append("./");	 // a name is no option
    out.append('\'');
-   for( ; i<len; i++)
+   for(size_t i=bare; i<len; i++)
    {
       if(s[i]=='\'')
 	 out.append("'\\''");
@@ -478,8 +496,8 @@ static void SingleQuote(const char *s,size_t len,bool ls_arg,xstring &out)
    out.append('\'');
 }
 
-// True when `sent`, read in `charset`, is the characters of `name`: nothing was
-// dropped or replaced by one which looks like it.
+// True when `sent`, read in `charset`, is the characters of `name`, or others
+// which are written the same way: none was dropped, or became ASCII ("?" too).
 static bool SameCharacters(const char *local,const char *charset,
 			   const char *name,const xstring &sent)
 {
@@ -488,24 +506,29 @@ static bool SameCharacters(const char *local,const char *charset,
    || DataRecoder::Convert(charset,"UCS-4LE",sent,sent.length(),b)!=1
    || a.length()!=b.length())
       return false;
+   bool one_way=false;
    for(size_t i=0; i<a.length(); i+=4)
    {
       if(!memcmp(a+i,b+i,4))
 	 continue;
-      // glibc's SHIFT_JIS writes "\" and "~" as the bytes which it reads as the
-      // yen sign and the overline
-      if(!(!memcmp(a+i,"\\\0\0\0",4) && !memcmp(b+i,"\xa5\0\0\0",4))
-      && !(!memcmp(a+i,"~\0\0\0",4) && !memcmp(b+i,"\x3e\x20\0\0",4)))
+      if(!(b[i]&0x80) && !b[i+1] && !b[i+2] && !b[i+3])
 	 return false;
+      one_way=true;
    }
-   return true;
+   if(!one_way)
+      return true;
+   // the name which a listing gives back has to be written the same way
+   xstring again;
+   return DataRecoder::Convert("UCS-4LE",charset,b,b.length(),again)==1
+      && again.eq(sent);
 }
 #endif //HAVE_ICONV
 
-// Backslash quoting, done before the translation, does not hold in Shift_JIS,
-// Big5 or GBK: the second byte of a character can be "|" or "\" there, which the
-// shell of the server, in the C locale, acts on. A name which is not ASCII is
-// quoted so that the bytes which arrive are one quoted word.
+// Backslash quoting, done before the translation, does not hold in every
+// charset. In Shift_JIS, Big5 or GBK the second byte of a character can be "|"
+// or "\", which the shell of the server, in the C locale, acts on; and the "\"
+// itself is translated from Shift_JIS, or to JOHAB. A word which the
+// translation changes is quoted so that the bytes which arrive are one word.
 bool Fish::EncodeName(const char *name,xstring &out,bool ls_arg) const
 {
    if(ls_arg)
@@ -527,21 +550,23 @@ bool Fish::EncodeName(const char *name,xstring &out,bool ls_arg) const
    if(!charset)
       return true;
    const char *local=ResMgr::Query("file:charset",0);
-   const size_t len=strlen(name);
-   xstring sent;
-   const int res=DataRecoder::Convert(local,charset,name,len,sent);
+   xstring got;
+   const int res=DataRecoder::Convert(local,charset,out,out.length(),got);
    if(res<0)
       return true;   // no such conversion: send_buf sends the text as it is
-   if(res && SameCharacters(local,charset,name,sent))
+   if(res && got.eq(out))
+      return true;   // the translation leaves the word as it is
+   const size_t len=strlen(name);
+   xstring sent;
+   if(DataRecoder::Convert(local,charset,name,len,sent)==1
+   && SameCharacters(local,charset,name,sent))
    {
-      size_t i=0;
-      while(i<len && !(name[i]&0x80))
-	 i++;
-      if(i==len)
-	 return true;   // ASCII: as without fish:charset
-      xstring quoted,wanted,got;
-      SingleQuote(name,len,ls_arg,quoted);
-      SingleQuote(sent,sent.length(),ls_arg,wanted);
+      // decided by the name, for the word here and for what has to arrive
+      const size_t bare=(ls_arg?TildeLength(name,len):0);
+      const bool dot_slash=(!ls_arg && name[0]=='-');
+      xstring quoted,wanted;
+      SingleQuote(name,len,bare,dot_slash,quoted);
+      SingleQuote(sent,sent.length(),bare,dot_slash,wanted);
       // what send_buf will send has to be the bytes of the name, quoted
       if(DataRecoder::Convert(local,charset,quoted,quoted.length(),got)==1
       && got.eq(wanted))
@@ -1442,26 +1467,12 @@ void Fish::Reconfig(const char *name)
    // What was listed with the setting off may have been cut short by a name.
    if(!xstrcmp(name,"fish:use-list-marker"))
       cache->ForgetSite(this);
-   // What EncodeName() assumes is what send_buf does: it follows both charsets.
    if((!xstrcmp(name,"fish:charset") || !xstrcmp(name,"file:charset"))
    && recv_buf && send_buf)
    {
       if(!IsSuspended())
 	 cache->TreeChanged(this,"/");
-      const char *charset=SendCharset();
-      if(charset)
-      {
-	 send_buf->SetTranslation(charset,false);
-	 recv_buf->SetTranslation(charset,true);
-      }
-      else
-      {
-	 // SetTranslation() would leave the old translator in place
-	 if(send_buf->GetTranslator())
-	    send_buf->SetTranslator(0);
-	 if(recv_buf->GetTranslator())
-	    recv_buf->SetTranslator(0);
-      }
+      SetupTranslation();
    }
 }
 

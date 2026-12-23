@@ -343,7 +343,7 @@ int DataRecoder::Convert(const char *from_code,const char *to_code,const char *s
 {
    iconv_t cd=iconv_open(to_code,from_code);
    if(cd==(iconv_t)-1)
-      return -1;
+      return errno==EINVAL?-1:0;
    res.set("");
    size_t room=len*8+16;   // no charset writes more than this for one byte
    char *const space=res.add_space(room);
