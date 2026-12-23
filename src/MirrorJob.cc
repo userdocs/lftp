@@ -1043,6 +1043,21 @@ void MirrorJob::SkipDoubtful()
    // where the listing may be wrong about it: see what the target has.
    if(FlagSet(DELETE) && (target_set || FlagSet(TARGET_FLAT)))
       SkipDoubtfulIn(source_set_excluded,source_session,source_relative_dir,target_set.get());
+   else if(FlagSet(DELETE) && FlagSet(NO_EMPTY_DIRS) && source_set_excluded)
+   {
+      // The target is not listed yet. This directory is not empty (it would
+      // be removed there): the look above follows when the target is known.
+      const bool text=FileSet::FromTextLines(source_session->GetProto());
+      for(int i=0; i<source_set_excluded->count(); i++)
+      {
+	 const FileInfo *file=(*source_set_excluded)[i];
+	 if(file->ambiguous || (text && file->Doubtful()))
+	 {
+	    SomethingSkipped();
+	    break;
+	 }
+      }
+   }
    // A file which the target seems to have already is removed from the source.
    if(target_is_local || !(FlagSet(DELETE) || remove_source_files))
       return;
@@ -1294,6 +1309,8 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
 	 }
       }
       remove_this_source_dir=false;
+      if(FlagSet(TARGET_FLAT))
+	 root_mirror->flat_unknown=true;
       eprintf("mirror: %s\n",session->StrError(res));
       stats.error_count++;
       MirrorFinished();
@@ -1353,6 +1370,8 @@ void MirrorJob::HandleListInfo(const FileAccessRef& session,SMTaskRef<ListInfo>&
    {
       eprintf("mirror: %s\n",list_info->ErrorText());
       stats.error_count++;
+      if(FlagSet(TARGET_FLAT))
+	 root_mirror->flat_unknown=true;
       MirrorFinished();
       set_state(FINISHING);
       source_list_info=0;

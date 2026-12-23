@@ -1101,6 +1101,45 @@ static void test_excluded_source(const char *pattern, const char *flags)
    check_err("mirror: d" SKIPPED);
 }
 
+// The same one level down, where the first pass finds nothing to fetch: the
+// directory is not an empty one which the target should lose.
+static void test_excluded_source_below(const char *pattern)
+{
+   new_case("excluded-source-below", pattern);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/x/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/s/x", "0\r\n-rw-r--r--   1 owner group 1 Jan  1  2020 d");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/x/d/f.txt", "f");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new.txt", "new");    // or the whole source counts as empty
+   make_dir("got");
+   make_dir("got/x");
+   make_dir("got/x/d");
+   make_file("got/x/d/mine.txt", "mine");
+
+   xstring args;
+   args.vset("-e --no-empty-dirs ", pattern, " s got", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("got/x/d/mine.txt"));
+   CHECK(exists("got/new.txt"));
+   check_err("mirror: x/d" SKIPPED);
+}
+
+// With --flat a sub-directory that is not listed leaves names unknown.
+static void test_flat_list_error()
+{
+   new_case("flat-list-error", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/x/a", "a");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/new", "new");
+   srv.ftp.deny_path.set(HOME_DIR "/s/x");
+   make_dir("got");
+   make_file("got/a", "a");
+
+   CHECK(!mirror(srv, "--flat -e s got"));
+   CHECK(exists("got/a"));
+   CHECK(exists("got/new"));
+}
+
 // The same with --flat, where the files of "d" are not in a directory.
 static void test_excluded_source_flat(const char *pattern)
 {
@@ -1311,6 +1350,7 @@ int main(int argc, char **argv)
    test_proxy_bare_link("--depth-first");
    test_proxy_bare_link_rm();
    test_proxy_bare_link_download();
+   test_flat_list_error();
    test_flat_skipped_source("");
    test_flat_skipped_dir("");
    test_flat_skipped_target("");
@@ -1322,6 +1362,7 @@ int main(int argc, char **argv)
       for(size_t j = 0; j < sizeof(some) / sizeof(some[0]); j++)
          test_excluded_source(patterns[i], some[j]);
       test_excluded_source_flat(patterns[i]);
+      test_excluded_source_below(patterns[i]);
    }
    const char *const split_off[] = { "-i '[.]txt$'", "-x ' -> $'" };
    for(size_t i = 0; i < sizeof(split_off) / sizeof(split_off[0]); i++) {
