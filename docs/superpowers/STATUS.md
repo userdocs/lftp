@@ -2,8 +2,8 @@
 
 - **Active Branch:** `feat/native-api`
 - **Design Specification:** `docs/superpowers/specs/2026-12-17-lftp-native-api-design.md`
-- **Active Milestone:** none (Milestone 4 is complete; Milestone 5 needs the user's decisions first)
-- **Active Plan:** none. A draft for Milestone 5 is in the git-ignored `.superpowers/drafts/milestone-5-transfers-draft.md`
+- **Active Milestone:** core fixes before Milestone 5 (ordered by the user 2026-12-23); Milestone 4 is complete
+- **Active Plan:** `docs/superpowers/plans/2026-12-23-lftp-core-fixes-before-milestone-5.md`; ledger `.superpowers/sdd/2026-12-23-lftp-core-fixes-before-milestone-5/progress.md`. A draft for Milestone 5 is in the git-ignored `.superpowers/drafts/milestone-5-transfers-draft.md`
 - **Execution Mode:** Subagent-driven (`superpowers:subagent-driven-development`)
 - **Build Image:** `lftp-api-builder:ubuntu-26.04` (`tools/dev/Dockerfile`)
 
@@ -15,7 +15,7 @@
 - **Last Completed Task:** Milestone 4, Task 8: milestone review clean after one fix wave (`60a54249`). Rulings, Minors and the questions for the user: `.superpowers/sdd/2026-12-22-lftp-api-milestone-4-jobs-queue-events/progress.md`.
 - **After Milestone 4:** small open points of Milestones 3 and 4 (`f0c0fe3c`); an HTTP `mv`/`mmv` without `overwrite` now sends `Overwrite: F`, so a target the server hides is kept if the server honours the header.
 - **After Milestone 3:** a cleanup round fixed the flaky `test_fish_no_command_injection`, PROPFIND listings that held the directory itself, and two gaps in `api.h` (`9c401be2`).
-- **Next Task Up:** the user's decisions for Milestone 5 (listed at the top of the draft plan, of `.superpowers/drafts/before-milestone-5-security.md` and of the Milestone 4 ledger). Nothing is pushed yet.
+- **Next Task Up:** Tasks 1 to 8 of the core fixes. Then stop: Milestone 5 and Alpine wait for the user's decisions. Nothing is pushed yet.
 - **Open, Not Blocking:** Milestone 2b, Task 6 (native Alpine builds) — plan `docs/superpowers/plans/2026-12-19-lftp-cmake-build.md`.
 - **Queued After the API and CMake Work:** Fully static musl binary (no dynamic dependencies), built on Alpine. Wanted by the user; no plan yet.
 - **Carry Forward (Milestone 3 review):**
