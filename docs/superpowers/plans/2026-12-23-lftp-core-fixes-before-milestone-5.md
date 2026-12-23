@@ -31,8 +31,8 @@ Topics 3 and 4 (option A each) are fixed too. Milestone 5 and Alpine are not sta
 
 ### Task 1: Server names read as URLs (topic 3)
 
-- [ ] `GlobURL::GetResult` puts `./` before a wildcard match that would parse as a URL; `output_file_name` does so for the base name; `mirror` does so at its two sites. A URL the user typed keeps its meaning.
-- [ ] Test: `mrm *`, `mrm -r *`, `glob cat *`, `mget -E *`, `mput *`, `mrm */*`, `mirror --scan-all-first` with names `file:victim` and `bm:x`; the victims survive.
+- [x] `GlobURL::GetResult` puts `./` before a wildcard match that would parse as a URL; `output_file_name` does so for the base name; `mirror` does so at its two sites. A URL the user typed keeps its meaning.
+- [x] Test: `mrm *`, `mrm -r *`, `glob cat *`, `mget -E *`, `mput *`, `mrm */*`, `mirror --scan-all-first` with names `file:victim` and `bm:x`; the victims survive.
 
 ### Task 2: Line breaks in names on FISH and FTP (topic 2)
 
