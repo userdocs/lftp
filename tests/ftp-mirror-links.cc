@@ -1649,6 +1649,25 @@ static void test_named_majority(const char *cmd, const char *line)
    CHECK(said(line));
 }
 
+// The listing has an unreadable line and lacks the link "x", which the server
+// enters: that "x" is a directory is only a guess then.
+static void test_named_unlisted(const char *cmd)
+{
+   new_case("named-unlisted", cmd);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/keep", "keep");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\njunk");
+   srv.ftp.tree.AddLink(HOME_DIR "/t/x", OUTSIDE)->hidden = true;
+   CHECK(!command(srv, cmd));
+   srv.CheckUntouched();
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(said("t/x" NAMED_MARKED));
+   // what the listing calls a file can still be removed
+   CHECK(command(srv, "rm -r t/keep"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/keep"));
+}
+
 // An honest server, over MLSD: nothing is marked.
 static void test_honest_mlsd()
 {
@@ -1853,6 +1872,8 @@ int main(int argc, char **argv)
    test_named_majority("glob -d rm -r t/*", "t/x" NAMED_MARKED);
    test_named_majority("rm -rf t/x", "t/x" NAMED_MARKED);
    test_named_majority("chmod -R 700 t/x", "t/x" NAMED_MARKED);
+   test_named_unlisted("rm -r t/x");
+   test_named_unlisted("chmod -R 700 t/x");
    test_mirror_all_rejected();
    test_honest_mlsd();
 

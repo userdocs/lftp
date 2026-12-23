@@ -199,7 +199,7 @@ FileSet *Ftp::ParseLongList(const char *buf,int len,int *err_ret) const
    {
       line.nset(buf,len);
       line.chomp('\r');
-      cut_line=!IsNoEntryLine(line);
+      cut_line=(!IsNoEntryLine(line) || IsLsLine(line));
    }
    if(!the_set)
    {
@@ -810,8 +810,16 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
       *space=0;
    }
 
+   bool typed=false;
    for(char *tok=strtok(line,";"); tok; tok=strtok(0,";"))
    {
+      if(!strncasecmp(tok,"Type=",5))
+      {
+	 // One fact of a kind (RFC 3659): a second one is a piece of a link's target.
+	 if(typed)
+	    ERR;
+	 typed=true;
+      }
       if(!strcasecmp(tok,"Type=cdir")
       || !strcasecmp(tok,"Type=pdir")
       || !strcasecmp(tok,"Type=dir"))
@@ -833,8 +841,12 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
       if(!strncasecmp(tok,"Type=OS.unix=slink",18) && (!tok[18] || tok[18]==':'))
       {
 	 type=FileInfo::SYMLINK;
-	 if(tok[18] && tok[19])
+	 if(tok[18])
+	 {
+	    if(!tok[19])
+	       ERR;  // the target begins with a semicolon
 	    link_target=tok+19;
+	 }
 	 continue;
       }
       if(!strncasecmp(tok,"Type=OS.unix=",13))

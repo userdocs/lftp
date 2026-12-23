@@ -65,6 +65,7 @@ class GetFileInfo : public ListInfo
    bool see_special;
    /* see MarkDoubtful() */
    bool mark_doubtful;
+   bool parent_rejected;   // the name is missing in a listing with rejected lines
 
    xstring_c saved_error_text;
    // FileAccess::status values behind saved_error_text and the final error.

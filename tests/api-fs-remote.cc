@@ -4294,6 +4294,13 @@ static void test_ftp_rejected_lines_named_entry()
    s_chmod(f, sid, r, "t/x", "700");
    CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_FAILED);
    CHECK(!ftp_command(srv, "SITE") && srv.tree.Find("/home/alice/keep")->mode == mode);
+   // what the listing calls a file can still be removed
+   srv.tree.AddFile("/home/alice/one/good", "g");
+   srv.tree.AddFile("/home/alice/one/0", "0")->hidden = true;
+   srv.tree.AddRaw("/home/alice/one", "0\r\njunk");
+   s_rm(f, sid, r, "one/good", false, true);
+   CHECK_RUN(r, r.st.ok() && r.op.state == LFTP_API_FS_DONE);
+   CHECK(!exists_in(srv, "/home/alice/one/good"));
    close_session(f, sid);
 }
 

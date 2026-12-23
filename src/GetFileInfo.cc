@@ -95,6 +95,7 @@ GetFileInfo::GetFileInfo(const FileAccessRef& a, const char *_dir, bool _showdir
    prepend_path=true;
    see_special=false;
    mark_doubtful=false;
+   parent_rejected=false;
    saved_error_code=FA::OK;
 
    const char *bn=basename_ptr(dir);
@@ -335,6 +336,9 @@ int GetFileInfo::Do()
 
 	 result = new FileSet;
 	 result->Add(fi);
+	 // It may be a link: the line which says so may be a rejected one.
+	 if(parent_rejected)
+	    result->SetRejectedLines();
 	 state=DONE;
 	 return MOVED;
       }
@@ -406,6 +410,7 @@ int GetFileInfo::Do()
 
 	 if(!file) {
 	    /* It doesn't exist, or we have no result (failed). */
+	    parent_rejected|=result->HasRejectedLines();
 	    result=0;
 	    tried_file=true;
 	    from_cache=false;

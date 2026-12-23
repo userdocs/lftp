@@ -114,9 +114,14 @@ static const char *const rejected[] = {
    // the last line has no end: it is not read
    UNIX_LINE "-rw-r--r--   1 lav root 1 Feb  2  2020 cut",
    UNIX_LINE "lrwxrwxrwx",
+   UNIX_LINE "lrwxrwxrwx   1",
    "-rw-r--r--   1 lav root 1 Feb  2  2020 cut",
    // a target which holds "; " cannot be told from the name
    "type=dir; d\r\ntype=dir; e\r\ntype=OS.unix=slink:a; b;unique=1; l\r\n",
+   // a piece of a target which reads as a fact of its own
+   "type=dir; d\r\ntype=dir; e\r\ntype=OS.unix=slink:;type=dir;unique=1; l\r\n",
+   "type=dir; d\r\ntype=dir; e\r\ntype=OS.unix=slink:a;type=dir;unique=1; l\r\n",
+   "type=dir; d\r\ntype=dir; e\r\ntype=OS.unix=slink:;unique=1; l\r\n",
    // forged lines in the majority: the real ones are dropped
    UNIX_LINE DOS_LINES LINK_LINE,
    "type=file;size=1; real\r\n" DOS_LINES "type=OS.unix=symlink; x\r\n",
