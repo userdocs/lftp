@@ -2341,7 +2341,7 @@ int SFtpListInfo::Do()
 	 return MOVED;
       }
       FileAccess::cache->Add(session,"",FA::LONG_LIST,FA::OK,ubuf,result);
-      result->Exclude(exclude_prefix,exclude);
+      result->Exclude(exclude_prefix,exclude,excluded.get_non_const());
       m=MOVED;
    }
    if(result && session->OpenMode()!=FA::ARRAY_INFO)

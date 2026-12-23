@@ -785,6 +785,17 @@ void MirrorJob::ChooseFlat()
 	 _("not transferred, with --flat another file has this name"));
       to_transfer->SubtractCurr();
    }
+   // What the target has is the chosen file: another one of its name is not
+   // there, whatever it looks like, and stays in the source.
+   if(!same)
+      return;
+   same->rewind();
+   for(FileInfo *file=same->curr(); file; file=same->next())
+   {
+      const xstring *chosen=flat_chosen.lookup(xstring::get_tmp(basename_ptr(file->name)));
+      if(chosen && !chosen->eq(file->name))
+	 same->SubtractCurr();
+   }
 }
 
 void  MirrorJob::InitSets()
@@ -1928,7 +1939,8 @@ int   MirrorJob::Do()
 	       // With --scan-all-first every directory counts as empty and
 	       // nothing is done; that stays so.
 	       if(FlagSet(NO_EMPTY_DIRS) && stats.dirs==0 && only_dirs
-	       && (parent_mirror || !skipped_below || FlagSet(SCAN_ALL_FIRST)))
+	       && (parent_mirror || !skipped_below || FlagSet(SCAN_ALL_FIRST)
+		   || (target_is_local && create_target_dir)))
 	       {
 		  if(parent_mirror && !FlagSet(SCAN_ALL_FIRST) && SomethingLeftOut())
 		     parent_mirror->LeaveAlone(basename_ptr(target_relative_dir),0,0);

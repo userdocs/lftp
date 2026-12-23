@@ -1800,6 +1800,43 @@ static void test_empty_dirs_same()
    CHECK(run_lftp(SETTINGS "mirror -e --no-empty-dirs --only-existing --ignore-time file:src got"));
    CHECK(exists("got/a/f"));
    CHECK(!exists("got/a/stale"));
+
+   // all of the top directory is up to date
+   new_case("empty-dirs-same", "top");
+   make_dir("src");
+   make_file("src/f", "f");
+   make_dir("got");
+   make_file("got/f", "f");
+   make_file("got/stale", "stale");
+   CHECK(run_lftp(SETTINGS "mirror -e --no-empty-dirs --only-existing --ignore-time file:src got"));
+   CHECK(exists("got/f"));
+   CHECK(!exists("got/stale"));
+}
+
+// Everything is left out: no empty target is made.
+static void test_empty_dirs_all_filtered()
+{
+   new_case("empty-dirs-all-filtered", "");
+   make_dir("src");
+   make_dir("src/a");
+   make_file("src/a/long", "more than one byte");
+   CHECK(run_lftp(SETTINGS "mirror --no-empty-dirs --size-range=1-5 file:src got"));
+   CHECK(!exists("got"));
+}
+
+// What the patterns leave out of an SFTP listing is not missing either.
+static void test_empty_dirs_sftp(const char *flags, bool kept)
+{
+   new_case("empty-dirs-sftp", flags);
+   make_dir("got");
+   make_dir("got/sub");
+   make_file("got/sub/l", "mine");
+   xstring cmd;
+   cmd.vset(SETTINGS "set sftp:connect-program \"'", self_path, "' --mock-sftp links\"; "
+            "open sftp://test:pw@mock; mirror -e --no-empty-dirs ", flags, " tree got", NULL);
+   CHECK(run_lftp(cmd));
+   CHECK(exists("got/stale"));
+   CHECK(exists("got/sub/l") == kept);
 }
 
 // With --flat the names in a directory which is left out are not known.
@@ -1890,6 +1927,20 @@ static void test_flat_loop_same_name()
    CHECK(run_lftp(SETTINGS "mirror --flat --loop --parallel=3 file:src got"));
    CHECK(exists("got/x"));
    CHECK(said("not transferred, with --flat another file has this name"));
+}
+
+// The file which was not chosen is not taken for the one on the target.
+static void test_flat_loop_move()
+{
+   new_case("flat-loop-move", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_file("src/d/x", "x");
+   make_file("src/e/x", "another x");
+   CHECK(run_lftp(SETTINGS "mirror --flat --loop --only-missing --Remove-source-files --parallel=3 file:src got"));
+   CHECK(exists("got/x"));
+   CHECK(exists("src/d/x") != exists("src/e/x"));
 }
 
 // The second round would find the source empty: everything would be lost.
@@ -2262,8 +2313,12 @@ int main(int argc, char **argv)
       }
    }
    test_empty_dirs_same();
+   test_empty_dirs_all_filtered();
+   test_empty_dirs_sftp("-x ^sub/l$", true);
+   test_empty_dirs_sftp("-x ^sub/l$ --delete-excluded", false);
    test_flat_loop("");
    test_flat_loop_same_name();
+   test_flat_loop_move();
    test_loop_move_delete("--Remove-source-files");
    test_loop_move_delete("--Remove-source-dirs");
    test_loop_move_delete("--Move");
