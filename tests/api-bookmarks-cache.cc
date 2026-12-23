@@ -292,6 +292,22 @@ static void test_alias_redaction()
    { "open -u alice,pa ss host", "***", "ss", 0, 0 },
    { "connect -u alice,pa ss host", "***", "ss", 0, 0 },
    { "open -p 21 host other", "***", "other", 0, 0 },
+   // a tab or several spaces split the password too
+   { "get ftp://u:12\t34@h/x", "***", "34", 0, 0 },
+   { "get ftp://u:1 2 3@h/x", "***", "2 3", 0, 0 },
+   // -u "user with space,password": the positional argument holds the password
+   { "open -u my user,pw", "***", "pw", 0, 0 },
+   { "connect -u my user,pw", "***", "pw", 0, 0 },
+   // the closure of a setting name
+   { "set net:limit-rate/u:pw@h 5", "set net:limit-rate/u:***@h 5", "pw", 0, 0 },
+   { "set net:limit-rate/ftp://u:pw@h 5", "set net:limit-rate/ftp://u:***@h 5", "pw", 0, 0 },
+   { "set net:limit-rate/u:12 34@h", "***", "34", 0, 0 },
+   { "set net:limit-rate/u: pw@h 5", "***", "pw", 0, 0 },
+   { "set net:limit-rate/ftp.example.com 5", "set net:limit-rate/ftp.example.com 5", 0, 0, 0 },
+   // a name that is no setting
+   { "set u:pw@h 5", "set *** ***", "pw", 0, 0 },
+   { "set ftp://u:pw@h/x", "set ***", "pw", 0, 0 },
+   { "set u:12 34@h", "***", "34", 0, 0 },
    };
 
    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

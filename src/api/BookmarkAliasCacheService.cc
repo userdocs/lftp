@@ -277,13 +277,14 @@ void redact_open_args(TokList &t, bool &fail)
 {
    int n = t.count();
    // open takes one site. A second positional argument can be the rest of a
-   // password split by a space. "-u alice,pa ss" without a site is not seen:
-   // "ss" cannot be told from a host name.
+   // password split by a space, and one with ',' the password of -u "my user,pw".
+   // Not seen without a site: "-u alice,pa ss", "--password pa ss" and
+   // "--password=pa ss" show "ss", which cannot be told from a host name.
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
       if(s[0] != '-') {
-         if(++positional > 1) {
+         if(++positional > 1 || strchr(s, ',')) {
             fail = true;
             return;
          }
@@ -351,6 +352,17 @@ void redact_set_args(TokList &t, bool &fail)
       fail = true;
       return;
    }
+   const char *slash = strchr(name, '/');
+   if(!type) {
+      // a plain unknown name stays readable; anything more can hold a login
+      if(slash || strchr(name, '@'))
+         t[1]->out.set("***");
+   } else if(slash) {
+      xstring closure;
+      redact_alias_token(slash + 1, closure, fail);
+      t[1]->out.nset(name, static_cast<int>(slash + 1 - name));
+      t[1]->out.append(closure);
+   }
    for(int i = 2; i < n && !fail; i++) {
       if(secret) {
          t[i]->out.set("***");
@@ -392,9 +404,18 @@ void redact_alias_value(const char *value, xstring &out)
    bool fail = false;
    int n = t.count();
    // A password split by a space: ':' in one argument, '@' in a later one.
-   // The first argument of set is the setting name, which has its own ':'.
+   // A setting name has its own ':', so for set only its closure counts.
    bool has_colon = false;
-   for(int i = strcasecmp(cmd, "set") ? 1 : 2; i < n; i++) {
+   int first = 1;
+   if(!strcasecmp(cmd, "set") && n > 1) {
+      const char *name = t[1]->text.get();
+      if(resolve_setting(name, 0)) {
+         const char *slash = strchr(name, '/');
+         has_colon = slash && strchr(slash + 1, ':');
+         first = 2;
+      }
+   }
+   for(int i = first; i < n; i++) {
       const char *s = t[i]->text.get();
       if(has_colon && strchr(s, '@')) {
          out.set("***");
