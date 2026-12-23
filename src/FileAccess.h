@@ -232,10 +232,11 @@ public:
    void RestrictRedirects(bool y=true) { restrict_redirects=y; }
    bool RedirectsRestricted() const { return restrict_redirects; }
    // For the API's clones. Only FISH reads them.
-   // MarkListEnd: the line that ends a listing carries a token of its own, new
-   // for each listing, so that no name in the listing can end it. The command
-   // line does the same unless fish:use-list-marker is off; the API's clones do
-   // it whatever that setting says.
+   // MarkListEnd: what ends a listing, a download or the output of "quote"
+   // carries a token of its own, new each time, so that neither a name nor the
+   // contents of a file can end it. The command line does the same unless
+   // fish:use-list-marker is off; the API's clones do it whatever that setting
+   // says.
    // RefuseLinks: the server is asked before a listing and before a chmod, and a
    // symbolic link is not listed (the reply is empty) and its mode not changed.
    // Both are copied by Clone(); LsCache keeps no listing made under RefuseLinks.

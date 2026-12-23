@@ -42,12 +42,16 @@
 // A server with a helper program of its own never sends the marker.
 #define NO_END_MARKER _("the listing ended without its end marker (for a server with a helper program of its own, " \
    "fish:use-list-marker off accepts it, but removes a protection)")
+#define NO_DATA_END_MARKER _("the data ended without its end marker (for a server with a helper program of its own, " \
+   "fish:use-list-marker off accepts it, but removes a protection)")
+// The output of "quote" cannot be asked for again, unlike the rest of a file.
+#define OUTPUT_CUT _("the connection ended before the command's output did")
 // How long a line "### 200" is, as such a program ends a listing.
 static const size_t PLAIN_END_LEN=8;
 
-// Whether a listing sent now ends with a token of its own. The API's clones
-// always ask for it, whatever the setting says.
-bool Fish::UsesListMarker() const
+// Whether a listing, a download or a "quote" sent now ends with a token of its
+// own. The API's clones always ask for it, whatever the setting says.
+bool Fish::UsesEndMarker() const
 {
    return mark_list_end || ResMgr::QueryBool("fish:use-list-marker",hostname);
 }
@@ -268,8 +272,9 @@ int Fish::Do()
 	 if(!RespQueueIsEmpty())
 	    break;
       }
-      // A listing with an end marker of its own is read with no reply ahead of it.
-      if((mode==LONG_LIST || mode==LIST) && !RespQueueIsEmpty() && UsesListMarker())
+      // A reply with an end marker of its own is read with no reply ahead of it.
+      if((mode==LONG_LIST || mode==LIST || mode==RETRIEVE || mode==QUOTE_CMD)
+      && !RespQueueIsEmpty() && UsesEndMarker())
 	 break;
       SendMethod();
       if(mode==LONG_LIST || mode==LIST || mode==QUOTE_CMD)
@@ -281,7 +286,7 @@ int Fish::Do()
       state=WAITING;
       m=MOVED;
    case WAITING:
-      if(RespQueueSize()==1 && mode==RETRIEVE)
+      if(RespQueueSize()==1 && mode==RETRIEVE && !data_ended)
       {
 	 state=FILE_RECV;
 	 m=MOVED;
@@ -300,11 +305,13 @@ int Fish::Do()
       }
       break;
    case FILE_RECV:
-      if(recv_buf->Size()>=rate_limit->BytesAllowedToGet())
-      {
-	 recv_buf->Suspend();
+   {
+      const bool limited=(recv_buf->Size()>=rate_limit->BytesAllowedToGet());
+      if(limited)
 	 Timeout(1000);
-      }
+      // The end marker has to get in, whatever the limit is.
+      if(limited && !(end_marker && recv_buf->Size()<=(int)end_marker.length()))
+	 recv_buf->Suspend();
       else if(recv_buf->Size()>=max_buf)
       {
 	 recv_buf->Suspend();
@@ -317,6 +324,7 @@ int Fish::Do()
 	    m=MOVED;
       }
       break;
+   }
    case FILE_SEND:
    case DONE:
       break;
@@ -334,7 +342,7 @@ void Fish::MoveConnectionHere(Fish *o)
    RespQueue.move_here(o->RespQueue);
    timeout_timer.Reset(o->timeout_timer);
    set_real_cwd(o->real_cwd);
-   list_marker.set(o->list_marker);   // goes with RespQueue
+   end_marker.set(o->end_marker);   // goes with RespQueue
    list_at_bol=o->list_at_bol;
    state=CONNECTED;
    o->Disconnect();
@@ -343,19 +351,49 @@ void Fish::MoveConnectionHere(Fish *o)
    ResumeInternal();
 }
 
+void Fish::HandleTimeout()
+{
+   timed_out=true;
+   super::HandleTimeout();
+}
+
+// A helper program ends its data with a plain "### 200" and waits for the next
+// command. That line is kept back as long as it is the last thing that arrived.
+bool Fish::HeldPlainEnd() const
+{
+   if(!end_marker || state!=FILE_RECV || (mode!=RETRIEVE && mode!=QUOTE_CMD) || !recv_buf)
+      return false;
+   const char *b;
+   int len;
+   recv_buf->Get(&b,&len);
+   if(!b || len<(int)PLAIN_END_LEN || memcmp(b+len-PLAIN_END_LEN,"### 200\n",PLAIN_END_LEN))
+      return false;
+   // it sends as many bytes as the file has
+   return mode==QUOTE_CMD || reply_size==NO_SIZE || real_pos+len-(off_t)PLAIN_END_LEN==reply_size;
+}
+
 void Fish::DisconnectLL()
 {
+   const bool plain_end=(timed_out && HeldPlainEnd());
+   const bool output_cut=(end_marker && mode==QUOTE_CMD && pos>0);
+   timed_out=false;
+   data_ended=false;
+   data_failed=false;
    super::DisconnectLL();
    // The end marker has not arrived: what was handed out is not the whole listing,
    // and a new one cannot go on where it stopped.
-   if(list_marker && (mode==LONG_LIST || mode==LIST) && pos>0)
+   if(end_marker && (mode==LONG_LIST || mode==LIST) && pos>0)
    {
       if(mark_list_end)
 	 SetError(FATAL,"the connection ended before the listing did");
       else if(!Error())
 	 ListingCutShort(0);
    }
-   list_marker.set(0);
+   if(plain_end)
+      SetError(FATAL,NO_DATA_END_MARKER);
+   else if(output_cut && !Error())
+      SetError(FATAL,OUTPUT_CUT);
+   end_marker.set(0);
    EmptyRespQueue();
    EmptyPathQueue();
    state=DISCONNECTED;
@@ -372,6 +410,8 @@ void Fish::Init()
    list_at_bol=true;
    listing_cut=LISTING_NOT_CUT;
    encode_file=true;
+   data_ended=data_failed=data_partial=timed_out=false;
+   reply_size=known_size=NO_SIZE;
 }
 
 Fish::Fish() : SSH_Access("FISH:")
@@ -420,6 +460,8 @@ void Fish::Close()
    encode_file=true;
    super::Close();
    listing_cut=LISTING_NOT_CUT;	// after the Disconnect() above, which may set it
+   data_ended=data_failed=false;
+   reply_size=known_size=NO_SIZE;
 }
 
 void Fish::Send(const char *format,...)
@@ -721,27 +763,7 @@ void Fish::SendMethod()
       SendList("ls -a",e);
       break;
    case RETRIEVE:
-      if(pos>0)
-      {
-	 int bs=0x1000;
-	 real_pos=pos-pos%bs;
-	 // non-standard extension
-	 Send("#RETRP %lld %s\n"
-	      "ls -lLd %s; "
-	      "echo '### 100'; "
-	      "dd ibs=%d skip=%lld if=%s 2>/dev/null; "
-	      "echo '### 200'\n",
-	    (long long)real_pos,e,e,bs,(long long)real_pos/bs,e);
-      }
-      else
-      {
-	 Send("#RETR %s\n"
-	   "ls -lLd %s; "
-	   "echo '### 100'; cat %s; echo '### 200'\n",e,e,e);
-	 real_pos=0;
-      }
-      PushExpect(EXPECT_RETR_INFO);
-      PushExpect(EXPECT_RETR);
+      SendRetrieve(e);
       break;
    case STORE:
       if(entity_size<0)
@@ -826,12 +848,18 @@ void Fish::SendMethod()
       SendTargetCommand("SYMLINK","ln -s",e,e1);
       break;
    case QUOTE_CMD:
+   {
       // non-standard extension
+      data_ended=data_failed=false;
+      const bool marked=UsesEndMarker();
+      if(marked)
+	 MakeEndMarker();
       Send("#EXEC %s\n"
-	   "%s; echo '### 200'\n",e,file.get());
+	   "%s; echo '%s'\n",e,file.get(),marked?end_marker.get():"### 200");
       PushExpect(EXPECT_QUOTE);
       real_pos=0;
       break;
+   }
    case MP_LIST:
       SetError(NOT_SUPP);
       break;
@@ -839,6 +867,50 @@ void Fish::SendMethod()
    case CLOSED:
       abort();
    }
+}
+
+// Sends the command which answers with the file, from the block in which the
+// offset `pos` is.
+void Fish::SendRetrieve(const char *e)
+{
+   const int bs=0x1000;
+   xstring comment,data;
+   real_pos=(pos>0?pos-pos%bs:0);
+   if(pos>0)
+   {
+      comment.setf("#RETRP %lld %s",(long long)real_pos,e);
+      // non-standard extension
+      data.setf("dd ibs=%d skip=%lld if=%s",bs,(long long)real_pos/bs,e);
+   }
+   else
+   {
+      comment.setf("#RETR %s",e);
+      data.setf("cat %s",e);
+   }
+   data_ended=data_failed=false;
+   data_partial=(pos>0 || limit!=FILE_END);
+   reply_size=NO_SIZE;
+   if(entity_size>known_size)
+      known_size=entity_size;
+   if(!UsesEndMarker())
+   {
+      Send("%s\n"
+	   "ls -lLd %s; echo '### 100'; %s%s; echo '### 200'\n",
+	   comment.get(),e,data.get(),pos>0?" 2>/dev/null":"");
+   }
+   else
+   {
+      // Whatever else the command prints would be taken for a part of the file:
+      // its status says that it failed, and the reason follows the data. The
+      // braces keep the shell quiet about a command which is killed.
+      MakeEndMarker();
+      Send("%s\n"
+	   "ls -lLd %s; echo '### 100'; { %s; } 2>/dev/null"
+	   " || { echo '%s failed'; head -c 1 %s >/dev/null; }; echo '%s'\n",
+	   comment.get(),e,data.get(),end_marker.get(),e,end_marker.get());
+   }
+   PushExpect(EXPECT_RETR_INFO);
+   PushExpect(EXPECT_RETR);
 }
 
 // Sends "command e e1", which makes or replaces `file1`; e and e1 are encoded.
@@ -895,15 +967,15 @@ void Fish::SendList(const char *ls,const char *e)
    }
    // Without a marker of its own nothing is waiting for one here: a marked
    // listing that is still being drained keeps its own.
-   const bool marked=UsesListMarker();
+   const bool marked=UsesEndMarker();
    if(marked)
    {
       list_at_bol=true;
       list_tail.set("");
-      MakeListMarker();
+      MakeEndMarker();
    }
    Send("#LIST %s\n"
-	"%s%s %s; echo '%s'\n",e,guard.get(),ls,e,marked?list_marker.get():"### 200");
+	"%s%s %s; echo '%s'\n",e,guard.get(),ls,e,marked?end_marker.get():"### 200");
    PushExpect(EXPECT_DIR);
    real_pos=0;
 }
@@ -911,7 +983,7 @@ void Fish::SendList(const char *ls,const char *e)
 // "### 200 " and 32 hex digits that nothing on the server can know beforehand:
 // lftp's random() (seeded with time and pid only) with the system's random
 // bytes, where there are any, on top.
-void Fish::MakeListMarker()
+void Fish::MakeEndMarker()
 {
    unsigned char token[16];
    random_init();
@@ -928,26 +1000,45 @@ void Fish::MakeListMarker()
       }
       close(fd);
    }
-   list_marker.set("### 200 ");
+   end_marker.set("### 200 ");
    for(unsigned i=0; i<sizeof(token); i++)
-      list_marker.appendf("%02x",token[i]);
+      end_marker.appendf("%02x",token[i]);
 }
 
-// How many bytes at the front of the buffer are certainly the listing: up to a line
-// that is the end marker (then *full) or may become it when more has arrived.
-int Fish::ListDataSize(const char *b,int len,bool *full) const
+// How many bytes at the front of the buffer are certainly data: up to where the
+// end marker is (then *full) or may be when more has arrived. A listing is made
+// of lines, so only a whole line ends it; a file and the output of "quote" can
+// end anywhere.
+int Fish::MarkedDataSize(const char *b,int len,bool *full) const
 {
    *full=false;
-   const int mark_len=list_marker.length();
+   const int mark_len=end_marker.length();
    const char *p=b;
    const char *const end=b+len;
+   if(mode==RETRIEVE || mode==QUOTE_CMD)
+   {
+      while((p=(const char*)memchr(p,'#',end-p))!=0)
+      {
+	 const int have=end-p;
+	 if(!memcmp(p,end_marker,have<mark_len?have:mark_len))
+	 {
+	    *full=(have>=mark_len);
+	    return p-b;
+	 }
+	 // what may be the end line of a helper program, see HeldPlainEnd()
+	 if(have==(int)PLAIN_END_LEN && !memcmp(p,"### 200\n",PLAIN_END_LEN))
+	    return p-b;
+	 p++;
+      }
+      return len;
+   }
    bool bol=list_at_bol;
    while(p<end)
    {
       if(bol)
       {
 	 const int have=end-p;
-	 if(!memcmp(p,list_marker,have<mark_len?have:mark_len)
+	 if(!memcmp(p,end_marker,have<mark_len?have:mark_len)
 	 && (have<=mark_len || p[mark_len]=='\n'))
 	 {
 	    *full=(have>mark_len);
@@ -988,7 +1079,7 @@ int Fish::HandleReplies()
 	    const bool listing=(mode==LONG_LIST || mode==LIST);
 	    if(listing && mark_list_end)
 	       SetError(FATAL,e);
-	    else if(listing && list_marker && pos>0)
+	    else if(listing && end_marker && pos>0)
 	       ListingCutShort(e);
 	    else
 	       SetError(NO_FILE,e);
@@ -1001,6 +1092,9 @@ int Fish::HandleReplies()
 	 Disconnect();
 	 return MOVED;
       }
+      // Read() finds where a marked reply ends: what is here is data.
+      if(end_marker)
+	 return m;
       if(entity_size!=NO_SIZE && real_pos<entity_size)
 	 return m;
       if(entity_size==NO_SIZE)
@@ -1047,12 +1141,21 @@ int Fish::HandleReplies()
    recv_buf->Skip(s);
 
    int code=-1;
-   if(list_marker) {
-      // The reply being read is a listing with its own marker: every other line is
+   // The reply to the "ls" of a download comes before what the marker ends.
+   if(end_marker && !(!RespQueueIsEmpty() && RespQueue[0]==EXPECT_RETR_INFO)) {
+      // The reply being read ends with its own marker: every other line is
       // data, also one that looks like a reply code.
-      if(line.eq(list_marker.get())) {
+      if(line.eq(end_marker.get())) {
 	 code=200;
-	 list_marker.set(0);
+	 end_marker.set(0);
+      }
+      else if(data_ended && line.length()==end_marker.length()+7
+      && line.begins_with(end_marker) && line.ends_with(" failed")) {
+	 // why it failed follows
+	 LogRecv(4,line);
+	 data_failed=true;
+	 message.set(0);
+	 return m;
       }
    } else if(s>7 && !memcmp(line,"### ",4)) {
       if(sscanf(line+4,"%3d",&code)!=1)
@@ -1119,7 +1222,7 @@ int Fish::HandleReplies()
 	 long long size_ll;
 	 if(1==sscanf(message,"%lld",&size_ll))
 	 {
-	    entity_size=size_ll;
+	    entity_size=reply_size=size_ll;
 	    if(opt_size)
 	       *opt_size=entity_size;
 	 }
@@ -1134,7 +1237,7 @@ int Fish::HandleReplies()
 	 }
 	 if(fi->defined&fi->SIZE)
 	 {
-	    entity_size=fi->size;
+	    entity_size=reply_size=fi->size;
 	    if(opt_size)
 	       *opt_size=entity_size;
 	 }
@@ -1171,6 +1274,12 @@ int Fish::HandleReplies()
       break;
    }
    case EXPECT_RETR:
+      state=DONE;
+      if(data_ended)
+	 CheckDownloadEnd();
+      if(!Error())
+	 eof=true;
+      break;
    case EXPECT_DIR:
    case EXPECT_QUOTE:
       eof=true;
@@ -1204,6 +1313,35 @@ int Fish::HandleReplies()
 
    return m;
 }
+// The data of a download has ended, and real_pos says where in the file.
+void Fish::CheckDownloadEnd()
+{
+   if(data_failed)
+   {
+      xstring why;
+      why.set(_("the server could not read the whole file"));
+      if(message)
+	 why.vappend(": ",message.get(),NULL);
+      SetError(NO_ACCESS,why);
+      return;
+   }
+   if(reply_size!=NO_SIZE && real_pos<reply_size)
+   {
+      SetError(FATAL,xstring::format(_("only %lld of the %lld bytes of the file arrived"),
+	 (long long)real_pos,(long long)reply_size));
+      return;
+   }
+   // The rest of a file, or a piece of it, goes with what is already there.
+   if(!data_partial || known_size==NO_SIZE)
+      return;
+   off_t wanted=known_size;
+   if(limit!=FILE_END && limit<wanted)
+      wanted=limit;
+   if(reply_size!=NO_SIZE && reply_size<wanted)
+      SetError(FATAL,xstring::format(_("the file is shorter than it was: %lld bytes, %lld before"),
+	 (long long)reply_size,(long long)known_size));
+}
+
 void Fish::PushExpect(expect_t e)
 {
    RespQueue.push(e);
@@ -1276,19 +1414,15 @@ int Fish::Read(Buffer *buf,int size)
       }
       if(size1==0)
 	 return DO_AGAIN;
-      if(entity_size!=NO_SIZE && real_pos<entity_size)
-      {
-	 if(real_pos+size1>entity_size)
-	    size1=entity_size-real_pos;
-      }
-      else if(list_marker)
+      if(end_marker)
       {
 	 bool full;
-	 size1=ListDataSize(buf1,size1,&full);
+	 size1=MarkedDataSize(buf1,size1,&full);
 	 if(size1==0)
 	 {
 	    if(full)
 	    {
+	       data_ended=true;
 	       state=WAITING;
 	       if(HandleReplies()==MOVED)
 		  current->Timeout(0);
@@ -1297,6 +1431,11 @@ int Fish::Read(Buffer *buf,int size)
 	       Disconnect();
 	    return DO_AGAIN;
 	 }
+      }
+      else if(entity_size!=NO_SIZE && real_pos<entity_size)
+      {
+	 if(real_pos+size1>entity_size)
+	    size1=entity_size-real_pos;
       }
       else
       {
@@ -1345,7 +1484,7 @@ int Fish::Read(Buffer *buf,int size)
       if(size>size1)
 	 size=size1;
       const bool ends_line=(size>0 && buf1[size-1]=='\n');   // before the buffers move
-      if(list_marker && size>0)
+      if(end_marker && size>0 && (mode==LIST || mode==LONG_LIST))
       {
 	 // one byte more than the plain end line: it must start a line
 	 const size_t keep=PLAIN_END_LEN+1;

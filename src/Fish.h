@@ -45,8 +45,10 @@ class Fish : public SSH_Access
    void	 Send(const char *format,...) PRINTF_LIKE(2,3);
    void	 SendMethod();
    void	 SendArrayInfoRequests();
+   void	 SendRetrieve(const char *e);
 
    void DisconnectLL();
+   void HandleTimeout();
    int IsConnected() const
       {
 	 if(state==DISCONNECTED)
@@ -97,14 +99,24 @@ class Fish : public SSH_Access
    xstring line;
    xstring message;
 
-   // The line that ends the listing whose reply is next in RespQueue, when it has
-   // a token of its own (see UsesListMarker); null otherwise. It belongs to the
-   // connection, like RespQueue.
-   xstring list_marker;
+   // What ends a listing, a download or the output of "quote" whose reply is in
+   // RespQueue, when it has a token of its own (see UsesEndMarker); null
+   // otherwise. It belongs to the connection, like RespQueue.
+   xstring end_marker;
    bool list_at_bol;	// the listing data handed out so far ends a line
    xstring list_tail;	// the last bytes of the listing data handed out
    listing_cut_t listing_cut;
    void ListingCutShort(const char *said);
+
+   // The data of a marked reply has been handed out; its last lines are read.
+   bool data_ended;
+   bool data_failed;	// the server's command said that it failed
+   bool data_partial;	// the download does not ask for the whole file
+   bool timed_out;	// the disconnect under way is a timeout
+   off_t reply_size;	// the size of the file in the reply to this download
+   off_t known_size;	// the largest one told before it was sent, since Open()
+   bool HeldPlainEnd() const;
+   void CheckDownloadEnd();
    // fish:charset when it is not lftp's own charset, else 0.
    const char *SendCharset() const;
    // Sets the translation of send_buf and recv_buf to it.
@@ -120,10 +132,10 @@ class Fish : public SSH_Access
    bool RefuseUnheldNames();
    void SendList(const char *ls,const char *e);
    void SendTargetCommand(const char *name,const char *command,const char *e,const char *e1);
-   void MakeListMarker();
-   int ListDataSize(const char *b,int len,bool *full) const;
-   // A listing sent with a marker is whole only when that marker has arrived.
-   bool UsesListMarker() const;
+   void MakeEndMarker();
+   int MarkedDataSize(const char *b,int len,bool *full) const;
+   // A reply with a marker is whole only when that marker has arrived.
+   bool UsesEndMarker() const;
 
    bool	 eof;
    bool	 encode_file;

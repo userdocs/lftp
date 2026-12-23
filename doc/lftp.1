@@ -1705,20 +1705,27 @@ that but it has to reconnect. Set it to /bin/bash for such systems if
 bash is installed.
 .TP
 .BR fish:use-list-marker \ (boolean)
-when true (default), lftp ends each directory listing with a line that holds a
-random token, so that no file name can look like the end of the listing. A
-listing that does not come to that line is never used. This differs from
-earlier versions, and from the setting turned off, where a listing that a
-timeout, a lost connection or another session taking over the connection has
-interrupted goes on where it stopped: here it is asked for again from its
-start, at most three times, and then fails. `ls' has printed a part of it by
-then and fails at once. A wildcard stops at such a listing with an error, and
-`glob' and `mrm' do not run their command. Turn the setting off only for a
-server which answers with a helper program of its own that does not send the
-line: every listing fails there, at the latest after net:timeout. With the
-setting off, ``### '' anywhere in a listing ends it. Whoever can create files
-on the server can then cut a listing short, and `mirror \-e' deletes local
-files which the listing no longer shows.
+when true (default), lftp ends each directory listing, each download and the
+output of `quote' with a random token, so that neither a file name nor what is
+in a file can look like the end. A listing that does not come to its end is
+never used. This differs from earlier versions, and from the setting turned
+off, where a listing that a timeout, a lost connection or another session
+taking over the connection has interrupted goes on where it stopped: here it is
+asked for again from its start, at most three times, and then fails. `ls' has
+printed a part of it by then and fails at once. A wildcard stops at such a
+listing with an error, and `glob' and `mrm' do not run their command. A
+download is an error when fewer bytes arrive than the file has, or when the
+command which reads it on the server fails; after a lost connection it goes on
+where it stopped. The output of `quote' fails when the connection is lost after
+a part of it has arrived. Turn the setting off only for a server which answers
+with a helper program of its own that does not send the token: every listing,
+download and `quote' fails there, at the latest after net:timeout. With the
+setting off, ``### '' anywhere in a listing or in the output of `quote' ends
+it, and so it does in a file which has grown longer than `ls' said; a download
+which the server cuts short can end with other contents than the file and
+without an error. Whoever can create or write files on the server can then cut
+a listing short, and `mirror \-e' deletes local files which the listing no
+longer shows.
 .TP
 .BR ftp:acct \ (string)
 Send this string in ACCT command after login. The result is ignored.
