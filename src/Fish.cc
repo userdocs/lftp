@@ -1356,7 +1356,17 @@ int Fish::Write(const void *buf,int size)
    }
    if(size<=0)
       return 0;
-   send_buf->Put((char*)buf,size);
+   // The data of a file is not translated to fish:charset: the server reads as
+   // many bytes as the local file has, and runs what comes after them.
+   if(send_buf->GetTranslator())
+   {
+      // unlike Put(), PutRaw() does not wake the buffer up
+      if(send_buf->Size()==0)
+	 current->Timeout(0);
+      send_buf->PutRaw((const char*)buf,size);
+   }
+   else
+      send_buf->Put((const char*)buf,size);
    TrySuccess();
    rate_limit->BytesPut(size);
    pos+=size;

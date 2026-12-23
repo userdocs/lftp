@@ -842,4 +842,45 @@ takeover() {
 takeover localhost "$n1"
 takeover LOCALHOST "$(sent CP932 "$n1")"
 
+# The data of a file is not translated to fish:charset: the server reads as many
+# bytes as the local file has, and runs what comes after them.
+# put_data <charset> <lftp commands after the upload>
+put_data() {
+   pre="set file:charset utf-8; set fish:charset $1; set net:timeout 10;"
+   run "put $dir/local/data -o up; $2"
+   pre=
+   worked
+   cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
+}
+
+case_name=data-growing
+fresh
+printf '¥¥¥¥¥¥¥¥\npwn-now\n' > "$dir/local/data"
+put_data GB18030 "ls"
+
+# many buffers full, each shorter after translation
+case_name=data-shrinking
+fresh
+i=0
+while [ $i -lt 4000 ]; do
+   echo "ポソ～ゼ $i"
+   i=$((i+1))
+done > "$dir/local/data"
+put_data CP932 "cls -1"
+
+# A lead byte at the end stayed in the translator, ahead of the next command: the
+# "#" of its comment line was none any more. (The character before it makes up
+# the length.)
+case_name=data-lone-lead-byte
+fresh
+mkdir "$dir/root/x;pwn-now"
+printf 'ก\343' > "$dir/local/data"
+# "cd" to a directory that has been listed sends nothing: the "#CWD" line of the
+# next command then has its name as it is.
+pre="set file:charset utf-8; set fish:charset GB18030; set net:timeout 10;"
+run "cd \"x;pwn-now\"; cls -1; cd ..; put $dir/local/data -o up; cd \"x;pwn-now\"; cls -1"
+pre=
+worked
+cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
+
 exit $failed
