@@ -48,6 +48,9 @@ class DummyNoProto : public DummyProto
 public:
    DummyNoProto(const char *p) : proto(p) {}
 
+   // why proto can not be used; temporary storage
+   static const char *Message(const char *proto);
+
    const char *GetProto() const;
    FileAccess *Clone() const;
    const char *StrError(int err);

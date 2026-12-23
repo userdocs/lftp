@@ -539,4 +539,218 @@ ok
 grep redirection "$c/out" >/dev/null && grep '^x$' "$c/out" >/dev/null ||
    { bad "no redirect, or the next command did not run:"; cat "$c/out"; }
 
+# A bookmark which is no URL (a plain path, a host name) or which leads back to
+# itself can not be followed from "bm:": that used to end in a crash or never.
+# try <commands>: like run, but a command which never ends is stopped.
+try() {
+   (cd "$w" && timeout 20 "$lftp" -c "$1") > "$c/out" 2>&1
+   status=$?
+}
+# refused <commands> [<message>]: it must fail, and say why.
+refused() {
+   try "$1"
+   message=${2:-"bm - no such bookmark, or it does not lead to a URL"}
+   if [ "$status" != 1 ] || ! grep -F -- "$message" "$c/out" >/dev/null; then
+      bad "'$1': status $status"
+      head -n 5 "$c/out"
+   fi
+}
+
+new_case bookmark-path
+file "$s/x" site
+file "$w/x" local
+run "bookmark add p $s"
+ok
+refused "cat bm:p/x"
+refused "cat bm:p"
+refused "cat bm://p/x"
+refused "cat bm:p//x"
+refused "get bm:p/x -o g"
+refused "get bm:p"
+refused "pget bm:p/x"
+refused "get1 bm:p"
+refused "put x -o bm:p/y"
+refused "mirror bm:p m"
+refused "mirror bm:p/x m"
+refused "mirror -R . bm:p"
+refused "open bm:p"
+refused "open bm:p/~"
+refused "cd bm:p"
+refused "cd bm:p/x"
+refused "mkdir bm:p/y"
+refused "rm bm:p/x"
+refused "du bm:p"
+refused "find bm:p/x"
+refused "mget bm:p/*" "no files found"
+absent "$w/g"
+absent "$w/bm:p"
+absent "$s/y"
+has "$s/x" site
+
+# The commands which report nothing here must end, too.
+for command in "ls bm:p" "renlist bm:p" "glob echo bm:p/*"; do
+   try "$command"
+   [ "$status" -le 1 ] || bad "'$command': status $status"
+done
+
+new_case bookmark-loop
+run "bookmark add self bm:self; bookmark add a bm:b; bookmark add b bm:a; \
+   bookmark add host example.invalid; bookmark add lost bm:nosuch; \
+   bookmark add deep bm:deep/sub"
+ok
+for name in self a host lost deep; do
+   refused "cat bm:$name/x"
+   refused "cd bm:$name"
+   refused "set ftp:proxy bm:$name" "Proxy protocol unsupported"
+done
+refused "open self"
+refused "open a"
+
+# Bookmarks which do lead to a URL are followed, one after the other.
+new_case bookmark-chain
+file "$s/x" site
+run "bookmark add one file:$s; bookmark add two bm:one; \
+   bookmark add three bm:two; cat bm:three/x; \
+   open file:$s; slot s; bookmark add four slot:s; cat bm:four/x"
+ok
+printed "site
+site"
+
+# A URL without a path names no file, which is an error and no crash.
+new_case url-no-path
+file "$r/f" r1
+refused "cat nosuch://h" "file name missed in URL"
+refused "get nosuch://h" "file name missed in URL"
+refused "pget nosuch://h" "file name missed in URL"
+refused "cat nosuch://u:hidden@h" "file name missed in URL"
+! grep hidden "$c/out" >/dev/null || bad "the password is shown"
+try "open file:$r; cd file://localhost; pwd"
+ok
+printed "file:$HOME"
+
+# "~" and "~user" which a server or a local directory lists are file names.
+# Only what the user types is a home directory.
+tilde_case() {
+   new_case "$1"
+   file "$HOME/kept" home
+}
+home_untouched() {
+   has "$HOME/kept" home
+   absent "$HOME/~"
+   absent "$HOME/~root"
+   absent "$HOME/~x"
+}
+tilde_names() { # <directory>
+   file "$1/~" t1
+   file "$1/~root" t2
+   file "$1/~x" t3
+}
+has_tilde_names() { # <directory>
+   has "$1/~" t1
+   has "$1/~root" t2
+   has "$1/~x" t3
+}
+
+tilde_case tilde-mget
+tilde_names "$r"
+run "open file:$r; mget *"
+ok
+has_tilde_names "$w"
+home_untouched
+
+tilde_case tilde-get
+tilde_names "$r"
+run "open file:$r; get ./~; pget ./~x; glob get ./~r*"
+ok
+has_tilde_names "$w"
+home_untouched
+
+tilde_case tilde-get1
+tilde_names "$r"
+run "open file:$r; get1 ./~; glob get1 ./~r*; get1 ./~x -o ./"
+ok
+has_tilde_names "$w"
+home_untouched
+
+# the same names from a directory, into a directory and into a URL
+tilde_case tilde-target-dir
+tilde_names "$r/d"
+mkdir "$w/got" "$w/one" "$s/one"
+run "open file:$r; mget d/*; mget -O got d/*; mget -O file:$s d/*; \
+   get1 d/~root -o file:$s/one/; get d/~ -o one"
+ok
+has_tilde_names "$w"
+has_tilde_names "$w/got"
+has_tilde_names "$s"
+has "$w/one/~" t1
+has "$s/one/~root" t2
+home_untouched
+
+tilde_case tilde-mput
+tilde_names "$w"
+run "open file:$r; mput *"
+ok
+has_tilde_names "$r"
+home_untouched
+
+tilde_case tilde-put
+tilde_names "$w"
+mkdir "$r/up"
+run "open file:$r; put ./~; put ./~root; put ./~x; mput -O up ./~*; \
+   mput -O file:$s ./~*"
+ok
+has_tilde_names "$r"
+has_tilde_names "$r/up"
+has_tilde_names "$s"
+home_untouched
+
+# The commands which mirror writes for a later run name the target by its URL,
+# to which a name is appended. The server is a FISH one made of the local shell.
+tilde_case tilde-script
+tilde_names "$w/in"
+cat > "$c/server" <<'END'
+{
+   echo 'echo FISH:'
+   cat
+} | sh
+END
+fish="set net:max-retries 1; set fish:connect-program 'sh $c/server'"
+run "$fish; open fish://server; cd $r; mirror -R --script=$c/script in ."
+ok
+run "$fish; source $c/script"
+ok
+has_tilde_names "$r"
+home_untouched
+
+# mirror, of files and of a directory with such a name
+tilde_case tilde-mirror
+tilde_names "$r"
+file "$r/~d/f" r4
+run "open file:$r; mirror . m; mirror"
+ok
+has_tilde_names "$w/m"
+has_tilde_names "$w"
+has "$w/m/~d/f" r4
+has "$w/~d/f" r4
+home_untouched
+run "open file:$s; mirror -R m ."
+ok
+has_tilde_names "$s"
+has "$s/~d/f" r4
+home_untouched
+
+# What the user types still names the home directory.
+tilde_case tilde-typed
+file "$r/a" r1
+file "$w/local" l1
+run "open file:$r; get a -o ~/typed; get a -o ~; get1 a -o ~/typed1; \
+   mget -O ~ a; put ~/kept; put local -o ~/uploaded"
+ok
+has "$HOME/typed" r1
+has "$HOME/typed1" r1
+has "$HOME/a" r1
+has "$r/kept" home
+has "$HOME/uploaded" l1
+has "$HOME/kept" home
+
 exit $failed

@@ -36,7 +36,8 @@ public:
 
    ParsedURL() {}
    ParsedURL(const char *url,bool proto_required=false,bool use_rfc1738=true,bool local_aliases=true);
-   void parse(const char *url,bool proto_required=false,bool use_rfc1738=true,bool local_aliases=true);
+   // `followed' counts the bookmarks which led to url.
+   void parse(const char *url,bool proto_required=false,bool use_rfc1738=true,bool local_aliases=true,int followed=0);
    ~ParsedURL();
 
    xstring& CombineTo(xstring &buf,const char *home=0,bool use_rfc1738=true) const;

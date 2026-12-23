@@ -862,6 +862,8 @@ FileAccess *FileAccess::New(const char *proto,const char *host,const char *port)
       const FA *session=ConnectionSlot::FindSession(host);
       return session?session->Clone():0;
    }
+   if(!strcmp(proto,"bm"))
+      return 0;	  // no protocol, so there is no module to look for
 
    FA *session=Protocol::NewSession(proto);
    if(!session)

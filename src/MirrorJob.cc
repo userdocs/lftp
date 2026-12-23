@@ -37,6 +37,7 @@
 #include "plural.h"
 #include "FindJob.h"
 #include "url.h"
+#include "DummyProto.h"
 #include "CopyJob.h"
 #include "pgetJob.h"
 #include "log.h"
@@ -3190,8 +3191,7 @@ CMD(mirror)
 	 source_session=FileAccess::New(&source_url);
 	 if(!source_session)
 	 {
-	    eprintf("%s: %s%s\n",args->a0(),source_url.proto.get(),
-		     _(" - not supported protocol"));
+	    eprintf("%s: %s\n",args->a0(),DummyNoProto::Message(source_url.proto));
 	    goto no_job;
 	 }
 	 source_dir=alloca_strdup(source_url.path);
@@ -3212,8 +3212,7 @@ CMD(mirror)
 	    target_session=FileAccess::New(&target_url);
 	    if(!target_session)
 	    {
-	       eprintf("%s: %s%s\n",args->a0(),target_url.proto.get(),
-			_(" - not supported protocol"));
+	       eprintf("%s: %s\n",args->a0(),DummyNoProto::Message(target_url.proto));
 	       goto no_job;
 	    }
 	    target_dir=alloca_strdup(target_url.path);

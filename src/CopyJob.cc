@@ -131,8 +131,8 @@ int CopyJob::AcceptSig(int sig)
 void CopyJob::SetDispName()
 {
    ParsedURL url(name,true);
-   if(url.proto)
-      dispname.set(url.path);
+   if(url.proto)	// never the whole URL, which may hold a password
+      dispname.set(url.path?url.path.get():"");
    else
       dispname.set(name);
 }

@@ -180,6 +180,8 @@ const char *output_file_name(const char *src,const char *dst,bool dst_local,
       while(*base=='/')
 	 base++;
    }
+   // The name is the source's: "~x" is no home directory there.
+   base=alloca_strdup(listing_name(base));
    const char *dir=dst?dst:dst_base;
    if(!dir || !dir[0])
       base=non_url_name(base);	// there is no directory to prevent a URL

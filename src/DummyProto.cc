@@ -61,7 +61,14 @@ const char *DummyNoProto::GetProto() const { return proto; }
 FileAccess *DummyNoProto::Clone() const { return new DummyNoProto(proto); }
 const char *DummyNoProto::StrError(int)
 {
+   return Message(proto);
+}
+const char *DummyNoProto::Message(const char *proto)
+{
+   // "bm" remains only when the bookmark could not be followed (ParsedURL).
+   if(!strcmp(proto,"bm"))
+      return _("bm - no such bookmark, or it does not lead to a URL");
    static xstring str;
-   str.vset(proto.get(),_(" - not supported protocol"),NULL);
+   str.vset(proto,_(" - not supported protocol"),NULL);
    return str;
 }

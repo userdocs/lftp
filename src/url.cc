@@ -43,6 +43,9 @@
 static bool valid_slot(const char *s);
 static bool valid_bm(const char *s);
 
+// More bookmarks which name each other than this are taken for a loop.
+static const int max_bookmarks_followed=16;
+
 // bm:// and slot:// also select a local bookmark or slot.
 static bool is_alias_scheme(const char *s,size_t len)
 {
@@ -59,7 +62,7 @@ ParsedURL::~ParsedURL()
 
 // local_aliases=false is for text that came from a server: bm: and slot: then
 // name nothing local and are parsed like any other text.
-void ParsedURL::parse(const char *url,bool proto_required,bool use_rfc1738,bool local_aliases)
+void ParsedURL::parse(const char *url,bool proto_required,bool use_rfc1738,bool local_aliases,int followed)
 {
    orig_url.set(url);
    xstring_c connect;
@@ -223,11 +226,19 @@ decode:
    }
    else if(!xstrcmp(proto,"bm"))
    {
-      const char *bm=lftp_bookmarks.Lookup(host);
-      if(!bm || !bm[0])
+      // a copy, as another look-up can read the bookmarks anew
+      xstring_c bm(lftp_bookmarks.Lookup(host));
+      // Only a bookmark which is a URL itself can be followed, and not for
+      // ever. "bm" stays as the protocol otherwise, and using it is an error.
+      if(!bm || !bm[0] || !url::path_index(bm) || followed>=max_bookmarks_followed)
+      {
+	 // not null: a command with such a URL must not take it for a file name
+	 if(!path && host && host[0])
+	    path.set("");
 	 return;
+      }
       const char *new_url=0;
-      xstring u(bm);
+      xstring u(bm.get());
       if(orig_url)
       {
 	 const char *new_path=orig_url+url::path_index(orig_url);
@@ -245,7 +256,7 @@ decode:
       }
       else
 	 new_url=url_file(bm,path+(path && path[0]=='/'));
-      parse(new_url,proto_required,use_rfc1738,true);
+      parse(new_url,proto_required,use_rfc1738,true,followed+1);
    }
 }
 

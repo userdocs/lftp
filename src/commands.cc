@@ -602,8 +602,10 @@ Job *CmdExec::builtin_cd()
       Delete(new_session);
       if(!same_site)
 	 return builtin_open();
-      url=dir;
-      dir=alloca_strdup(u.path);
+      // A URL without a path names the home directory.
+      if(u.path)
+	 url=dir;
+      dir=u.path?alloca_strdup(u.path):"~";
       dir_needs_slash=url::dir_needs_trailing_slash(u.proto);
    }
    else
@@ -1043,8 +1045,7 @@ Job *CmdExec::builtin_open()
 	    FileAccess *new_session=FileAccess::New(uc.proto,host,port);
 	    if(!new_session)
 	    {
-	       eprintf("%s: %s%s\n",op,uc.proto.get(),
-			_(" - not supported protocol"));
+	       eprintf("%s: %s\n",op,DummyNoProto::Message(uc.proto));
 	       return 0;
 	    }
 
@@ -2287,8 +2288,7 @@ CMD(user)
       }
       else
       {
-	 eprintf("%s: %s%s\n",args->a0(),u.proto.get(),
-		  _(" - not supported protocol"));
+	 eprintf("%s: %s\n",args->a0(),DummyNoProto::Message(u.proto));
 	 return 0;
       }
    }
@@ -3503,8 +3503,9 @@ CMD(get1)
    bool auto_rename=false;
    if(dst==0 || dst[0]==0)
    {
-      // "file:x" of "./file:x" must not become a URL.
-      dst=alloca_strdup(non_url_name(basename_ptr(src)));
+      // "file:x" of "./file:x" must not become a URL, nor "~" of "./~" the
+      // home directory.
+      dst=alloca_strdup(non_url_name(listing_name(basename_ptr(src))));
       auto_rename=true;
    }
    else
@@ -3514,6 +3515,8 @@ CMD(get1)
 	 const char *bn=basename_ptr(src);
 	 if(bn[0]!='/')
 	 {
+	    // after the root of a URL "~x" would be a home directory
+	    bn=listing_name(bn);
 	    dst=xstring::get_tmp(dst).append(bn);
 	    auto_rename=true;
 	 }
