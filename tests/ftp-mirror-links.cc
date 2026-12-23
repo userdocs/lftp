@@ -2108,6 +2108,41 @@ static void test_sftp_nested_mode(const char *flags)
       fprintf(stderr, "%s", log.get());
 }
 
+// What the SFTP server was asked for: "mode" is the tree of the mock server.
+static void sftp_log_of(const char *mode, const char *commands, xstring &log)
+{
+   xstring log_path, cmd;
+   log_path.set(in_work("sftp.log"));
+   cmd.vset(SETTINGS "set sftp:connect-program \"'", self_path, "' --mock-sftp '", mode, ",", log_path.get(),
+            "'\"; open sftp://test:pw@mock; ", commands, NULL);
+   run_lftp(cmd);
+   read_file("sftp.log", log);
+}
+
+// An excluded name with a slash is no more an entry of the listing than another one.
+static void test_sftp_excluded_outside()
+{
+   new_case("sftp-excluded-outside", "");
+   make_dir("src");
+   make_file("src/new", "new");
+   xstring log;
+   sftp_log_of("hostile", "mirror -R -e --delete-excluded -x evil src .", log);
+   CHECK(strstr(log, "new") != 0);
+   CHECK(!strstr(log, "evil"));
+}
+
+// The patterns hold for a cached listing too.
+static void test_sftp_cached_excluded()
+{
+   new_case("sftp-cached-excluded", "");
+   make_dir("src");
+   make_file("src/new", "new");
+   xstring log;
+   sftp_log_of("links", "set cache:enable yes; mirror tree copy; mirror -R -e --use-cache -x ^stale$ -X sub/ src tree", log);
+   CHECK(strstr(log, "new") != 0);
+   CHECK(!strstr(log, "REMOVE"));
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -2333,6 +2368,8 @@ int main(int argc, char **argv)
    test_chmod_nested_link("-e --scan-all-first");
    test_chmod_nested_link("-e -L --scan-all-first");
    test_sftp_nested_mode("--scan-all-first");
+   test_sftp_excluded_outside();
+   test_sftp_cached_excluded();
 
    const pid_t rm = fork();
    if(rm == 0) {

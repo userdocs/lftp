@@ -934,7 +934,7 @@ bool MirrorJob::SkipsLinkedDirs() const
 // The listing of the target shows what is a link in it. Another look is needed
 // where the target is listed only after its directories have been entered
 // (--depth-first), and where that listing does not show all links: -L follows
-// them, and SFTP leaves excluded entries out. The listing of an HTTP server never shows
+// them. SFTP is always asked as well. The listing of an HTTP server never shows
 // one; that of a proxy for FTP (hftp) can.
 bool MirrorJob::NeedLinkList() const
 {

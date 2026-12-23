@@ -2341,13 +2341,15 @@ int SFtpListInfo::Do()
 	 return MOVED;
       }
       FileAccess::cache->Add(session,"",FA::LONG_LIST,FA::OK,ubuf,result);
-      result->Exclude(exclude_prefix,exclude,excluded.get_non_const());
       m=MOVED;
    }
    if(result && session->OpenMode()!=FA::ARRAY_INFO)
    {
       ubuf=0;
+      // First the names with a slash: they are in neither set. The set may have
+      // come from the cache, which has all entries.
       result->ExcludeCompound();
+      result->Exclude(exclude_prefix,exclude,excluded.get_non_const());
       result->rewind();
       for(FileInfo *file=result->curr(); file!=0; file=result->next())
       {
