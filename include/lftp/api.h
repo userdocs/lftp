@@ -111,9 +111,10 @@ lftp_api_err_t lftp_api_policy_add_allowed_local_dir(lftp_api_ctx_t *ctx, const 
 void lftp_api_ctx_seal(lftp_api_ctx_t *ctx);
 
 /* Advances the context by one round of cooperative SMTask stepping, without
- * blocking. Returns the number of lftp's internal tasks, -1 for a NULL ctx.
- * 0 does not mean that nothing is pending: jobs, queue items, schedules and
- * operations are not tasks. */
+ * blocking. Returns -1 for a NULL ctx, else the number of lftp's internal tasks
+ * in the whole process. lftp keeps a task of its own for as long as the process
+ * runs, so the number is never 0 and says nothing about pending work: do not
+ * use it as a loop condition. Look at the operation, job or schedule instead. */
 int lftp_api_ctx_step(lftp_api_ctx_t *ctx);
 
 /* System & diagnostics (ver, capabilities, tasks, debug level) */
@@ -1187,7 +1188,11 @@ typedef struct lftp_api_queue {
 
 /* name may be NULL; parallel 0 is 1; a frozen queue starts nothing until
  * lftp_api_queue_start(). A password in a URL in the name is stored and
- * returned as "***" (a name that this makes too long is cut to 256 bytes). */
+ * returned as "***" (a name that this makes too long is cut to 256 bytes). One
+ * kind of password in a URL is not recognised, here or in other masked text:
+ * one with a raw "/" and only digits before it ("ftp://u:12/34@host/") reads
+ * like a port and a path and stays as written, unless it is the session's own;
+ * written with "%2F" for the "/" it is masked. */
 lftp_api_err_t lftp_api_queue_create(
    lftp_api_ctx_t *ctx, const char *name, int parallel, int frozen, lftp_api_queue_t **out_queue);
 lftp_api_err_t lftp_api_queue_delete(lftp_api_ctx_t *ctx, const char *queue_id);

@@ -6340,6 +6340,105 @@ static void test_http_mmv_redirect()
    close_session(f, sid);
 }
 
+// Only a redirect is called one. Another refusal of the question that goes before a
+// change, or a lost connection (how 0: 403, 1: 405, 2: lost), is reported as the server's
+// error, and nothing is changed.
+static void http_refused_look_case(int how, const char *path, int which)
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a.txt", "a");
+   srv.tree.AddFile("/pub/b.txt", "b");
+   srv.tree.AddDir("/pub/docs");
+   srv.ListWithoutSlash("/pub/docs");
+   srv.tree.AddFile("/pub/m/x", "x");
+   srv.tree.AddFile("/pub/dest/x", "old");
+   srv.tree.AddDir("/pub/other");
+   if(how == 2)
+      srv.LoseConnection(path);
+   else
+      srv.Fail(path, how ? 405 : 403);
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   MutCall c;
+   ScanRun r;
+   const char *message = 0;
+   switch(which) {
+   case 0:
+      c = m_rm(f, sid, "a.txt");
+      break;
+   case 1:
+      s_mmv(f, sid, r, "m/x*", "dest", true);   // the target is asked about
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 1));
+      message = S(r.op.error_message);
+      break;
+   case 2:
+      c = m_mv(f, sid, "b.txt", "a.txt", true);
+      break;
+   case 3:
+      c = m_mkdir(f, sid, "docs/new", true);
+      break;
+   case 4:
+   default:
+      s_mmv(f, sid, r, "m/x*", "other");
+      CHECK_RUN(r, run_failed(r, LFTP_API_ERR_REMOTE_PROTOCOL, 0, 1));
+      message = S(r.op.error_message);
+      break;
+   }
+   if(which == 0 || which == 2 || which == 3) {
+      CHECK_CALL(path, c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+      message = S(c.op.error_message);
+   }
+   CHECK(!strstr(message, "redirect"));
+   if(how < 2)
+      CHECK(strstr(message, how ? "405" : "403") != 0);
+   CHECK(!srv.Saw("DELETE ") && !srv.Saw("MOVE ") && !srv.Saw("MKCOL "));
+   close_session(f, sid);
+}
+
+static void test_http_change_reports_server_error()
+{
+   // a lost connection is not waited for
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, "0") == 0);
+   for(int how = 0; how < 3; how++) {
+      http_refused_look_case(how, "/pub/a.txt", 0);
+      http_refused_look_case(how, "/pub/dest/x", 1);
+      http_refused_look_case(how, "/pub/a.txt", 2);
+      http_refused_look_case(how, "/pub/docs", 3);
+      http_refused_look_case(how, "/pub/m/x", 4);
+   }
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, static_cast<const char *>(0)) == 0);
+}
+
+// rm -r does not walk a collection that the index shows as a file, and says so; without
+// recursive the old reason stands.
+static void test_http_rm_unlisted_collection_message()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/tree/coll/k", "k");
+   srv.ListWithoutSlash("/pub/tree/coll");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   ScanRun r;
+   static const char *const paths[] = { "tree/coll", "tree" };
+   for(size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+      s_rm(f, sid, r, paths[i], false, true);
+      CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED && has_error(r, "tree/coll", LFTP_API_ERR_INVALID_ARGUMENT));
+      CHECK(strstr(S(r.op.error_message), "as a file") != 0 && strstr(S(r.op.error_message), "not walked") != 0);
+      CHECK(!strstr(S(r.op.error_message), "and recursive"));
+   }
+   s_rm(f, sid, r, "tree/col*", true, false);
+   CHECK_RUN(r, run_failed(r, LFTP_API_ERR_INVALID_ARGUMENT, 0, 1));
+   CHECK(strstr(S(r.op.error_message), "rm and recursive") != 0);
+   CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/tree/coll/k"));
+   close_session(f, sid);
+}
+
 // ---------------------------------------------------------------------------
 // Pause, resume and owned operations
 // ---------------------------------------------------------------------------
@@ -9763,6 +9862,8 @@ int main(int argc, char **argv)
    RUN(test_http_mutations);
    RUN(test_http_delete_is_not_recursive);
    RUN(test_http_index_is_a_hint);
+   RUN(test_http_change_reports_server_error);
+   RUN(test_http_rm_unlisted_collection_message);
    RUN(test_remote_chmod_refuses_symlinks);
    RUN(test_remote_ln_keeps_link_text);
    RUN(test_mkdir_parents_types);

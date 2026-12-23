@@ -991,6 +991,12 @@ ApiStatus SessionSlotService::CloneForOperation(const char *session_id, FileAcce
    return ApiStatus::Ok();
 }
 
+bool SessionSlotService::HasSession(const char *session_id) const
+{
+   ApiStatus unused;
+   return FindEntry(session_id, 0, &unused) != 0;
+}
+
 ApiStatus SessionSlotService::GetSessionLocalCwd(const char *session_id, xstring_c *out_local_cwd) const
 {
    ApiStatus err;

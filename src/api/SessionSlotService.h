@@ -219,6 +219,8 @@ public:
    // the protocol is not allowed, INVALID_ARGUMENT when a remote working directory holds a
    // control character.
    ApiStatus CloneForOperation(const char *session_id, FileAccess **out_fa);
+   // True for an open session, one that is verifying or has failed included.
+   bool HasSession(const char *session_id) const;
    ApiStatus GetSessionLocalCwd(const char *session_id, xstring_c *out_local_cwd) const;
    // The session's remote directory with everything that belongs to it (is_file, url,
    // device_prefix_len), for a change that is to act there later. VERIFYING: CONFLICT.

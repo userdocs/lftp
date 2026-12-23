@@ -457,6 +457,7 @@ class MockHttpServer {
    RefArray<Failure> failures;
    xstring_c auth_user, auth_pass;
    xstring_c hold_path;
+   xstring_c drop_path;
    xstring_c hold_method;
    bool propfind_on;
    bool propfind_garbage;
@@ -684,6 +685,10 @@ class MockHttpServer {
       }
 
       if(!strcmp(method.get(), "GET") || head) {
+         if(drop_path.get() && !strcmp(plain.get(), drop_path.get())) {
+            Drop(c);
+            return;
+         }
          const Failure *fail = FindFailure(plain.get(), head);
          if(fail) {
             Answer(c, fail->code, "", "text/plain", "refused", head);
@@ -928,6 +933,9 @@ public:
       x->get_only = get_only;
       failures.append(x);
    }
+   // GET and HEAD of `path`, with or without a trailing slash, get no answer: the
+   // server closes the connection instead.
+   void LoseConnection(const char *path) { drop_path.set(path); }
    // Index pages and PROPFIND listings leave this entry out; the entry itself still exists.
    void Hide(const char *path)
    {

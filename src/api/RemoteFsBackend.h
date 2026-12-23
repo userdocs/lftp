@@ -55,6 +55,7 @@ class RemoteFsBackend : public FsBackend {
    Ref<FileSet> result;
    bool was_dir;
    bool name_from_server;   // see SetNameFromServer()
+   bool redirected;         // see ListWasRedirected()
    bool change_next, enter_next;   // see SetListForChange()
    bool distrust;                  // of the running listing: TakeList() marks ambiguous entries
 
@@ -81,6 +82,7 @@ public:
    // the final "/", the one that holds "dir"). An empty operand is ".".
    ApiStatus Resolve(const char *operand, bool follow_leaf, xstring *resolved);
    ApiStatus StartList(const char *resolved, bool itself, bool refresh, unsigned need);
+   bool ListWasRedirected() const { return redirected; }
    void SetNameFromServer() { name_from_server = true; }
    void SetListForChange(bool entering) { change_next = true; enter_next = entering; }
    ApiStatus StartRead(const char *resolved, long long offset);

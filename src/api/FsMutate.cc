@@ -540,7 +540,7 @@ bool FsMutateOperation::StagePrelist()
       return false;
    if(!look_ok) {
       if((it.m.kind == FsMutation::REMOVE_FILE || it.m.kind == FsMutation::RENAME)
-         && proto_is_http(Backend()->Protocol()) && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+         && proto_is_http(Backend()->Protocol()) && Backend()->ListWasRedirected()) {
          // A redirect is no plain file (a link, or a collection under another name).
          ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "the server redirects this path: it is not a plain file",
                                    "path"));
@@ -556,6 +556,12 @@ bool FsMutateOperation::StagePrelist()
    }
    if(it.m.kind == FsMutation::REMOVE_FILE) {
       const char *proto = Backend()->Protocol();
+      if(proto_is_http(proto) && it.planned && recursive && entry_is(*fi, FileInfo::DIRECTORY)) {
+         // The listing showed a file, so the walk did not go in.
+         ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+            "the server's index lists this collection as a file: it was not walked, and nothing of it is removed", "path"));
+         return true;
+      }
       if(proto_is_http(proto) && !entry_is(*fi, FileInfo::NORMAL)) {
          // Only a plain file: a DELETE of anything else may take a whole tree with it.
          ItemFail(ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
@@ -736,7 +742,7 @@ bool FsMutateOperation::StageTargetLook()
    if(look_ok && look_set->count() > 0) {
       exists = true;
       is_file = entry_is(*(*look_set)[0], FileInfo::NORMAL);
-   } else if(!look_ok && replace_http && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+   } else if(!look_ok && replace_http && Backend()->ListWasRedirected()) {
       exists = true;   // a redirect: something is there, and it is no plain file
    } else if(!look_ok && look_err.code != LFTP_API_ERR_NOT_FOUND) {
       ItemFail(look_err);   // refused, or the connection failed: absent is not proved
@@ -847,7 +853,7 @@ bool FsMutateOperation::StageComp()
       }
       return true;
    }
-   if(!look_ok && comp_probe && look_err.code == LFTP_API_ERR_REMOTE_PROTOCOL) {
+   if(!look_ok && comp_probe && Backend()->ListWasRedirected()) {
       ItemFail(part_blocked());   // a redirect: something else than a directory is there
       return true;
    }

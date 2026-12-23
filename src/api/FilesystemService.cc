@@ -187,8 +187,7 @@ void FilesystemService::TickOperations()
          FileAccess *w = op->TakeWorker();
          if(!w)
             continue;
-         xstring_c unused;
-         if(sessions.GetSessionLocalCwd(op->SessionId(), &unused).ok()) {
+         if(sessions.HasSession(op->SessionId())) {
             StoreWorker(op->SessionId(), w);
          } else {
             // The session is gone: nobody will use this connection, and it holds the

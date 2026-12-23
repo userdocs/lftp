@@ -182,8 +182,8 @@ static void test_policy_system_and_crud()
    assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_OK);
    assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_OK);
 
-   // Cooperative event-loop step
-   assert(lftp_api_ctx_step(ctx) >= 0);
+   // Cooperative event-loop step: lftp's own task is always counted
+   assert(lftp_api_ctx_step(ctx) > 0);
 
    // Schema & Settings CRUD through C ABI (verifying standalone lifetime and zero ASan leaks)
    lftp_api_setting_schema_t *schemas = 0;

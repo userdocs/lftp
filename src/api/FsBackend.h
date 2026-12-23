@@ -90,6 +90,9 @@ public:
    // directory or a redirect as a plain name (HTTP). The next StartList takes the request
    // and clears it. Does nothing by default.
    virtual void SetNameFromServer() {}
+   // After a list has failed: true when the server answered with a redirect, false for
+   // any other error (refused, not allowed, connection lost). False by default.
+   virtual bool ListWasRedirected() const { return false; }
    // For the next StartList(), which takes the request and clears it: a change will
    // be decided from this listing. It is read from the server, never from the cache,
    // and over FTP and FISH an entry that the text of the listing is ambiguous about

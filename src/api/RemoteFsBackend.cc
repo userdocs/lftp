@@ -129,6 +129,7 @@ ApiStatus RemoteFsBackend::CheckAddressable(const char *path, const char *field)
 
 RemoteFsBackend::RemoteFsBackend(FileAccess *access)
    : fa(access), ref(access), origin(access->GetCwd()), state(IDLE), was_dir(false), name_from_server(false),
+     redirected(false),
      change_next(false), enter_next(false), distrust(false)
 {
    // A session opened without the final "/" has a "file" as its directory, and HTTP reads
@@ -181,6 +182,7 @@ ApiStatus RemoteFsBackend::StartList(const char *resolved, bool itself, bool ref
       return allowed;
    }
    fa->SetCwd(origin);
+   redirected = false;
    GetFileInfo *g = new GetFileInfo(ref, resolved, itself);
    g->DontPrependPath();
    g->SeeSpecial();
@@ -352,6 +354,7 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
       api_redact_error_text(api_nz(info->ErrorText()), fa->GetPassword(), text);
       last_error = ApiStatus::Error(api_map_access_error(info->ErrorCode()),
                                     text.get() && *text.get() ? text.get() : "listing failed");
+      redirected = info->ErrorCode() == FileAccess::FILE_MOVED;
       info.unset();
       state = FAILED;
       *error = last_error;
