@@ -444,6 +444,29 @@ glob_cut mget-unmarked-first tree/d1 plain "mget -d -O $dir/local/got */*"
 [ "$(find "$dir/local/got" -type f 2>/dev/null)" = "" ] || fail "a part of the files was copied"
 [ "$(named)" = 1 ] || fail "the error does not name the setting"
 
+# The listing is cut, and the server does not take the next two connections: that
+# error must not hide that the listing is not whole.
+printf '#!/bin/sh\nif [ -f "%s/cut.runs" ] && [ "$(cat "%s/refused" 2>/dev/null | wc -l)" -lt 2 ]; then echo no >> "%s/refused"; exit 1; fi\nexec "%s/quiet"\n' \
+   "$dir" "$dir" "$dir" "$dir" > "$dir/refusing"
+chmod 700 "$dir/refusing"
+case_name=mrm-killed-then-refused
+dirs_tree
+cut_listing tree/d1 kill 1 4
+run_with refusing "cd tree; mrm */*"
+[ -f "$dir/refused" ] || fail "no connection was refused"
+[ "$status" != 0 ] || fail "exit status 0"
+all_there
+
+# The glob of a pattern must not close the session under that of the next one.
+case_name=several-patterns
+dirs_tree
+no_cut
+run "cd tree; glob echo d1/* d2/* d3/*"
+[ "$out" = "d1/a d1/b d2/c d3/e" ] || fail "matches are missing"
+run "cd tree; mrm d1/* d2/* d3/*"
+[ "$status" = 0 ] || fail "exit status $status"
+[ "$(find "$dir/root/tree" -type f)" = "" ] || fail "not everything was removed"
+
 case_name=mrm-dangling-link
 dirs_tree
 no_cut

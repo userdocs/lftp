@@ -536,7 +536,8 @@ do_again:
 	    m=MOVED;
 	    goto do_again;
 	 }
-	 incomplete=(cut!=FA::LISTING_NOT_CUT);
+	 // whatever stopped the last attempt, after a cut the listing is not whole
+	 incomplete=(cut!=FA::LISTING_NOT_CUT || cut_retries>0);
 	 SetError(ubuf->ErrorText(),ec);
 	 ubuf=0;
 	 return MOVED;

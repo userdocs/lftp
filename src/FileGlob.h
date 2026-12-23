@@ -109,6 +109,16 @@ class GenericGlob : public Glob
 public:
    int	 Do();
    const char *Status();
+   // At once, not when the garbage is collected: both use our session, and close
+   // it, when the glob for the next pattern may be listing already.
+   void PrepareToDie()
+   {
+      li=0;
+      updir_glob=0;
+      dir_list=0;
+      curr_dir=0;
+      FileAccessOperation::PrepareToDie();
+   }
 
    GenericGlob(FileAccess *session,const char *n_pattern);
 };
