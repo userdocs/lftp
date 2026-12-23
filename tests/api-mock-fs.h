@@ -358,7 +358,7 @@ inline void mock_resolve_path(const char *arg, const char *cwd, xstring &out)
 }
 
 // A listening loopback socket on a free port; non-blocking.
-inline int mock_listen(int *port)
+inline int mock_listen_any(int *port)
 {
    int fd = socket(AF_INET, SOCK_STREAM, 0);
    assert(fd >= 0);
@@ -375,6 +375,26 @@ inline int mock_listen(int *port)
    socklen_t sl = sizeof(sa);
    assert(getsockname(fd, reinterpret_cast<struct sockaddr *>(&sa), &sl) == 0);
    *port = ntohs(sa.sin_port);
+   return fd;
+}
+
+// The same, on a port that this process has not had before. lftp takes a server on the port
+// of an earlier one for the same site, and remembers its home directory and listings.
+inline int mock_listen(int *port)
+{
+   static bool used[65536];
+   int fd = mock_listen_any(port);
+   // each repeat stays open until the end, so that the system chooses another port
+   int repeats[64];
+   int n = 0;
+   while(used[*port]) {
+      assert(n < 64);
+      repeats[n++] = fd;
+      fd = mock_listen_any(port);
+   }
+   while(n > 0)
+      close(repeats[--n]);
+   used[*port] = true;
    return fd;
 }
 
