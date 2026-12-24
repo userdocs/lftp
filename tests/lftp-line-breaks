@@ -1592,6 +1592,10 @@ done
 on_server() {
    has "up/$(sent $1 "$2")" "$3"
 }
+mode_is() {
+   mode=$(ls -ld "$1" | cut -c1-10)
+   [ "$mode" = "$2" ] || fail "mode $mode, not $2: $1"
+}
 mapped_tree() {
    fresh
    # (the target is there: --depth-first does not make it in time over FISH)
@@ -1764,12 +1768,89 @@ for opt in "" --delete-first --scan-all-first; do
    fresh
    mkdir "$dir/local/tree"
    echo one > "$dir/local/tree/1〜2.txt"
-   mkdir "$dir/root/up" "$dir/root/up/$(sent CP932 "1〜2.txt")"
-   echo inner > "$dir/root/up/$(sent CP932 "1〜2.txt")/inner"
+   there="$dir/root/up/$(sent CP932 "1〜2.txt")"
+   mkdir "$dir/root/up" "$there"
+   echo inner > "$there/inner"
+   chmod 755 "$there"
    run_cs CP932 "mirror -v -R -e $opt $dir/local/tree up"
    not_run
+   # The file is not there, so its mode is not given to the directory: only root
+   # could enter it then. (The mode is looked at because root always can.)
+   mode_is "$there" drwxr-xr-x
+   chmod 755 "$there"
    on_server CP932 "1〜2.txt/inner" inner
 done
+# The server moves the temporary file into the directory and reports success.
+case_name="mapped directory in the way, temporary file"
+fresh
+mkdir "$dir/local/tree"
+echo one > "$dir/local/tree/1〜2.txt"
+there="$dir/root/up/$(sent CP932 "1〜2.txt")"
+mkdir "$dir/root/up" "$there"
+chmod 755 "$there"
+run_cs CP932 "set xfer:use-temp-file yes; mirror -v -R -e $dir/local/tree up"
+not_run
+mode_is "$there" drwxr-xr-x
+chmod 755 "$there"
+
+# A file which does replace a directory gets the mode of its source.
+for opt in "" --delete-first --scan-all-first --depth-first --flat; do
+   case_name="file replaces a directory $opt"
+   fresh
+   mkdir "$dir/local/tree" "$dir/local/tree/sub" "$dir/root/up" "$dir/root/up/sub"
+   echo one > "$dir/local/tree/sub/a.txt"
+   chmod 640 "$dir/local/tree/sub/a.txt"
+   there="$dir/root/up/sub/a.txt"
+   [ "$opt" != --flat ] || there="$dir/root/up/a.txt"
+   mkdir "$there"
+   echo inner > "$there/inner"
+   run "mirror -v -R -e $opt $dir/local/tree up"
+   worked
+   mode_is "$there" -rw-r-----
+   [ "$(cat "$there" 2>&1)" = one ] || fail "the file was not sent"
+   # the same with a temporary file
+   chmod 644 "$there"
+   rm "$there"
+   mkdir "$there"
+   run "set xfer:use-temp-file yes; mirror -v -R -e $opt $dir/local/tree up"
+   worked
+   mode_is "$there" -rw-r-----
+done
+case_name="file replaces a directory --script"
+fresh
+mkdir "$dir/local/tree" "$dir/root/up" "$dir/root/up/a.txt"
+echo one > "$dir/local/tree/a.txt"
+chmod 640 "$dir/local/tree/a.txt"
+run "mirror -R -e --script=$dir/local/script $dir/local/tree up"
+grep -q '^chmod .*640 .*a\.txt' "$dir/local/script" || fail "no chmod in the script: $(cat "$dir/local/script")"
+case_name="file replaces a local directory"
+fresh
+mkdir "$dir/root/tree" "$dir/local/tree" "$dir/local/tree/a.txt"
+echo one > "$dir/root/tree/a.txt"
+chmod 600 "$dir/root/tree/a.txt"
+run "mirror -e --script=$dir/local/script tree $dir/local/tree"
+grep -q '^chmod .*600 .*a\.txt' "$dir/local/script" || fail "no chmod in the script: $(cat "$dir/local/script")"
+run "mirror -v -e tree $dir/local/tree"
+worked
+mode_is "$dir/local/tree/a.txt" -rw-------
+case_name="mapped directory in the way --script"
+fresh
+mkdir "$dir/local/tree" "$dir/root/up" "$dir/root/up/$(sent CP932 "1〜2.txt")"
+echo one > "$dir/local/tree/1〜2.txt"
+run_cs CP932 "mirror -R -e --script=$dir/local/script $dir/local/tree up"
+grep -q '^get ' "$dir/local/script" || fail "no get in the script"
+! grep '^chmod ' "$dir/local/script" || fail "a chmod for the directory in the script"
+# A directory which could not be removed keeps its mode too.
+case_name="directory not removed"
+fresh
+mkdir "$dir/local/tree" "$dir/root/up" "$dir/root/up/a.txt"
+echo one > "$dir/local/tree/a.txt"
+echo inner > "$dir/root/up/a.txt/inner"
+chmod 755 "$dir/root/up/a.txt"
+run "mirror -v -R -e --recursion=never $dir/local/tree up"
+mode_is "$dir/root/up/a.txt" drwxr-xr-x
+chmod 755 "$dir/root/up/a.txt"
+has up/a.txt/inner inner
 
 # A link under the listed name is not written through.
 for opt in "" -e; do

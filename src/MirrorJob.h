@@ -165,6 +165,15 @@ private:
    };
    RefArray<Replacement> replacing;  // transfers onto a link of the target
    Ref<FileSet> replaced_links;	     // the links which have been replaced
+   struct Removal
+   {
+      const Job *job;
+      xstring_c name;
+      Removal(const Job *j,const char *n) : job(j), name(n) {}
+   };
+   RefArray<Removal> removing_dirs;  // removals of directories of the target
+   Ref<FileSet> removed_dirs;	     // those which have been, or a script removes
+   void DirRemoved(const char *name);
    const FileInfo *ModeEntry(const char *name) const;
    bool MayChangeMode(const FileInfo *file,const char *name);
 

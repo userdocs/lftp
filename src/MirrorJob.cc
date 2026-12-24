@@ -363,10 +363,24 @@ void MirrorJob::TransferFinished(Job *j)
    if(transfer_count==0)
       root_mirror->transfer_time_elapsed += now-root_mirror->transfer_start_ts;
 }
+void MirrorJob::DirRemoved(const char *name)
+{
+   if(!removed_dirs)
+      removed_dirs=new FileSet();
+   removed_dirs->Add(new FileInfo(name));
+}
 void MirrorJob::JobFinished(Job *j)
 {
    if(j->ExitCode()!=0)
       stats.error_count++;
+   for(int i=0; i<removing_dirs.count(); i++) {
+      if(removing_dirs[i]->job!=j)
+	 continue;
+      if(j->ExitCode()==0)
+	 DirRemoved(removing_dirs[i]->name);
+      removing_dirs.remove(i);
+      break;
+   }
    RemoveWaiting(j);
    Delete(j);
    assert(transfer_count>0);
@@ -1486,7 +1500,9 @@ const FileInfo *MirrorJob::ModeEntry(const char *name) const
 }
 
 // A server's chmod follows a symbolic link: the mode is not changed of what is,
-// or may be, one.
+// or may be, one. Nor does a directory get the mode of a file, unless this run
+// has removed the directory: without the x bits nobody could enter it. That the
+// file was sent does not tell, a temporary file may have been moved into it.
 bool MirrorJob::MayChangeMode(const FileInfo *file,const char *name)
 {
    // With --flat `name' is the base name, and `longname' has the path.
@@ -1505,6 +1521,18 @@ bool MirrorJob::MayChangeMode(const FileInfo *file,const char *name)
       else if(!replaced_links || !replaced_links->FindByName(name))
 	 return false;
       old=0;	// this run has put something else there
+   }
+   else if(old && old->TypeIs(old->DIRECTORY) && !file->TypeIs(file->DIRECTORY))
+   {
+      if(target_is_local && !script_only)
+      {
+	 struct stat st;
+	 if(lstat(dir_file(target_dir,name),&st)==-1 || S_ISDIR(st.st_mode))
+	    return false;
+      }
+      else if(!removed_dirs || !removed_dirs->FindByName(name))
+	 return false;
+      old=0;
    }
    if(target_is_local)
       return true;
@@ -2165,6 +2193,8 @@ int   MirrorJob::Do()
 	    xstring_ca cmd(args.CombineQuoted());
 	    ScriptLine(cmd);
 	 }
+	 if(script_only && file->TypeIs(file->DIRECTORY))
+	    DirRemoved(file->name);
 	 if(!script_only)
 	 {
 	    ArgV *args=new ArgV(use_rmdir?"rmdir":"rm");
@@ -2175,6 +2205,7 @@ int   MirrorJob::Do()
 	    JobStarted(j);
 	    if(file->TypeIs(file->DIRECTORY))
 	    {
+	       removing_dirs.append(new Removal(j,file->name));
 	       if(recursion_mode==RECURSION_NEVER)
 		  j->Rmdir();
 	       else
@@ -2422,6 +2453,7 @@ int   MirrorJob::Do()
 	 unreadable_dirs=false;
 	 kept_modes=0;
 	 replaced_links=0;
+	 removed_dirs=0;
 	 target_links_below=0;
 	 to_rm_src=0;
 	 same=0;
