@@ -85,8 +85,8 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 
 ### Task 13: Reading files over FISH
 
-- [ ] `### ` in the data does not end `get`, `cat` or `quote`; a cut download is an error, and never puts lftp's marker or wrong bytes into the file.
-- [ ] Downloaded data is not translated.
+- [x] `### ` in the data does not end `get`, `cat` or `quote`; a cut download is an error, and never puts lftp's marker or wrong bytes into the file.
+- [x] Downloaded data is not translated.
 
 ### Task 12: Refused resume of an upload
 
