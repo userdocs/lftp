@@ -602,6 +602,12 @@ void Http::DirFile(xstring& path,const xstring& ecwd,const xstring& efile) const
 	 name+=3;
       if(url::is_home(path+name))
 	 path.set_substr(name,1,"%7E");
+      // "/../~" of the login directory may be "/~" for the proxy
+      for(int i=name; path[i]; i++)
+      {
+	 if(path[i]=='/' && path[i+1]=='~')
+	    path.set_substr(i+1,1,"%7E");
+      }
    }
 }
 
