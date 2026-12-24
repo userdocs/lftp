@@ -98,8 +98,8 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 
 ### Task 14: `mirror --loop`
 
-- [ ] It ends without `--parallel`, and with a sub-directory in `mirror -R`.
+- [x] It ends without `--parallel`, and with a sub-directory in `mirror -R`.
 
 ### Task 15: `mirror --flat`
 
-- [ ] `-R --flat` does not write through a target link; `--only-missing --Remove-source-files` never removes a file which the target does not hold.
+- [x] `-R --flat` does not write through a target link; `--only-missing --Remove-source-files` never removes a file which the target does not hold.
