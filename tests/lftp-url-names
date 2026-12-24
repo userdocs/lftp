@@ -1446,7 +1446,8 @@ file "$d/~/f" r1
 try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; set cmd:verify-path no; \
    open ftp://h.invalid; cd /sub; rm ../~/a; rm ../~; rm ../x; cd ~; rm b; rm ./~; rm ~/c; \
    cd ~/~; rm d; open ftp://h.invalid/~/sub; rm e; rm ../~; cd /~; cd ..; rm g; \
-   open ftp://h.invalid; rm ../~; rm sub/../~/h; rm ../~bob; rm ~bob/i"
+   open ftp://h.invalid; rm ../~; rm sub/../~/h; rm ../~bob; rm ~bob/i; \
+   rm ./~bob/j; cd sub; rm ../~bob/k; cd ~bob; rm l; rm ./~x"
 stop_server
 grep ^DELETE "$c/log" | sed 's/ HTTP.*//' > "$c/deletes"
 [ "$(cat "$c/deletes")" = "DELETE ftp://h.invalid/%2F%7E/a
@@ -1462,6 +1463,10 @@ DELETE ftp://h.invalid/%2F/g
 DELETE ftp://h.invalid/../%7E
 DELETE ftp://h.invalid/sub/../%7E/h
 DELETE ftp://h.invalid/../%7Ebob
-DELETE ftp://h.invalid/~bob/i" ] || { bad "wrong names:"; cat "$c/out" "$c/log"; }
+DELETE ftp://h.invalid/~bob/i
+DELETE ftp://h.invalid/%7Ebob/j
+DELETE ftp://h.invalid/%7Ebob/k
+DELETE ftp://h.invalid/~bob/l
+DELETE ftp://h.invalid/~bob/%7Ex" ] || { bad "wrong names:"; cat "$c/out" "$c/log"; }
 
 exit $failed

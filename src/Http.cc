@@ -592,6 +592,11 @@ void Http::DirFile(xstring& path,const xstring& ecwd,const xstring& efile) const
 	 if(*e=='/')
 	    ++e;
       }
+      if(hftp && e[0]=='~') {
+	 // a name after "./" or "../", never a home directory for the proxy
+	 path.append("%7E");
+	 ++e;
+      }
       path.append(e);
    }
 
