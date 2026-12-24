@@ -626,7 +626,8 @@ name of the source directory is appended.
 .TS
 l1	l	lx	.
 \-c,	\-\-continue	T{
-continue a mirror job if possible
+continue a mirror job if possible. With \-\-flat nothing is continued: a file
+which is transferred is sent whole.
 T}
 \-e,	\-\-delete	T{
 delete files not present at the source
@@ -777,7 +778,11 @@ T}
 use cached directory listings (see Skipped entries below)
 T}
 	\-\-Remove\-source\-files	T{
-remove source files after transfer (use with caution; see Skipped entries below)
+remove source files after transfer (use with caution; see Skipped entries below).
+With \-\-flat source files of one name stay where it is not known which of them
+the target holds, and a file which was not transferred is removed only if the
+target's file of its name has its size. Only name and size are compared, also
+with files which the patterns leave out.
 T}
 	\-\-Remove\-source\-dirs	T{
 remove source files and directories after transfer (use with caution).

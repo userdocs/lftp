@@ -143,14 +143,15 @@ private:
    bool flat_unknown;		     // a source directory is not read: nothing is removed
    void KeepSkippedFlat();
    xmap_p<xstring> flat_chosen;	     // --loop: base name -> the source file of that name
-   void ChooseFlat();
+   void ChooseFlat(const FileSet *there);
 
-   // --flat, in the root: source files whose base name others have, which are
-   // on one name of the target. They are not continued over one another, and
-   // --Remove-source-files keeps them.
+   // --flat --Remove-source-files, in the root: source files which stay because
+   // others have their base name, and so one name on the target.
    Ref<FileSet> flat_twins;
+   void AddFlatTwin(const FileInfo *file);
    void NoteFlatTwins(const FileSet *among,const FileSet *set);
-   void KeepFlatTwins();
+   void KeepFlatSources();
+   void ReportFlatTwins();
    bool IsFlatTwin(const char *name) const {
       return flat_twins && flat_twins->FindByName(name);
    }

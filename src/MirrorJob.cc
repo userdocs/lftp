@@ -473,7 +473,7 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	       FileInfo *old=new_files_set->FindByName(file->name);
 	       if(old)
 		  goto skip;  // file has appeared after mirror start
-	       old=old_files_set->FindByName(file->name);
+	       old=old_files_set->FindByName(dst_name);
 	       if(old && ((old->Has(old->SIZE) && old->size!=st.st_size)
 			||(old->Has(old->DATE) && old->date!=st.st_mtime)))
 		  goto skip;  // the file has changed after mirror start
@@ -488,7 +488,8 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	 FileInfo *old=target_set->FindByName(FileCopy::TempFileName(dst_name));
 	 if(old)
 	 {
-	    if(FlagSet(CONTINUE) && !IsFlatTwin(file->name)
+	    // --flat: what the target has may be another file of this name
+	    if(FlagSet(CONTINUE) && !FlagSet(TARGET_FLAT)
 	    && old->Has(file->TYPE) && old->filetype==old->NORMAL
 	    && (FlagSet(IGNORE_TIME) ||
 		(file->Has(file->DATE) && old->Has(old->DATE)
@@ -808,7 +809,8 @@ bool MirrorJob::SomethingLeftOut() const
 
 // --flat --loop: of several source files with one base name the same one is
 // taken in every round. They would replace each other, and the loop never end.
-void MirrorJob::ChooseFlat()
+// `there' has the source files which the target has, with --Remove-source-files.
+void MirrorJob::ChooseFlat(const FileSet *there)
 {
    to_transfer->rewind();
    for(FileInfo *file=to_transfer->curr(); file; file=to_transfer->next())
@@ -822,8 +824,11 @@ void MirrorJob::ChooseFlat()
       }
       if(chosen->eq(file->name))
 	 continue;
-      eprintf("mirror: %s: %s\n",printable(file->name).get(),
-	 _("not transferred, with --flat another file has this name"));
+      if(remove_source_files)
+	 AddFlatTwin(file);	// said with the files which stay
+      else
+	 eprintf("mirror: %s: %s\n",printable(file->name).get(),
+	    _("not transferred, with --flat another file has this name"));
       to_transfer->SubtractCurr();
    }
    // What the target has is the chosen file: another one of its name is not
@@ -833,10 +838,27 @@ void MirrorJob::ChooseFlat()
    same->rewind();
    for(FileInfo *file=same->curr(); file; file=same->next())
    {
-      const xstring *chosen=flat_chosen.lookup(xstring::get_tmp(basename_ptr(file->name)));
-      if(chosen && !chosen->eq(file->name))
+      const xstring& base=xstring::get_tmp(basename_ptr(file->name));
+      const xstring *chosen=flat_chosen.lookup(base);
+      if(!chosen)	// it may be removed: another one must not replace it
+	 flat_chosen.add(base,new xstring(file->name.get()));
+      else if(!chosen->eq(file->name))
 	 same->SubtractCurr();
    }
+   for(int i=0; there && i<there->count(); i++)
+   {
+      const FileInfo *file=(*there)[i];
+      const xstring *chosen=flat_chosen.lookup(xstring::get_tmp(basename_ptr(file->name)));
+      if(chosen && !chosen->eq(file->name))
+	 AddFlatTwin(file);
+   }
+}
+
+void MirrorJob::AddFlatTwin(const FileInfo *file)
+{
+   if(!flat_twins)
+      flat_twins=new FileSet();
+   flat_twins->Add(new FileInfo(*file));
 }
 
 // Notes the files of `set' whose base name more than one file of `among' has.
@@ -857,27 +879,57 @@ void MirrorJob::NoteFlatTwins(const FileSet *among,const FileSet *set)
       if(file->TypeIs(file->DIRECTORY)
       || count[xstring::get_tmp(listing_name(basename_ptr(file->name)))]<2)
 	 continue;
-      if(!flat_twins)
-	 flat_twins=new FileSet();
-      flat_twins->Add(new FileInfo(*file));
+      AddFlatTwin(file);
    }
 }
 
 // --Remove-source-files: what the target holds under the name of several source
-// files is not known, so each of them stays.
-void MirrorJob::KeepFlatTwins()
+// files is not known, so each of them stays. With --flat a file which was not
+// sent stays too, unless the target has a file of its size under its name: only
+// names may have been compared, and the file there be an excluded one.
+void MirrorJob::KeepFlatSources()
 {
-   if(!flat_twins)
+   if(flat_twins)
+   {
+      remove_this_source_dir=false;
+      // with --loop they are said once, after the last round
+      if(!FlagSet(LOOP))
+	 ReportFlatTwins();
+      if(same)
+	 same->SubtractAny(flat_twins.get());
+   }
+   if(!FlagSet(TARGET_FLAT) || parent_mirror || !same)
       return;
-   for(int i=0; i<flat_twins->count(); i++)
+   same->rewind();
+   for(const FileInfo *file=same->curr(); file; file=same->next())
+   {
+      if(file->TypeIs(file->DIRECTORY))
+	 continue;
+      const FileInfo *old=target_set?target_set->FindByName(listing_name(basename_ptr(file->name))):0;
+      const char *why=0;
+      if(flat_unknown)
+	 why=_("source file not removed, with --flat not every name of the source is known");
+      else if(!(old && file->Has(file->SYMLINK_DEF) && old->Has(old->SYMLINK_DEF))  // links were compared
+      && !(old && file->Has(file->SIZE) && old->Has(old->SIZE) && file->size==old->size))
+	 why=_("source file not removed, with --flat the target's file is not known to have its size");
+      if(!why)
+	 continue;
+      eprintf("mirror: %s: %s\n",printable(file->name).get(),why);
+      stats.error_count++;
+      same->SubtractCurr();
+      remove_this_source_dir=false;
+   }
+}
+
+// One line and one error for each source file which stays for its twins.
+void MirrorJob::ReportFlatTwins()
+{
+   for(int i=0; flat_twins && i<flat_twins->count(); i++)
    {
       eprintf("mirror: %s: %s\n",printable((*flat_twins)[i]->name).get(),
 	 _("source file not removed, with --flat another file has this name"));
       stats.error_count++;
-      remove_this_source_dir=false;
    }
-   if(same)
-      same->SubtractAny(flat_twins.get());
 }
 
 void  MirrorJob::InitSets()
@@ -895,6 +947,11 @@ void  MirrorJob::InitSets()
 
    to_transfer=new FileSet(source_set);
 
+   // --flat --Remove-source-files: the source files which the target has, by
+   // their whole paths. `same' is made by base names, where a file which is
+   // sent takes every one of its name out of it.
+   Ref<FileSet> there;
+
    if(!FlagSet(TRANSFER_ALL)) {
       same=new FileSet(source_set);
 
@@ -910,6 +967,18 @@ void  MirrorJob::InitSets()
       to_transfer->SubtractSame(target_set,ignore);
 
       same->SubtractAny(to_transfer);
+
+      if(FlagSet(TARGET_FLAT) && !parent_mirror && target_set && remove_source_files)
+      {
+	 there=new FileSet(source_set);
+	 there->rewind();
+	 for(const FileInfo *file=there->curr(); file; file=there->next())
+	 {
+	    const FileInfo *old=target_set->FindByName(file->name);
+	    if(!old || !file->SameAs(old,ignore))
+	       there->SubtractCurr();
+	 }
+      }
    }
 
    if(newer_than!=NO_DATE)
@@ -973,12 +1042,18 @@ void  MirrorJob::InitSets()
 	 same->UnsortFlat();
       to_mkdir->Empty();
       new_files_set->UnsortFlat();
+      if(there)
+	 there->UnsortFlat();
       KeepSkippedFlat();
+      remove_base_names(there.get_non_const(),flat_kept.get());
       if(FlagSet(LOOP))
-	 ChooseFlat();
-      // of those which are sent, and of those which the target has already
-      NoteFlatTwins(to_transfer.get(),to_transfer.get());
-      NoteFlatTwins(source_set.get(),same.get());
+	 ChooseFlat(there.get());
+      if(remove_source_files)
+      {
+	 // of those which are sent, and of those which the target has already
+	 NoteFlatTwins(to_transfer.get(),to_transfer.get());
+	 NoteFlatTwins(source_set.get(),there.get());
+      }
    }
    // Modes, and source files to remove. Here `same' has the whole paths with
    // --flat too, which tell the directory of a file.
@@ -1614,8 +1689,9 @@ bool MirrorJob::AskTarget()
 // Takes out of `same' what the target has not confirmed: the source keeps it.
 void MirrorJob::KeepUnconfirmed()
 {
-   // by the user's will the sizes may differ: then the file has to be there
-   const bool any_size=FlagSet(ASCII|IGNORE_SIZE|ONLY_NEWER);
+   // by the user's will the sizes may differ: then the file has to be there.
+   // Not with --flat, where it may be another file of the name.
+   const bool any_size=FlagSet(ASCII|IGNORE_SIZE|ONLY_NEWER) && !FlagSet(TARGET_FLAT);
    same->rewind();
    for(const FileInfo *file=same->curr(); file; file=same->next())
    {
@@ -2400,6 +2476,10 @@ int   MirrorJob::Do()
 	    continue;
 	 if(!file->Has(file->MODE))
 	    continue;
+	 // --flat lists the files of all directories here, the skipped ones too
+	 if(FlagSet(TARGET_FLAT) && FlagSet(ONLY_EXISTING)
+	 && !file->TypeIs(file->DIRECTORY) && !ModeEntry(file->name))
+	    continue;
 	 mode_t mode_mask=get_mode_mask();
 	 mode_t def_mode=(file->TypeIs(file->DIRECTORY)?0775:0664)&~mode_mask;
 	 if(target_is_local && file->mode==def_mode)
@@ -2460,7 +2540,7 @@ int   MirrorJob::Do()
 	    same->LocalChown(target_dir,flat);
       }
       if(remove_source_files)
-	 KeepFlatTwins();
+	 KeepFlatSources();
       if(remove_source_files && (same || to_rm_src))
 	 goto pre_SOURCE_REMOVING_SAME;
    pre_FINISHING:
@@ -2635,6 +2715,9 @@ int   MirrorJob::Do()
 	 SetFlags(first_round_flags,true);
 	 goto pre_GETTING_LIST_INFO;
       }
+      // this was the last round
+      if(FlagSet(LOOP))
+	 ReportFlatTwins();
       /*fallthrough*/
    case(DONE):
       break;

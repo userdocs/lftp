@@ -2251,9 +2251,10 @@ static void test_flat_loop_move()
    make_dir("src/e");
    make_file("src/d/x", "x");
    make_file("src/e/x", "another x");
-   CHECK(run_lftp(SETTINGS "mirror --flat --loop --only-missing --Remove-source-files --parallel=3 file:src got"));
+   CHECK(!run_lftp(SETTINGS "mirror --flat --loop --only-missing --Remove-source-files --parallel=3 file:src got"));
    CHECK(exists("got/x"));
    CHECK(exists("src/d/x") != exists("src/e/x"));
+   CHECK(said("source file not removed, with --flat another file has this name"));
 }
 
 // The second round would find the source empty: everything would be lost.
@@ -2526,13 +2527,15 @@ static void test_flat_only_existing_there()
    make_dir("src");
    make_dir("src/d");
    make_mode_file("src/d/f", "new data", 0600);
-   make_file("src/d/g", "g");
+   make_mode_file("src/d/g", "g", 0640);
    Server srv;
    srv.ftp.tree.AddFile(HOME_DIR "/t/f", "old");
    CHECK(mirror(srv, "-R --flat --only-existing src t"));
    CHECK(srv.Holds(HOME_DIR "/t/f", "new data"));
    CHECK(mode_of(srv, HOME_DIR "/t/f") == 0600);
    CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/g"));
+   CHECK(srv.ftp.Saw("SITE CHMOD 600 ./f"));
+   CHECK(!srv.ftp.Saw("SITE CHMOD 640 ./g"));
 }
 
 // Over SFTP "tree" of the mock has a link "dl" and a file "f1".
@@ -2631,6 +2634,196 @@ static void test_flat_twin_links()
    CHECK(!run_lftp(SETTINGS "mirror --flat --Remove-source-files file:src got"));
    CHECK(exists("src/d/l"));
    CHECK(exists("src/e/l"));
+}
+
+#define OTHER_SIZE ": source file not removed, with --flat the target's file is not known to have its size\n"
+#define NOT_ALL ": source file not removed, with --flat not every name of the source is known\n"
+
+static int said_times(const char *line)
+{
+   xstring err;
+   read_file("err", err);
+   int n = 0;
+   for(const char *s = err; (s = strstr(s, line)) != 0; s++)
+      n++;
+   if(n != 1)
+      fprintf(stderr, "%s", err.get());
+   return n;
+}
+
+// Nothing is continued with --flat: the target has the content of d/x, and e/x,
+// which is larger and older than it, is sent whole.
+static void test_flat_no_continue(const char *flags)
+{
+   new_case("flat-no-continue", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "0123456789");
+   make_old_file("src/e/x", "abcdefghijklmnop");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "0123456789");
+   xstring args;
+   args.vset("-R --flat --continue ", flags, " src t", NULL);
+   if(strstr(flags, "--script")) {
+      CHECK(mirror(srv, args));
+      xstring script;
+      read_file("script", script);
+      CHECK(strstr(script, "get ") != 0);
+      CHECK(!strstr(script, " -c "));
+      return;
+   }
+   const bool move = strstr(flags, "--Remove-source-files") != 0;
+   CHECK(mirror(srv, args) == !move);
+   CHECK(srv.Holds(HOME_DIR "/t/x", "abcdefghijklmnop"));
+   CHECK(exists("src/d/x"));
+   CHECK(exists("src/e/x") == !move);
+   if(move)
+      CHECK(said("mirror: d/x" SHARED));
+}
+
+// The same for two new files with --loop.
+static void test_flat_no_continue_loop(bool move)
+{
+   new_case("flat-no-continue-loop", move ? "--Remove-source-files" : "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "0123456789");
+   make_old_file("src/e/x", "abcdefghijklmnop");
+   Server srv;
+   xstring args;
+   args.vset("-R --flat --continue --loop ", move ? "--Remove-source-files" : "", " src t", NULL);
+   CHECK(mirror(srv, args) == !move);
+   CHECK(srv.Holds(HOME_DIR "/t/x", "0123456789"));
+   CHECK(exists("src/d/x") == !move);
+   CHECK(exists("src/e/x"));
+   if(move)
+      CHECK(said_times("mirror: e/x" SHARED) == 1);
+}
+
+// Where only names were compared, a file whose size the target's file does not
+// have stays: that file may be another one of its name, which is excluded.
+static void test_flat_unproven(const char *flags, bool local)
+{
+   new_case(local ? "flat-unproven-local" : "flat-unproven", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "d");
+   make_old_file("src/e/x", "from e");
+   Server srv;
+   xstring cmd;
+   if(local) {
+      make_dir("got");
+      make_file("got/x", "from e");
+      cmd.vset(SETTINGS "mirror --flat --Remove-source-files ", flags, " -x '^e/' file:src got", NULL);
+      CHECK(!run_lftp(cmd));
+   } else {
+      srv.ftp.tree.AddFile(HOME_DIR "/t/x", "from e");
+      cmd.vset("-R --flat --Remove-source-files ", flags, " -x '^e/' src t", NULL);
+      CHECK(!mirror(srv, cmd));
+   }
+   CHECK(exists("src/d/x"));
+   CHECK(said("mirror: d/x" OTHER_SIZE));
+}
+
+static void test_flat_same_size()
+{
+   new_case("flat-same-size", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_old_file("src/d/x", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "here");
+   CHECK(mirror(srv, "-R --flat --only-missing --Remove-source-files src t"));
+   CHECK(!exists("src/d/x"));
+}
+
+// A directory of the source is not listed: a file of the same name there may be
+// what the target has, so nothing which was not sent is removed.
+static void test_flat_unlisted_keeps(const char *on_target)
+{
+   new_case("flat-unlisted-keeps", on_target);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/d/x", "d");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/e/x", "from e");
+   srv.ftp.deny_path.set(HOME_DIR "/s/e");
+   make_dir("got");
+   make_file("got/x", on_target);
+   CHECK(!mirror(srv, "--flat --only-missing --Remove-source-files s got"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/d/x"));
+   CHECK(said("mirror: d/x" NOT_ALL));
+}
+
+// The listing gives the source's size, the server another one.
+static void test_flat_server_size()
+{
+   new_case("flat-server-size", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_old_file("src/d/x", "data");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "another one")->hidden = true;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/0", "0")->hidden = true;
+   srv.ftp.tree.AddRaw(HOME_DIR "/t", "0\r\n-rw-r--r--   1 owner group 4 Jan  1  2035 x");
+   CHECK(!mirror(srv, "-R --flat --only-missing --Remove-source-files src t"));
+   CHECK(exists("src/d/x"));
+   CHECK(said("mirror: d/x: source file not removed, the server gives another size"));
+}
+
+// d/x is on the target and e/x is new: d/x stays, and it is said.
+static void test_flat_same_and_new(const char *flags)
+{
+   new_case("flat-same-and-new", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "here");
+   make_old_file("src/e/x", "another");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "here");
+   xstring args;
+   args.vset("-R --flat --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("src/d/x"));
+   CHECK(!exists("src/e/x"));
+   CHECK(srv.Holds(HOME_DIR "/t/x", "another"));
+   CHECK(said_times("mirror: d/x" SHARED) == 1);
+}
+
+// --loop: a file which was removed because the target has it is not replaced by
+// one of its name which appears later.
+static void test_flat_loop_removed_twin()
+{
+   new_case("flat-loop-removed-twin", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_old_file("src/d/x", "here");
+   make_file("src/top", "top");
+   make_file("grow", "test -e grown || { mkdir src/e && echo newer >src/e/x; touch grown; }\n");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "here");
+   CHECK(!mirror(srv, "-R --flat --loop --Remove-source-files --on-change='!sh grow' src t"));
+   CHECK(exists("src/e/x"));
+   CHECK(srv.Holds(HOME_DIR "/t/x", "here"));
+   CHECK(said("mirror: e/x" SHARED));
+}
+
+// "changed after mirror start" holds for the files of sub-directories too: the
+// second file of a name does not overwrite what the first has written.
+static void test_flat_changed_target()
+{
+   new_case("flat-changed-target", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_file("src/d/x", "from d");
+   make_file("src/e/x", "from e, longer");
+   make_dir("got");
+   make_file("got/x", "old");
+   CHECK(run_lftp(SETTINGS "mirror --flat file:src got"));
+   CHECK(is_local_file("got/x", "from d"));
 }
 
 // --- --loop: the next rounds end ---
@@ -2941,6 +3134,23 @@ int main(int argc, char **argv)
    test_flat_twins_local("", false);
    test_flat_twins_local("--transfer-all", false);
    test_flat_twin_links();
+   test_flat_no_continue("");
+   test_flat_no_continue("--Remove-source-files");
+   test_flat_no_continue("--script=script");
+   test_flat_no_continue_loop(false);
+   test_flat_no_continue_loop(true);
+   const char *const named[] = { "--only-missing", "--only-missing --loop", "--ignore-size", "--only-newer", "--ascii" };
+   for(size_t i = 0; i < sizeof(named) / sizeof(named[0]); i++)
+      test_flat_unproven(named[i], false);
+   test_flat_unproven("--only-missing", true);
+   test_flat_same_size();
+   test_flat_unlisted_keeps("from e");
+   test_flat_unlisted_keeps("D");
+   test_flat_server_size();
+   test_flat_same_and_new("");
+   test_flat_same_and_new("--loop");
+   test_flat_loop_removed_twin();
+   test_flat_changed_target();
    const char *const rounds[] = { "", "--depth-first", "--scan-all-first", "--flat" };
    for(int parallel = 1; parallel <= 3; parallel++) {
       for(size_t i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
