@@ -213,6 +213,10 @@ void Ftp::RestCheck(int act)
    {
       real_pos=conn->rest_pos;  // REST successful
       conn->last_rest=conn->rest_pos;
+      if(mode==STORE && conn->rest_pos>0)
+	 store_continued=true;
+      if(store_after_rest)
+	 SendStore();
       return;
    }
    real_pos=0;
@@ -222,15 +226,55 @@ void Ftp::RestCheck(int act)
    {
       if(cmd_unsupported(act))
 	 conn->rest_supported=false;
+      if(mode==STORE && !may_rewrite)
+      {
+	 RefuseResume(xstring::format(_("the server refused the restart position (%d)"),act));
+	 return;
+      }
       LogNote(2,_("Switching to NOREST mode"));
       flags|=NOREST_MODE;
       if(mode==STORE)
 	 pos=0;
       if(copy_mode!=COPY_NONE)
 	 copy_failed=true;
+      if(store_after_rest)
+	 SendStore();
       return;
    }
    Disconnect(line);
+}
+
+// "STOR", held back until the position of a continued upload was accepted.
+void Ftp::SendStore()
+{
+   store_after_rest=false;
+   conn->SendCmd2("STOR",path_to_send(),url::path_ptr(file_url),home);
+   expect->Push(Expect::TRANSFER);
+   conn->waiting_150_timer.Reset();
+}
+
+// The server does not continue the file at the position: nothing that changes
+// it has been sent, and it is not written from 0 instead.
+void Ftp::RefuseResume(const char *why)
+{
+   store_after_rest=false;
+   SetError(NO_ACCESS,xstring::cat(_("cannot resume the upload"),": ",why,NULL));
+}
+
+// The size of a continued upload. A server can accept "REST" and write from 0
+// all the same: the file is then shorter than what was to be in it.
+void Ftp::CheckStoredSize(int act)
+{
+   long long size;
+   if(!is2XX(act) || line.length()<=4 || sscanf(line+4,"%lld",&size)!=1)
+      return;	// cannot be told
+   // (FXP passes no data through here)
+   const long long sent=(copy_mode==COPY_DEST && entity_size!=NO_SIZE ? entity_size : real_pos);
+   if(size>=sent)
+      return;
+   conn->rest_ignored=true;
+   SetError(NO_ACCESS,xstring::format(_("cannot resume the upload: the server did not continue"
+      " at the restart position, the file on it is damaged (%lld of %lld bytes)"),size,sent));
 }
 
 void Ftp::NoFileCheck(int act)
@@ -246,6 +290,11 @@ void Ftp::NoFileCheck(int act)
    && ((is4XX(act) && strstr(line,"Append/Restart not permitted"))
     || (is5XX(act) && !Transient5XX(act))))
    {
+      if(mode==STORE && !may_rewrite)
+      {
+	 SetError(NO_FILE,all_lines);
+	 return;
+      }
       DataClose();
       LogNote(2,_("Switching to NOREST mode"));
       flags|=NOREST_MODE;
@@ -1018,6 +1067,7 @@ Ftp::Connection::Connection(const char *c)
    t_mode='S';
    last_rest=0;
    rest_pos=0;
+   rest_ignored=false;
 
    quit_sent=false;
    fixed_pasv=false;
@@ -1102,6 +1152,8 @@ void Ftp::InitFtp()
    copy_connection_open=false;
    copy_allow_store=false;
    copy_failed=false;
+   store_after_rest=false;
+   store_continued=false;
 
    disconnect_on_close=false;
    last_connection_failed=false;
@@ -1848,8 +1900,32 @@ int   Ftp::Do()
       if(!conn->rest_supported)
 	 flags|=NOREST_MODE;
 
-      if(mode==STORE && GetFlag(NOREST_MODE) && pos>0)
-	 pos=0;
+      store_after_rest=false;
+      store_continued=false;
+      if(mode==STORE && pos>0)
+      {
+	 const char *why=0;
+	 if(GetFlag(NOREST_MODE))
+	    why=_("the server does not support it");
+	 else if(!QueryBool("rest-stor",hostname))
+	    why=_("ftp:rest-stor is off");
+	 else if(conn->rest_ignored)
+	    why=_("the server did not continue a file at the restart position before");
+	 if(why)
+	 {
+	    if(!may_rewrite)
+	    {
+	       RefuseResume(why);
+	       return MOVED;
+	    }
+	    pos=0;
+	    if(copy_mode!=COPY_NONE)
+	    {  // the other side has to start from 0 as well
+	       flags|=NOREST_MODE;
+	       copy_failed=true;
+	    }
+	 }
+      }
 
       if(copy_mode==COPY_NONE
       && (mode==RETRIEVE || mode==STORE || mode==LIST || mode==MP_LIST
@@ -2256,7 +2332,15 @@ int   Ftp::Do()
 	 expect->Push(Expect::REST);
 	 real_pos=-1;
       }
-      if(copy_mode!=COPY_DEST || copy_allow_store)
+      if(mode==STORE && pos>0)
+      {
+	 // Nothing which changes the file goes out before the position is
+	 // taken. Should this be given up until then, the next transfer of
+	 // the connection must not start at the position.
+	 conn->last_rest=-1;
+	 store_after_rest=(copy_mode!=COPY_DEST || copy_allow_store);
+      }
+      else if(copy_mode!=COPY_DEST || copy_allow_store)
       {
 	 if(append_file)
 	    conn->SendCmd2(command,file_to_append,url::path_ptr(file_url),home);
@@ -3309,6 +3393,8 @@ void  Ftp::DisconnectNow()
 {
    DataClose();
    ControlClose();
+   store_after_rest=false;
+   store_continued=false;
    state=INITIAL_STATE;
    http_proxy_status_code=0;
 
@@ -3639,7 +3725,7 @@ int   Ftp::SendEOT()
    if(mode!=STORE)
       return(OK); /* nothing to do */
 
-   if(state!=DATA_OPEN_STATE)
+   if(state!=DATA_OPEN_STATE || store_after_rest)
       return(DO_AGAIN);
 
    if(!conn->data_iobuf->Eof())
@@ -3702,6 +3788,8 @@ void  Ftp::Close()
    copy_connection_open=false;
    copy_allow_store=false;
    copy_failed=false;
+   store_after_rest=false;
+   store_continued=false;
    super::Close();
    if(disconnect_on_close)
       Disconnect();
@@ -3798,6 +3886,7 @@ void Ftp::ExpectQueue::Close()
       case(Expect::REST):
       case(Expect::SIZE):
       case(Expect::SIZE_OPT):
+      case(Expect::STORE_SIZE):
       case(Expect::MDTM):
       case(Expect::MDTM_OPT):
       case(Expect::PORT):
@@ -4396,6 +4485,9 @@ void Ftp::CheckResp(int act)
    case Expect::SIZE_OPT:
       CatchSIZE_opt(act);
       break;
+   case Expect::STORE_SIZE:
+      CheckStoredSize(act);
+      break;
    case Expect::MDTM:
       CatchDATE(act);
       break;
@@ -4555,6 +4647,15 @@ void Ftp::CheckResp(int act)
       if(mode==STORE && is2XX(act)
       && entity_size==real_pos)
 	 SendUTimeRequest();
+      // (211 and 213 answer a "STAT")
+      if(mode==STORE && store_continued && is2XX(act) && act!=211 && act!=213
+      && conn && expect && state==WAITING_STATE
+      && conn->size_supported && use_size)
+      {
+	 store_continued=false;
+	 conn->SendCmd2("SIZE",path_to_send(),url::path_ptr(file_url),home);
+	 expect->Push(Expect::STORE_SIZE);
+      }
       break;
 
    case Expect::TRANSFER_CLOSED:

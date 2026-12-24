@@ -92,6 +92,10 @@ public:
 
    void DontCopyDate() { do_set_date=false; }
    void DontVerify() { do_verify=false; }
+   // An upload which continues what its target holds: it never goes back to 0.
+   virtual bool KeepsTarget() const { return false; }
+   // There is more to send after all: the end is not reached.
+   void CancelEOF() { eof=false; }
    bool NeedDate() { return do_set_date; }
    void MakeTargetDir() { do_mkdir=true; }
 
@@ -342,6 +346,10 @@ class FileCopyPeerFA : public FileCopyPeer
    bool fileincreased;
 
    UploadState upload_state;
+   // where the first upload of this transfer started; NOT_YET before it
+   enum { NOT_YET=-1 };
+   off_t first_put_pos;
+   bool CanContinueUpload() const;
    int redirections;
 
    SMTaskRef<FileVerificator> verify;
@@ -377,6 +385,8 @@ public:
 
    void OpenSession();
    const FileAccessRef& GetSession() { return session; }
+   bool KeepsTarget() const
+      { return mode==PUT && (first_put_pos==NOT_YET ? seek_pos>0 : first_put_pos>0); }
    void Fg() { session->SetPriority(1); }
    void Bg() { session->SetPriority(0); }
    void SetFXP(bool on) { fxp=on; }

@@ -57,6 +57,7 @@ void FileAccess::Init()
    cwd.Set(default_cwd,false,0);
    limit=FILE_END;
    real_pos=UNKNOWN_POS;
+   may_rewrite=false;
    pos=0;
    mode=CLOSED;
    retries=0;
@@ -122,6 +123,7 @@ void  FileAccess::Open(const char *fn,int mode,off_t offs)
    Resume();
    file.set(fn);
    real_pos=UNKNOWN_POS;
+   may_rewrite=false;
    pos=offs;
    this->mode=mode;
    mkdir_p=false;
@@ -202,6 +204,7 @@ void FileAccess::Close()
    file1.set(0);
    new_cwd=0;
    mode=CLOSED;
+   may_rewrite=false;
    opt_date=0;
    opt_size=0;
    fileset_for_info=0;

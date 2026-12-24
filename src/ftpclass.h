@@ -126,6 +126,7 @@ class Ftp : public NetAccess
       bool ssl_after_proxy;
 
       off_t last_rest;	// last successful REST position.
+      bool rest_ignored;	// a continued upload was not written at its position
       off_t rest_pos;	// the number sent with REST command.
 
       Timer abor_close_timer;	 // timer for closing aborted connection.
@@ -219,6 +220,7 @@ class Ftp : public NetAccess
 	 ABOR,		// check response for ABOR
 	 SIZE,		// check response for SIZE
 	 SIZE_OPT,	// check response for SIZE and save size to *opt_size
+	 STORE_SIZE,	// check the size of a file which was continued
 	 MDTM,		// check response for MDTM
 	 MDTM_OPT,	// check response for MDTM and save size to *opt_date
 	 PRET,
@@ -421,6 +423,14 @@ private:
    bool	copy_connection_open;
    bool copy_allow_store;
    bool copy_failed;
+
+   // An upload at a position above 0 changes nothing on the server before
+   // "REST" is accepted.
+   bool store_after_rest;	// "STOR" waits for that
+   bool store_continued;	// "STOR" goes on at the position: check the size
+   void SendStore();
+   void RefuseResume(const char *why);
+   void CheckStoredSize(int act);
 
    bool use_stat;
    bool use_stat_for_list;

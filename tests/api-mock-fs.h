@@ -864,6 +864,43 @@ class MockHttpServer {
       }
       Answer(c, 405, "", "text/plain", "", false);
    }
+   // PUT /path with Content-Length: the file is the body. Any Range header is
+   // ignored, as servers do. False: the body is not all there yet.
+   bool Put(MockHttpClient &c, const xstring &raw)
+   {
+      const char *length = strstr(raw.get(), "\r\nContent-Length: ");
+      if(!length)
+         length = strstr(raw.get(), "\r\nContent-length: ");
+      const size_t want = length ? static_cast<size_t>(atoll(length + 18)) : 0;
+      size_t have = c.in.length();
+      const bool drop = drop_put_after >= 0 && static_cast<long long>(have) >= drop_put_after
+                        && static_cast<size_t>(drop_put_after) < want;
+      if(!drop && have < want)
+         return false;
+      xstring target;
+      target.nset(raw.get() + 4, static_cast<int>(strcspn(raw.get() + 4, " ")));
+      const char *scheme = strstr(target.get(), "://");   // hftp
+      if(scheme) {
+         const char *slash = strchr(scheme + 3, '/');
+         xstring cut;
+         cut.set(slash ? slash : "/");
+         target.set(cut.get());
+      }
+      xstring path;
+      path.set(url::decode(target.get()).get());
+      MockNode *n = tree.Find(path);
+      if(!n)
+         n = tree.AddFile(path);
+      n->content.nset(c.in.get(), static_cast<int>(drop ? static_cast<size_t>(drop_put_after) : want));
+      if(drop) {
+         drop_put_after = -1;
+         Drop(c);
+         return true;
+      }
+      c.in.set_substr(0, want, "");
+      Answer(c, 201, "", "text/plain", "", false);
+      return true;
+   }
    void RemoveTree(const char *path)
    {
       xarray<MockNode *> kids;
@@ -897,6 +934,17 @@ class MockHttpServer {
          xstring raw;
          raw.nset(start, static_cast<int>(len));
          c.in.set_substr(0, len, "");
+         if(allow_put && !strncmp(raw.get(), "PUT ", 4)) {
+            if(!Put(c, raw)) {
+               raw.append(c.in.get(), c.in.length());   // wait for the body
+               c.in.nset(raw.get(), static_cast<int>(raw.length()));
+               break;
+            }
+            xstring entry;
+            entry.setf("c%d %s\n", c.ordinal, raw.get());
+            log.append(entry);
+            continue;
+         }
          // A request that is a HEAD for the held path waits.
          if(hold_path.get() && !strncmp(raw.get(), "HEAD ", 5)) {
             xstring needle;
@@ -935,6 +983,8 @@ public:
    MockTree tree;
    xstring log;
    int accepted;
+   bool allow_put = false;             // PUT is taken
+   long long drop_put_after = -1;      // once: the connection closes after this many bytes of a body
 
    // The base64 text after "Authorization: Basic " for user and password.
    static void BasicToken(const char *user, const char *pass, xstring &out)

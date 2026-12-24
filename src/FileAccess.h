@@ -128,6 +128,7 @@ protected:
    int	 mode;
    off_t pos;
    off_t real_pos;
+   bool may_rewrite;	// see AllowRewrite()
    off_t limit;
 
    FileTimestamp *opt_date;
@@ -316,6 +317,11 @@ public:
    off_t GetPos() const { return pos; }
    off_t GetRealPos() const { return real_pos<0?pos:real_pos; }
    void SeekReal() { pos=GetRealPos(); }
+   // An upload which is opened at a position above 0 continues what the server
+   // holds: where the position is not taken, it fails and the file stays as it
+   // is. After AllowRewrite() it may write the whole file from 0 instead: for a
+   // caller who is replacing the file anyway. Open() and Close() forget it.
+   void AllowRewrite() { may_rewrite=true; }
    void RereadManual() { norest_manual=true; }
    void SetFragile() { fragile=true; }
 

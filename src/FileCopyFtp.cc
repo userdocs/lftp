@@ -84,24 +84,28 @@ int FileCopyFtp::Do()
    // check for errors
    if(ftp_src->CopyFailed() || ftp_dst->CopyFailed())
    {
-      if(ftp_src->RestartFailed() || ftp_dst->RestartFailed())
+      const bool restart_failed=(ftp_src->RestartFailed() || ftp_dst->RestartFailed());
+      // A continued upload is not copied from 0 because one side cannot
+      // restart: a plain copy reads the source up to the position.
+      const bool plain=(restart_failed && put->KeepsTarget());
+      if(restart_failed && !plain)
       {
 	 get->CannotSeek(put->GetSize());
 	 put->CannotSeek(put->GetSize());
       }
-      else if(passive_source==orig_passive_source)
+      else if(!plain && passive_source==orig_passive_source)
       {
 	 passive_source=!passive_source;
 	 Log::global->Write(0,_("**** FXP: trying to reverse ftp:fxp-passive-source\n"));
       }
 #if USE_SSL
-      else if(passive_ssl_connect==orig_passive_ssl_connect)
+      else if(!plain && passive_ssl_connect==orig_passive_ssl_connect)
       {
 	 passive_ssl_connect=!passive_ssl_connect;
 	 passive_source=orig_passive_source;
 	 Log::global->Write(0,_("**** FXP: trying to reverse ftp:fxp-passive-sscn\n"));
       }
-      else if(protect
+      else if(!plain && protect
       && !ResMgr::QueryBool("ftp:ssl-force",ftp_src->GetHostName())
       && !ResMgr::QueryBool("ftp:ssl-force",ftp_dst->GetHostName()))
       {

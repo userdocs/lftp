@@ -1067,7 +1067,8 @@ l	lx	.
 specifies remote file name (default - basename of lfile)
 T}
 \-c	T{
-continue, reput. It requires permission to overwrite remote files
+continue, reput. It requires permission to overwrite remote files.
+If the server does not continue the file at the position, the command fails and does not upload it from the start instead
 T}
 \-E	T{
 delete source files after successful transfer (dangerous)

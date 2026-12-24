@@ -21,8 +21,9 @@
 // API tests. It speaks the commands lftp uses to log in, change directories,
 // list (PASV and LIST), read (REST, RETR, SIZE, MDTM) and change files (DELE,
 // RMD, MKD, RNFR/RNTO, SITE CHMOD, SITE LINK, SITE SYMLINK), and takes a file
-// (STOR) if the test sets allow_stor. A test calls Step() while it drives the
-// scheduler.
+// (STOR) if the test sets allow_stor: at the offset of REST, byte by byte as the
+// data arrives. It takes PORT too, so two of them can be the ends of an FXP
+// copy. A test calls Step() while it drives the scheduler.
 
 #ifndef API_MOCK_FTP_H
 #define API_MOCK_FTP_H
@@ -46,8 +47,10 @@ struct MockClient {
    xstring rnfr;
    xstring store_path;   // the file a STOR writes; its data collects in `payload`
    long long rest;
+   long long stored;     // the bytes of the current upload
    MockClient()
-      : fd(-1), ordinal(0), logged_in(false), closing(false), pasv_fd(-1), data_fd(-1), xfer_pending(false), rest(0)
+      : fd(-1), ordinal(0), logged_in(false), closing(false), pasv_fd(-1), data_fd(-1), xfer_pending(false), rest(0),
+        stored(0)
    {
    }
 };
@@ -421,9 +424,14 @@ class MockFtpServer {
             Refuse(c, "No such file or directory");
          else
             (void)StartTransfer(c, text);
+      } else if(c.logged_in && refuse_rest && !strncasecmp(line, "REST ", 5)) {
+         c.rest = 0;
+         Reply(c, rest_refusal.length() > 0 ? rest_refusal.get() : "501 REST refused");
       } else if(c.logged_in && !strncasecmp(line, "REST ", 5)) {
-         c.rest = atoll(arg);
+         c.rest = ignore_rest ? 0 : atoll(arg);
          Reply(c, "350 restarting");
+      } else if(c.logged_in && !strncasecmp(line, "PORT ", 5)) {
+         Port(c, arg);
       } else if(c.logged_in && !strncasecmp(line, "RETR ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
@@ -445,10 +453,27 @@ class MockFtpServer {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
          tree.Follow(path, path);   // a link is written through, as servers do
+         const long long at = c.rest;
+         c.rest = 0;
          if(tree.IsDir(path))
             Refuse(c, "is a directory");
-         else if(StartTransfer(c, xstring::get_tmp("")))
+         else if(at > 0 && stor_after_rest.length() > 0)
+            Reply(c, stor_after_rest);
+         else if(StartTransfer(c, xstring::get_tmp(""))) {
             c.store_path.set(path);
+            c.stored = 0;
+            // the file is opened: what lies before the offset stays
+            MockNode *n = tree.Find(path);
+            if(!n)
+               n = tree.AddFile(path);
+            const size_t keep = static_cast<size_t>(at > 0 ? at : 0);
+            if(n->content.length() > keep)
+               n->content.truncate(keep);
+            while(n->content.length() < keep)
+               n->content.append('\0');
+         }
+      } else if(c.logged_in && no_size && !strncasecmp(line, "SIZE ", 5)) {
+         Reply(c, "550 SIZE not allowed");
       } else if(c.logged_in && !strncasecmp(line, "SIZE ", 5)) {
          xstring path;
          mock_ftp_path(arg, c.user.get(), c.cwd.get(), path);
@@ -602,6 +627,32 @@ class MockFtpServer {
             return;
       }
    }
+   // PORT h1,h2,h3,h4,p1,p2: the data connection is made to that port of this host.
+   void Port(MockClient &c, const char *arg)
+   {
+      int h[4], p[2];
+      CloseData(c);
+      if(sscanf(arg, "%d,%d,%d,%d,%d,%d", &h[0], &h[1], &h[2], &h[3], &p[0], &p[1]) != 6) {
+         Reply(c, "501 bad PORT");
+         return;
+      }
+      int fd = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      sa.sin_port = htons(static_cast<uint16_t>(p[0] * 256 + p[1]));
+      // (on loopback the listener takes it at once)
+      if(fd < 0 || connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0
+         || fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+         if(fd >= 0)
+            close(fd);
+         Reply(c, "425 cannot connect");
+         return;
+      }
+      c.data_fd = fd;
+      Reply(c, "200 PORT done");
+   }
    // Accepts the data connection and sends what a transfer announced.
    void ServeData(MockClient &c)
    {
@@ -624,13 +675,25 @@ class MockFtpServer {
       if(!c.xfer_pending || c.data_fd < 0 || stall_data)
          return;
       if(c.store_path.length() > 0) {
-         if(mock_recv_all(c.data_fd, c.payload))
-            return;                 // more is to come
-         MockNode *n = tree.Find(c.store_path);
-         if(n)
-            n->content.nset(c.payload.get(), static_cast<int>(c.payload.length()));
-         else
-            tree.AddFile(c.store_path, c.payload.get());
+         const bool more = mock_recv_all(c.data_fd, c.payload);
+         size_t n = c.payload.length();
+         const bool drop = drop_store_after >= 0 && c.stored + static_cast<long long>(n) >= drop_store_after;
+         if(drop)
+            n = static_cast<size_t>(drop_store_after - c.stored);
+         MockNode *node = tree.Find(c.store_path);
+         if(node && n > 0)
+            node->content.append(c.payload.get(), n);
+         c.stored += static_cast<long long>(n);
+         c.payload.set("");
+         if(drop) {
+            drop_store_after = -1;
+            refuse_rest = refuse_rest || refuse_rest_after_drop;
+            no_size = no_size || no_size_after_drop;
+            Drop(c);
+            return;
+         }
+         if(more)
+            return;
          CloseData(c);
          Reply(c, "226 Transfer complete");
          return;
@@ -685,6 +748,15 @@ public:
    bool mlsd;              // FEAT names MLST, and MLSD is answered
    bool nlst_names;        // NLST gives names alone (else it gives what LIST gives)
    bool follow_parents;    // RETR, SIZE, MDTM, DELE and RMD go through linked directories, as servers do
+   // Restarted transfers
+   bool refuse_rest = false;            // REST is refused
+   xstring rest_refusal;                // with this instead of "501 REST refused"
+   bool ignore_rest = false;            // REST is accepted, and the transfer starts at 0
+   xstring stor_after_rest;             // the reply to a STOR after a REST above 0; nothing is written
+   long long drop_store_after = -1;     // once: every connection of an upload closes after this many bytes
+   bool refuse_rest_after_drop = false; // and REST is refused from then on
+   bool no_size = false;                // SIZE is refused
+   bool no_size_after_drop = false;     // from the drop on
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),

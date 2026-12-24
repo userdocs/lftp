@@ -252,7 +252,8 @@ int FileCopy::Do()
 	       goto eof;
 	    }
 	    off_t skip=put->GetRealPos()-get->GetRealPos();
-	    if(!put->CanSeek(get->GetRealPos()) || skip<skip_threshold)
+	    if(!put->CanSeek(get->GetRealPos()) || skip<skip_threshold
+	    || put->KeepsTarget())
 	    {
 	       // we have to skip some data
 	       get->Get(&b,&s);
@@ -383,6 +384,7 @@ int FileCopy::Do()
       /* check if put position is correct */
       if(put_eof_pos!=put->GetRealPos() || put->GetSeekPos()==FILE_END)
       {
+	 put->CancelEOF();
 	 set_state(DO_COPY);
 	 return MOVED;
       }
@@ -1013,7 +1015,7 @@ int FileCopyPeerFA::Do()
 	       {
 		  upload_state.Save(session);
 		  session->Close();
-		  if(can_seek && seek_pos>0)
+		  if(CanContinueUpload() && (KeepsTarget() || (can_seek && seek_pos>0)))
 		     Seek(FILE_END);
 		  else
 		     Seek(0);
@@ -1144,8 +1146,24 @@ void FileCopyPeerFA::OpenSession()
 	 if(date==NO_DATE || date==NO_DATE_YET)
 	    return;
       }
+      if(seek_pos!=FILE_END && first_put_pos==NOT_YET)
+	 first_put_pos=seek_pos;
+      const bool complete=(e_size>=0 && seek_pos>=e_size);
+      if(seek_pos>0 && !complete && !CanContinueUpload())
+      {
+	 SetError(_("cannot resume the upload: HTTP cannot continue a file on the server"));
+	 return;
+      }
+      // (the size can fail to be told at a retry: not a reason to start over)
+      if(seek_pos==0 && first_put_pos>0)
+      {
+	 SetError(_("cannot resume the upload: the size of the file on the server is not known any more"));
+	 return;
+      }
    }
    session->Open(file,FAmode,seek_pos);
+   if(mode==PUT && first_put_pos==0)
+      session->AllowRewrite();   // the whole file is being written anyway
    session->SetFileURL(orig_url);
    session->SetLimit(range_limit);
    if(mode==PUT) {
@@ -1288,6 +1306,9 @@ int FileCopyPeerFA::Put_LL(const char *buf,int len)
    if(session->IsClosed())
       OpenSession();
 
+   if(Error())
+      return -1;
+
    if(fileincreased)
    {
       SetError(_("file size increased during transfer"));
@@ -1310,7 +1331,7 @@ int FileCopyPeerFA::Put_LL(const char *buf,int len)
       {
 	 upload_state.Save(session);
 	 session->Close();
-	 if(can_seek && seek_pos>0)
+	 if(CanContinueUpload() && (KeepsTarget() || (can_seek && seek_pos>0)))
 	    Seek(FILE_END);
 	 else
 	    Seek(0);
@@ -1358,8 +1379,17 @@ off_t FileCopyPeerFA::GetRealPos()
    return pos;
 }
 
+// Over HTTP a "PUT" at a position carries only the rest of the file, and the
+// server cannot be asked first: servers replace the file with what arrives.
+bool FileCopyPeerFA::CanContinueUpload() const
+{
+   const char *proto=session->GetProto();
+   return strcmp(proto,"http") && strcmp(proto,"https") && strcmp(proto,"hftp");
+}
+
 void FileCopyPeerFA::Init()
 {
+   first_put_pos=NOT_YET;
    get_delay=0;
    fxp=false;
    fileincreased=false;

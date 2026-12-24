@@ -46,6 +46,7 @@ class Fish : public SSH_Access
    void	 SendMethod();
    void	 SendArrayInfoRequests();
    void	 SendRetrieve(const char *e);
+   void	 SendContinuedStore(const char *e);
 
    void DisconnectLL();
    void HandleTimeout();

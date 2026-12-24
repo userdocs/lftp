@@ -71,6 +71,9 @@ void Fish::ListingCutShort(const char *said)
    SetError(FATAL,why);
 }
 
+// What a continued upload answers when the file has not its size at the end.
+#define SHORT_STORE "the server has not written all of the file"
+
 void Fish::GetBetterConnection(int level)
 {
    for(FA *fo=FirstSameSite(); fo!=0; fo=NextSameSite(fo))
@@ -294,8 +297,7 @@ int Fish::Do()
       if(RespQueueSize()==1 && mode==STORE)
       {
 	 state=FILE_SEND;
-	 real_pos=0;
-	 pos=0;
+	 real_pos=pos;
 	 m=MOVED;
       }
       if(RespQueueSize()==0)
@@ -836,7 +838,17 @@ void Fish::SendMethod()
 	 SetError(NO_FILE,"Have to know file size before upload");
 	 break;
       }
-      if(entity_size>0)
+      // a retry of an upload of the whole file writes it again from the start
+      if(may_rewrite)
+	 pos=0;
+      if(pos>entity_size)
+      {
+	 SetError(NO_ACCESS,_("cannot resume the upload: the file on the server is longer"));
+	 break;
+      }
+      if(pos>0)
+	 SendContinuedStore(e);
+      else if(entity_size>0)
       {
 	 Send("#STOR %lld %s\n"
 	      "rest=%lld;file=%s;:>$file;echo '### 001';"
@@ -871,8 +883,7 @@ void Fish::SendMethod()
       }
       PushExpect(EXPECT_STOR_PRELIMINARY);
       PushExpect(EXPECT_STOR);
-      real_pos=0;
-      pos=0;
+      real_pos=pos;
       break;
    case ARRAY_INFO:
       SendArrayInfoRequests();
@@ -932,6 +943,33 @@ void Fish::SendMethod()
    case CLOSED:
       abort();
    }
+}
+
+// Sends the command which continues a file at the position `pos`. It appends, so
+// the file has to be exactly that long: else it is refused and nothing changes.
+// The comment differs from the one of "STOR", which a helper program would take
+// for an upload of the whole file.
+void Fish::SendContinuedStore(const char *e)
+{
+   const long long at=pos,size=entity_size;
+   Send("#STORP %lld %lld %s\n"
+	"rest=%lld;file=%s;"
+	"if [ -f \"$file\" ] && [ $(wc -c <\"$file\") -eq %lld ] 2>/dev/null && true >>\"$file\";"
+	"then echo '### 001';"
+	"if echo 1|head -c 1 -q ->/dev/null 2>&1;then "
+	    "head -c $rest -q -|(cat>>\"$file\";cat>/dev/null);"
+	"else while [ $rest -gt 0 ];do "
+	    "bs=4096;cnt=`expr $rest / $bs`;"
+	    "[ $cnt -eq 0 ] && { cnt=1;bs=$rest; }; "
+	    "n=`dd ibs=$bs count=$cnt 2>/dev/null|tee -a -- \"$file\"|wc -c`;"
+	    "[ \"$n\" -le 0 ] && exit;"
+	    "rest=`expr $rest - $n`; "
+	"done;fi;"
+	"[ $(wc -c <\"$file\") -eq %lld ] || echo '" SHORT_STORE "';"
+	"echo '### 200';"
+	"else echo 'cannot resume the upload: the file on the server is not %lld bytes long"
+	" or cannot be written';echo '### 000';fi\n",
+      at,size,e,size-at,e,at,size,at);
 }
 
 // Sends the command which answers with the file, from the block in which the
@@ -1368,17 +1406,22 @@ int Fish::HandleReplies()
 		  ?NO_ACCESS:NO_FILE,message);
       break;
    case EXPECT_STOR_PRELIMINARY:
-      if(message)
+      // a continued upload is not started on any other reply than the expected
+      if(message || (pos>0 && code!=1))
       {
 	 Disconnect();
-	 SetError(NO_FILE,message);
+	 SetError(pos>0?NO_ACCESS:NO_FILE,message?message.get():"cannot resume the upload");
       }
       break;
    case EXPECT_STOR:
       if(message)
       {
+	 // The data ended before all of it was sent: a lost connection, after
+	 // which the upload goes on.
+	 const bool cut=(message.eq(SHORT_STORE) && real_pos<entity_size);
 	 Disconnect();
-	 SetError(NO_FILE,message);
+	 if(!cut)
+	    SetError(NO_FILE,message);
       }
       break;
    case EXPECT_IGNORE:
