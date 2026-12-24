@@ -162,6 +162,11 @@ xstring& MirrorJob::FormatStatus(xstring& s,int v,const char *tab)
    case(LAST_EXEC):
       break;
 
+   case(ASKING_TARGET):
+      if(ask_session)
+	 s.appendf("\t[%s]\n",ask_session->CurrentStatus());
+      break;
+
    case(MAKE_TARGET_DIR):
       s.appendf("\tmkdir `%s' [%s]\n",printable(target_dir).get(),target_session->CurrentStatus());
       break;
@@ -250,6 +255,11 @@ void  MirrorJob::ShowRunStatus(const SMTaskRef<StatusLine>& s)
    case(DONE):
    case(LAST_EXEC):
       Job::ShowRunStatus(s);
+      break;
+
+   case(ASKING_TARGET):
+      if(ask_session)
+	 s->Show("%s",ask_session->CurrentStatus());
       break;
 
    case(MAKE_TARGET_DIR):
@@ -379,6 +389,14 @@ void MirrorJob::JobFinished(Job *j)
       if(j->ExitCode()==0)
 	 DirRemoved(removing_dirs[i]->name);
       removing_dirs.remove(i);
+      break;
+   }
+   for(int i=0; i<new_links.count(); i++) {
+      if(new_links[i]->job!=j)
+	 continue;
+      if(j->ExitCode()==0)
+	 RemoveSourceLater(new_links[i]->source);
+      new_links.remove(i);
       break;
    }
    RemoveWaiting(j);
@@ -691,7 +709,8 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	    if(remove_target)
 	       j->RemoveTargetFirst();
 	    JobStarted(j);
-	    RemoveSourceLater(file);
+	    if(remove_source_files)
+	       new_links.append(new NewLink(j,file));
 	    break;
 	 }
 
@@ -738,8 +757,13 @@ void  MirrorJob::HandleFile(FileInfo *file)
 	 Report(_("Making symbolic link `%s' to `%s'"),target_name_rel,file->symlink.get());
 	 res=symlink(file->symlink,target_name);
 	 if(res==-1)
+	 {
 	    eprintf("mirror: symlink(%s): %s\n",target_name,strerror(errno));
-	 RemoveSourceLater(file);
+	    if(remove_source_files)
+	       stats.error_count++;    // the source keeps it, and --loop ends
+	 }
+	 else
+	    RemoveSourceLater(file);
 	 break;
       }
    case FileInfo::UNKNOWN:
@@ -1497,6 +1521,86 @@ const FileInfo *MirrorJob::ModeEntry(const char *name) const
    if(FlagSet(TARGET_FLAT))
       return root_mirror->FindTargetEntry(name);
    return FindTargetEntry(name);
+}
+
+// The name under which the target is asked about a file of `same'. With --flat
+// all files are in its top directory. With fish:charset it is the name which the
+// target lists: the answer of FISH is matched with the name asked for. "./" keeps
+// a name from being read as a home directory, or as an option of the command
+// which a FISH server runs.
+const char *MirrorJob::AskName(const FileInfo *file) const
+{
+   const char *name=file->name;
+   const char *base=basename_ptr(name);
+   xstring dir,buf;
+   dir.nset(name,FlagSet(TARGET_FLAT)?0:base-name);
+   const char *listed=target_session->ListedName(base,buf);
+   if(!dir.length() && (base[0]=='~' || base[0]=='-' || listed[0]=='~' || listed[0]=='-'))
+      dir.set("./");
+   return xstring::cat(dir.get(),listed,NULL);
+}
+
+// Asks the target about the files in `same', which this run has not transferred,
+// in one batch and past the listing and the cache. False for a local and an SFTP
+// target, which tell of their entries one by one.
+bool MirrorJob::AskTarget()
+{
+   // `same' is null with --transfer-all
+   if(!same || target_is_local || !strcmp(target_session->GetProto(),"sftp"))
+      return false;
+   asked=new FileSet();
+   same->rewind();
+   for(const FileInfo *file=same->curr(); file; file=same->next())
+   {
+      if(file->TypeIs(file->DIRECTORY) || file->TypeIs(file->SYMLINK))
+	 continue;
+      FileInfo *fi=new FileInfo(AskName(file));
+      fi->Need(fi->SIZE);
+      asked->Add(fi);
+   }
+   if(asked->count()>0)
+   {
+      ask_session=target_session->Clone();
+      ask_session->GetInfoArray(asked.get_non_const());
+   }
+   return true;
+}
+
+// Takes out of `same' what the target has not confirmed: the source keeps it.
+void MirrorJob::KeepUnconfirmed()
+{
+   // by the user's will the sizes may differ: then the file has to be there
+   const bool any_size=FlagSet(ASCII|IGNORE_SIZE|ONLY_NEWER);
+   same->rewind();
+   for(const FileInfo *file=same->curr(); file; file=same->next())
+   {
+      if(file->TypeIs(file->DIRECTORY))
+	 continue;
+      const char *why=0;
+      if(file->TypeIs(file->SYMLINK))
+	 why=_("source link not removed, the server cannot be asked where a link on the target points");
+      else
+      {
+	 const FileInfo *answer=asked->FindByName(AskName(file));
+	 const bool has_size=(answer && answer->Has(answer->SIZE));
+	 // of an empty file FTP says that it is there, and gives no size
+	 if(!answer || answer->TypeIs(answer->DIRECTORY) || !(has_size || answer->answered))
+	    why=_("source file not removed, the server does not confirm the file on the target");
+	 else if(!any_size && !file->Has(file->SIZE))
+	    why=_("source file not removed, its size is not known");
+	 else if(!any_size && file->size!=(has_size?answer->size:0))
+	    why=_("source file not removed, the server gives another size for the target");
+      }
+      if(!why)
+	 continue;
+      eprintf("mirror: %s: %s\n",printable(dir_file(source_relative_dir,file->name)).get(),why);
+      stats.error_count++;
+      same->SubtractCurr();
+      // No removal of a directory which holds it is tried: it has to stay, and
+      // some servers remove a directory with what is in it.
+      for(MirrorJob *m=this; m; m=m->parent_mirror)
+	 m->remove_this_source_dir=false;
+   }
 }
 
 // A server's chmod follows a symbolic link: the mode is not changed of what is,
@@ -2372,6 +2476,24 @@ int   MirrorJob::Do()
       goto pre_DONE;
 
    pre_SOURCE_REMOVING_SAME:
+      if(!AskTarget())
+	 goto pre_SOURCE_REMOVING;
+      set_state(ASKING_TARGET);
+      m=MOVED;
+      /*fallthrough*/
+   case(ASKING_TARGET):
+      while((j=FindDoneAwaitedJob())!=0)
+      {
+	 JobFinished(j);
+	 m=MOVED;
+      }
+      // after an error what has not been answered is not confirmed
+      if(ask_session && ask_session->Done()==FA::IN_PROGRESS)
+	 break;
+      KeepUnconfirmed();
+      ask_session=0;
+      asked=0;
+   pre_SOURCE_REMOVING:
       if(!same)
 	 same=to_rm_src.borrow();
       else if(to_rm_src)

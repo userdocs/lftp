@@ -52,6 +52,7 @@ private:
       TARGET_REMOVE_OLD_FIRST,
       TARGET_CHMOD,
       TARGET_MKDIR,
+      ASKING_TARGET,
       SOURCE_REMOVING_SAME,
       FINISHING,
       LAST_EXEC,
@@ -176,6 +177,25 @@ private:
    void DirRemoved(const char *name);
    const FileInfo *ModeEntry(const char *name) const;
    bool MayChangeMode(const FileInfo *file,const char *name);
+
+   // --Remove-source-files. A link made in this run is removed from the source
+   // once it is there.
+   struct NewLink
+   {
+      const Job *job;
+      Ref<FileInfo> source;
+      NewLink(const Job *j,const FileInfo *fi) : job(j), source(new FileInfo(*fi)) {}
+   };
+   RefArray<NewLink> new_links;
+
+   // A file which was not transferred is removed from the source only when the
+   // target server itself says that it has it: a line of a listing can be
+   // forged. The session uses `asked', which is declared first to live longer.
+   Ref<FileSet> asked;	     // by their names on the target
+   FileAccessRef ask_session;
+   const char *AskName(const FileInfo *file) const;
+   bool AskTarget();
+   void KeepUnconfirmed();
 
    // With -e a directory is not entered through a link on the target.
    FileAccessRef link_session;	     // a look at the target, apart from the transfer

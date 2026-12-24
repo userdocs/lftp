@@ -1248,6 +1248,319 @@ static void test_remove_source_doubtful_target(const char *flags)
    check_err("mirror: f" SKIPPED);
 }
 
+// --- --Remove-source-files asks the server before it removes a file which it
+// has not transferred ---
+
+#define NOT_CONFIRMED ": source file not removed, the server does not confirm the file on the target\n"
+#define OTHER_SIZE ": source file not removed, the server gives another size for the target\n"
+#define LINK_KEPT ": source link not removed, the server cannot be asked where a link on the target points\n"
+
+// A local file of 2019: older than everything on the mock server, so that the
+// date does not set it apart from a file of the same size.
+static void make_old_file(const char *path, const char *content)
+{
+   make_file(path, content);
+   struct timeval tv[2] = { { 1546300800, 0 }, { 1546300800, 0 } };
+   CHECK(utimes(in_work(path), tv) == 0);
+}
+
+static int count_requests(const MockFtpServer &ftp, const char *request)
+{
+   int n = 0;
+   for(const char *p = ftp.log.get(); p && (p = strstr(p, request)) != 0; p++)
+      n++;
+   return n;
+}
+
+// The listing of "dir" has a line for a file "f" of 4 bytes which the server
+// does not have: the name of the file "0" holds a line break.
+static void add_forged_file(Server &srv, const char *dir, bool mlsd)
+{
+   srv.ftp.mlsd = mlsd;
+   srv.ftp.tree.AddFile(xstring::cat(dir, "/0", NULL), "0")->hidden = true;
+   srv.ftp.tree.AddRaw(dir, mlsd ? "0\r\ntype=file;size=4;modify=20350101000000;UNIX.mode=0644; f"
+                                 : "0\r\n-rw-r--r--   1 owner group 4 Jan  1  2035 f");
+}
+
+// "f" is on the forged line alone and stays in the source. "g" is transferred,
+// "h" is on the target and the server says so: both are removed.
+static void test_remove_source_forged(const char *flags, bool mlsd)
+{
+   new_case(mlsd ? "remove-source-forged-mlsd" : "remove-source-forged", flags);
+   make_dir("src");
+   make_old_file("src/f", "data");
+   make_old_file("src/g", "g");
+   make_old_file("src/h", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+   add_forged_file(srv, HOME_DIR "/t", mlsd);
+
+   xstring args;
+   args.vset("-R --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("src/f"));
+   CHECK(!exists("src/g"));
+   CHECK(!exists("src/h"));
+   CHECK(srv.Holds(HOME_DIR "/t/g", "g"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/f"));
+   check_err("mirror: f" NOT_CONFIRMED);
+}
+
+// The same in a subdirectory; with --flat its files are in the top of the target.
+static void test_remove_source_forged_below(const char *flags, bool flat)
+{
+   new_case("remove-source-forged-below", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_old_file("src/d/f", "data");
+   make_old_file("src/d/h", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(flat ? HOME_DIR "/t/h" : HOME_DIR "/t/d/h", "here");
+   add_forged_file(srv, flat ? HOME_DIR "/t" : HOME_DIR "/t/d", false);
+
+   xstring args;
+   args.vset("-R --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("src/d/f"));
+   CHECK(!exists("src/d/h"));
+   check_err("mirror: d/f" NOT_CONFIRMED);
+}
+
+static void test_remove_source_server_to_server(const char *flags, bool mlsd)
+{
+   new_case(mlsd ? "remove-source-copy-mlsd" : "remove-source-copy", flags);
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/s/f", "data");
+   srv.ftp.tree.AddFile(HOME_DIR "/s/h", "here");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+   add_forged_file(srv, HOME_DIR "/t", mlsd);
+
+   xstring args;
+   args.vset(flags, " ", srv.Url(), "/s ", srv.Url(), "/t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/f"));
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/s/h"));
+   check_err("mirror: f" NOT_CONFIRMED);
+}
+
+// With --Move the directories which hold a kept file stay, without an error of
+// their own; the others are removed.
+static void test_remove_source_move_dirs()
+{
+   new_case("remove-source-move-dirs", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/f", "data");
+   make_old_file("src/e/h", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/e/h", "here");
+   add_forged_file(srv, HOME_DIR "/t/d", false);
+
+   CHECK(!mirror(srv, "-R --Move src t"));
+   CHECK(exists("src/d/f"));
+   CHECK(!exists("src/e"));
+   check_err("mirror: d/f" NOT_CONFIRMED);
+}
+
+// --loop ends when all that is left in the source has been confirmed. (Without
+// --parallel no second round ends; that is an older fault.)
+static void test_remove_source_loop()
+{
+   new_case("remove-source-loop", "--loop --parallel=3");
+   make_dir("src");
+   make_old_file("src/g", "g");
+   make_old_file("src/h", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+
+   CHECK(mirror(srv, "-R --Remove-source-files --loop --parallel=3 src t"));
+   CHECK(!exists("src/g"));
+   CHECK(!exists("src/h"));
+   CHECK(count_requests(srv.ftp, " SIZE ") == 1);
+   check_no_error();
+}
+
+// The server has an "f", of another size than the forged line says.
+static void test_remove_source_other_size()
+{
+   new_case("remove-source-other-size", "");
+   make_dir("src");
+   make_old_file("src/f", "data");
+   Server srv;
+   add_forged_file(srv, HOME_DIR "/t", false);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/f", "xx")->hidden = true;
+
+   CHECK(!mirror(srv, "-R --Remove-source-files src t"));
+   CHECK(exists("src/f"));
+   check_err("mirror: f" OTHER_SIZE);
+}
+
+static void test_remove_source_no_size()
+{
+   new_case("remove-source-no-size", "");
+   make_dir("src");
+   make_old_file("src/h", "here");
+   make_old_file("src/i", "there");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/i", "there");
+   srv.ftp.no_size = true;
+
+   CHECK(!mirror(srv, "-R --Remove-source-files src t"));
+   CHECK(exists("src/h"));
+   CHECK(exists("src/i"));
+   check_err("mirror: h" NOT_CONFIRMED "mirror: i" NOT_CONFIRMED);
+}
+
+// With these flags the sizes may differ: the server is asked whether the file
+// is there.
+static void test_remove_source_any_size(const char *flags)
+{
+   new_case("remove-source-any-size", flags);
+   make_dir("src");
+   make_old_file("src/f", "data");
+   make_old_file("src/h", "here");
+   Server srv;
+   add_forged_file(srv, HOME_DIR "/t", false);
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "another length");
+
+   xstring args;
+   args.vset("-R --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("src/f"));
+   CHECK(!exists("src/h"));
+   CHECK(srv.Holds(HOME_DIR "/t/h", "another length"));
+   check_err("mirror: f" NOT_CONFIRMED);
+}
+
+// One request for each file which is on the target, an empty one too, and none
+// without --Remove-source-files.
+static void test_remove_source_requests(bool remove)
+{
+   new_case("remove-source-requests", remove ? "--Remove-source-files" : "");
+   make_dir("src");
+   make_old_file("src/e", "");
+   make_old_file("src/h", "here");
+   make_dir("src/d");
+   make_old_file("src/d/i", "there");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/e", "");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+   srv.ftp.tree.AddFile(HOME_DIR "/t/d/i", "there");
+
+   CHECK(mirror(srv, remove ? "-R --Remove-source-files src t" : "-R src t"));
+   CHECK(exists("src/e") != remove);
+   CHECK(exists("src/h") != remove);
+   CHECK(exists("src/d/i") != remove);
+   CHECK(count_requests(srv.ftp, " SIZE ") == (remove ? 3 : 0));
+   CHECK(count_requests(srv.ftp, " STOR ") == 0);
+   check_no_error();
+}
+
+// The script removes only what the server has confirmed.
+static void test_remove_source_script()
+{
+   new_case("remove-source-script", "");
+   make_dir("src");
+   make_old_file("src/f", "data");
+   make_old_file("src/h", "here");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/h", "here");
+   add_forged_file(srv, HOME_DIR "/t", false);
+
+   CHECK(!mirror(srv, "-R --Remove-source-files --script=script src t"));
+   CHECK(exists("src/f"));
+   CHECK(exists("src/h"));
+   xstring script;
+   read_file("script", script);
+   CHECK(strstr(script, "/src/h\n") != 0);
+   CHECK(strstr(script, "/src/f\n") == 0);
+   check_err("mirror: f" NOT_CONFIRMED);
+}
+
+// A link which is on the target already: the server cannot say where it points.
+static void test_remove_source_link_there()
+{
+   new_case("remove-source-link-there", "");
+   make_dir("src");
+   CHECK(symlink("elsewhere", in_work("src/l")) == 0);
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/l", "elsewhere");
+
+   CHECK(!mirror(srv, "-R --Remove-source-files src t"));
+   CHECK(exists("src/l"));
+   check_err("mirror: l" LINK_KEPT);
+}
+
+// A link which the server refuses to make stays.
+static void test_remove_source_link_failed()
+{
+   new_case("remove-source-link-failed", "");
+   make_dir("src");
+   CHECK(symlink("elsewhere", in_work("src/l")) == 0);
+   make_old_file("src/g", "g");
+   Server srv;
+   // there, but not listed: the server refuses to make a link of that name
+   srv.ftp.tree.AddFile(HOME_DIR "/t/l", "x")->hidden = true;
+
+   CHECK(!mirror(srv, "-R --Remove-source-files src t"));
+   CHECK(exists("src/l"));
+   CHECK(!exists("src/g"));
+   CHECK(srv.Holds(HOME_DIR "/t/l", "x"));
+   CHECK(srv.ftp.Saw("SITE SYMLINK elsewhere"));
+}
+
+// An HTTP target is asked too, with HEAD or PROPFIND: one request for a file.
+// A file in a subdirectory has its path for a name with --scan-all-first.
+static void test_remove_source_http(bool propfind, const char *flags)
+{
+   new_case(propfind ? "remove-source-http-propfind" : "remove-source-http-index", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_old_file("src/d/j", "deep");
+   make_old_file("src/h", "here");
+   make_old_file("src/i", "there");
+   MockHttpServer http;
+   if(propfind)
+      http.EnablePropfind();
+   http.tree.AddFile("/t/h", "here");
+   http.tree.AddFile("/t/i", "there");
+   http.tree.AddFile("/t/d/j", "deep");
+
+   xstring cmd;
+   cmd.setf(SETTINGS "%smirror -R --Remove-source-files %s src http://127.0.0.1:%d/t",
+            propfind ? "set http:use-propfind on; " : "", flags, http.Port());
+   CHECK(run_lftp(cmd, 0, 0, &http));
+   CHECK(!exists("src/h"));
+   CHECK(!exists("src/i"));
+   CHECK(!exists("src/d/j"));
+   const char *const h = propfind ? "PROPFIND /t/h " : "HEAD /t/h ";
+   // the index page gives no sizes, so the listing asks for each file first
+   const int count = propfind ? 1 : 2;
+   CHECK(http.Count(h) == count);
+   if(http.Count(h) != count)
+      fprintf(stderr, "%s", http.log.get());
+   check_no_error();
+}
+
+// A link which cannot be made here, its target is too long for the system.
+static void test_remove_source_local_link_failed()
+{
+   new_case("remove-source-local-link-failed", "");
+   make_dir("got");
+   xstring far;
+   far.set("");
+   for(int i = 0; i < 5000; i++)
+      far.append('a');
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/s/l", far);
+
+   CHECK(!mirror(srv, "--Remove-source-files s got"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/s/l"));
+   CHECK(!exists("got/l"));
+}
+
 // --- a listing with lines which the chosen parser rejects ---
 // ftp-list-marks has the parsers alone. Here forged DOS lines outnumber the real
 // lines of a directory: the DOS parser is chosen, and the real lines, the link's
@@ -2287,6 +2600,36 @@ int main(int argc, char **argv)
    test_remove_source_doubtful_target("");
    test_remove_source_doubtful_target("-p");
    test_remove_source_doubtful_target("--depth-first");
+   const char *const moving[] = { "", "--scan-all-first", "--depth-first", "--flat", "--parallel=3",
+      "--loop", "--no-empty-dirs" };
+   for(size_t i = 0; i < sizeof(moving) / sizeof(moving[0]); i++) {
+      test_remove_source_forged(moving[i], false);
+      test_remove_source_forged(moving[i], true);
+   }
+   test_remove_source_forged_below("", false);
+   test_remove_source_forged_below("--scan-all-first", false);
+   test_remove_source_forged_below("--flat", true);
+   test_remove_source_server_to_server("--Remove-source-files", false);
+   test_remove_source_server_to_server("--Remove-source-files", true);
+   test_remove_source_server_to_server("--Move", false);
+   test_remove_source_move_dirs();
+   test_remove_source_other_size();
+   test_remove_source_no_size();
+   test_remove_source_any_size("--ignore-size");
+   test_remove_source_any_size("--only-newer");
+   test_remove_source_any_size("--only-missing");
+   test_remove_source_any_size("--ascii");
+   test_remove_source_requests(true);
+   test_remove_source_requests(false);
+   test_remove_source_script();
+   test_remove_source_loop();
+   test_remove_source_link_there();
+   test_remove_source_link_failed();
+   test_remove_source_local_link_failed();
+   test_remove_source_http(false, "");
+   test_remove_source_http(true, "");
+   test_remove_source_http(false, "--scan-all-first");
+   test_remove_source_http(true, "--scan-all-first");
 
    for(int mlsd = 0; mlsd < 2; mlsd++) {
       test_rm_majority("rm -r t", mlsd != 0);

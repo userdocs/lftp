@@ -982,6 +982,13 @@ void Http::ProceedArrayInfo()
       state=DONE;
       return;
    }
+   // The body of a PROPFIND reply has been read, unlike one of HEAD: the next
+   // reply would be taken for received before its first byte.
+   body_size=-1;
+   bytes_received=0;
+   entity_size=NO_SIZE;
+   pos=0;
+   real_pos=-1;
    // we can avoid reconnection if server supports it.
    if(keep_alive && (keep_alive_max>1 || keep_alive_max==-1)
    && (use_head || use_propfind_now))
@@ -1325,7 +1332,14 @@ int Http::Do()
 	       }
 	    }
 	    else if(mode==ARRAY_INFO)
-	       fileset_for_info->Merge(fs);
+	    {
+	       // The reply is about the file which was asked for and names it
+	       // without its directory: it is not looked for among the others.
+	       FileInfo *asked=fileset_for_info->curr();
+	       FileInfo *answer=asked?fs->FindByName(basename_ptr(asked->name)):0;
+	       if(answer)
+		  asked->Merge(*answer);
+	    }
 	 }
 	 m=MOVED;
 	 state=DONE;

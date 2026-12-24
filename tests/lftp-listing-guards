@@ -564,6 +564,64 @@ grep -F '[ -h' "$c/log" && bad "a download asks about links"
 grep -F "#LIST" "$c/log" > /dev/null || bad "no log of the listings"
 lines 0
 
+# mirror -R --Remove-source-files asks the server before it removes a file which
+# it has not transferred: the forged line of the target alone does not suffice.
+not_removed='source file not removed, the server does not confirm the file on the target'
+for flags in "" --scan-all-first --flat; do
+   new_case "mirror -R --Remove-source-files, forged line in the target $flags"
+   file "$c/src/f" data
+   file "$c/src/g" g
+   file "$c/src/h" here
+   file "$t/h" here
+   forge "$t" "-rw-r--r-- 1 u g 5 Jan  1  2035 f"
+   run failed "cd /; mirror -R --Remove-source-files $flags $c/src $url/tree"
+   has "$c/src/f" data
+   gone "$c/src/g"
+   gone "$c/src/h"
+   said "mirror: f: $not_removed"
+   lines 1
+done
+
+new_case "mirror --Move, server to server, forged line in the target"
+file "$c/src/f" data
+file "$c/src/h" here
+file "$t/h" here
+forge "$t" "-rw-r--r-- 1 u g 5 Jan  1  2035 f"
+run failed "cd /; mirror --Move $url/src $url/tree"
+has "$c/src/f" data
+gone "$c/src/h"
+said "mirror: f: $not_removed"
+
+# The server's answer stands, whatever the name and the charset.
+for charset in "" utf-8; do
+   new_case "mirror -R --Remove-source-files, the files are there $charset"
+   [ -z "$charset" ] || echo "set file:charset iso-8859-1; set fish:charset $charset" >> "$HOME/.lftprc"
+   for n in -n '~h' 'a b' 'x;y' '$(c)' "'q'" sub/i; do
+      file "$c/src/$n" same
+      file "$t/$n" same
+   done
+   # uutils "ls" indents every name of a listing when one would be quoted
+   fake_ls 's/\(:[0-9][0-9]\)  /\1 /'
+   latin=$(printf '\351')
+   [ -z "$charset" ] || { file "$c/src/$latin" same; file "$t/$(printf '\303\251')" same; }
+   : > "$c/src/empty"
+   : > "$t/empty"
+   run ok "cd /; mirror -R --Remove-source-files $c/src $url/tree"
+   for n in -n '~h' 'a b' 'x;y' '$(c)' "'q'" sub/i empty "$latin"; do
+      [ -z "$n" ] || gone "$c/src/$n"
+   done
+   lines 0
+done
+
+# Without the option nothing is asked.
+new_case "mirror -R, nothing is asked"
+file "$c/src/h" here
+file "$t/h" here
+run ok "cd /; debug -o $c/log 5; mirror -R $c/src $url/tree"
+grep -F '#INFO' "$c/log" && bad "the server is asked"
+grep -F "#LIST" "$c/log" > /dev/null || bad "no log of the listings"
+lines 0
+
 # What is skipped for its name can be renamed, and then removed or changed.
 new_case "rename, then rm -r"
 file "$t/a -> b/f" f

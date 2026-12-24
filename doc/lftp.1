@@ -872,9 +872,16 @@ first, e.g. `mv "a \-> b" ab', which renames the entry itself, and then remove
 or change it.
 .PP
 Over FTP and FISH \-\-use-cache has no effect on a listing which decides what is
-removed or which mode is set. A single forged line of an FTP listing cannot be
-told from a true one: with \-\-Remove\-source\-files such a line for a file of the
-target can make mirror remove a source file which it has not transferred.
+removed or which mode is set. A single forged line of a listing cannot be told
+from a true one. So before \-\-Remove\-source\-files (or \-\-Move) removes a source
+file which this run has not transferred, because the target seems to have it,
+the target server is asked for that very file, unless the target is local or
+SFTP. The source file is removed only if the answer gives its size; with
+\-\-ascii, \-\-ignore\-size, \-\-only\-newer and \-\-only\-missing it is enough that
+the server says the file is there. Otherwise, also when an FTP server has no
+SIZE command, the source file is kept and counted as an error. So is a symbolic
+link which the target had before, as the server cannot be asked where it
+points. The size is all that is compared, not the contents.
 .PP
 An FTP listing in which lftp does not understand every line may miss names, and
 may show a link as a directory: forged lines which outnumber the true ones make
