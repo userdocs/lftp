@@ -80,8 +80,8 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 
 ### Task 10: `cat bm:p/x`; a server file named `~`
 
-- [ ] A bookmark that is a plain path or points at itself gives an error, no crash.
-- [ ] A name `~` from a listing is a file name, never the home directory; what the user types is still expanded.
+- [x] A bookmark that is a plain path or points at itself gives an error, no crash.
+- [x] A name `~` from a listing is a file name, never the home directory; what the user types is still expanded.
 
 ### Task 13: Reading files over FISH
 
