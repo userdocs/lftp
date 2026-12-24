@@ -1342,8 +1342,7 @@ int FileCopyPeerFA::Put_LL(const char *buf,int len)
       return -1;
    }
    seek_pos+=res; // mainly to indicate that there was some output.
-   if(upload_sent<session->GetPos())
-      upload_sent=session->GetPos();
+   upload_handed=session->GetPos();
    return res;
 }
 
@@ -1409,6 +1408,10 @@ void FileCopyPeerFA::RetryUpload()
    upload_state.Save(session);
    if(session->StoreAccepted())
       upload_accepted=true;
+   const off_t sent=upload_handed-session->StoreUnsent();
+   if(upload_sent<sent)
+      upload_sent=sent;
+   upload_handed=0;
    session->Close();
    // A resumed upload goes on at the size of the file on the server.  One which
    // began at 0 asks for that size only if the server has taken it: else what is
@@ -1450,6 +1453,7 @@ bool FileCopyPeerFA::CanContinueUpload() const
 void FileCopyPeerFA::Init()
 {
    first_put_pos=NOT_YET;
+   upload_handed=0;
    upload_sent=0;
    upload_accepted=false;
    upload_continued=false;

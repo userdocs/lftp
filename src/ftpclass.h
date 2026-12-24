@@ -429,6 +429,8 @@ private:
    bool store_after_rest;	// "STOR" waits for that
    bool store_continued;	// "STOR" goes on at the position: check the size
    bool store_accepted;		// "STOR" was answered with 150 (kept till Close)
+   off_t store_unsent;		// what was left in the buffer of the last data connection
+   void SaveStoreUnsent();
    void SendStore();
    void RefuseResume(const char *why);
    void CheckStoredSize(int act);
@@ -551,6 +553,7 @@ public:
    bool CopyFailed() const { return copy_failed; }
    bool RestartFailed() const { return flags&NOREST_MODE; }
    bool StoreAccepted() const override { return store_accepted; }
+   off_t StoreUnsent() const override { return store_unsent; }
    bool IsPassive() const { return flags&PASSIVE_MODE; }
    bool IsCopyPassive() const { return copy_passive; }
    void CopyAllowStore()

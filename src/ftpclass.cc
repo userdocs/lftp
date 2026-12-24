@@ -1155,6 +1155,7 @@ void Ftp::InitFtp()
    store_after_rest=false;
    store_continued=false;
    store_accepted=false;
+   store_unsent=0;
 
    disconnect_on_close=false;
    last_connection_failed=false;
@@ -3487,6 +3488,15 @@ void Ftp::Connection::CloseAbortedDataConnection()
    }
 }
 
+// With TLS or a slow server Write() takes data long before it is sent.
+void Ftp::SaveStoreUnsent()
+{
+   if(mode!=STORE || !conn->data_iobuf)
+      return;
+   // after a translation (MODE Z) the sizes cannot be compared: nothing is sure
+   store_unsent=conn->data_iobuf->GetTranslator() ? pos : conn->data_iobuf->Size();
+}
+
 void  Ftp::DataClose()
 {
    rate_limit=0;
@@ -3497,6 +3507,7 @@ void  Ftp::DataClose()
    conn->nop_count=0;
    if(conn->data_sock!=-1 && QueryBool("web-mode"))
       disconnect_on_close=true;
+   SaveStoreUnsent();
    conn->CloseDataConnection();
    if(state==DATA_OPEN_STATE || state==DATASOCKET_CONNECTING_STATE)
       state=WAITING_STATE;
@@ -3792,6 +3803,7 @@ void  Ftp::Close()
    store_after_rest=false;
    store_continued=false;
    store_accepted=false;
+   store_unsent=0;
    super::Close();
    if(disconnect_on_close)
       Disconnect();

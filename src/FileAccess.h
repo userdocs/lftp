@@ -325,6 +325,9 @@ public:
    // Whether the server has taken an upload, so that the file which it holds is
    // being replaced. Where nothing says so, Write() takes no data before that.
    virtual bool StoreAccepted() const { return true; }
+   // How many of the bytes which Write() took had not left lftp when the upload
+   // was lost: the server cannot hold them.
+   virtual off_t StoreUnsent() const { return 0; }
    void RereadManual() { norest_manual=true; }
    void SetFragile() { fragile=true; }
 

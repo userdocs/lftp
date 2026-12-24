@@ -726,6 +726,15 @@ class MockFtpServer {
             (c.store_hidden ? c.hidden : node->content).append(c.payload.get(), n);
          c.stored += static_cast<long long>(n);
          c.payload.set("");
+         if(drop && drop_wait_ms > 0) {
+            struct timespec t;
+            clock_gettime(CLOCK_MONOTONIC, &t);
+            const long long ms = t.tv_sec * 1000LL + t.tv_nsec / 1000000;
+            if(drop_at_ms == 0)
+               drop_at_ms = ms + drop_wait_ms;
+            if(ms < drop_at_ms)
+               return;
+         }
          if(drop) {
             drops++;
             if(!drop_every_store)
@@ -799,6 +808,8 @@ public:
    bool ignore_rest = false;            // REST is accepted, and the transfer starts at 0
    xstring stor_after_rest;             // the reply to a STOR after a REST above 0; nothing is written
    long long drop_store_after = -1;     // once: every connection of an upload closes after this many bytes
+   int drop_wait_ms = 0;                // so long before they close nothing more is read
+   long long drop_at_ms = 0;
    bool refuse_rest_after_drop = false; // and REST is refused from then on
    bool no_size = false;                // SIZE is refused
    bool no_size_after_drop = false;     // from the drop on

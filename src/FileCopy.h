@@ -351,7 +351,8 @@ class FileCopyPeerFA : public FileCopyPeer
    off_t first_put_pos;
    bool CanContinueUpload() const;
    // For the further tries of an upload which began at 0.
-   off_t upload_sent;		// how far it has been handed to the session
+   off_t upload_handed;		// how far this try has been handed to the session
+   off_t upload_sent;		// how far any try has left lftp
    bool upload_accepted;	// the server has taken it
    bool upload_continued;	// this try continues at what the server holds
    int upload_restarts;		// how often it was begun at 0 again

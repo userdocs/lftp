@@ -448,6 +448,22 @@ static void test_hidden(size_t old_size)
    CHECK_REMOTE(ftp.srv, F, want);
 }
 
+// The old file is shorter than what lftp had taken for sending, but longer than
+// what left it: with TLS that can be the whole buffer.
+static void test_hidden_unsent()
+{
+   new_case("ftp lost connection, the old file is longer than what left lftp");
+   FtpCase ftp(2000000, HUGE_SIZE);
+   ftp.srv.hidden_store = true;
+   ftp.srv.drop_store_after = DROP;
+   ftp.srv.drop_wait_ms = 500;   // lftp fills its buffer meanwhile
+   CHECK_OK(ftp.Run(SMALL_BUFFER "set xfer:buffer-size 8000000; put f"));
+   CHECK(ftp.srv.drops == 1);
+   xstring want;
+   local_data(want, HUGE_SIZE);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
 // With the usual buffers lftp has nothing left to write when the connection is
 // lost, and has read on in the local file: none of that may land where the next
 // try starts.
@@ -1145,6 +1161,7 @@ int main(int argc, char **argv)
    test_retry_size_unknown();
    test_hidden(3000000);
    test_hidden(5000000);
+   test_hidden_unsent();
    test_retry_read_ahead(true);
    test_retry_read_ahead(false);
    test_lost_at_stor();
