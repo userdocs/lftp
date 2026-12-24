@@ -90,7 +90,7 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 
 ### Task 12: Refused resume of an upload
 
-- [ ] Nothing that changes the server's file is sent before the server has accepted the position (FTP, FISH).
+- [x] Nothing that changes the server's file is sent before the server has accepted the position (FTP, FISH).
 
 ### Task 11: `mirror --Remove-source-files` checks with the server
 
