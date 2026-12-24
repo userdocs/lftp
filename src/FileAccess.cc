@@ -1019,10 +1019,30 @@ void FileAccess::Path::Set(const Path *o)
 }
 void FileAccess::Path::Change(const char *new_path,bool new_is_file,const char *new_path_enc,int new_device_prefix_len)
 {
+   xstring received,received_enc;
    if(!new_path && new_path_enc)
-      new_path=url::decode(new_path_enc);
+   {
+      received.set(url::decode(new_path_enc));
+      received_enc.set(new_path_enc);
+      if(url::is_home(received))
+      {
+	 // what a server sends is relative to the base: "~" is a name
+	 received.set_substr(0,0,"./");
+	 received_enc.set_substr(0,0,"./");
+      }
+      new_path=received;
+      new_path_enc=received_enc;
+   }
    if(!new_path || !*new_path)
       return;
+   // The home directory of a web server is its root. In a URL it cannot be written
+   // "/~", which is a directory of that name.
+   const bool web=(url && url::dir_needs_trailing_slash(url));
+   if(web && url::is_home(new_path))
+   {
+      new_path=new_path[1]?new_path+1:"/";
+      new_path_enc=0;
+   }
    const char *bn=basename_ptr(new_path);
    if(!strcmp(bn,".") || !strcmp(bn,".."))
       new_is_file=false;
@@ -1106,12 +1126,13 @@ void FileAccess::Path::ExpandTilde(const Path &home)
 {
    if(!home.path)
       return;
-   if(path && path[0]=='~' && (path[1]=='/' || path[1]=='\0'))
-   {
-      device_prefix_len=home.device_prefix_len;
-      if(path[1]=='\0')
-	 is_file=home.is_file;
-   }
+   // The "/~" of a URL is the home directory only where the path is: otherwise
+   // it is a name, or was expanded before.
+   if(!url::is_home(path))
+      return;
+   device_prefix_len=home.device_prefix_len;
+   if(path[1]=='\0')
+      is_file=home.is_file;
    if(url)
    {
       int pi=url::path_index(url);

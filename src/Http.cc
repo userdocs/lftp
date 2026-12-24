@@ -537,31 +537,41 @@ bool Http::ModeSupported()
    abort(); // should not happen
 }
 
+// The rest of a path below the home directory, or the path itself.
+static const char *skip_home(const char *path)
+{
+   if(!url::is_home(path))
+      return path;
+   return path+(path[1]?2:1);
+}
+
+// Appends "/" and the path of efile in the directory ecwd. A leading "~" or "~/"
+// is the home directory, which is what the first "/" stands for. That is settled
+// here, before ".." is resolved: any other "~" is a name.
 void Http::DirFile(xstring& path,const xstring& ecwd,const xstring& efile) const
 {
    const int base=path.length();
 
    if(efile[0]=='/') {
       path.append(efile);
-   } else if(efile[0]=='~' || ecwd.length()==0 || (ecwd.eq("~") && !hftp)) {
-      // the "./" of a name such as "./~x" is not for the server
-      const char *e=efile;
-      while(e[0]=='.' && e[1]=='/')
-	 e+=2;
+   } else if(efile[0]=='~') {
       path.append('/');
-      path.append(e);
+      path.append(skip_home(efile));
    } else {
-      size_t min_len=path.length()+1;
       if(ecwd[0]!='/')
 	 path.append('/');
-      path.append(ecwd);
-      if(ecwd.last_char()!='/' && efile.length()>0)
+      path.append(skip_home(ecwd));
+      if(path.last_char()!='/' && efile.length()>0)
 	 path.append('/');
 
       // reduce . and .. at beginning of efile:
-      //  * get the minimum path length (so that we don't remove ~user)
+      //  * get the minimum path length (so that we don't remove ~user, nor the
+      //    root of an ftp server)
       //  * skip .; handle .. using basename_ptr to chomp the path.
-      if(path[min_len]=='~') {
+      size_t min_len=base+1;
+      if(hftp && !strncasecmp(path+min_len,"%2F",3))
+	 min_len+=3;
+      else if(path[min_len]=='~' && !url::is_home(path+min_len)) {
 	 while(path[min_len] && path[min_len]!='/')
 	    ++min_len;
 	 if(path[min_len]=='/')
@@ -585,11 +595,14 @@ void Http::DirFile(xstring& path,const xstring& ecwd,const xstring& efile) const
       path.append(e);
    }
 
-   // remove "/~" or "/~/"
-   if(path[base+1]=='~' && path[base+2]==0)
-      path.truncate(base+1);
-   else if(path[base+1]=='~' && path[base+2]=='/')
-      path.set_substr(base,2,"");
+   if(hftp) {
+      // for the proxy "/~" is the home directory
+      int name=base+1;
+      if(!strncasecmp(path+name,"%2F",3))
+	 name+=3;
+      if(url::is_home(path+name))
+	 path.set_substr(name,1,"%7E");
+   }
 }
 
 void Http::SendPropfind(const xstring& efile,int depth)
@@ -649,29 +662,25 @@ void Http::SendRequest(const char *connection,const char *f)
       const char *efile_c=new_cwd->url+url::path_index(new_cwd->url);
       if(!*efile_c)
 	 efile_c="/";
+      if(hftp && efile_c[0]=='/' && url::is_home(efile_c+1))
+	 efile_c++;  // the home directory in an ftp url
       efile.set(efile_c);
       add_slash=false;
    }
    else
-   {
       efile.set(url::encode(f,URL_PATH_UNSAFE));
-      // "./~" and "/~" name an entry "~": it is written so that DirFile() does
-      // not remove it as it does a home directory.
-      int tilde=!strncmp(efile,"./~",3)?2:!strncmp(efile,"/~",2)?1:0;
-      if(tilde && (efile[tilde+1]==0 || efile[tilde+1]=='/'))
-	 efile.set_substr(tilde,1,"%7E");
-   }
 
    if(cwd.url)
-      ecwd.set(cwd.url+url::path_index(cwd.url));
+   {
+      const char *ecwd_c=cwd.url+url::path_index(cwd.url);
+      if(hftp && ecwd_c[0]=='/' && url::is_home(ecwd_c+1))
+	 ecwd_c++;
+      ecwd.set(ecwd_c);
+   }
    else
    {
       ecwd.set(url::encode(cwd,URL_PATH_UNSAFE));
-      // A path "/~" is a directory named "~" (a home has no "/" before the "~"):
-      // written so, DirFile() does not remove it.
-      if(!strncmp(ecwd,"/~",2) && (ecwd[2]==0 || ecwd[2]=='/'))
-	 ecwd.set_substr(1,1,"%7E");
-      if(hftp && ecwd[0]=='/' && ecwd[1]!='~')
+      if(hftp && ecwd[0]=='/' && (ecwd[1]!='~' || url::is_home(ecwd+1)))
       {
 	 // root directory in ftp urls needs special encoding. (/%2Fpath)
 	 ecwd.set_substr(1,0,"%2F");

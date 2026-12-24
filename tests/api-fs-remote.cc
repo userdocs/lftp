@@ -7972,8 +7972,8 @@ static void test_http_absolute_tilde_operands()
 // HTTP: an entry named "~" at the root
 // ---------------------------------------------------------------------------
 
-// Core's Http::DirFile takes a leading "/~" for the home, which is the root: it sends
-// "/~" as "/" and "/~/x" as "/x". The API refuses every operand that resolves to such a path.
+// Core once took a leading "/~" for the home, which is the root: it sent "/~" as "/" and
+// "/~/x" as "/x". The API refuses every operand that resolves to such a path.
 static const char *const TILDE_ROOT_MESSAGE = "an entry named \"~\" at the root cannot be addressed over HTTP";
 
 static void tilde_root_tree(MockHttpServer &srv, bool tilde_is_dir)
@@ -8297,11 +8297,20 @@ static void test_http_tilde_root_file_cwd()
    tilde_root_refused("/pub", operands, ops, static_cast<int>(sizeof(ops) / sizeof(ops[0])));
 }
 
+// "/~/" in the URL of a session is the directory "~", not the home: a relative operand
+// passes through it.
+static void test_http_tilde_root_url_cwd()
+{
+   static const char *const operands[] = { "inner", "./pub/x", 0 };
+   static const tilde_op_t ops[] = { T_RM, T_RM_R, T_MRM_R, T_MV_FROM, T_MKDIR, T_CAT, T_LIST };
+   tilde_root_refused("/~/", operands, ops, static_cast<int>(sizeof(ops) / sizeof(ops[0])));
+}
+
 // What keeps working: the home (the root), "~bob" at the root and "~" below a directory.
 static void test_http_tilde_allowed()
 {
-   static const char *const cwds[] = { "/", "/pub/", "", "/~/pub/" };
-   for(int c = 0; c < 4; c++) {
+   static const char *const cwds[] = { "/", "/pub/", "" };
+   for(int c = 0; c < 3; c++) {
       MockHttpServer srv;
       tilde_root_tree(srv, true);
       RemoteFixture f;
@@ -8792,7 +8801,7 @@ static void test_http_own_dir_refused()
       { "/pub", 'V', "/p*" },
       { "/~bob", 'R', "/~bob" }, { "/~bob", 'v', "/~bob" }, { "/~bob", 'R', "./~bob" },
       { "/~bob/sub", 'R', "sub" }, { "/~bob/sub", 'v', "./sub" }, { "/~bob/sub", 'M', "s*" }, { "/~bob/sub", 'V', "s*" },
-      { "/~/pub", 'R', "pub" }, { "/~/pub", 'R', "~/pub" }, { "/~/pub", 'M', "p*" },
+      { "/~/pub", 'R', "pub" }, { "/~/pub", 'r', "afile" }, { "/~/pub", 'M', "p*" },
       { "/area/doc.txt", 'r', "doc.txt" }, { "/area/doc.txt", 'r', "/area/doc.txt" }, { "/area/doc.txt", 'm', "*.txt" },
       { "/area/doc.txt", 'v', "doc.txt" },
       { "/area/a%20b%2541", 'R', "/area/a b%41" }, { "/area/a%20b%2541", 'R', "a b%41" }, { "/area/a%20b%2541", 'M', "a*" }
@@ -8817,7 +8826,7 @@ static void test_http_own_dir_refused()
          CHECK(!srv.Saw(" DELETE ") && !srv.Saw(" MOVE "));
          CHECK(own_dir_files_left(srv) == own_dir_file_count && srv.tree.IsDir("/dst"));
          // The answer is known without a listing, unless a pattern has to be expanded or the
-         // cwd is "~" ("/~name" and "/~/name"), which is only placed once connected.
+         // cwd begins with "~" ("/~name"), which is only placed once connected.
          if(t.op != 'M' && t.op != 'm' && t.op != 'V' && strncmp(t.open, "/~", 2) != 0)
             CHECK_RUN(r, !r.st.ok() && srv.log.length() == 0);
          close_session(f, sid);
@@ -8875,7 +8884,7 @@ static void test_http_own_dir_controls()
       { { "/~bob", 'v', "/pub" }, 0, "/pub", own_dir_file_count - 2 },
       { { "/~bob/sub", 'r', "f" }, 0, "/~bob/f", own_dir_file_count - 1 },
       { { "/~bob/sub", 'R', "sub2" }, 0, "/~bob/sub2", own_dir_file_count - 1 },
-      { { "/~/pub", 'r', "afile" }, 0, "/afile", own_dir_file_count - 1 },
+      { { "/~/pub", 'R', "~/pub" }, 0, "/pub", own_dir_file_count - 2 },   // "/~" of a URL is no home
       { { "/area/", 'R', "pub" }, 0, "/area/pub", own_dir_file_count - 2 },
       { { "/area/pub/", 'r', "f" }, 0, "/area/pub/f", own_dir_file_count - 1 },
       { { "/area/pub", 'R', "pub" }, "/area/", "/area/pub", own_dir_file_count - 2 },
@@ -10430,6 +10439,7 @@ int main(int argc, char **argv)
    RUN(test_http_propfind_no_self_entry);
    RUN(test_http_tilde_root_mmv_target);
    RUN(test_http_tilde_root_file_cwd);
+   RUN(test_http_tilde_root_url_cwd);
    RUN(test_http_tilde_allowed);
    RUN(test_hftp_tilde_root);
    RUN(test_http_rename_target_mv);

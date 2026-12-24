@@ -821,11 +821,19 @@ static void test_literal_credentials_and_login_arguments()
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
    assert(fa->GetCwd().url);
    CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/~user/sub/");
-   // only the name "~" itself is encoded
+   // "/~" is a directory like any other, and "~" alone is the root
    assert(svc.ChangeRemoteDir(hid, "/~", false, &info).ok());
    assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
    assert(fa->GetCwd().url);
-   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/%7E/");
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/~/");
+   assert(svc.ChangeRemoteDir(hid, "~/app", false, &info).ok());
+   assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/app/");
+   assert(svc.ChangeRemoteDir(hid, "~", false, &info).ok());
+   assert(svc.BorrowSessionFileAccess(hid, &fa).ok());
+   CHECK_EQ(fa->GetCwd().url, "http://127.0.0.1:8080/");
+   assert(open_url(svc, "http://127.0.0.1:8080/~/", &hi).ok());
+   CHECK_EQ(S(hi.remote_cwd), "/~/");
 
    // DisconnectIdleSession on idle sessions that have nothing to disconnect
    assert(svc.DisconnectIdleSession(cid, false).ok());

@@ -122,7 +122,8 @@ void ParsedURL::parse(const char *url,bool proto_required,bool use_rfc1738,bool 
 
    if(*scan=='/') // directory
    {
-      if(scan[1]=='~')
+      // "/~" is the home directory, but to a web server a name like any other.
+      if(scan[1]=='~' && !(url::dir_needs_trailing_slash(proto) && url::is_home(scan+1)))
 	 path.set(scan+1);
       else
       {
@@ -244,7 +245,8 @@ decode:
 	 const char *new_path=orig_url+url::path_index(orig_url);
 	 if(new_path[0]=='/')
 	    new_path++;
-	 if(new_path[0]=='/' || new_path[0]=='~')
+	 if(new_path[0]=='/' || (new_path[0]=='~'
+	       && !(url::dir_needs_trailing_slash(u) && url::is_home(new_path))))
 	    u.truncate(url::path_index(u));
 	 assert(u[0]);
 	 if(u.last_char()!='/' && new_path[0]!='/')
@@ -356,9 +358,11 @@ xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) cons
    }
    if(path && strcmp(path,"~"))
    {
-      if(path[0]!='/' && !is_file) // e.g. ~/path
-	 u.append('/');
       int p_offset=0;
+      if(is_web && url::is_home(path))
+	 p_offset=1;	// the root: "/~/path" would be a directory "~"
+      else if(path[0]!='/' && !is_file) // e.g. ~/path
+	 u.append('/');
       if(is_ftp && use_rfc1738)
       {
 	 // some cruft for ftp urls...
@@ -373,10 +377,9 @@ xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) cons
       const char *rest=path+p_offset;
       // parse() reads "/~" after the host as a home directory: where the "~"
       // begins a name there, it is written encoded. ("file:" has no such rule.)
-      // To a web server "/~x" and "~x" are one resource, and its cookies and keys
-      // go by the spelling: only the name "~" itself is encoded for it.
-      if(!is_file && ((p_offset==0 && !strncmp(rest,"/~",2)
-		       && (!is_web || rest[2]==0 || rest[2]=='/'))
+      // Not for a web server: "/~" is a name, "/~x" and "~x" are one resource, and
+      // its cookies and keys go by the spelling.
+      if(!is_file && !is_web && ((p_offset==0 && !strncmp(rest,"/~",2))
 		   || (p_offset==2 && rest[0]=='~')))
       {
 	 if(rest[0]=='/')
@@ -412,6 +415,12 @@ bool url::dir_needs_trailing_slash(const char *proto_c)
       *colon=0;
    return !strcasecmp(proto,"http")
        || !strcasecmp(proto,"https");
+}
+
+// "~" or "~/...", but not "~user".
+bool url::is_home(const char *path)
+{
+   return path && path[0]=='~' && (path[1]=='/' || path[1]==0);
 }
 
 bool url::find_password_pos(const char *url,int *start,int *len)

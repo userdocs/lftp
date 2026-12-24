@@ -62,12 +62,12 @@ static bool is_http(const char *proto)
 static void expect_path(const char *what,const char *url,const char *proto,const char *want)
 {
    ParsedURL u(url,true);
+   // to a web server the home directory is the root, and "/~" is a name
+   if(is_http(proto) && want[0]=='~' && (want[1]==0 || want[1]=='/'))
+      want=want[1] ? want+1 : "/";
    xstring_c wanted(normal(want));
    const char *got=normal(u.path);
-   // to a web server "~" is the root
-   if(is_http(proto) && !strcmp(wanted,"~") && !strcmp(got,"/"))
-      return;
-   // and "/~x" is "~x": only the name "~" itself is apart
+   // "/~x" is "~x" there: only the name "~" itself is apart
    if(is_http(proto) && wanted[0]=='/' && wanted[1]=='~' && wanted[2] && wanted[2]!='/'
    && !strcmp(got,wanted+1))
       u.path.set(wanted), got=wanted;
@@ -111,8 +111,7 @@ static void write_path(const char *proto,const char *path,const char *home,const
    expect_path(what,buf,proto,want);
 }
 
-// The spelling matters to a web server's cookies and keys: "/~user" stays so,
-// and only the name "~" is encoded.
+// The spelling matters to a web server's cookies and keys: "/~user" stays so.
 static void spelled(const char *proto,const char *path,const char *want)
 {
    ParsedURL u;
@@ -139,12 +138,8 @@ int main(int,char **argv)
 
    for(int p=0; protos[p]; p++) {
       const char *proto=protos[p];
-      for(int i=0; paths[i]; i++) {
-	 // to a web server "~/x" is "/~/x", which is its own matter
-	 if(is_http(proto) && !strncmp(paths[i],"~/",2))
-	    continue;
+      for(int i=0; paths[i]; i++)
 	 write_path(proto,paths[i],0,paths[i]);
-      }
       write_path(proto,"~",0,"~");
 
       xstring root,login,below,base;
@@ -154,8 +149,14 @@ int main(int,char **argv)
       // below it
       below.setf(is_ftp_like(proto)?"%s://h/%%2Fdir":"%s://h/dir",proto);
       add_names(proto,below,"/dir");
-      if(is_http(proto))
+      if(is_http(proto)) {
+	 // a directory "~", as it is typed or received
+	 base.setf("%s://h/~/",proto);
+	 add_names(proto,base,"/~");
+	 base.setf("%s://h/%%7E",proto);
+	 add_names(proto,base,"/~");
 	 continue;
+      }
       // at the login directory, as GetFileURL() writes it and as it is typed
       login.setf("%s://h",proto);
       add_names(proto,login,"~");
@@ -170,8 +171,11 @@ int main(int,char **argv)
       xstring url;
       spelled(web[i],"/~user",url.setf("%s://h/~user",web[i]));
       spelled(web[i],"/~user/f",url.setf("%s://h/~user/f",web[i]));
-      spelled(web[i],"/~",url.setf("%s://h/%%7E",web[i]));
-      spelled(web[i],"/~/f",url.setf("%s://h/%%7E/f",web[i]));
+      spelled(web[i],"/~",url.setf("%s://h/~",web[i]));
+      spelled(web[i],"/~/f",url.setf("%s://h/~/f",web[i]));
+      // the home directory is the root
+      spelled(web[i],"~",url.setf("%s://h",web[i]));
+      spelled(web[i],"~/f",url.setf("%s://h/f",web[i]));
    }
    spelled("fish","/~user","fish://h/%7Euser");
    spelled("sftp","/~user","sftp://h/%7Euser");

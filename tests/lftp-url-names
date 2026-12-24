@@ -1058,7 +1058,7 @@ sent "PUT /dir/~x"
 sent "PUT /other/~x"
 sent "PUT /dir/~y"
 sent "PUT /~y"
-sent "PUT /%7E"
+sent "PUT /~"
 ! grep -F '/./' "$c/log" || bad '"./" was sent to the server'
 
 # A listed "~" at the root of a web server is not the root: with WebDAV a
@@ -1069,9 +1069,9 @@ run "set net:max-retries 1; set http:use-propfind true; open $url; mrm $url/*; \
    set http:use-propfind false; put ./~; put ./~ -o $url/dir/"
 stop_server
 ok
-sent "DELETE /%7E"
+sent "DELETE /~"
 sent "DELETE /plain"
-sent "PUT /%7E"
+sent "PUT /~"
 sent "PUT /dir/~"
 ! grep -E '^(DELETE|PUT) / |/\./' "$c/log" || bad "the root or \"./\" was sent to the server"
 
@@ -1089,14 +1089,17 @@ http_case http-tilde-links
 run "set net:max-retries 1; open $url/; cd ./~/; cls -1"
 stop_server
 ok
-sent "GET /%7E/"
+sent "GET /~/"
 printed "absolute
 full
 relative"
 
 # A listed DIRECTORY "~" of a web server is not its root either. The server here
 # is a WebDAV one on a directory of the case; in the "noself" mode a listing does
-# not name the listed directory itself. Each request is logged, and its cookie.
+# not name the listed directory itself. In the "absolute", "path" and "relative"
+# modes a directory asked for without the final "/" is answered with a redirection
+# to it, in that form, and "/go" always with one to "/~/". Each request is logged,
+# and its cookie.
 cat > "$tmp/davd.pl" <<'END'
 use strict;
 use IO::Socket::INET;
@@ -1123,10 +1126,11 @@ while(1) {
    if(fork) { close $c; next; }
    alarm 120;
    while(defined(my $request=<$c>)) {
-      my ($length,$depth,$cookie)=(0,1,'');
+      my ($length,$depth,$cookie,$destination)=(0,1,'','');
       while(defined(my $line=<$c>)) {
 	 last if $line=~/^\r?\n$/;
 	 $length=$1 if $line=~/^Content-Length: *(\d+)/i;
+	 $destination=$1 if $line=~m{^Destination: *[a-z]+://[^/]*(/[^\r\n]*)}i;
 	 $depth=$1 if $line=~/^Depth: *(\d+)/i;
 	 $cookie=$1 if $line=~/^Cookie: *([^\r\n]*)/i;
       }
@@ -1137,6 +1141,7 @@ while(1) {
 	 && close(L);
       my ($method,$target)=split / /,$request;
       $target=~s{^[a-z]+://[^/]*}{};	# a proxy request
+      my $slash=$target=~m{/$};
       $target=~s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
       my @path;
       for(split m{/},$target) {
@@ -1154,7 +1159,18 @@ while(1) {
 	 $status=mkdir($real) ? '201 Created' : '405 Method Not Allowed';
       } elsif($path eq '/setcookie') {
 	 ($status,$extra)=('200 OK',"Set-Cookie: c=1; path=/~user\r\n");
+      } elsif($path eq '/go') {
+	 my $to=$mode eq 'absolute' ? "http://127.0.0.1:".$s->sockport."/~/" : "/~/";
+	 ($status,$extra)=('301 Moved Permanently',"Location: $to\r\n");
       } elsif(!-e $real) {
+      } elsif(!$slash && -d $real && $mode=~/^(absolute|path|relative)$/
+	      && $method=~/^(HEAD|GET|PROPFIND)$/) {
+	 my $to=$mode eq 'relative' ? "$path[-1]/" : "$path/";
+	 $to="http://127.0.0.1:".$s->sockport.$to if $mode eq 'absolute';
+	 ($status,$extra)=('301 Moved Permanently',"Location: $to\r\n");
+      } elsif($method eq 'MOVE') {
+	 $destination=~s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
+	 $status='201 Created' if $path ne '/' && rename($real,$root.$destination);
       } elsif($method eq 'DELETE') {
 	 if(!-d $real) { unlink $real; }
 	 elsif($path eq '/') { remove_tree($root,{keep_root=>1}); }
@@ -1283,5 +1299,164 @@ r2"
 grep -F "cookie c=1: GET /~user/direct " "$c/log" >/dev/null || bad "no cookie after cd"
 grep -F "cookie c=1: GET /~user/saved " "$c/log" >/dev/null || {
    bad "no cookie after the bookmark:"; cat "$c/log"; }
+
+# "~" reached through "..": it is not the root which is removed, written or moved.
+for mode in self noself; do
+   dav_case dav-up-rm-$mode $mode
+   rm "$d/plain"
+   file "$d/~/plain" r1
+   file "$d/sub/k" r2
+   dav "open $url; cd /sub; glob -a rm -r ../*"
+   ok
+   gone "$d/~"
+   gone "$d/sub"
+   stop_server
+   has "$d/.keep" sentinel
+   ! grep -E '^DELETE /+(\.keep)? ' "$c/log" || bad "the root was removed from"
+
+   # "~/~" is an entry of the home directory, which is the root, also when the
+   # current directory is known as a URL
+   dav_case dav-home-rm-$mode $mode
+   rm "$d/plain"
+   file "$d/~/plain" r1
+   dav "open $url/; glob -a rm -r ~/*"
+   ok
+   gone "$d/~"
+   stop_server
+   has "$d/.keep" sentinel
+   ! grep -E '^DELETE /+(\.keep)? ' "$c/log" || bad "the root was removed from"
+done
+
+dav_case dav-up-file
+mkdir "$d/sub"
+file "$w/l" l1
+dav "open $url; cd /sub; put l -o ../~; cat ../~; mv ../~ moved; put l -o ../~; rm ../~"
+ok
+printed l1
+has "$d/sub/moved" l1
+gone "$d/~"
+root_untouched
+! grep -E '^(DELETE|PUT|MOVE|GET) /+ ' "$c/log" || bad "the root was meant"
+
+dav_case dav-home-cd
+file "$d/f" sentinel
+file "$d/~/f" r1
+file "$d/~/~/f" r2
+dav "open $url/; cd ~/~; pwd; cat f; rm f; cd ./~; pwd; rm f; cd ..; cd ..; cat f"
+ok
+printed "$url/~/
+r1
+$url/~/~/
+sentinel"
+gone "$d/~/f"
+gone "$d/~/~/f"
+has "$d/f" sentinel
+root_untouched
+
+# A server which answers with the address of the directory.
+for mode in absolute path relative; do
+   for propfind in true false; do
+      dav_case dav-redirect-$mode-$propfind $mode
+      file "$d/f" sentinel
+      file "$d/~/f" r1
+      dav "set http:use-propfind $propfind; open $url; cd ./~; rm f"
+      ok
+      gone "$d/~/f"
+      has "$d/f" sentinel
+      root_untouched
+   done
+done
+for mode in absolute path; do
+   dav_case dav-redirect-mirror-$mode $mode
+   file "$d/~/old" r1
+   file "$w/in/new" l1
+   dav "open $url; mirror -R -e in go"
+   ok
+   has "$d/~/new" l1
+   gone "$d/~/old"
+   root_untouched
+done
+
+# In a URL "/~" is a directory like any other, wherever the URL comes from.
+dav_case http-tilde-url
+file "$d/f" sentinel
+file "$d/up" r0
+for i in 1 2 3 4 5; do file "$d/~/f$i" r$i; done
+file "$d/sub/~" r6
+dav "open $url/~/; rm ../up; rm f1; bookmark add b; cd ..; pwd; cat f; cd $url/~; rm f2; \
+   cd /; rm $url/~/f3; open b; rm f4; cd /; rm bm:b/f5; \
+   bookmark add s $url/sub/; rm bm:s/~"
+ok
+printed "$url/
+sentinel"
+for i in 1 2 3 4 5; do gone "$d/~/f$i"; done
+gone "$d/sub/~"
+grep "^DELETE /up " "$c/log" >/dev/null || bad "not sent: DELETE /up"
+has "$d/f" sentinel
+root_untouched
+
+# What the user types as a path is still the home directory, which is the root.
+dav_case http-home-typed
+file "$d/f" top
+file "$d/f1" top1
+file "$d/sub/g" r1
+file "$d/~/f" wrong
+file "$d/~bob/f" bob
+file "$w/l" l1
+dav "open $url/sub/; cat ~/f; cls -1 ~/sub; cd ~; pwd; cat f; cd ~/sub; pwd; cat g; \
+   rm ~/f1; put l -o ~/new; cd ~bob; cat f; open $url/~bob/; cat f; \
+   open $url; cd sub; cd ~; cat f; cd ~/sub; cat g; \
+   set cmd:verify-path no; cd ~; cat f; cd ~/sub; pwd; cat g; cat $url/~bob/f"
+ok
+printed "top
+~/sub/g
+$url/
+top
+$url/sub/
+r1
+bob
+bob
+top
+r1
+top
+$url/sub/
+r1
+bob"
+gone "$d/f1"
+has "$d/new" l1
+root_untouched
+
+# A typed URL of the login directory of an FTP server, through a proxy
+dav_case hftp-home-url
+file "$d/f" sentinel
+file "$d/sub/f" r1
+try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; \
+   open ftp://h.invalid/~/sub; rm f"
+stop_server
+ok
+gone "$d/sub/f"
+has "$d/f" sentinel
+
+# Through a proxy to an FTP server the home is the login directory; "~" in the
+# root or in the login directory is a name.
+dav_case hftp-tilde-names
+file "$d/f" top
+mkdir "$d/sub"
+file "$d/~/f" r1
+try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; set cmd:verify-path no; \
+   open ftp://h.invalid; cd /sub; rm ../~/a; rm ../~; rm ../x; cd ~; rm b; rm ./~; rm ~/c; \
+   cd ~/~; rm d; open ftp://h.invalid/~/sub; rm e; rm ../~; cd /~; cd ..; rm g"
+stop_server
+grep ^DELETE "$c/log" | sed 's/ HTTP.*//' > "$c/deletes"
+[ "$(cat "$c/deletes")" = "DELETE ftp://h.invalid/%2F%7E/a
+DELETE ftp://h.invalid/%2F%7E
+DELETE ftp://h.invalid/%2Fx
+DELETE ftp://h.invalid/b
+DELETE ftp://h.invalid/%7E
+DELETE ftp://h.invalid/c
+DELETE ftp://h.invalid/%7E/d
+DELETE ftp://h.invalid/sub/e
+DELETE ftp://h.invalid/%7E
+DELETE ftp://h.invalid/%2F/g" ] || { bad "wrong names:"; cat "$c/out" "$c/log"; }
 
 exit $failed
