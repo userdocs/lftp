@@ -322,6 +322,9 @@ public:
    // is. After AllowRewrite() it may write the whole file from 0 instead: for a
    // caller who is replacing the file anyway. Open() and Close() forget it.
    void AllowRewrite() { may_rewrite=true; }
+   // Whether the server has taken an upload, so that the file which it holds is
+   // being replaced. Where nothing says so, Write() takes no data before that.
+   virtual bool StoreAccepted() const { return true; }
    void RereadManual() { norest_manual=true; }
    void SetFragile() { fragile=true; }
 

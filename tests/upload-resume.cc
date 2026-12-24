@@ -21,7 +21,8 @@
 // retry after a lost connection): when the server does not take the position,
 // the file on it stays as it is and lftp says so. It never writes it again from
 // its start by itself, and never reports success for a file which was emptied,
-// cut or mixed. FTP (with FXP), HTTP and FISH; the lftp binary runs against the
+// cut or mixed. An upload which began at 0 and is tried again continues only
+// where the server holds what this upload has sent. FTP (with FXP), HTTP and FISH; the lftp binary runs against the
 // mock servers, and against a shell as the FISH server. The server's file is
 // compared byte for byte.
 
@@ -159,20 +160,40 @@ static int count_of(const xstring &log, const char *what)
    return n;
 }
 
+static const xstring *input;      // when set, lftp reads it from a pipe
+static double time_limit = 40;   // seconds; a sanitizer build is slow
+
 // Runs lftp with these commands and steps the servers meanwhile; its exit
 // status, and its standard error in "err". 1000: it did not end.
 static int run_lftp(const char *cmd_text, MockFtpServer *ftp = 0, MockFtpServer *ftp2 = 0,
                     MockHttpServer *http = 0)
 {
    xstring cmd;
-   cmd.vset("set net:max-retries 3; set net:timeout 30; set net:reconnect-interval-base 1; "
+   cmd.vset("set net:max-retries 3; set net:timeout 30; set net:reconnect-interval-base 0; "
             "set net:reconnect-interval-multiplier 1; set cache:enable no; set xfer:log no; ", cmd_text, NULL);
+   int in_pipe[2] = { -1, -1 };
+   pid_t writer = -1;
+   if(input) {
+      CHECK(pipe(in_pipe) == 0);
+      writer = fork();
+      if(writer == 0) {
+         close(in_pipe[0]);
+         for(size_t done = 0; done < input->length();) {
+            ssize_t n = write(in_pipe[1], input->get() + done, input->length() - done);
+            if(n <= 0)
+               break;
+            done += n;
+         }
+         _exit(0);
+      }
+      close(in_pipe[1]);
+   }
    const pid_t pid = fork();
    CHECK(pid >= 0);
    if(pid == 0) {
       if(chdir(work_dir) != 0)
          _exit(126);
-      int in = open("/dev/null", O_RDONLY);
+      int in = input ? in_pipe[0] : open("/dev/null", O_RDONLY);
       dup2(in, 0);
       dup2(open("out", O_WRONLY | O_CREAT | O_TRUNC, 0644), 1);
       dup2(open("err", O_WRONLY | O_CREAT | O_TRUNC, 0644), 2);
@@ -181,13 +202,19 @@ static int run_lftp(const char *cmd_text, MockFtpServer *ftp = 0, MockFtpServer 
       execl(lftp_path, "lftp", "-c", cmd.get(), static_cast<const char *>(0));
       _exit(127);
    }
-   const double deadline = now() + 40;   // a sanitizer build is slow
+   if(input)
+      close(in_pipe[0]);
+   const double deadline = now() + time_limit;
    int status = -1;
    while(waitpid(pid, &status, WNOHANG) != pid) {
       if(now() >= deadline) {
          kill(pid, SIGKILL);
          waitpid(pid, &status, 0);
          CHECK(!"lftp did not end");
+         if(writer > 0) {
+            kill(writer, SIGKILL);
+            waitpid(writer, 0, 0);
+         }
          return 1000;
       }
       if(ftp)
@@ -198,6 +225,8 @@ static int run_lftp(const char *cmd_text, MockFtpServer *ftp = 0, MockFtpServer 
          http->Step();
       usleep(200);
    }
+   if(writer > 0)
+      waitpid(writer, 0, 0);
    CHECK(WIFEXITED(status) && WEXITSTATUS(status) < 126);
    return WIFEXITED(status) ? WEXITSTATUS(status) : 1001;
 }
@@ -397,7 +426,161 @@ static void test_retry(const char *name, const char *command, bool refuse_after,
    } else {
       CHECK_OK(status);
       CHECK_REMOTE(ftp.srv, F, want);
+      if(!refuse_after && !refuse_stor)   // what had arrived is not sent again
+         CHECK(ftp.srv.Saw(resume ? "REST 205000" : "REST 200000"));
    }
+}
+
+// The server shows the old file until an upload is complete, and the first one
+// is lost: what it shows then is not a part of what was sent.
+static const size_t HUGE_SIZE = 4000000;
+
+static void test_hidden(size_t old_size)
+{
+   new_case(xstring::format("ftp lost connection, the old file of %zu bytes is still shown", old_size));
+   FtpCase ftp(old_size, HUGE_SIZE);
+   ftp.srv.hidden_store = true;
+   ftp.srv.drop_store_after = DROP;
+   CHECK_OK(ftp.Run(SMALL_BUFFER "put f"));
+   CHECK(ftp.srv.drops == 1);
+   xstring want;
+   local_data(want, HUGE_SIZE);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// With the usual buffers lftp has nothing left to write when the connection is
+// lost, and has read on in the local file: none of that may land where the next
+// try starts.
+static void test_retry_read_ahead(bool resume)
+{
+   new_case(xstring::format("ftp lost connection, the local file read ahead: %s", resume ? "put -c" : "put"));
+   // (without -c the shown file is longer than anything sent: the next try
+   // starts at 0)
+   FtpCase ftp(resume ? OLD : 5000000, HUGE_SIZE);
+   ftp.srv.drop_store_after = DROP;
+   ftp.srv.hidden_store = !resume;
+   CHECK_OK(ftp.Run(resume ? "put -c f" : "put f"));
+   CHECK(ftp.srv.drops == 1);
+   xstring want;
+   if(resume)
+      resumed_data(want, OLD, HUGE_SIZE);
+   else
+      local_data(want, HUGE_SIZE);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// The connection is lost at "STOR": nothing of the file has changed.
+static void test_lost_at_stor()
+{
+   new_case("ftp connection lost at STOR");
+   FtpCase ftp;
+   ftp.srv.drop_at_stor = true;
+   CHECK_OK(ftp.Run("put f"));
+   CHECK(!ftp.srv.drop_at_stor);
+   xstring want;
+   local_data(want, SIZE);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// Data goes to a server which has not said that it takes "STOR" (lftp waits
+// only so long for that), and the connection is lost.
+static void test_lost_without_150()
+{
+   new_case("ftp connection lost, STOR never accepted");
+   FtpCase ftp(OLD, BIG);
+   ftp.srv.hidden_store = true;
+   ftp.srv.no_150 = true;
+   ftp.srv.drop_store_after = DROP;
+   CHECK_OK(ftp.Run(SMALL_BUFFER "set ftp:waiting-150-timeout 1; put f"));
+   CHECK(ftp.srv.drops == 1);
+   xstring want;
+   local_data(want, BIG);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// Every upload is lost, but each gets further than the one before: they are not
+// counted against net:max-retries.
+static void test_every_upload_lost_but_resumed()
+{
+   new_case("ftp every upload lost, each one further");
+   FtpCase ftp(0, BIG);
+   ftp.srv.drop_store_after = 250000;
+   ftp.srv.drop_every_store = true;
+   CHECK_OK(ftp.Run(SMALL_BUFFER "set net:max-retries 1; put f"));
+   CHECK(ftp.srv.drops == 2);
+   xstring want;
+   local_data(want, BIG);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// Every upload is lost and can only be started again from 0: net:max-retries
+// ends it.
+static void test_every_upload_lost(bool no_size)
+{
+   new_case(xstring::format("ftp every upload lost, %s refused", no_size ? "SIZE" : "REST"));
+   FtpCase ftp(0, BIG);
+   ftp.srv.drop_store_after = DROP;
+   ftp.srv.drop_every_store = true;
+   ftp.srv.no_size_after_drop = no_size;
+   ftp.srv.refuse_rest_after_drop = !no_size;
+   CHECK_FAILS(ftp.Run(SMALL_BUFFER "put f"));
+   CHECK_SAID("max-retries exceeded");
+   // the first one, and net:max-retries 3 more (also where the session itself
+   // starts over after "REST")
+   CHECK(ftp.srv.drops == 4);
+}
+
+// The source ends before the position at which the target is continued.
+static void test_pipe_short(size_t old_size)
+{
+   new_case(xstring::format("ftp put -c from a short pipe, %zu bytes there", old_size));
+   FtpCase ftp(old_size, 0);
+   xstring text;
+   text.set("short");
+   input = &text;
+   time_limit = 15;
+   const int status = ftp.Run("put -c /dev/stdin -o f");
+   input = 0;
+   time_limit = 40;
+   CHECK_FAILS(status);
+   CHECK_SAID("the source ends before");
+   CHECK_REMOTE(ftp.srv, F, ftp.old);
+}
+
+// The part of the pipe before the position is read and dropped, and no more.
+static void test_pipe_long(size_t old_size, size_t n)
+{
+   new_case(xstring::format("ftp put -c from a pipe of %zu bytes, %zu there", n, old_size));
+   FtpCase ftp(old_size, 0);
+   xstring local, want;
+   local_data(local, n);
+   input = &local;
+   const int status = ftp.Run("put -c /dev/stdin -o f");
+   input = 0;
+   CHECK_OK(status);
+   resumed_data(want, old_size, n);
+   CHECK_REMOTE(ftp.srv, F, want);
+}
+
+// "get -c" from HTTP, which does not tell the length, onto a longer file of an
+// FTP server.
+static void test_no_length_source(size_t old_size)
+{
+   new_case(xstring::format("get -c from HTTP without a length, %zu bytes there", old_size));
+   FtpCase ftp(old_size, 0);
+   MockHttpServer http;
+   http.no_length = true;
+   xstring src;
+   local_data(src, 100);
+   http.tree.AddFile("/src")->content.nset(src.get(), static_cast<int>(src.length()));
+   xstring cmd;
+   cmd.setf("get -c http://127.0.0.1:%d/src -o ftp://127.0.0.1:%d/f", http.Port(), ftp.srv.Port());
+   time_limit = 15;
+   const int status = run_lftp(cmd, &ftp.srv, 0, &http);
+   time_limit = 40;
+   CHECK_FAILS(status);
+   CHECK_SAID("the source ends before");
+   CHECK_REMOTE(ftp.srv, F, ftp.old);
 }
 
 // The connection is lost when the local file has been read to its end: the end
@@ -578,6 +761,41 @@ static void test_fxp_retry_no_rest_stor()
    CHECK_REMOTE(p.to, HOME_DIR "/dst", want);
 }
 
+// An ordinary copy whose first try ends before anything is stored: what the
+// target holds is the old file, and none of it is taken for the new one.
+static void test_copy_before_stor(const char *what, size_t old_size)
+{
+   new_case(xstring::format("ftp to ftp, %s, %zu bytes there", what, old_size));
+   PairCase p(old_size, LONG_SIZE);
+   if(!strcmp(what, "source refuses PORT"))
+      p.from.refuse_port = true;
+   else if(!strcmp(what, "target refuses PASV"))
+      p.to.refuse_pasv = true;
+   else
+      p.from.refuse_port = p.to.refuse_port = true;   // a plain copy in the end
+   CHECK_OK(p.Run("", "get"));
+   xstring want;
+   local_data(want, LONG_SIZE);
+   CHECK_REMOTE(p.to, HOME_DIR "/dst", want);
+}
+
+// An ordinary copy, lost in the middle. With "hidden" the old file is still
+// shown then.
+static void test_copy_lost(bool hidden, size_t old_size)
+{
+   new_case(xstring::format("fxp lost connection, %s, %zu bytes there", hidden ? "old file shown" : "a part there",
+                            old_size));
+   PairCase p(old_size, BIG);
+   p.to.hidden_store = hidden;
+   p.to.drop_store_after = DROP;
+   CHECK_OK(p.Run(SMALL_BUFFER, "get"));
+   CHECK(p.to.drops == 1);
+   CHECK(p.Fxp());
+   xstring want;
+   local_data(want, BIG);
+   CHECK_REMOTE(p.to, HOME_DIR "/dst", want);
+}
+
 // --------------------------------------------------------------------------
 // HTTP and hftp: a PUT cannot ask the server to continue a file.
 
@@ -636,6 +854,17 @@ static void test_http_retry()
    xstring want;
    local_data(want, BIG);
    CHECK_REMOTE(http.srv, "/f", want);
+}
+
+static void test_http_every_put_lost()
+{
+   new_case("http every upload lost");
+   HttpCase http(0, BIG);
+   http.srv.drop_put_after = DROP;
+   http.srv.drop_every_put = true;
+   CHECK_FAILS(http.Run(SMALL_BUFFER "put f"));
+   CHECK_SAID("max-retries exceeded");
+   CHECK(http.srv.Count("PUT ") == 4);
 }
 
 // --------------------------------------------------------------------------
@@ -713,9 +942,9 @@ static void test_fish_cut()
    xstring got;
    read_file("root/f", got);
    resumed_data(all, DROP, BIG);
-   CHECK(got.length() >= DROP);
+   CHECK(got.length() > DROP);   // something was appended
    CHECK(got.length() <= all.length() && difference(got.get(), got.length(), all) == got.length());
-   if(got.length() < DROP || difference(got.get(), got.length(), all) != got.length())
+   if(got.length() <= DROP || difference(got.get(), got.length(), all) != got.length())
       fprintf(stderr, "%zu bytes, the first difference at %zu\n", got.length(),
               difference(got.get(), got.length(), all));
 }
@@ -764,6 +993,7 @@ static void test_fish_short_write()
    resumed_data(all, OLD, SIZE);
    want.nset(all.get(), static_cast<int>(OLD + 100));
    CHECK_ROOT("f", want);
+   CHECK_SAID("the server has not written all of the file");
 }
 
 // A server whose "head" cannot count: the command goes on with "dd".
@@ -777,6 +1007,39 @@ static void test_fish_dd()
    CHECK_OK(run_fish("put -c f"));
    resumed_data(all, OLD, SIZE);
    CHECK_ROOT("f", all);
+}
+
+// The same with an upload from 0, and a name with a space.
+static void test_fish_dd_whole()
+{
+   new_case("fish put, without head -c, a name with a space");
+   make_fish_server("exec /bin/sh");
+   make_tool("head", "[ \"$1\" = -c ] && exit 1\nexec /usr/bin/head \"$@\"");
+   xstring local;
+   local_data(local, SIZE);
+   write_file("f", local);
+   CHECK_OK(run_fish("put f -o \"a b\""));
+   CHECK_ROOT("a b", local);
+   CHECK(access(in_work("root/a"), F_OK) != 0);
+   CHECK(access(in_work("root/b"), F_OK) != 0);
+}
+
+// Every connection is lost in the middle of the upload, and an upload from 0
+// is all that can be done.
+static void test_fish_every_upload_lost()
+{
+   new_case("fish every upload lost");
+   xstring run;
+   run.setf("echo x >> \"%s/count\"; \"%s\" --limit 250000 | /bin/sh", work_dir.get(), self_path);
+   make_fish_server(run);
+   xstring local;
+   local_data(local, BIG);
+   write_file("f", local);
+   CHECK_FAILS(run_fish(SMALL_BUFFER "put f"));
+   CHECK_SAID("max-retries exceeded");
+   xstring count;
+   read_file("count", count);
+   CHECK(count_of(count, "x") == 4);
 }
 
 // --------------------------------------------------------------------------
@@ -880,6 +1143,22 @@ int main(int argc, char **argv)
    test_retry("put -c, REST refused then", "put -c f", true, false, false);
    test_retry_after_end();
    test_retry_size_unknown();
+   test_hidden(3000000);
+   test_hidden(5000000);
+   test_retry_read_ahead(true);
+   test_retry_read_ahead(false);
+   test_lost_at_stor();
+   test_lost_without_150();
+   test_every_upload_lost_but_resumed();
+   test_every_upload_lost(false);
+   test_every_upload_lost(true);
+   test_pipe_short(1000);
+   test_pipe_short(5000);
+   test_pipe_long(1000, 10000);
+   test_pipe_long(5000, 10000);
+   test_pipe_long(5000, 400000);   // more than lftp holds of it at once
+   test_no_length_source(1000);
+   test_no_length_source(5000);
 
    test_fxp_resumed("");
    test_fxp_resumed("set ftp:use-fxp no; ");
@@ -889,12 +1168,21 @@ int main(int argc, char **argv)
    test_fxp_source("");
    test_fxp_source("set ftp:use-fxp no; ");
    test_fxp_retry_no_rest_stor();
+   const char *const before[] = { "source refuses PORT", "target refuses PASV", "both refuse PORT" };
+   for(int i = 0; i < 3; i++) {
+      test_copy_before_stor(before[i], LONG_OLD);      // shorter than the source
+      test_copy_before_stor(before[i], 60000);         // and longer
+   }
+   test_copy_lost(false, 100000);
+   test_copy_lost(true, 100000);
+   test_copy_lost(true, 700000);
 
    test_http_resume("put -c f", false);
    test_http_resume("reput f", false);
    test_http_resume("put -c f", true);
    test_http_complete();
    test_http_retry();
+   test_http_every_put_lost();
 
    test_fish_resumed("put -c f", "f");
    test_fish_resumed("reput f", "f");
@@ -906,6 +1194,8 @@ int main(int argc, char **argv)
    test_fish_refused();
    test_fish_short_write();
    test_fish_dd();
+   test_fish_dd_whole();
+   test_fish_every_upload_lost();
 
    const pid_t rm = fork();
    if(rm == 0) {

@@ -857,7 +857,7 @@ void Fish::SendMethod()
 	      "else while [ $rest -gt 0 ];do "
 		  "bs=4096;cnt=`expr $rest / $bs`;"
 		  "[ $cnt -eq 0 ] && { cnt=1;bs=$rest; }; "
-		  "n=`dd ibs=$bs count=$cnt 2>/dev/null|tee -a $file|wc -c`;"
+		  "n=`dd ibs=$bs count=$cnt 2>/dev/null|tee -a -- \"$file\"|wc -c`;"
 		  "[ \"$n\" -le 0 ] && exit;"
 		  "rest=`expr $rest - $n`; "
 	      "done;fi;echo '### 200'\n",

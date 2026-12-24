@@ -1154,6 +1154,7 @@ void Ftp::InitFtp()
    copy_failed=false;
    store_after_rest=false;
    store_continued=false;
+   store_accepted=false;
 
    disconnect_on_close=false;
    last_connection_failed=false;
@@ -3790,6 +3791,7 @@ void  Ftp::Close()
    copy_failed=false;
    store_after_rest=false;
    store_continued=false;
+   store_accepted=false;
    super::Close();
    if(disconnect_on_close)
       Disconnect();
@@ -4331,6 +4333,8 @@ void Ftp::CheckResp(int act)
    {
       // allow data transfer
       conn->received_150=true;
+      if(mode==STORE)
+	 store_accepted=true;
 
       if(state==WAITING_STATE)
       {

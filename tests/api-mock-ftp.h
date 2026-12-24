@@ -48,6 +48,9 @@ struct MockClient {
    xstring store_path;   // the file a STOR writes; its data collects in `payload`
    long long rest;
    long long stored;     // the bytes of the current upload
+   int port_to = 0;             // the port of the last PORT, connected when a transfer starts
+   bool store_hidden = false;   // this upload goes to "hidden" until it is complete
+   xstring hidden;
    MockClient()
       : fd(-1), ordinal(0), logged_in(false), closing(false), pasv_fd(-1), data_fd(-1), xfer_pending(false), rest(0),
         stored(0)
@@ -137,9 +140,12 @@ class MockFtpServer {
       if(c.pasv_fd >= 0)
          close(c.pasv_fd);
       c.pasv_fd = -1;
+      c.port_to = 0;
       c.xfer_pending = false;
       c.payload.set("");
       c.store_path.set("");
+      c.store_hidden = false;
+      c.hidden.set("");
    }
    void Drop(MockClient &c)
    {
@@ -293,8 +299,12 @@ class MockFtpServer {
    // Announces a transfer; the data goes out when the data connection is there.
    bool StartTransfer(MockClient &c, const xstring &data)
    {
-      if(c.pasv_fd < 0 && c.data_fd < 0) {
+      if(c.pasv_fd < 0 && c.data_fd < 0 && c.port_to == 0) {
          Reply(c, "425 Use PASV first");
+         return false;
+      }
+      if(c.port_to != 0 && !ConnectData(c)) {
+         Reply(c, "425 cannot connect");
          return false;
       }
       c.payload.set(data);
@@ -304,6 +314,8 @@ class MockFtpServer {
    }
    void Line(MockClient &c, const char *line)
    {
+      while(static_cast<unsigned char>(*line) >= 0xf0)
+         line++;                // the Telnet bytes before "ABOR", as servers skip them
       xstring entry;
       entry.setf("c%d %s\n", c.ordinal, line);
       log.append(entry);
@@ -398,6 +410,10 @@ class MockFtpServer {
          Reply(c, "200 type set");
       } else if(!strncasecmp(line, "SYST", 4)) {
          Reply(c, "215 UNIX Type: L8");
+      } else if(c.logged_in && refuse_pasv && !strncasecmp(line, "PASV", 4)) {
+         Reply(c, "500 PASV not allowed");
+      } else if(c.logged_in && refuse_port && !strncasecmp(line, "PORT ", 5)) {
+         Reply(c, "500 PORT not allowed");
       } else if(c.logged_in && !strncasecmp(line, "PASV", 4)) {
          Pasv(c);
       } else if(mlsd && !strncasecmp(line, "FEAT", 4)) {
@@ -459,7 +475,16 @@ class MockFtpServer {
             Refuse(c, "is a directory");
          else if(at > 0 && stor_after_rest.length() > 0)
             Reply(c, stor_after_rest);
-         else if(StartTransfer(c, xstring::get_tmp(""))) {
+         else if(drop_at_stor) {
+            drop_at_stor = false;
+            Drop(c);
+         } else {
+            if(no_150 && (c.pasv_fd >= 0 || c.data_fd >= 0)) {
+               no_150 = false;   // taken without a word
+               c.payload.set("");
+               c.xfer_pending = true;
+            } else if(!StartTransfer(c, xstring::get_tmp("")))
+               return;
             c.store_path.set(path);
             c.stored = 0;
             // the file is opened: what lies before the offset stays
@@ -467,10 +492,14 @@ class MockFtpServer {
             if(!n)
                n = tree.AddFile(path);
             const size_t keep = static_cast<size_t>(at > 0 ? at : 0);
-            if(n->content.length() > keep)
-               n->content.truncate(keep);
-            while(n->content.length() < keep)
-               n->content.append('\0');
+            c.store_hidden = hidden_store;
+            if(hidden_store)
+               c.hidden.nset(n->content.get(), static_cast<int>(keep < n->content.length() ? keep : n->content.length()));
+            xstring &to = hidden_store ? c.hidden : n->content;
+            if(to.length() > keep)
+               to.truncate(keep);
+            while(to.length() < keep)
+               to.append('\0');
          }
       } else if(c.logged_in && no_size && !strncasecmp(line, "SIZE ", 5)) {
          Reply(c, "550 SIZE not allowed");
@@ -594,6 +623,8 @@ class MockFtpServer {
          }
          Reply(c, "200 link created");
       } else if(c.logged_in && !strncasecmp(line, "ABOR", 4)) {
+         if(c.xfer_pending)
+            Reply(c, "426 transfer aborted");
          CloseData(c);
          Reply(c, "226 aborted");
       } else {
@@ -627,7 +658,8 @@ class MockFtpServer {
             return;
       }
    }
-   // PORT h1,h2,h3,h4,p1,p2: the data connection is made to that port of this host.
+   // PORT h1,h2,h3,h4,p1,p2: the data connection is made to that port of this
+   // host, and as servers do it only when a transfer starts.
    void Port(MockClient &c, const char *arg)
    {
       int h[4], p[2];
@@ -636,22 +668,27 @@ class MockFtpServer {
          Reply(c, "501 bad PORT");
          return;
       }
+      c.port_to = p[0] * 256 + p[1];
+      Reply(c, "200 PORT done");
+   }
+   bool ConnectData(MockClient &c)
+   {
       int fd = socket(AF_INET, SOCK_STREAM, 0);
       struct sockaddr_in sa;
       memset(&sa, 0, sizeof(sa));
       sa.sin_family = AF_INET;
       sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-      sa.sin_port = htons(static_cast<uint16_t>(p[0] * 256 + p[1]));
+      sa.sin_port = htons(static_cast<uint16_t>(c.port_to));
+      c.port_to = 0;
       // (on loopback the listener takes it at once)
       if(fd < 0 || connect(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0
          || fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
          if(fd >= 0)
             close(fd);
-         Reply(c, "425 cannot connect");
-         return;
+         return false;
       }
       c.data_fd = fd;
-      Reply(c, "200 PORT done");
+      return true;
    }
    // Accepts the data connection and sends what a transfer announced.
    void ServeData(MockClient &c)
@@ -675,18 +712,24 @@ class MockFtpServer {
       if(!c.xfer_pending || c.data_fd < 0 || stall_data)
          return;
       if(c.store_path.length() > 0) {
-         const bool more = mock_recv_all(c.data_fd, c.payload);
+         // Nothing past the point of the drop is read: the client cannot get
+         // further ahead of it than the buffers of the sockets.
+         const bool more = drop_store_after >= 0
+                           ? mock_recv_all(c.data_fd, c.payload, static_cast<size_t>(drop_store_after - c.stored))
+                           : mock_recv_all(c.data_fd, c.payload);
          size_t n = c.payload.length();
          const bool drop = drop_store_after >= 0 && c.stored + static_cast<long long>(n) >= drop_store_after;
          if(drop)
             n = static_cast<size_t>(drop_store_after - c.stored);
          MockNode *node = tree.Find(c.store_path);
          if(node && n > 0)
-            node->content.append(c.payload.get(), n);
+            (c.store_hidden ? c.hidden : node->content).append(c.payload.get(), n);
          c.stored += static_cast<long long>(n);
          c.payload.set("");
          if(drop) {
-            drop_store_after = -1;
+            drops++;
+            if(!drop_every_store)
+               drop_store_after = -1;
             refuse_rest = refuse_rest || refuse_rest_after_drop;
             no_size = no_size || no_size_after_drop;
             Drop(c);
@@ -694,6 +737,8 @@ class MockFtpServer {
          }
          if(more)
             return;
+         if(node && c.store_hidden)
+            node->content.nset(c.hidden.get(), static_cast<int>(c.hidden.length()));
          CloseData(c);
          Reply(c, "226 Transfer complete");
          return;
@@ -757,6 +802,13 @@ public:
    bool refuse_rest_after_drop = false; // and REST is refused from then on
    bool no_size = false;                // SIZE is refused
    bool no_size_after_drop = false;     // from the drop on
+   bool drop_every_store = false;       // drop_store_after is not used up
+   int drops = 0;                       // how often it happened
+   bool hidden_store = false;           // an upload is shown only when it is complete
+   bool drop_at_stor = false;           // once: the connection closes at STOR, the file is untouched
+   bool no_150 = false;                 // once: STOR is taken without the preliminary reply
+   bool refuse_port = false;            // PORT is refused
+   bool refuse_pasv = false;            // PASV is refused
 
    MockFtpServer()
       : listen_fd(-1), port_number(0), next_ordinal(0), accepted(0), quits(0), eofs(0), stall_pass(false),

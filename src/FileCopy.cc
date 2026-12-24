@@ -257,6 +257,11 @@ int FileCopy::Do()
 	    {
 	       // we have to skip some data
 	       get->Get(&b,&s);
+	       if(b==0)	// eof: nothing more will come
+	       {
+		  SetError(_("cannot continue: the source ends before the position of the target"));
+		  return MOVED;
+	       }
 	       if(skip>s)
 		  skip=s;
 	       if(skip==0)
@@ -954,17 +959,23 @@ int FileCopyPeerFA::Do()
 	 return m;
       if(res<0)
       {
+	 const bool position=(mode==PUT && seek_pos==FILE_END);
 	 session->Close();
 	 SetSize(NO_SIZE);
 	 SetDate(NO_DATE);
+	 if(position)
+	    PositionFound();
 	 return MOVED;
       }
       FileInfo *fi=info[0];
+      const bool position=(mode==PUT && seek_pos==FILE_END);
       if(want_size)
 	 SetSize(fi->size);
       if(want_date)
 	 SetDate(fi->date);
       session->Close();
+      if(position && seek_pos!=FILE_END)
+	 PositionFound();
       return MOVED;
    }
    switch(mode)
@@ -1013,12 +1024,7 @@ int FileCopyPeerFA::Do()
 		  return m;
 	       if(res==FA::STORE_FAILED)
 	       {
-		  upload_state.Save(session);
-		  session->Close();
-		  if(CanContinueUpload() && (KeepsTarget() || (can_seek && seek_pos>0)))
-		     Seek(FILE_END);
-		  else
-		     Seek(0);
+		  RetryUpload();
 		  return MOVED;
 	       }
 	       SetError(session->StrError(res));
@@ -1329,18 +1335,15 @@ int FileCopyPeerFA::Put_LL(const char *buf,int len)
 	 return 0;
       if(res==FA::STORE_FAILED)
       {
-	 upload_state.Save(session);
-	 session->Close();
-	 if(CanContinueUpload() && (KeepsTarget() || (can_seek && seek_pos>0)))
-	    Seek(FILE_END);
-	 else
-	    Seek(0);
-	 return 0;
+	 RetryUpload();
+	 return Error()?-1:0;
       }
       SetError(session->StrError(res));
       return -1;
    }
    seek_pos+=res; // mainly to indicate that there was some output.
+   if(upload_sent<session->GetPos())
+      upload_sent=session->GetPos();
    return res;
 }
 
@@ -1362,6 +1365,12 @@ off_t FileCopyPeerFA::GetRealPos()
 	 Empty();
 	 can_seek=false;
 	 pos=session->GetPos();
+	 // the session itself has begun the file again
+	 if(upload_continued && pos==0)
+	 {
+	    upload_continued=false;
+	    upload_restarts++;
+	 }
       }
    }
    else
@@ -1379,6 +1388,57 @@ off_t FileCopyPeerFA::GetRealPos()
    return pos;
 }
 
+// Every beginning at 0 again counts against net:max-retries, and the count is
+// never started over: a server which lets each try get some way would else be
+// sent the whole file for ever.
+bool FileCopyPeerFA::CountRestart()
+{
+   const int max_retries=session->GetMaxRetries();
+   if(max_retries>0 && upload_restarts>=max_retries)
+   {
+      SetError(_("max-retries exceeded"));
+      return false;
+   }
+   upload_restarts++;
+   return true;
+}
+
+// Where the next try of a failed upload starts.
+void FileCopyPeerFA::RetryUpload()
+{
+   upload_state.Save(session);
+   if(session->StoreAccepted())
+      upload_accepted=true;
+   session->Close();
+   // A resumed upload goes on at the size of the file on the server.  One which
+   // began at 0 asks for that size only if the server has taken it: else what is
+   // there is the old file.
+   if(CanContinueUpload() && KeepsTarget())
+      Seek(FILE_END);
+   else if(CanContinueUpload() && can_seek && upload_accepted && upload_sent>0)
+   {
+      upload_continued=true;
+      Seek(FILE_END);
+   }
+   else if(CountRestart())
+      Seek(0);
+}
+
+// The size which Seek(FILE_END) asked for has set the position.
+void FileCopyPeerFA::PositionFound()
+{
+   // More than this upload has sent cannot be only its own data: a server
+   // may show the old file until an upload is complete.
+   if(upload_continued && (seek_pos==0 || seek_pos>upload_sent))
+   {
+      upload_continued=false;
+      if(!CountRestart())
+	 return;
+      seek_pos=0;
+   }
+   pos=seek_pos+Size();	 // what comes next is for there
+}
+
 // Over HTTP a "PUT" at a position carries only the rest of the file, and the
 // server cannot be asked first: servers replace the file with what arrives.
 bool FileCopyPeerFA::CanContinueUpload() const
@@ -1390,6 +1450,10 @@ bool FileCopyPeerFA::CanContinueUpload() const
 void FileCopyPeerFA::Init()
 {
    first_put_pos=NOT_YET;
+   upload_sent=0;
+   upload_accepted=false;
+   upload_continued=false;
+   upload_restarts=0;
    get_delay=0;
    fxp=false;
    fileincreased=false;

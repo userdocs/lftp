@@ -130,10 +130,11 @@ int FileCopyFtp::Do()
 	    return MOVED;
 	 }
 
-	 off_t pos=put->GetRealPos();
-	 if(!get->CanSeek(pos) || !put->CanSeek(pos))
-	    pos=0;
-	 get->Seek(pos);
+	 // A copy which began at 0 begins there again: the position of the
+	 // target may be that of the old file.  A continued one stays where it
+	 // is, and a source which cannot seek is read up to there.
+	 const off_t pos=(put->KeepsTarget()?put->GetRealPos():0);
+	 get->Seek(get->CanSeek(pos)?pos:0);
 	 put->Seek(pos);
 	 RateReset();
 	 return MOVED;
@@ -145,7 +146,10 @@ int FileCopyFtp::Do()
       src_try_time=ftp_src->GetTryTime();
       dst_try_time=ftp_dst->GetTryTime();
       Close();
-      if(put->CanSeek())
+      // Only a continued copy goes on at what the target holds. No data of
+      // this one has passed here, so for one which began at 0 the size of the
+      // target says nothing: it may be the old file.
+      if(put->KeepsTarget() && put->CanSeek())
       {
 	 put->Seek(FILE_END);
 	 get->Suspend();

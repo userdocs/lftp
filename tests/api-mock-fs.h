@@ -415,11 +415,13 @@ inline int mock_listen(int *port)
 }
 
 // Reads what is there into `in`. False when the peer is gone.
-inline bool mock_recv_all(int fd, xstring &in)
+// With a limit no more than that is taken into `in`, however much there is.
+inline bool mock_recv_all(int fd, xstring &in, size_t limit = static_cast<size_t>(-1))
 {
    char buf[1024];
-   for(;;) {
-      ssize_t n = recv(fd, buf, sizeof(buf), 0);
+   while(in.length() < limit) {
+      const size_t room = limit - in.length();
+      ssize_t n = recv(fd, buf, room < sizeof(buf) ? room : sizeof(buf), 0);
       if(n > 0) {
          in.append(buf, static_cast<size_t>(n));
          continue;
@@ -432,6 +434,7 @@ inline bool mock_recv_all(int fd, xstring &in)
          continue;
       return false;
    }
+   return true;
 }
 
 // Sends as much of `out` as fits; what was sent is removed. False on a dead connection.
@@ -780,7 +783,7 @@ class MockHttpServer {
          hdr.setf("Last-Modified: %s\r\n", date);
          const size_t total = n->content.length();
          const char *range = strstr(raw.get(), "\r\nRange: bytes=");
-         if(range && !head) {
+         if(range && !head && !no_length) {
             const long long first = atoll(range + 16);
             if(first >= static_cast<long long>(total)) {
                hdr.appendf("Content-Range: bytes */%d\r\n", static_cast<int>(total));
@@ -791,6 +794,13 @@ class MockHttpServer {
                         static_cast<int>(total));
             AnswerBytes(c, 206, hdr, "application/octet-stream", n->content.get() + first,
                         total - static_cast<size_t>(first), false);
+            return;
+         }
+         if(no_length) {
+            c.out.appendf("HTTP/1.1 200 OK\r\n%sContent-Type: application/octet-stream\r\n\r\n", hdr.get());
+            if(!head)
+               c.out.append(n->content.get(), total);
+            c.closing = true;
             return;
          }
          AnswerBytes(c, 200, hdr, "application/octet-stream", n->content.get(), total, head);
@@ -893,7 +903,8 @@ class MockHttpServer {
          n = tree.AddFile(path);
       n->content.nset(c.in.get(), static_cast<int>(drop ? static_cast<size_t>(drop_put_after) : want));
       if(drop) {
-         drop_put_after = -1;
+         if(!drop_every_put)
+            drop_put_after = -1;
          Drop(c);
          return true;
       }
@@ -985,6 +996,8 @@ public:
    int accepted;
    bool allow_put = false;             // PUT is taken
    long long drop_put_after = -1;      // once: the connection closes after this many bytes of a body
+   bool drop_every_put = false;        // drop_put_after is not used up
+   bool no_length = false;             // a file is sent without its length, whatever Range asks for
 
    // The base64 text after "Authorization: Basic " for user and password.
    static void BasicToken(const char *user, const char *pass, xstring &out)
