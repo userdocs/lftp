@@ -318,8 +318,9 @@ if [ "\$1" != -lLd ] && [ -f "$dir/cut.dir" ] && [ "\$PWD" = "\$(cat "$dir/cut.d
       /bin/ls "\$@" | head -n "\$lines"
       case \$(cat "$dir/cut.how") in
       kill) sleep 0.3; kill -9 \$PPID ;;
-      stall) sleep 3; /bin/ls "\$@" | tail -n +\$((lines+1)) ;;
-      plain) echo '### 200'; sleep 3 ;;	# as a helper program ends it
+      stall) sleep 6; /bin/ls "\$@" | tail -n +\$((lines+1)) ;;
+      # as a helper program ends it: the marker never follows, however late lftp's time limit is
+      plain) echo '### 200'; sleep 6; kill -9 \$PPID ;;
       esac
       exit 0
    fi
