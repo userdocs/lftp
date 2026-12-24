@@ -91,7 +91,7 @@ private:
    bool SomethingLeftOut() const;
 
    void RemoveSourceLater(const FileInfo *fi) {
-      if(!remove_source_files || InMarked(fi->name))
+      if(!remove_source_files || InMarked(fi->name) || IsFlatTwin(fi->name))
 	 return;
       if(!to_rm_src)
 	 to_rm_src=new FileSet();
@@ -144,6 +144,16 @@ private:
    void KeepSkippedFlat();
    xmap_p<xstring> flat_chosen;	     // --loop: base name -> the source file of that name
    void ChooseFlat();
+
+   // --flat, in the root: source files whose base name others have, which are
+   // on one name of the target. They are not continued over one another, and
+   // --Remove-source-files keeps them.
+   Ref<FileSet> flat_twins;
+   void NoteFlatTwins(const FileSet *among,const FileSet *set);
+   void KeepFlatTwins();
+   bool IsFlatTwin(const char *name) const {
+      return flat_twins && flat_twins->FindByName(name);
+   }
 
    // A listing with lines which its parser rejected (FileSet::HasRejectedLines)
    // may miss names and name a link as a directory. Where one is, and below,

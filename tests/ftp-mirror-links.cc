@@ -2283,7 +2283,7 @@ static void test_flat_only_existing()
    make_file("got/stale", "stale");
 
    CHECK(run_lftp(SETTINGS "mirror --flat -e --only-existing file:src got"));
-   CHECK(exists("got/f"));
+   CHECK(is_local_file("got/f", "new f"));
    CHECK(!exists("got/g"));
    CHECK(!exists("got/stale"));
 }
@@ -2474,6 +2474,163 @@ static void absolute_module_path()
       result.append(full);
    }
    setenv("LFTP_MODULE_PATH", result, 1);
+}
+
+// --- --flat: the target of a file of a sub-directory has its base name ---
+
+#define SHARED ": source file not removed, with --flat another file has this name\n"
+
+// A link of a server is replaced, or with --overwrite written through.
+static void test_flat_target_link(const char *flags)
+{
+   new_case("flat-target-link", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "data");
+   Server srv;
+   srv.ftp.tree.AddLink(HOME_DIR "/t/f", OUTSIDE "/keep");
+   xstring args;
+   args.vset("-R --flat ", flags, " src t", NULL);
+   CHECK(mirror(srv, args));
+   if(strstr(flags, "--overwrite")) {
+      CHECK(srv.IsLink(HOME_DIR "/t/f"));
+      CHECK(!strstr(srv.ftp.log, " DELE "));
+   } else {
+      srv.CheckUntouched();
+      CHECK(srv.Holds(HOME_DIR "/t/f", "data"));
+   }
+}
+
+// A local link is replaced in either case.
+static void test_flat_local_link(const char *flags)
+{
+   new_case("flat-local-link", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "data");
+   make_dir("got");
+   make_file("kept", "kept");
+   CHECK(symlink("../kept", in_work("got/f")) == 0);
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror --flat ", flags, " file:src got", NULL);
+   CHECK(run_lftp(cmd));
+   struct stat st;
+   CHECK(lstat(in_work("got/f"), &st) == 0 && S_ISREG(st.st_mode));
+   CHECK(is_local_file("kept", "kept"));
+}
+
+// --only-existing: the file which the target has is sent, not only its mode.
+static void test_flat_only_existing_there()
+{
+   new_case("flat-only-existing-upload", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_mode_file("src/d/f", "new data", 0600);
+   make_file("src/d/g", "g");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/f", "old");
+   CHECK(mirror(srv, "-R --flat --only-existing src t"));
+   CHECK(srv.Holds(HOME_DIR "/t/f", "new data"));
+   CHECK(mode_of(srv, HOME_DIR "/t/f") == 0600);
+   CHECK(!srv.ftp.tree.Has(HOME_DIR "/t/g"));
+}
+
+// Over SFTP "tree" of the mock has a link "dl" and a file "f1".
+static void test_flat_sftp()
+{
+   new_case("flat-sftp", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/dl", "data");
+   CHECK(symlink("elsewhere", in_work("src/d/f1")) == 0);
+   xstring log_path, cmd, log;
+   log_path.set(in_work("sftp.log"));
+   cmd.vset(SETTINGS "set sftp:connect-program \"'", self_path, "' --mock-sftp 'tree,", log_path.get(),
+            "'\"; open sftp://test:pw@mock; mirror -v -R --flat src tree", NULL);
+   run_lftp(cmd);   // the mock takes no upload, so this fails
+   read_file("sftp.log", log);
+   CHECK(strstr(log, "REMOVE /home/test/tree/dl\n") || strstr(log, "REMOVE tree/dl\n"));
+   // The link is not replaced, with --flat or without: mvJob has sent SYMLINK
+   // before it is told to remove the target. But the entry is found.
+   xstring out;
+   read_file("out", out);
+   CHECK(strstr(out, "Removing old file `f1'") != 0);
+}
+
+// Two files of one name are not continued over one another.
+static void test_flat_twins_continue()
+{
+   new_case("flat-twins-continue", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "0123456789");
+   make_old_file("src/e/x", "abcdefghijklmnop");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/x", "01");
+   CHECK(mirror(srv, "-R --flat --continue src t"));
+   CHECK(srv.Holds(HOME_DIR "/t/x", "0123456789") || srv.Holds(HOME_DIR "/t/x", "abcdefghijklmnop"));
+}
+
+// --Remove-source-files with two source files of one name: what the target holds
+// under it is not known, so both stay. `there': the target has it already.
+static void test_flat_twins(const char *flags, bool there)
+{
+   new_case(there ? "flat-twins-there" : "flat-twins-new", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "here");
+   make_old_file("src/e/x", there ? "here" : "another");
+   make_old_file("src/top", "top");
+   Server srv;
+   if(there)
+      srv.ftp.tree.AddFile(HOME_DIR "/t/x", "here");
+   xstring args;
+   args.vset("-R --flat --Remove-source-files ", flags, " src t", NULL);
+   CHECK(!mirror(srv, args));
+   CHECK(exists("src/d/x"));
+   CHECK(exists("src/e/x"));
+   CHECK(!exists("src/top"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/x"));
+   CHECK(said("mirror: d/x" SHARED));
+   CHECK(said("mirror: e/x" SHARED));
+}
+
+static void test_flat_twins_local(const char *flags, bool there)
+{
+   new_case(there ? "flat-twins-local-there" : "flat-twins-local-new", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   make_old_file("src/d/x", "here");
+   make_old_file("src/e/x", there ? "here" : "another");
+   make_old_file("src/top", "top");
+   make_dir("got");
+   if(there)
+      make_old_file("got/x", "here");
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror --flat --Remove-source-files ", flags, " file:src got", NULL);
+   CHECK(!run_lftp(cmd));
+   CHECK(exists("src/d/x"));
+   CHECK(exists("src/e/x"));
+   CHECK(!exists("src/top"));
+   CHECK(exists("got/x"));
+   CHECK(said("mirror: d/x" SHARED));
+   CHECK(said("mirror: e/x" SHARED));
+}
+
+static void test_flat_twin_links()
+{
+   new_case("flat-twin-links", "");
+   make_dir("src");
+   make_dir("src/d");
+   make_dir("src/e");
+   CHECK(symlink("one", in_work("src/d/l")) == 0);
+   CHECK(symlink("two", in_work("src/e/l")) == 0);
+   CHECK(!run_lftp(SETTINGS "mirror --flat --Remove-source-files file:src got"));
+   CHECK(exists("src/d/l"));
+   CHECK(exists("src/e/l"));
 }
 
 // --- --loop: the next rounds end ---
@@ -2766,6 +2923,24 @@ int main(int argc, char **argv)
    test_flat_only_existing();
    test_flat_transfer_all("");
    test_flat_transfer_all("-e");
+   test_flat_target_link("");
+   test_flat_target_link("--overwrite");
+   test_flat_local_link("");
+   test_flat_local_link("--overwrite");
+   test_flat_only_existing_there();
+   test_flat_sftp();
+   test_flat_twins_continue();
+   const char *const twins[] = { "--only-missing", "--only-missing --loop", "--only-missing --parallel=3", "" };
+   for(size_t i = 0; i < sizeof(twins) / sizeof(twins[0]); i++) {
+      test_flat_twins(twins[i], true);
+      test_flat_twins_local(twins[i], true);
+   }
+   test_flat_twins("", false);
+   test_flat_twins("--parallel=3", false);
+   test_flat_twins("--transfer-all", false);
+   test_flat_twins_local("", false);
+   test_flat_twins_local("--transfer-all", false);
+   test_flat_twin_links();
    const char *const rounds[] = { "", "--depth-first", "--scan-all-first", "--flat" };
    for(int parallel = 1; parallel <= 3; parallel++) {
       for(size_t i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
