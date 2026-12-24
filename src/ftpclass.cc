@@ -3366,6 +3366,7 @@ void  Ftp::DataAbort()
       return;
    }
 
+   SaveStoreUnsent();	// AbortDataConnection drops the buffer
    SendUrgentCmd("ABOR");
    expect->Push(Expect::ABOR);
    FlushSendQueue(true);
