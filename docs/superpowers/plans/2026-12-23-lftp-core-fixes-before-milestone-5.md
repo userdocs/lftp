@@ -94,7 +94,7 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 
 ### Task 11: `mirror --Remove-source-files` checks with the server
 
-- [ ] A source file that was not transferred in this run is removed only after the target server has confirmed that very file.
+- [x] A source file that was not transferred in this run is removed only after the target server has confirmed that very file.
 
 ### Task 14: `mirror --loop`
 
