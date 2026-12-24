@@ -3517,13 +3517,14 @@ CMD(get1)
 	 {
 	    // After the root of a URL "~x" would be a home directory. "%7E" is
 	    // written there, as a web server takes "./" as it is; a slot needs
-	    // "./", as what follows its name is decoded and then joined.
+	    // "./", as what follows its name is decoded and then joined. To a web
+	    // server "~x" is "/~x" and stays, but the name "~" itself does not.
 	    int path_index=url::path_index(dst);
 	    if(bn[0]=='~' && path_index && !strcmp(dst+path_index,"/"))
 	    {
 	       if(!strncmp(dst,"slot:",5))
 		  bn=listing_name(bn);
-	       else
+	       else if(!url::dir_needs_trailing_slash(dst) || !bn[1] || bn[1]=='/')
 		  bn=xstring::cat("%7E",bn+1,NULL);
 	    }
 	    dst=xstring::get_tmp(dst).append(bn);

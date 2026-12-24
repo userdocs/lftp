@@ -1016,6 +1016,9 @@ while(1) {
       $body=join('',map { "<a href=\"$_\">x</a>\n" }
 	 "http://127.0.0.1:$port/~bob/full","/~bob/absolute","relative")
 	 if $request=~m{^GET \S*bob/ };
+      $body=join('',map { "<a href=\"$_\">x</a>\n" }
+	 "http://127.0.0.1:$port/~/full","/~/absolute","relative")
+	 if $request=~m{^GET /(~|%7E)/ };
       my $status=$request=~/^PUT/ ? '201 Created' : '200 OK';
       if($request=~m{^PROPFIND / }) {	# a WebDAV listing of the root
 	 $status='207 Multi-Status';
@@ -1044,15 +1047,18 @@ sent() {
 http_case http-put
 file "$w/~x" l1
 file "$r/~y" r1
+file "$r/~" r2
 run "set net:max-retries 1; open $url; put ./~x; mput ./~*; put ./~x -o $url/dir/; \
-   mput -O $url/other ./~*; open file:$r; get1 ./~y -o $url/dir/; get1 ./~y -o $url/"
+   mput -O $url/other ./~*; open file:$r; get1 ./~y -o $url/dir/; get1 ./~y -o $url/; \
+   get1 ./~ -o $url/"
 stop_server
 ok
 sent "PUT /~x"
 sent "PUT /dir/~x"
 sent "PUT /other/~x"
 sent "PUT /dir/~y"
-sent "PUT /%7Ey"
+sent "PUT /~y"
+sent "PUT /%7E"
 ! grep -F '/./' "$c/log" || bad '"./" was sent to the server'
 
 # A listed "~" at the root of a web server is not the root: with WebDAV a
@@ -1078,5 +1084,204 @@ ok
 printed "absolute
 full
 relative"
+
+http_case http-tilde-links
+run "set net:max-retries 1; open $url/; cd ./~/; cls -1"
+stop_server
+ok
+sent "GET /%7E/"
+printed "absolute
+full
+relative"
+
+# A listed DIRECTORY "~" of a web server is not its root either. The server here
+# is a WebDAV one on a directory of the case; in the "noself" mode a listing does
+# not name the listed directory itself. Each request is logged, and its cookie.
+cat > "$tmp/davd.pl" <<'END'
+use strict;
+use IO::Socket::INET;
+use File::Path qw(remove_tree);
+my ($portfile,$log,$root,$mode)=@ARGV;
+my $s=IO::Socket::INET->new(LocalAddr=>'127.0.0.1',Listen=>5) or die "listen: $!";
+open(F,'>',"$portfile.new") && print(F $s->sockport) && close(F) or die;
+rename("$portfile.new",$portfile) or die;
+$SIG{CHLD}='IGNORE';
+alarm 120;	# do not stay behind
+sub response {
+   my ($path,$real)=@_;
+   my $dir=-d $real;
+   $path.='/' if $dir && $path!~m{/$};
+   $path=~s{([^A-Za-z0-9/~._-])}{sprintf('%%%02X',ord $1)}ge;
+   return "<response><href>$path</href><propstat><prop>".
+      ($dir ? '<resourcetype><collection/></resourcetype>'
+	    : '<resourcetype/><getcontentlength>'.(-s $real).'</getcontentlength>').
+      '<getlastmodified>Wed, 01 Jan 2020 00:00:00 GMT</getlastmodified>'.
+      '</prop></propstat></response>';
+}
+while(1) {
+   my $c=$s->accept or next;
+   if(fork) { close $c; next; }
+   alarm 120;
+   while(defined(my $request=<$c>)) {
+      my ($length,$depth,$cookie)=(0,1,'');
+      while(defined(my $line=<$c>)) {
+	 last if $line=~/^\r?\n$/;
+	 $length=$1 if $line=~/^Content-Length: *(\d+)/i;
+	 $depth=$1 if $line=~/^Depth: *(\d+)/i;
+	 $cookie=$1 if $line=~/^Cookie: *([^\r\n]*)/i;
+      }
+      my $data='';
+      read($c,$data,$length) if $length;
+      $request=~s/\r?\n$//;
+      open(L,'>>',$log) && print(L "$request\n",($cookie ne '' ? "cookie $cookie: $request\n" : ''))
+	 && close(L);
+      my ($method,$target)=split / /,$request;
+      $target=~s{^[a-z]+://[^/]*}{};	# a proxy request
+      $target=~s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
+      my @path;
+      for(split m{/},$target) {
+	 next if $_ eq '' || $_ eq '.';
+	 if($_ eq '..') { pop @path; next; }
+	 push @path,$_;
+      }
+      my $path=join('/','',@path);
+      my $real=$root.$path;
+      $path='/' if $path eq '';
+      my ($status,$body,$extra)=('404 Not Found','','');
+      if($method eq 'PUT') {
+	 if(open(my $f,'>',$real)) { print {$f} $data; close $f; $status='201 Created'; }
+      } elsif($method eq 'MKCOL') {
+	 $status=mkdir($real) ? '201 Created' : '405 Method Not Allowed';
+      } elsif($path eq '/setcookie') {
+	 ($status,$extra)=('200 OK',"Set-Cookie: c=1; path=/~user\r\n");
+      } elsif(!-e $real) {
+      } elsif($method eq 'DELETE') {
+	 if(!-d $real) { unlink $real; }
+	 elsif($path eq '/') { remove_tree($root,{keep_root=>1}); }
+	 else { remove_tree($real); }
+	 $status='204 No Content';
+      } elsif($method eq 'PROPFIND') {
+	 my $xml=$depth==0 || !-d $real || $mode ne 'noself' ? response($path,$real) : '';
+	 if($depth>0 && -d $real) {
+	    opendir(my $d,$real);
+	    for(sort grep { $_ ne '.' && $_ ne '..' } readdir $d) {
+	       $xml.=response(($path eq '/' ? '' : $path)."/$_","$real/$_");
+	    }
+	 }
+	 ($status,$body)=('207 Multi-Status',
+	    "<?xml version=\"1.0\"?><multistatus xmlns=\"DAV:\">$xml</multistatus>");
+      } else {
+	 $status='200 OK';
+	 if($method eq 'GET' && -f $real) {
+	    open(my $f,'<',$real); local $/; $body=<$f>;
+	 }
+      }
+      print $c "HTTP/1.1 $status\r\n${extra}Content-Type: text/xml\r\n",
+	 "Content-Length: ",length($body),"\r\n\r\n",($method eq 'HEAD' ? '' : $body);
+   }
+   exit 0;
+}
+END
+# dav_case <name> [noself]: $d is the root of the server, $url names it.
+dav_case() {
+   new_case "$1"
+   d=$c/dav
+   file "$d/.keep" sentinel
+   file "$d/plain" sentinel
+   perl "$tmp/davd.pl" "$c/port" "$c/log" "$d" "${2:-self}" &
+   wait_port
+   url=http://127.0.0.1:$(cat "$c/port")
+}
+# dav <commands>: stopped if a walk does not end. An upload takes a second
+# connection, for the date of the file.
+dav() {
+   try "set net:max-retries 3; set net:reconnect-interval-base 1;\
+      set net:timeout 10; set http:use-propfind true; $1"
+}
+root_untouched() {
+   stop_server
+   has "$d/.keep" sentinel
+   has "$d/plain" sentinel
+}
+
+for mode in self noself; do
+   # a recursive removal of the entry: the walk must list it, not the root
+   dav_case dav-rm-$mode $mode
+   file "$d/~/plain" r1
+   file "$d/~/sub/g" r2
+   dav "open $url; glob -a rm -r $url/~*"
+   ok
+   gone "$d/~"
+   root_untouched
+   ! grep -E '^DELETE /+(plain|\.keep)? ' "$c/log" || bad "the root was removed from"
+
+   # with everything else which the wildcard matches
+   dav_case dav-rm-all-$mode $mode
+   rm "$d/plain"
+   file "$d/~/plain" r1
+   dav "open $url; glob -a rm -r $url/*"
+   ok
+   gone "$d/~"
+   stop_server
+   has "$d/.keep" sentinel
+   ! grep -E '^DELETE /+(\.keep)? ' "$c/log" || bad "the root was removed from"
+
+   # inside it, after "cd"
+   dav_case dav-cd-$mode $mode
+   file "$d/f" sentinel
+   file "$d/sub/g" sentinel
+   file "$d/~/f" r1
+   file "$d/~/sub/g" r2
+   file "$w/new" l1
+   dav "open $url; cd ./~; cls -1; rm f; put new; cd sub; rm g"
+   ok
+   printed "f
+sub/"
+   gone "$d/~/f"
+   gone "$d/~/sub/g"
+   has "$d/~/new" l1
+   has "$d/f" sentinel
+   has "$d/sub/g" sentinel
+   absent "$d/new"
+   root_untouched
+
+   # and as the target of "mirror -R -e", which removes what the source lacks
+   dav_case dav-mirror-$mode $mode
+   file "$d/~/old" r1
+   file "$w/in/new" l1
+   dav "open $url; mirror -R -e in ./~"
+   ok
+   has "$d/~/new" l1
+   gone "$d/~/old"
+   root_untouched
+done
+
+# Through a proxy to an FTP server, "/~" is the directory "~" of its root, not
+# the login directory.
+dav_case hftp-tilde-cwd
+file "$d/f" sentinel
+file "$d/~/f" r1
+try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; \
+   open ftp://h.invalid; cd /~; rm f"
+stop_server
+grep -F -x "DELETE ftp://h.invalid/%2F%7E/f HTTP/1.1" "$c/log" >/dev/null || {
+   bad "not the file below /~:"; cat "$c/out" "$c/log"; }
+gone "$d/~/f"
+has "$d/f" sentinel
+
+# A cookie for "/~user" is sent with what is below it, however it was entered:
+# "/~user" and "~user" are one resource of a web server.
+dav_case http-home-cookie
+file "$d/~user/direct" r1
+file "$d/~user/saved" r2
+dav "set http:set-cookies yes; open $url/; cat setcookie; cd /~user; cat direct; \
+   bookmark add b; open b; cat saved"
+stop_server
+ok
+printed "r1
+r2"
+grep -F "cookie c=1: GET /~user/direct " "$c/log" >/dev/null || bad "no cookie after cd"
+grep -F "cookie c=1: GET /~user/saved " "$c/log" >/dev/null || {
+   bad "no cookie after the bookmark:"; cat "$c/log"; }
 
 exit $failed

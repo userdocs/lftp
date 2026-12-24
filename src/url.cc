@@ -323,6 +323,7 @@ xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) cons
 {
    bool is_file=!xstrcmp(proto,"file");
    bool is_ftp=(!xstrcmp(proto,"ftp") || !xstrcmp(proto,"ftps") || !xstrcmp(proto,"hftp"));
+   bool is_web=url::dir_needs_trailing_slash(proto);   // http, https
 
    if(proto)
    {
@@ -372,7 +373,10 @@ xstring& ParsedURL::CombineTo(xstring& u,const char *home,bool use_rfc1738) cons
       const char *rest=path+p_offset;
       // parse() reads "/~" after the host as a home directory: where the "~"
       // begins a name there, it is written encoded. ("file:" has no such rule.)
-      if(!is_file && ((p_offset==0 && !strncmp(rest,"/~",2))
+      // To a web server "/~x" and "~x" are one resource, and its cookies and keys
+      // go by the spelling: only the name "~" itself is encoded for it.
+      if(!is_file && ((p_offset==0 && !strncmp(rest,"/~",2)
+		       && (!is_web || rest[2]==0 || rest[2]=='/'))
 		   || (p_offset==2 && rest[0]=='~')))
       {
 	 if(rest[0]=='/')

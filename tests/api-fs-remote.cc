@@ -2449,6 +2449,43 @@ static void test_http_dot_in_missing_tilde_dir()
    CHECK(!srv.Saw(" /~bob "));   // the decoy was never requested
 }
 
+// The request with this request line was sent with the cookie "c=1".
+static bool sent_cookie(const MockHttpServer &srv, const char *request_line)
+{
+   const char *p = strstr(srv.log.get() ? srv.log.get() : "", request_line);
+   if(!p)
+      return false;
+   const char *end = strstr(p, "\r\n\r\n");
+   const char *cookie = strstr(p, "\r\nCookie: c=1\r\n");
+   return cookie && end && cookie < end;
+}
+
+// A cookie for "/~user" is sent from a session whose directory is below it.
+static void test_http_home_cookie()
+{
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/plain", "abc");
+   srv.tree.AddFile("/~user/sub/plain", "abc");
+   assert(ResMgr::Set("http:cookie", "127.0.0.1;path=/~user", "c=1") == 0);
+   {
+      RemoteFixture f;
+      f.servers.http = &srv;
+      xstring url, sid, id;
+      http_url(srv, "", "/pub/", url);
+      open_session(f, url, sid);
+      ApiSessionInfo info;
+      assert(f.sessions.ChangeRemoteDir(sid, "/~user", false, &info).ok());
+      ApiFsOperation done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      CHECK(sent_cookie(srv, "GET /~user/ HTTP"));
+      assert(f.sessions.ChangeRemoteDir(sid, "sub", false, &info).ok());
+      done = run_list(f, sid, list_params(0), id);
+      CHECK(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      CHECK(sent_cookie(srv, "GET /~user/sub/ HTTP"));
+   }
+   assert(ResMgr::Set("http:cookie", "127.0.0.1;path=/~user", static_cast<const char *>(0)) == 0);
+}
+
 // A PROPFIND reply whose body is not valid ends the request with an error and
 // does not crash the client. (The session fails first, so this does not reach
 // the buffer branch that the test below sets up.)
@@ -10294,6 +10331,7 @@ int main(int argc, char **argv)
    RUN(test_sftp_cat);
    RUN(test_http_propfind_tilde_name);
    RUN(test_http_dot_in_missing_tilde_dir);
+   RUN(test_http_home_cookie);
    RUN(test_http_propfind_bad_body);
    RUN(test_http_propfind_error_branch);
    RUN(test_sftp_dirlist_session_closed);

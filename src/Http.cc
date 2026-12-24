@@ -667,6 +667,10 @@ void Http::SendRequest(const char *connection,const char *f)
    else
    {
       ecwd.set(url::encode(cwd,URL_PATH_UNSAFE));
+      // A path "/~" is a directory named "~" (a home has no "/" before the "~"):
+      // written so, DirFile() does not remove it.
+      if(!strncmp(ecwd,"/~",2) && (ecwd[2]==0 || ecwd[2]=='/'))
+	 ecwd.set_substr(1,1,"%7E");
       if(hftp && ecwd[0]=='/' && ecwd[1]!='~')
       {
 	 // root directory in ftp urls needs special encoding. (/%2Fpath)

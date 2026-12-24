@@ -56,7 +56,7 @@ static bool is_ftp_like(const char *proto)
 
 static bool is_http(const char *proto)
 {
-   return !strcmp(proto,"http");
+   return !strcmp(proto,"http") || !strcmp(proto,"https");
 }
 
 static void expect_path(const char *what,const char *url,const char *proto,const char *want)
@@ -67,6 +67,10 @@ static void expect_path(const char *what,const char *url,const char *proto,const
    // to a web server "~" is the root
    if(is_http(proto) && !strcmp(wanted,"~") && !strcmp(got,"/"))
       return;
+   // and "/~x" is "~x": only the name "~" itself is apart
+   if(is_http(proto) && wanted[0]=='/' && wanted[1]=='~' && wanted[2] && wanted[2]!='/'
+   && !strcmp(got,wanted+1))
+      u.path.set(wanted), got=wanted;
    if(u.proto && !strcmp(u.proto,proto) && !strcmp(got,wanted))
       return;
    printf("FAIL %s: '%s' is read as '%s', not '%s'\n",what,url,got,wanted.get());
@@ -107,11 +111,27 @@ static void write_path(const char *proto,const char *path,const char *home,const
    expect_path(what,buf,proto,want);
 }
 
+// The spelling matters to a web server's cookies and keys: "/~user" stays so,
+// and only the name "~" is encoded.
+static void spelled(const char *proto,const char *path,const char *want)
+{
+   ParsedURL u;
+   u.proto.set(proto);
+   u.host.set("h");
+   u.path.set(path);
+   xstring buf;
+   u.CombineTo(buf);
+   if(!strcmp(buf,want))
+      return;
+   printf("FAIL path %s of %s is written '%s', not '%s'\n",path,proto,buf.get(),want);
+   failures++;
+}
+
 int main(int,char **argv)
 {
    program_name=argv[0];
 
-   static const char *const protos[]={"ftp","ftps","hftp","fish","sftp","http",0};
+   static const char *const protos[]={"ftp","ftps","hftp","fish","sftp","http","https",0};
    static const char *const paths[]={
       "/~x","/~","/~bob/f","/dir/~x","/dir/f","/",
       "~/~x","~/~","~/~bob/f","~/dir/~x","~/f",
@@ -144,6 +164,17 @@ int main(int,char **argv)
       base.setf(is_ftp_like(proto)?"%s://h/dir":"%s://h/~/dir",proto);
       add_names(proto,base,"~/dir");
    }
+
+   static const char *const web[]={"http","https",0};
+   for(int i=0; web[i]; i++) {
+      xstring url;
+      spelled(web[i],"/~user",url.setf("%s://h/~user",web[i]));
+      spelled(web[i],"/~user/f",url.setf("%s://h/~user/f",web[i]));
+      spelled(web[i],"/~",url.setf("%s://h/%%7E",web[i]));
+      spelled(web[i],"/~/f",url.setf("%s://h/%%7E/f",web[i]));
+   }
+   spelled("fish","/~user","fish://h/%7Euser");
+   spelled("sftp","/~user","sftp://h/%7Euser");
 
    // A server whose login directory is "/": "%2F" is not written then, and both
    // readings name the same.
