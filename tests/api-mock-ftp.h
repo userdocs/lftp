@@ -487,6 +487,11 @@ class MockFtpServer {
                return;
             c.store_path.set(path);
             c.stored = 0;
+            int stores = 0;
+            for(int i = 0; i < MAX_CLIENTS; i++)
+               stores += (clients[i].fd >= 0 && clients[i].store_path.length() > 0);
+            if(stores > max_stores)
+               max_stores = stores;
             // the file is opened: what lies before the offset stays
             MockNode *n = tree.Find(path);
             if(!n)
@@ -801,6 +806,7 @@ public:
    bool deny_dele;         // DELE is refused
    bool mlsd;              // FEAT names MLST, and MLSD is answered
    bool nlst_names;        // NLST gives names alone (else it gives what LIST gives)
+   int max_stores = 0;     // the most files which were being written at once
    bool follow_parents;    // RETR, SIZE, MDTM, DELE and RMD go through linked directories, as servers do
    // Restarted transfers
    bool refuse_rest = false;            // REST is refused

@@ -2558,6 +2558,8 @@ int   MirrorJob::Do()
 	 if(ScriptIsOn(stdout))
 	    printf("# ");
 	 printf(_("Retrying mirror...\n"));
+	 // counted above for a parent mirror, and a root mirror has none
+	 transfer_count--;
 	 stats.Reset();
 	 source_set=0;
 	 source_set_excluded=0;
@@ -2575,6 +2577,7 @@ int   MirrorJob::Do()
 	 unreadable_dirs=false;
 	 kept_modes=0;
 	 replaced_links=0;
+	 removing_dirs.unset();
 	 removed_dirs=0;
 	 target_links_below=0;
 	 to_rm_src=0;

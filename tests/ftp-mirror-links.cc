@@ -47,6 +47,7 @@ static char self_path[PATH_MAX];
 static xstring top_dir;    // every case has a directory of its own below it
 static xstring work_dir;   // the current directory of lftp
 static int case_number;
+static int run_limit = 60;   // seconds which one lftp may take
 
 static double now()
 {
@@ -188,7 +189,7 @@ static bool run_lftp(const char *cmd_text, MockFtpServer *ftp = 0, MockFtpServer
       execl(lftp_path, "lftp", "-c", cmd.get(), static_cast<const char *>(0));
       _exit(127);
    }
-   const double deadline = now() + 60;   // a sanitizer build is slow
+   const double deadline = now() + run_limit;   // a sanitizer build is slow
    int status = -1;
    while(waitpid(pid, &status, WNOHANG) != pid) {
       if(now() >= deadline) {
@@ -1363,8 +1364,7 @@ static void test_remove_source_move_dirs()
    check_err("mirror: d/f" NOT_CONFIRMED);
 }
 
-// --loop ends when all that is left in the source has been confirmed. (Without
-// --parallel no second round ends; that is an older fault.)
+// --loop ends when all that is left in the source has been confirmed.
 static void test_remove_source_loop()
 {
    new_case("remove-source-loop", "--loop --parallel=3");
@@ -2476,6 +2476,69 @@ static void absolute_module_path()
    setenv("LFTP_MODULE_PATH", result, 1);
 }
 
+// --- --loop: the next rounds end ---
+
+// --on-change grows the source after each of the first four rounds which did
+// something, so that there are six rounds.
+static void test_loop_rounds(int parallel, const char *flags)
+{
+   xstring opts;
+   if(parallel)
+      opts.setf("--parallel=%d %s", parallel, flags);
+   else
+      opts.set(flags);
+   new_case("loop-rounds", opts);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "f");
+   make_file("src/top", "top");
+   const bool flat = strstr(flags, "--flat") != 0;
+   // With --scan-all-first and --parallel an upload can overtake the mkdir of
+   // its directory, so no directory is made then.
+   const bool new_dirs = !(parallel > 1 && strstr(flags, "--scan-all-first"));
+   xstring grow;
+   grow.vset("for i in 1 2 3 4; do\n"
+      "  test -e src/n$i && continue\n"
+      "  g=src", new_dirs ? "/g$i; mkdir $g" : "", "\n"
+      "  echo n >src/n$i && echo a >$g/a$i && echo b >$g/b$i && echo c >$g/c$i && echo m >src/d/m$i\n"
+      "  break\n"
+      "done\n", NULL);
+   make_file("grow", grow);
+   Server srv;
+   if(!new_dirs)
+      srv.ftp.tree.AddDir(HOME_DIR "/t/d");
+   xstring args;
+   args.vset("-R --loop --ignore-time --on-change='!sh grow' ", opts.get(), " src t", NULL);
+   run_limit = 20;
+   CHECK(mirror(srv, args));
+   run_limit = 60;
+   CHECK(srv.ftp.tree.Has(flat ? HOME_DIR "/t/f" : HOME_DIR "/t/d/f"));
+   CHECK(srv.ftp.tree.Has(flat || !new_dirs ? HOME_DIR "/t/c4" : HOME_DIR "/t/g4/c4"));
+   CHECK(srv.ftp.tree.Has(flat ? HOME_DIR "/t/m4" : HOME_DIR "/t/d/m4"));
+   CHECK(srv.ftp.max_stores <= (parallel ? parallel : 1));
+   check_no_error();
+}
+
+// Local to local, a tree with a sub-directory.
+static void test_loop_local(const char *flags)
+{
+   new_case("loop-local", flags);
+   make_dir("src");
+   make_dir("src/d");
+   make_file("src/d/f", "f");
+   make_file("src/top", "top");
+   xstring cmd;
+   cmd.vset(SETTINGS "mirror -R --loop ", flags, " src file:got", NULL);
+   run_limit = 20;
+   CHECK(run_lftp(cmd));
+   run_limit = 60;
+   xstring out;
+   read_file("out", out);
+   CHECK(strstr(out, "Retrying mirror...") != 0);
+   CHECK(exists("got/d/f"));
+   CHECK(exists("got/top"));
+}
+
 int main(int argc, char **argv)
 {
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
@@ -2703,6 +2766,14 @@ int main(int argc, char **argv)
    test_flat_only_existing();
    test_flat_transfer_all("");
    test_flat_transfer_all("-e");
+   const char *const rounds[] = { "", "--depth-first", "--scan-all-first", "--flat" };
+   for(int parallel = 1; parallel <= 3; parallel++) {
+      for(size_t i = 0; i < sizeof(rounds) / sizeof(rounds[0]); i++)
+         test_loop_rounds(parallel, rounds[i]);
+   }
+   test_loop_rounds(0, "");
+   test_loop_local("");
+   test_loop_local("--parallel=1");
    test_loop_remove_source("");
    test_loop_remove_source("--transfer-all");
    test_loop_marked();
