@@ -636,7 +636,9 @@ typedef struct lftp_api_fs_cat_params {
    shown it to be empty: what the server's index does not show stays, and so
    does the directory (REMOTE_PROTOCOL), as does every directory on a server
    that does not answer PROPFIND. An entry that the index shows as a file is
-   asked about before it is removed or moved by mmv.
+   asked about before it is removed or moved by mmv; before the DELETE itself the
+   server is asked once more with a PROPFIND, as for the rm command (lftp(1)),
+   and a file is kept if it does not tell (REMOTE_PROTOCOL).
    rm of a file and mmv first ask an HTTP server about "name/" for what they
    remove or move; mv and mmv ask about "to/" for the target, with overwrite
    always, without it when the index lacks the name. A server that answers that

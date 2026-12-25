@@ -187,19 +187,29 @@ class Http : public NetAccess
    bool use_propfind_now;
    xstring allprop;
 
-   // REMOVE_DIR: a server deletes a collection with everything below it (RFC
-   // 4918, 9.6.1), so a PROPFIND asks first whether it is empty.
-   bool rmdir_empty;	  // it just said so: the next request is the DELETE
-   Time rmdir_answered;	  // when it said so
+   // REMOVE and REMOVE_DIR: a server deletes a collection with everything below
+   // it (RFC 4918, 9.6.1), also for a request which asks it not to. So a PROPFIND
+   // asks first: REMOVE_DIR whether the collection is empty, REMOVE whether the
+   // name is none. REMOVE asks with HEAD, too, where there is no PROPFIND.
+   enum remove_step_t { ASK_PROPFIND, ASK_HEAD, SEND_DELETE };
+   remove_step_t remove_step;  // the next request
+   Time remove_answered;       // when the answer which led to it came
+   bool webdav_seen;	       // a header which only a WebDAV server sends
    // An older answer is asked for again: the session may have been suspended,
-   // or the connection for the DELETE slow to make.
-   enum { RMDIR_ANSWER_SECONDS=5 };
-   bool AskingIfEmpty() const {
-      return mode==REMOVE_DIR && !xstrcmp(last_method,"PROPFIND");
+   // or the connection for the next request slow to make.
+   enum { REMOVE_ANSWER_SECONDS=5 };
+   // True while the reply awaited is one to a question before a DELETE.
+   bool Asking() const {
+      return (mode==REMOVE || mode==REMOVE_DIR) && last_method
+	 && strcmp(last_method,"DELETE");
    }
+   const char *Untold() const;
    bool CanAskAgain() const;
-   void RefuseRemoveDir(const char *why);
-   void ProceedRemoveDir(int emptiness);
+   bool RequestNamesDirectory() const;
+   bool RedirectsToDirectory() const;
+   void RefuseRemove(const char *why);
+   void ProceedRemove(remove_step_t next);
+   void HandleQuestionStatus();
 
    long retry_after;
 

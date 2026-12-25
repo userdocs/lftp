@@ -112,6 +112,7 @@ protected:
    CopyJob *cp;
    bool done;
    int errors;
+   int sources_kept;
    int count;
    int parallel;
    off_t bytes;
@@ -135,7 +136,7 @@ protected:
 public:
    int Do();
    int Done();
-   virtual int ExitCode() { return errors!=0; }
+   virtual int ExitCode() { return errors!=0 || sources_kept!=0; }
 
    int AcceptSig(int sig);
 

@@ -425,6 +425,8 @@ Retrieve the remote file \fIrfile\fP and store it as the local file
 base name of \fIrfile\fP. You can get multiple files by specifying multiple
 instances of \fIrfile\fP (and \-o \fIlfile\fP). Does not expand wildcards, use
 \fBmget\fR for that.
+With \-E a source which cannot be removed stays; this is reported and the
+command fails, although the file has been transferred.
 .Sp
 .RS
 .TS
@@ -1246,6 +1248,15 @@ that. \-r is for recursive directory remove. Be careful, if something goes
 wrong you can lose files. \-f suppress error messages.
 With \-r some entries are skipped, see \fBmirror\fP above; \-f does not hide
 that.
+Over http and https a WebDAV server deletes a directory with everything in it,
+so before it removes a file \fBlftp\fP asks with `PROPFIND' whether the name is
+a directory, also when http:use\-propfind is off. A directory is refused, and so
+is a name about which the server does not tell. A server which refuses
+`PROPFIND' itself (405 or 501, without any sign of WebDAV) is asked with `HEAD'
+instead, and the file is removed only if that succeeds; there a name which ends
+in `/' is refused. This costs one more request for each file, two without
+`PROPFIND'. The same holds for every file which \fBmirror\fP, \fBmrm\fP,
+`get \-E' and the like remove.
 
 .B rmdir
 \fIdir(s)\fP

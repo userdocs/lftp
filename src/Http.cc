@@ -178,7 +178,8 @@ void Http::Init()
    auth_scheme[0]=auth_scheme[1]=HttpAuth::NONE;
 
    use_propfind_now=true;
-   rmdir_empty=false;
+   remove_step=ASK_PROPFIND;
+   webdav_seen=false;
 
    retry_after=0;
 
@@ -226,12 +227,12 @@ void Http::DisconnectLL()
 {
    Enter(this);
    rate_limit=0;
-   // An answer is good for one DELETE sent at once, not for a later try.
-   rmdir_empty=false;
+   // An answer is good for one request sent at once, not for a later try.
+   remove_step=ASK_PROPFIND;
    // A reply which stops half way proves nothing, and asking again could go on
    // for ever: reading a part of it counts as a success.
-   if(AskingIfEmpty() && propfind && !Error())
-      RefuseRemoveDir(_("the server does not tell whether the directory is empty"));
+   if(Asking() && propfind && !Error())
+      RefuseRemove(Untold());
    if(conn)
    {
       LogNote(7,_("Closing HTTP connection"));
@@ -330,7 +331,7 @@ void Http::Close()
    special=HTTP_NONE;
    special_data.set(0);
    sending_proppatch=false;
-   rmdir_empty=false;
+   remove_step=ASK_PROPFIND;
    super::Close();
 }
 
@@ -498,7 +499,7 @@ void Http::SendAuth()
 void Http::SendCacheControl()
 {
    const char *cc_setting=Query("cache-control",hostname);
-   const char *cc_no_cache=(no_cache || no_cache_this || AskingIfEmpty())?"no-cache":0;
+   const char *cc_no_cache=(no_cache || no_cache_this || Asking())?"no-cache":0;
    if(!*cc_setting)
       cc_setting=0;
    if(!cc_setting && !cc_no_cache)
@@ -876,17 +877,22 @@ void Http::SendRequest(const char *connection,const char *f)
       break;
 
    case(REMOVE):
-      SendMethod("DELETE",efile);
-      Send("Depth: 0\r\n"); // deny directory removal
-      break;
-
    case(REMOVE_DIR):
-      if(efile.last_char()!='/')
+      if(mode==REMOVE_DIR && efile.last_char()!='/')
 	 efile.append('/');
-      if(rmdir_empty) {
-	 rmdir_empty=false;   // one answer, one DELETE
-	 if(!rmdir_answered.Passed(RMDIR_ANSWER_SECONDS)) {
+      if(remove_step!=ASK_PROPFIND) {
+	 const remove_step_t step=remove_step;
+	 remove_step=ASK_PROPFIND;   // one answer, one request
+	 // (an answer from the future is old: the clock has been set back)
+	 if(SMTask::now>=remove_answered
+	 && !remove_answered.Passed(REMOVE_ANSWER_SECONDS)) {
+	    if(step==ASK_HEAD) {
+	       SendMethod("HEAD",efile);
+	       break;
+	    }
 	    SendMethod("DELETE",efile);
+	    if(mode==REMOVE)
+	       Send("Depth: 0\r\n"); // deny directory removal
 	    break;
 	 }
 	 // Something can have been put there meanwhile: ask again. It counts
@@ -899,7 +905,8 @@ void Http::SendRequest(const char *connection,const char *f)
       // the answer is read from its start, not from where a cut one had got to
       pos=real_pos=0;
       entity_size=NO_SIZE;
-      SendPropfind(efile,1);
+      webdav_seen=false;
+      SendPropfind(efile,mode==REMOVE_DIR?1:0);
       break;
 
    case ARRAY_INFO:
@@ -922,7 +929,7 @@ void Http::SendRequest(const char *connection,const char *f)
    if(proxy && !https)
       SendProxyAuth();
    SendAuth();
-   if(no_cache || no_cache_this || AskingIfEmpty())
+   if(no_cache || no_cache_this || Asking())
       Send("Pragma: no-cache\r\n"); // for HTTP/1.0 compatibility
    SendCacheControl();
    if(mode==ARRAY_INFO && !use_head)
@@ -1040,14 +1047,60 @@ void Http::ProceedArrayInfo()
 // the last one read to its end.
 bool Http::CanAskAgain() const
 {
-   return keep_alive && (keep_alive_max>0 || keep_alive_max==-1)
-      && !chunked && body_size>=0 && bytes_received==body_size
-      && conn && conn->recv_buf->Size()==0 && !conn->recv_buf->Eof();
+   if(!keep_alive || (keep_alive_max<=0 && keep_alive_max!=-1)
+   || !conn || conn->recv_buf->Size()>0 || conn->recv_buf->Eof())
+      return false;
+   if(!xstrcmp(last_method,"HEAD"))
+      return true;   // no body follows, whatever the header says
+   // (not after the GET which http:use-head=no makes of a HEAD)
+   return !xstrcmp(last_method,"PROPFIND")
+      && !chunked && body_size>=0 && bytes_received==body_size;
+}
+
+const char *Http::Untold() const
+{
+   return mode==REMOVE_DIR
+      ? _("the server does not tell whether the directory is empty")
+      : _("the server does not tell whether this is a directory");
+}
+
+// The path which a request target or a URL names, without a query.
+static void named_path(const char *uri,xstring &path)
+{
+   path.set(uri);
+   path.truncate_at('?');
+   path.truncate_at('#');
+   path.url_decode();
+}
+
+// The name is a directory by its form: a request for it is redirected nowhere.
+bool Http::RequestNamesDirectory() const
+{
+   xstring path;
+   named_path(last_uri,path);
+   const char *slash=strrchr(path,'/');
+   const char *leaf=slash?slash+1:path.get();
+   return !*leaf || !strcmp(leaf,".") || !strcmp(leaf,"..");
+}
+
+// The reply sends to the same name with a "/" added.
+bool Http::RedirectsToDirectory() const
+{
+   if(!location)
+      return false;
+   xstring asked,there;
+   named_path(last_uri,asked);
+   named_path(location+(url::is_url(location,false)?url::path_index(location):0),there);
+   if(there.last_char()!='/')
+      return false;
+   there.chomp('/');
+   const char *leaf=basename_ptr(asked);
+   return there.eq(asked) || there.eq(leaf) || there.eq(xstring::cat("./",leaf,NULL));
 }
 
 // The name is written into the text here: SetError() leaves it out of a text
 // which happens to contain it, and these words are common ones.
-void Http::RefuseRemoveDir(const char *why)
+void Http::RefuseRemove(const char *why)
 {
    xstring err;
    if(file && file[0])
@@ -1057,17 +1110,10 @@ void Http::RefuseRemoveDir(const char *why)
    SetError(NO_ACCESS,err);
 }
 
-// The answer to the question of REMOVE_DIR has been read.
-void Http::ProceedRemoveDir(int emptiness)
+// An answer lets the next request of the removal go.
+void Http::ProceedRemove(remove_step_t next)
 {
    content_encoding.set(0);  // it was of this reply only
-   if(emptiness!=HttpListInfo::DIR_EMPTY)
-   {
-      RefuseRemoveDir(emptiness==HttpListInfo::DIR_NOT_EMPTY
-	 ? _("directory not empty")
-	 : _("the server does not tell whether the directory is empty"));
-      return;
-   }
    // The login of the question was accepted: it does not count against the one
    // which the DELETE may need.
    for(int i=0; i<2; i++)
@@ -1090,7 +1136,7 @@ void Http::ProceedRemoveDir(int emptiness)
       Disconnect();
       auth_sent[HttpAuth::WWW]=sent_www;
       auth_sent[HttpAuth::PROXY]=sent_proxy;
-      // The DELETE goes out at once: the answer must not grow old, and the
+      // The next request goes out at once: the answer must not grow old, and the
       // connection for it is not another try after a failure.
       if(retries>0)
 	 retries--;
@@ -1098,8 +1144,49 @@ void Http::ProceedRemoveDir(int emptiness)
       DontSleep();
    }
    status_code=0;
-   rmdir_empty=true;
-   rmdir_answered=SMTask::now;
+   remove_step=next;
+   remove_answered=SMTask::now;
+}
+
+// A reply to a question before a DELETE, other than "not found" and than a
+// multi-status reply to the PROPFIND, which is read first.
+void Http::HandleQuestionStatus()
+{
+   const bool to_propfind=!xstrcmp(last_method,"PROPFIND");
+   if(mode==REMOVE)
+   {
+      if(H_REDIRECTED(status_code) && RedirectsToDirectory())
+      {
+	 state=RECEIVING_BODY;
+	 RefuseRemove(_("is a directory"));
+	 return;
+      }
+      // A server without PROPFIND has no collections in the sense of WebDAV.
+      // There a HEAD of the name tells: it redirects to a directory.
+      if(to_propfind && !webdav_seen && !RequestNamesDirectory()
+      && (status_code==H_Method_Not_Allowed || status_code==H_Not_Implemented))
+      {
+	 // The body says nothing. If all of it is here, the connection is kept.
+	 if(!chunked && body_size>=0 && conn->recv_buf->Size()==body_size)
+	 {
+	    conn->recv_buf->Skip(body_size);
+	    bytes_received=body_size;
+	 }
+	 ProceedRemove(ASK_HEAD);
+	 return;
+      }
+      // (a reply without a status line is taken for 200 elsewhere)
+      if(!to_propfind && H_2XX(status_code) && proto_version!=0x09)
+      {
+	 ProceedRemove(SEND_DELETE);
+	 return;
+      }
+   }
+   xstring err;
+   err.vset(Untold(),": ",status+status_consumed,NULL);
+   state=RECEIVING_BODY;
+   LogErrorText();
+   RefuseRemove(err);
 }
 
 void Http::NewAuth(const char *hdr,HttpAuth::target_t target,const char *user,const char *pass)
@@ -1275,6 +1362,14 @@ void Http::HandleHeaderLine(const char *name,const char *value)
       SetSuggestedFileName(filename);
       return;
    }
+   case_hh("DAV",'D')
+      webdav_seen=true;
+      return;
+   case_hh("Allow",'A')
+      for(const char *s=value; *s; s++)
+	 if(!strncasecmp(s,"PROPFIND",8))
+	    webdav_seen=true;
+      return;
    case_hh("Content-Type",'C') {
       entity_content_type.set(value);
       const char *cs=strstr(value,"charset=");
@@ -1348,7 +1443,7 @@ void Http::GetBetterConnection(int level)
 	    continue;
 	 if(!connection_takeover || (o->priority>=priority && !o->IsSuspended()))
 	    continue;
-	 if(o->AskingIfEmpty())
+	 if(o->Asking())
 	    o->last_method=0; // we cut the reply off, not the server: ask again
 	 o->Disconnect();
 	 return;
@@ -1395,9 +1490,9 @@ int Http::Do()
 	    SetError(NO_FILE,propfind_error);
 	    return MOVED;
 	 }
-	 if(mode==REMOVE_DIR)
+	 if(mode==REMOVE || mode==REMOVE_DIR)
 	 {
-	    RefuseRemoveDir(propfind_error);
+	    RefuseRemove(propfind_error);
 	    return MOVED;
 	 }
 	 if(propfind_fatal)
@@ -1411,12 +1506,33 @@ int Http::Do()
 	 const char *b;
 	 int len;
 	 propfind->Get(&b,&len);
-	 if(mode==REMOVE_DIR)
+	 if(mode==REMOVE || mode==REMOVE_DIR)
 	 {
+	    // the answer to the question before a DELETE
 	    ParsedURL asked(last_uri,true,true,false);
-	    const int emptiness=HttpListInfo::ParseEmptiness(b,len,asked.path);
+	    const char *why=0;
+	    if(mode==REMOVE_DIR)
+	    {
+	       const int found=HttpListInfo::ParseEmptiness(b,len,asked.path);
+	       if(found!=HttpListInfo::DIR_EMPTY)
+		  why=(found==HttpListInfo::DIR_NOT_EMPTY
+		     ? _("directory not empty") : Untold());
+	    }
+	    else
+	    {
+	       const int found=HttpListInfo::ParseKind(b,len,asked.path);
+	       if(found!=HttpListInfo::NO_COLLECTION)
+		  why=(found==HttpListInfo::COLLECTION
+		     ? _("is a directory") : Untold());
+	    }
 	    propfind=0;
-	    ProceedRemoveDir(emptiness);
+	    if(why)
+	    {
+	       content_encoding.set(0);  // it was of this reply only
+	       RefuseRemove(why);
+	    }
+	    else
+	       ProceedRemove(SEND_DELETE);
 	    return MOVED;
 	 }
 	 Ref<FileSet> fs(HttpListInfo::ParseProps(b,len,GetCwd()));
@@ -1564,7 +1680,7 @@ int Http::Do()
 
       if(!resolver && mode!=CONNECT_VERIFY && !ReconnectAllowed())
       {
-	 rmdir_empty=false;   // the answer would grow old while we wait
+	 remove_step=ASK_PROPFIND;   // an answer would grow old while we wait
 	 return m;
       }
 
@@ -1580,7 +1696,7 @@ int Http::Do()
 
       if(!ReconnectAllowed())
       {
-	 rmdir_empty=false;
+	 remove_step=ASK_PROPFIND;
 	 return m;
       }
 
@@ -1957,10 +2073,14 @@ int Http::Do()
 	 // FIXME.
       }
 
-      if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !AskingIfEmpty())
+      if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !Asking())
       {
 	 // file is smaller than requested
 	 state=DONE;
+	 // More replies to requests sent ahead can be on the way: they must not
+	 // be read as the replies to the next requests.
+	 if(mode==ARRAY_INFO && array_send>fileset_for_info->curr_index()+1)
+	    keep_alive=false;
 	 return MOVED;
       }
 
@@ -1975,17 +2095,12 @@ int Http::Do()
 	 return MOVED;
       }
 
-      // Only a multi-status reply answers the question. A missing directory is
-      // reported as below, as it was for the DELETE.
-      if(AskingIfEmpty() && status_code!=H_Multi_Status
-      && status_code!=H_Not_Found && status_code!=H_Gone)
+      // The question before a DELETE. A missing name is reported as below, as it
+      // was for the DELETE.
+      if(Asking() && status_code!=H_Not_Found && status_code!=H_Gone
+      && !(status_code==H_Multi_Status && !xstrcmp(last_method,"PROPFIND")))
       {
-	 xstring err;
-	 err.vset(_("the server does not tell whether the directory is empty"),
-	    ": ",status+status_consumed,NULL);
-	 state=RECEIVING_BODY;
-	 LogErrorText();
-	 RefuseRemoveDir(err);
+	 HandleQuestionStatus();
 	 return MOVED;
       }
 
@@ -2045,7 +2160,7 @@ int Http::Do()
 	 return MOVED;
       }
       if(!xstrcmp(last_method,"PROPFIND")
-      && (mode==ARRAY_INFO || mode==CHANGE_DIR || mode==REMOVE_DIR)) {
+      && (mode==ARRAY_INFO || mode==CHANGE_DIR || mode==REMOVE || mode==REMOVE_DIR)) {
 	 LogNote(9,"accepting XML for PROPFIND...");
 	 propfind=new IOBufferFileAccess(this);
       }
@@ -2059,9 +2174,9 @@ int Http::Do()
       }
 
       // Many servers send application/x-gzip with x-gzip encoding,
-      // don't decode in such a case. The answer to the question of REMOVE_DIR
-      // is XML, whatever the name of the directory says.
-      if(CompressedContentEncoding() && (AskingIfEmpty() || !CompressedContentType())
+      // don't decode in such a case. The answer to the question before a DELETE
+      // is XML, whatever the name says.
+      if(CompressedContentEncoding() && (Asking() || !CompressedContentType())
       && QueryBool("decode",hostname)) {
 	 // inflated size is unknown beforehand
 	 entity_size=NO_SIZE;
@@ -2240,9 +2355,9 @@ int Http::Read(Buffer *buf,int size)
 	 pos+=res;
 	 if(rate_limit)
 	    rate_limit->BytesGot(res);
-	 // the question of REMOVE_DIR alone must not reset the count of
-	 // tries, or a DELETE which always fails would be tried for ever
-	 if(!AskingIfEmpty())
+	 // the question before a DELETE must not reset the count of tries,
+	 // or a DELETE which always fails would be tried for ever
+	 if(!Asking())
 	    TrySuccess();
       }
       Leave(this);
@@ -2422,7 +2537,7 @@ int Http::Done()
    if(mode==CONNECT_VERIFY && (peer || conn))
       return OK;
    if((mode==REMOVE || mode==REMOVE_DIR || mode==RENAME)
-   && state==RECEIVING_BODY && !AskingIfEmpty())
+   && state==RECEIVING_BODY && !Asking())
       return OK;
    return IN_PROGRESS;
 }

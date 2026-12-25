@@ -55,6 +55,7 @@ protected:
    bool removing;
    bool file_removed;
    bool remove_refused;	// RemoveFile() has left the file where it was
+   xstring_c remove_error;	// and why
    bool temp_file;
    bool do_mkdir;
 
@@ -141,6 +142,7 @@ public:
    // After a successful transfer: what was there before is not there any more,
    // a symbolic link included.
    bool ReplacedTarget() const { return temp_file || (file_removed && !remove_refused); }
+   const char *RemoveError() const { return remove_error; }
 
    void DontStartTransferYet() { start_transfer=false; }
    void StartTransfer() { start_transfer=true; }
@@ -195,6 +197,7 @@ private:
    bool fail_if_broken;
    bool remove_source_later;
    bool remove_target_first;
+   xstring_c source_kept;
 
    Ref<Buffer> line_buffer;
    int  line_buffer_max;
@@ -247,6 +250,8 @@ public:
    off_t GetRangeStart() const { return get->range_start; }
    off_t GetRangeLimit() const { return get->range_limit; }
    void RemoveSourceLater() { remove_source_later=true; }
+   // Why the source is still there although the file has been transferred.
+   const char *SourceKept() const { return source_kept; }
    void RemoveTargetFirst() { remove_target_first=true; put->Resume(); put->RemoveFile(); }
    void LineBuffered(int size=0x1000);
    bool IsLineBuffered() const { return line_buffer; }

@@ -426,6 +426,8 @@ int FileCopy::Do()
       set_state(ALL_DONE);
       get->Suspend();
       LogTransfer();
+      // not an error of the transfer: the file has arrived
+      source_kept.set(get->RemoveError());
       return MOVED;
 
    pre_GET_INFO_WAIT:
@@ -905,6 +907,8 @@ int FileCopyPeerFA::Do()
 	 removing=false;
 	 file_removed=true;
 	 remove_refused=(res<0);
+	 if(res<0)
+	    remove_error.set(session->StrError(res));	// before Close()
 	 session->Close();
 	 Suspend();
 	 m=MOVED;

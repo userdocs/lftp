@@ -1027,6 +1027,12 @@ while(1) {
 	    '</getcontentlength></prop></propstat></response>' }
 	    '/~','/plain').'</multistatus>';
       }
+      if($request=~m{^PROPFIND (/~|/plain) }) {	# the question of "rm" about one
+	 $status='207 Multi-Status';
+	 $body='<?xml version="1.0"?><multistatus xmlns="DAV:">'.
+	    "<response><href>$1</href><propstat><prop><resourcetype/></prop>".
+	    '<status>HTTP/1.1 200 OK</status></propstat></response></multistatus>';
+      }
       print $c "HTTP/1.1 $status\r\nContent-Type: text/html\r\n",
 	 "Content-Length: ",length($body),"\r\n\r\n",($request=~/^HEAD/ ? '' : $body);
    }
@@ -1119,7 +1125,7 @@ sub response {
       ($dir ? '<resourcetype><collection/></resourcetype>'
 	    : '<resourcetype/><getcontentlength>'.(-s $real).'</getcontentlength>').
       '<getlastmodified>Wed, 01 Jan 2020 00:00:00 GMT</getlastmodified>'.
-      '</prop></propstat></response>';
+      '</prop><status>HTTP/1.1 200 OK</status></propstat></response>';
 }
 while(1) {
    my $c=$s->accept or next;
@@ -1153,7 +1159,11 @@ while(1) {
       my $real=$root.$path;
       $path='/' if $path eq '';
       my ($status,$body,$extra)=('404 Not Found','','');
-      if($method eq 'PUT') {
+      if($mode eq 'proxy' && $method eq 'PROPFIND') {
+	 $status='501 Not Implemented';
+      } elsif($mode eq 'proxy' && $method eq 'HEAD') {
+	 $status='200 OK';	# and has every file it is asked about
+      } elsif($method eq 'PUT') {
 	 if(open(my $f,'>',$real)) { print {$f} $data; close $f; $status='201 Created'; }
       } elsif($method eq 'MKCOL') {
 	 $status=mkdir($real) ? '201 Created' : '405 Method Not Allowed';
@@ -1201,7 +1211,8 @@ while(1) {
    exit 0;
 }
 END
-# dav_case <name> [noself]: $d is the root of the server, $url names it.
+# dav_case <name> [noself|proxy]: $d is the root of the server, $url names it.
+# "proxy": as an HTTP proxy to an FTP server.
 dav_case() {
    new_case "$1"
    d=$c/dav
@@ -1277,7 +1288,7 @@ done
 
 # Through a proxy to an FTP server, "/~" is the directory "~" of its root, not
 # the login directory.
-dav_case hftp-tilde-cwd
+dav_case hftp-tilde-cwd proxy
 file "$d/f" sentinel
 file "$d/~/f" r1
 try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; \
@@ -1430,7 +1441,7 @@ has "$d/new" l1
 root_untouched
 
 # A typed URL of the login directory of an FTP server, through a proxy
-dav_case hftp-home-url
+dav_case hftp-home-url proxy
 file "$d/f" sentinel
 file "$d/sub/f" r1
 try "set net:max-retries 1; set net:timeout 10; set ftp:proxy $url; \
@@ -1442,7 +1453,7 @@ has "$d/f" sentinel
 
 # Through a proxy to an FTP server the home is the login directory; "~" in the
 # root or in the login directory is a name.
-dav_case hftp-tilde-names
+dav_case hftp-tilde-names proxy
 file "$d/f" top
 mkdir "$d/sub"
 file "$d/~/f" r1
@@ -1471,5 +1482,9 @@ DELETE ftp://h.invalid/%7Ebob/j
 DELETE ftp://h.invalid/%7Ebob/k
 DELETE ftp://h.invalid/~bob/l
 DELETE ftp://h.invalid/~bob/%7Ex" ] || { bad "wrong names:"; cat "$c/out" "$c/log"; }
+for method in PROPFIND HEAD; do
+   [ "$(grep "^$method " "$c/log" | sed "s/ HTTP.*//; s/^$method /DELETE /")" = "$(cat "$c/deletes")" ] || {
+      bad "$method does not name what DELETE names:"; cat "$c/log"; }
+done
 
 exit $failed

@@ -6593,6 +6593,195 @@ static void test_http_rmdir_taken_over()
    assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
 }
 
+// ---- the question before an HTTP DELETE --------------------------------------
+
+#define A_207(response) \
+   "<?xml version=\"1.0\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n<D:response>" response "</D:response>\n</D:multistatus>\n"
+
+static void raw_207(xstring &out, const char *body)
+{
+   out.setf("HTTP/1.1 207 Multi-Status\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n%s",
+            static_cast<int>(strlen(body)), body);
+}
+
+// The API's own look can take a collection for a file (a HEAD which succeeds).
+// What the question of core finds then has the codes of the API's check.
+static void test_http_rm_question_errors()
+{
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/x", "data");
+   srv.tree.AddFile("/pub/y", "data");
+   srv.tree.AddFile("/pub/z", "data");
+   xstring reply;
+   raw_207(reply, A_207("<D:href>/pub/x/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype>"
+                        "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"));
+   srv.SetPropfind0Reply(reply, false, "/pub/x");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   MutCall c = m_rm(f, sid, "x");
+   CHECK_CALL("rm what turns out to be a collection", c, c.failed_with(LFTP_API_ERR_INVALID_ARGUMENT));
+   // in the words of the API's own check
+   CHECK(strstr(S(c.op.error_message), "not a plain file: a directory is removed with rm and recursive") != 0);
+   CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x"));
+   reply.set("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+   srv.SetPropfind0Reply(reply, false, "/pub/y");
+   c = m_rm(f, sid, "y");
+   CHECK_CALL("rm where the server does not tell", c, c.failed_with(LFTP_API_ERR_REMOTE_PROTOCOL));
+   CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/y"));
+   c = m_rm(f, sid, "z");
+   CHECK_CALL("rm a file", c, c.done());
+   CHECK(srv.Saw("DELETE /pub/z ") && !srv.tree.Has("/pub/z"));
+   close_session(f, sid);
+}
+
+// Runs a removal to its end. The answers whose bit is set in `old` (bit 0: the
+// first) lie for a minute before the next request is made; `change` is called
+// then. The server closes after every answer.
+static void remove_aging(MockHttpServer &srv, FileAccess *s, unsigned old, void (*change)(MockHttpServer &))
+{
+   bool connected = false;
+   step_until(srv, "the removal to end", [&] {
+      if(s->Done() != FileAccess::IN_PROGRESS)
+         return true;
+      if(s->IsConnected())
+         connected = true;
+      else if(connected) {
+         connected = false;
+         if(old & 1) {
+            if(change)
+               change(srv);
+            for(int i = 0; i < PUMP_LIMIT && s->IsConnected() != 2 && s->Done() == FileAccess::IN_PROGRESS; i++) {
+               SMTask::now += TimeDiff(60, 0);
+               SMTask::Roll(s);
+               usleep(300);
+            }
+         }
+         old >>= 1;
+      }
+      return false;
+   });
+}
+
+static void make_it_a_dir(MockHttpServer &srv)
+{
+   srv.tree.Remove("/pub/x");
+   srv.tree.AddFile("/pub/x/kept", "kept");
+}
+
+// An answer which has grown old lets no request go: the questions come again.
+static void test_http_rm_old_answer()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "4") == 0);
+   static const struct { bool dav; unsigned old; bool change; int questions, heads; } cases[] = {
+      { true, 1, false, 2, 0 },    // PROPFIND
+      { true, 1, true, 2, 0 },     // a directory by now
+      { false, 1, false, 2, 1 },   // the 405
+      { false, 2, false, 2, 2 },   // the HEAD
+      { false, 2, true, 2, 2 },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      MockHttpServer srv;
+      if(cases[i].dav)
+         srv.EnablePropfind();
+      srv.close_each = true;
+      srv.tree.AddFile("/pub/x", "data");
+      SMTaskRef<FileAccess> s(http_session(srv));
+      s->Open("x", FileAccess::REMOVE);
+      remove_aging(srv, s.get_non_const(), cases[i].old, cases[i].change ? make_it_a_dir : 0);
+      const int done = s->Done();
+      CHECK(srv.Count("PROPFIND /pub/x ") == cases[i].questions);
+      CHECK(srv.Count("HEAD /pub/x ") == cases[i].heads);
+      CHECK(srv.Count("DELETE ") == (cases[i].change ? 0 : 1));
+      if(cases[i].change)
+         CHECK(done < 0 && strstr(s->StrError(done), "is a directory") != 0 && srv.tree.Has("/pub/x/kept"));
+      else
+         CHECK(done == FileAccess::OK && !srv.tree.Has("/pub/x"));
+      s->Close();
+   }
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
+// The clock is set back while the answer waits: from the future is old, too.
+static void test_http_remove_answer_from_the_future()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "4") == 0);
+   static const struct { FileAccess::open_mode mode; bool dav; const char *request; } cases[] = {
+      { FileAccess::REMOVE_DIR, true, "PROPFIND /pub/x/ " },
+      { FileAccess::REMOVE, true, "PROPFIND /pub/x " },
+      { FileAccess::REMOVE, false, "HEAD /pub/x " },
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      MockHttpServer srv;
+      if(cases[i].dav)
+         srv.EnablePropfind();
+      if(cases[i].mode == FileAccess::REMOVE_DIR)
+         srv.tree.AddDir("/pub/x");
+      else
+         srv.tree.AddFile("/pub/x", "data");
+      SMTaskRef<FileAccess> s(http_session(srv));
+      s->Open("x", cases[i].mode);
+      // the answer is taken when the session, with the request out, is idle
+      // again (without PROPFIND: the second time)
+      step_until(srv, "the answer", [&] {
+         return srv.Saw(cases[i].request) && !strcmp(s->CurrentStatus(), "Connection idle");
+      });
+      if(cases[i].mode == FileAccess::REMOVE_DIR)
+         srv.tree.AddFile("/pub/x/kept", "kept");
+      else
+         make_it_a_dir(srv);
+      SMTask::now += TimeDiff(-3600, 0);
+      SMTask::Roll(s.get_non_const());
+      step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+      CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x/kept"));
+      CHECK(s->Done() == FileAccess::NO_ACCESS);
+      s->Close();
+   }
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
+// One of several pipelined requests for information is answered with 416: the
+// later answers are not the answers to the next question.
+static void test_http_remove_after_416_info()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/b", "data");
+   srv.tree.AddFile("/pub/x/kept", "kept");
+   xstring reply;
+   reply.set("HTTP/1.1 416 Requested Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+   srv.SetPropfind0Reply(reply, false, "/pub/b");
+   SMTaskRef<FileAccess> s(http_session(srv));
+   FileSet set;
+   static const char *const names[] = { "a", "b", "x" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      FileInfo *fi = new FileInfo(names[i]);
+      fi->Need(FileInfo::TYPE);
+      set.Add(fi);
+   }
+   srv.HoldMethod("PROPFIND /pub/x");
+   s->GetInfoArray(&set);
+   step_until(srv, "the 416", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   s->Close();
+   srv.Release();   // the reply for x comes late
+   for(int i = 0; i < 20; i++) {
+      srv.Step();
+      usleep(1000);
+   }
+   s->Open("x", FileAccess::REMOVE_DIR);
+   step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   CHECK(srv.tree.Has("/pub/x/kept"));
+   CHECK(!srv.Saw("DELETE "));
+   CHECK(s->Done() == FileAccess::NO_ACCESS && strstr(s->StrError(s->Done()), "directory not empty") != 0);
+   s->Close();
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
 // A change that is still scanning, and one with a change in flight: cancel, close and destroy
 // (how: 0 close, 1 destroy, 2 cancel). Nothing more is sent, and the memory is given back.
 static void ftp_change_lifecycle(int how, bool changing)
@@ -10637,6 +10826,10 @@ int main(int argc, char **argv)
    RUN(test_http_rmdir_old_answer);
    RUN(test_http_rmdir_after_cut_info);
    RUN(test_http_rmdir_taken_over);
+   RUN(test_http_rm_question_errors);
+   RUN(test_http_rm_old_answer);
+   RUN(test_http_remove_answer_from_the_future);
+   RUN(test_http_remove_after_416_info);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);
    RUN(test_sftp_file_as_parent);

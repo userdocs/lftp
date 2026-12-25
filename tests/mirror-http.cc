@@ -25,6 +25,7 @@
 // stepped here meanwhile. lftp-mirror-script covers what needs no server.
 
 #include <config.h>
+#include <ctype.h>
 #include <limits.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -989,6 +990,572 @@ static void test_one_connection(const char *name, const char *commands, int most
       show_failure(srv);
 }
 
+// ---- rm: a DELETE goes only to what the server says is no collection -------
+
+// A name for a case of a loop. The text stays until the next one.
+static const char *looped(const char *what, int dav, int close_each)
+{
+   static xstring name;
+   name.setf("%s-%s-%s", what, dav ? "dav" : "plain", close_each ? "close" : "keep");
+   return name;
+}
+
+#define NOT_TOLD "does not tell whether this is a directory"
+#define IS_DIR(name) "Access failed: is a directory (" name ")"
+
+// Requests for /pub/`name` of this method.
+static int sent(const MockHttpServer &srv, const char *method, const char *name)
+{
+   return srv.Count(xstring::format("%s /pub/%s HTTP/1.1", method, name));
+}
+
+static void rm_tree(MockHttpServer &srv, int dav, int close_each)
+{
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/b1", "data");
+   srv.tree.AddFile("/pub/b2", "data");
+   srv.tree.AddFile("/pub/full/f", "kept");
+   srv.tree.AddDir("/pub/empty");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+}
+
+static bool dirs_stay(const MockHttpServer &srv)
+{
+   return srv.tree.Has("/pub/full/f") && srv.tree.Has("/pub/empty") && !srv.Saw("DELETE /pub/full")
+          && !srv.Saw("DELETE /pub/empty");
+}
+
+// A directory, full or empty, stays; a file goes. dav: a server with PROPFIND,
+// else one which answers it with 405 and takes a DELETE all the same.
+static void test_rm_plain(int dav, int close_each)
+{
+   new_case(looped("rm", dav, close_each));
+   MockHttpServer srv;
+   rm_tree(srv, dav, close_each);
+   const int before = failures;
+
+   CHECK(!in_pub(srv, "rm full") && said(IS_DIR("full")));
+   CHECK(!in_pub(srv, "rm empty") && said(IS_DIR("empty")));
+   // a name which ends in "/" brings no redirect from a server without PROPFIND
+   CHECK(!in_pub(srv, "rm full/") && said(dav ? IS_DIR("full/") : NOT_TOLD ": 405"));
+   CHECK(!in_pub(srv, "rm empty/") && said(dav ? "is a directory" : NOT_TOLD));
+   CHECK(!in_pub(srv, "rm .") && said(dav ? "is a directory" : NOT_TOLD));
+   CHECK(!in_pub(srv, "rm full/.") && !srv.Saw("DELETE "));
+   CHECK(dirs_stay(srv));
+   if(!dav)
+      CHECK(!srv.Saw("HEAD /pub/full/ ") && !srv.Saw("HEAD /pub/full/. "));
+
+   srv.log.set("");
+   CHECK(in_pub(srv, "rm a") && !srv.tree.Has("/pub/a"));
+   // the requests for a file, each of them for exactly the name that is removed
+   CHECK(sent(srv, "PROPFIND", "a") == 1 && sent(srv, "DELETE", "a") == 1);
+   CHECK(sent(srv, "HEAD", "a") == (dav ? 0 : 1));
+   CHECK(srv.Count("\r\nDepth: 0\r\n") == 2);   // the question and the DELETE
+   CHECK(srv.Count("\r\nCache-Control: no-cache\r\n") == (dav ? 1 : 2));
+
+   CHECK(!in_pub(srv, "mrm full empty b1") && said(IS_DIR("full")) && said(IS_DIR("empty")));
+   CHECK(!srv.tree.Has("/pub/b1") && dirs_stay(srv));
+   CHECK(in_pub(srv, "mrm *") && !srv.tree.Has("/pub/b2"));   // files only
+   CHECK(dirs_stay(srv));
+
+   CHECK(!in_pub(srv, "rm gone") && said("404 Not Found (gone)"));
+   CHECK(!srv.Saw("DELETE /pub/gone"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// The index lists a directory as a file: rm -r does not walk into it.
+static void test_rm_r_index_lies(int dav, int close_each)
+{
+   new_case(looped("rm-r-index", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/t/a", "data");
+   srv.tree.AddFile("/pub/t/d/keep", "kept");
+   srv.tree.AddFile("/pub/t/s/b", "data");
+   srv.ListWithoutSlash("/pub/t/d");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   const int before = failures;
+   const bool ok = in_pub(srv, "rm -r t");
+   CHECK(srv.tree.Has("/pub/t/d/keep"));
+   CHECK(!ok && said(IS_DIR("d")));
+   CHECK(!srv.tree.Has("/pub/t/a") && !srv.tree.Has("/pub/t/s/b"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// mirror asks for each entry with a HEAD, which a redirection tells that it is a
+// directory. This server answers as for a file (it redirects a GET all the same).
+static void claim_file(MockHttpServer &srv, const char *path)
+{
+   xstring reply;
+   reply.set("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nLast-Modified: Wed, 01 Jan 2020 00:00:00 GMT\r\n\r\n");
+   srv.SetHeadReply(path, reply);
+   srv.ListWithoutSlash(path);
+}
+
+// mirror removes what it has taken for a file and transferred. The download is
+// redirected to "d/", which is removed afterwards: by its form a directory, also
+// for a server without PROPFIND.
+static void test_move_index_lies(const char *options, int dav, int close_each)
+{
+   static xstring what;
+   what.setf("%s%s", "moved-index", options);
+   new_case(looped(what, dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/src/a", "data");
+   srv.tree.AddFile("/pub/src/d/keep", "kept");
+   claim_file(srv, "/pub/src/d");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   xstring cmd;
+   cmd.setf(RM_SETUP "mirror --no-perms %s http://127.0.0.1:%d/pub/src tree", options, srv.Port());
+   const int before = failures;
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(srv.tree.Has("/pub/src/d/keep"));
+   CHECK(!lftp.Succeeded() && said("the source is not removed"));
+   CHECK(!srv.tree.Has("/pub/src/a") && exists(in_work("tree/a")));   // mirror went on
+   if(failures != before)
+      show_failure(srv);
+}
+
+// mirror -R -e removes what the source does not have, here as a file. (Without
+// PROPFIND a server which claims this has nothing left to tell the truth with.)
+static void test_mirror_e_index_lies(int close_each)
+{
+   new_case(looped("mirror-e-index", 1, close_each));
+   make_dir(in_work("src"));
+   make_file(in_work("src/new"));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/dst/d/keep", "kept");
+   srv.tree.AddFile("/pub/dst/old", "data");
+   claim_file(srv, "/pub/dst/d");
+   srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.allow_put = true;
+   xstring cmd;
+   cmd.vset(RM_SETUP "mirror -R -e src/ ", server_url(srv, "/pub/dst"), NULL);
+   const int before = failures;
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(srv.tree.Has("/pub/dst/d/keep"));
+   CHECK(!lftp.Succeeded() && said("is a directory"));
+   CHECK(!srv.tree.Has("/pub/dst/old") && srv.tree.Has("/pub/dst/new"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// get -E: the download stands, a source which is not removed is an error.
+static void test_get_E(int dav, int close_each)
+{
+   new_case(looped("get-E", dav, close_each));
+   MockHttpServer srv;
+   rm_tree(srv, dav, close_each);
+   const int before = failures;
+   CHECK(!in_pub(srv, "get -E full -o listing") && said("is a directory"));
+   CHECK(said("the source is not removed"));
+   CHECK(srv.tree.Has("/pub/full/f") && exists(in_work("listing")));
+   CHECK(in_pub(srv, "get -E a") && exists(in_work("a")) && !srv.tree.Has("/pub/a"));
+
+   // nothing is put back over the download, such as the backup of an older file
+   make_file(in_work("b1"));
+   xstring reply;
+   reply.set("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+   srv.SetPropfind0Reply(reply, false, "/pub/b1");
+   srv.tree.Find("/pub/b1")->content.set("new text");
+   CHECK(!in_pub(srv, "get -E b1", "", "set xfer:clobber yes; set xfer:make-backup yes; set xfer:keep-backup no; "));
+   CHECK(said("the source is not removed") && said("403 Forbidden"));
+   CHECK(srv.tree.Has("/pub/b1"));
+   xstring got;
+   read_file(in_work("b1"), got);
+   CHECK(got.eq("new text"));
+   // one of several: the others are done
+   make_dir(in_work("several"));
+   CHECK(!in_pub(srv, "mget -E -O several b1 b2"));
+   CHECK(srv.tree.Has("/pub/b1") && !srv.tree.Has("/pub/b2"));
+   CHECK(exists(in_work("several/b1")) && exists(in_work("several/b2")));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// ---- answers to the question of rm ------------------------------------------
+
+#define FILE_SELF RESPONSE("/pub/f", A_FILE)
+#define OK_STATUS "<D:status>HTTP/1.1 200 OK</D:status>"
+
+// "rm f" where the server answers the PROPFIND with this. why: what is said when
+// the file stays, 0: it is removed. The name is a file, so only the answer counts.
+static void rm_answered(const char *name, const xstring &reply, bool then_close, const char *why, bool close_each)
+{
+   new_case(looped(name, 1, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/f", "data");
+   srv.close_each = close_each;
+   srv.SetPropfind0Reply(reply, then_close);
+   const bool ok = in_pub(srv, "rm f");
+   const int before = failures;
+   if(why) {
+      CHECK(!ok && said(why));
+      CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/f"));
+      CHECK(srv.Count("PROPFIND ") == 1 && !srv.Saw("HEAD /pub/f "));
+   } else {
+      CHECK(ok && !srv.tree.Has("/pub/f"));
+   }
+   if(failures != before)
+      show_failure(srv);
+}
+
+static void test_rm_refused_answers(bool close_each)
+{
+   struct { const char *name; const char *body; const char *why; } const documents[] = {
+      { "r-collection", DOCUMENT(RESPONSE("/pub/f/", COLLECTION)), IS_DIR("f") },
+      { "r-collection-no-slash", DOCUMENT(RESPONSE("/pub/f", COLLECTION)), IS_DIR("f") },
+      { "r-collection-failed-type", DOCUMENT(RESPONSE("/pub/f",
+           "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>"
+           "<D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>")), IS_DIR("f") },
+      { "r-collection-elsewhere", DOCUMENT(RESPONSE("/pub/f", A_FILE "<D:collection/>")), IS_DIR("f") },
+      { "r-twice", DOCUMENT(FILE_SELF FILE_SELF), NOT_TOLD },
+      { "r-another-too", DOCUMENT(FILE_SELF RESPONSE("/pub/g", A_FILE)), NOT_TOLD },
+      { "r-another", DOCUMENT(RESPONSE("/pub/g", A_FILE)), NOT_TOLD },
+      { "r-slash-href", DOCUMENT(RESPONSE("/pub/f/", A_FILE)), NOT_TOLD },
+      { "r-no-type", DOCUMENT(RESPONSE("/pub/f", "<D:propstat><D:prop><D:getcontentlength>4</D:getcontentlength>"
+           "</D:prop>" OK_STATUS "</D:propstat>")), NOT_TOLD },
+      { "r-type-404", DOCUMENT(RESPONSE("/pub/f", "<D:propstat><D:prop><D:resourcetype/></D:prop>"
+           "<D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")), NOT_TOLD },
+      { "r-type-both", DOCUMENT(RESPONSE("/pub/f", A_FILE "<D:propstat><D:prop><D:resourcetype/></D:prop>"
+           "<D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>")), NOT_TOLD },
+      { "r-type-no-status", DOCUMENT(RESPONSE("/pub/f",
+           "<D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat>")), NOT_TOLD },
+      { "r-type-no-propstat", DOCUMENT(RESPONSE("/pub/f", "<D:resourcetype/>" OK_STATUS)), NOT_TOLD },
+      { "r-failed-response", DOCUMENT(RESPONSE("/pub/f", A_FILE "<D:status>HTTP/1.1 403 Forbidden</D:status>")),
+        NOT_TOLD },
+      { "r-no-response", DOCUMENT(""), NOT_TOLD },
+      { "r-no-href", DOCUMENT("<D:response>" A_FILE "</D:response>"), NOT_TOLD },
+      { "r-no-multistatus", "<?xml version=\"1.0\"?>\n<D:prop xmlns:D=\"DAV:\">" FILE_SELF "</D:prop>", NOT_TOLD },
+      { "r-malformed", "<?xml version=\"1.0\"?>\n<D:multistatus xmlns:D=\"DAV:\">" FILE_SELF, NOT_TOLD },
+      { "r-no-body", "", NOT_TOLD },
+   };
+   xstring reply;
+   for(size_t i = 0; i < sizeof(documents) / sizeof(documents[0]); i++) {
+      make_207(reply, documents[i].body);
+      rm_answered(documents[i].name, reply, false, documents[i].why, close_each);
+   }
+
+   const char *const good = DOCUMENT(FILE_SELF);
+   const size_t len = strlen(good);
+   make_reply(reply, "207 Multi-Status", good, len - 20, 20);
+   rm_answered("r-cut", reply, true, NOT_TOLD, close_each);
+   make_reply(reply, "207 Multi-Status", good, len, 1);
+   rm_answered("r-cut-whole-xml", reply, true, NOT_TOLD, close_each);
+   make_chunked(reply, good, 1);
+   rm_answered("r-no-last-chunk", reply, true, NOT_TOLD, close_each);
+   make_chunked(reply, good, 2);
+   rm_answered("r-cut-in-a-chunk", reply, true, NOT_TOLD, close_each);
+   make_chunked(reply, good, 3);
+   rm_answered("r-cut-trailer", reply, true, NOT_TOLD, close_each);
+
+   static const struct { const char *name; const char *status; } statuses[] = {
+      { "r-200", "200 OK" }, { "r-204", "204 No Content" }, { "r-400", "400 Bad Request" },
+      { "r-403", "403 Forbidden" }, { "r-416", "416 Requested Range Not Satisfiable" },
+      { "r-500", "500 Internal Server Error" },
+   };
+   for(size_t i = 0; i < sizeof(statuses) / sizeof(statuses[0]); i++) {
+      const bool no_body = !strncmp(statuses[i].status, "204", 3);
+      make_reply(reply, statuses[i].status, good, no_body ? 0 : len);
+      rm_answered(statuses[i].name, reply, false, NOT_TOLD, close_each);
+   }
+   make_reply(reply, "301 Moved Permanently", "", 0, 0, "Location: /pub/other/\r\n");
+   rm_answered("r-redirect", reply, false, NOT_TOLD, close_each);
+   make_reply(reply, "301 Moved Permanently", "", 0, 0, "Location: /pub/f/\r\n");
+   rm_answered("r-redirect-slash", reply, false, IS_DIR("f"), close_each);
+   make_reply(reply, "404 Not Found", "", 0);
+   rm_answered("r-not-found", reply, false, "404 Not Found (f)", close_each);
+   make_reply(reply, "410 Gone", "", 0);
+   rm_answered("r-gone", reply, false, "410 Gone (f)", close_each);
+
+   // a server which shows that it has WebDAV: a HEAD is not enough there
+   static const struct { const char *name; const char *status; const char *header; } webdav[] = {
+      { "r-405-dav", "405 Method Not Allowed", "DAV: 1,2\r\n" },
+      { "r-405-allow", "405 Method Not Allowed", "Allow: OPTIONS, GET, PROPFIND\r\n" },
+      { "r-501-dav", "501 Not Implemented", "Dav: 1\r\n" },
+   };
+   for(size_t i = 0; i < sizeof(webdav) / sizeof(webdav[0]); i++) {
+      make_reply(reply, webdav[i].status, "no", 2, 0, webdav[i].header);
+      rm_answered(webdav[i].name, reply, false, NOT_TOLD, close_each);
+   }
+}
+
+static void test_rm_accepted_answers(bool close_each)
+{
+   const char *const good = DOCUMENT(FILE_SELF);
+   xstring reply;
+   make_207(reply, good);
+   rm_answered("a-plain", reply, false, 0, close_each);
+   make_207(reply, DOCUMENT(RESPONSE("https://inner.example:8443/pub/f", A_FILE)));
+   rm_answered("a-absolute-href", reply, false, 0, close_each);
+   make_207(reply, DOCUMENT(RESPONSE("/pub/%66", A_FILE)));
+   rm_answered("a-encoded-href", reply, false, 0, close_each);
+   make_207(reply, DOCUMENT(RESPONSE("/pub/f",
+      "<D:propstat>" OK_STATUS "<D:prop><D:resourcetype>\n </D:resourcetype></D:prop></D:propstat>"
+      "<D:propstat><D:prop><D:quota/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")));
+   rm_answered("a-status-first", reply, false, 0, close_each);
+   make_chunked(reply, good, 0);
+   rm_answered("a-chunked", reply, false, 0, close_each);
+   reply.setf("HTTP/1.1 207 Multi-Status\r\nContent-Type: text/xml\r\nConnection: close\r\n\r\n%s", good);
+   rm_answered("a-ended-by-close", reply, true, 0, close_each);
+   xstring packed;
+   gzip_stored(good, packed);
+   make_reply(reply, "207 Multi-Status", packed, packed.length(), 0, "Content-Encoding: gzip\r\n");
+   rm_answered("a-gzip", reply, false, 0, close_each);
+
+   // without PROPFIND: 501 as well as 405
+   make_reply(reply, "501 Not Implemented", "no", 2);
+   rm_answered("a-501", reply, false, 0, close_each);
+   make_reply(reply, "405 Method Not Allowed", "no", 2);
+   rm_answered("a-405", reply, false, 0, close_each);
+}
+
+// A server without PROPFIND: only a HEAD which succeeds lets the DELETE go.
+static void head_answered(const char *name, const char *answer, bool then_close, const char *why, bool close_each)
+{
+   new_case(looped(name, 0, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/f", "data");
+   srv.close_each = close_each;
+   xstring reply;
+   reply.set(answer);
+   srv.SetHeadReply("/pub/f", reply, then_close);
+   const bool ok = in_pub(srv, "rm f");
+   const int before = failures;
+   if(why) {
+      CHECK(!ok && said(why));
+      CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/f"));
+   } else {
+      CHECK(ok && !srv.tree.Has("/pub/f"));
+   }
+   CHECK(srv.Count("HEAD /pub/f ") >= 1);
+   if(failures != before)
+      show_failure(srv);
+}
+
+#define EMPTY_REPLY(status, headers) "HTTP/1.1 " status "\r\n" headers "Content-Length: 0\r\n\r\n"
+
+static void test_rm_head_answers(bool close_each)
+{
+   head_answered("h-204", "HTTP/1.1 204 No Content\r\n\r\n", false, 0, close_each);
+   head_answered("h-length", "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n", false, 0, close_each);
+   head_answered("h-403", EMPTY_REPLY("403 Forbidden", ""), false, NOT_TOLD ": 403", close_each);
+   head_answered("h-405", EMPTY_REPLY("405 Method Not Allowed", ""), false, NOT_TOLD, close_each);
+   head_answered("h-500", EMPTY_REPLY("500 Internal Server Error", ""), false, NOT_TOLD, close_each);
+   head_answered("h-404", EMPTY_REPLY("404 Not Found", ""), false, "404 Not Found (f)", close_each);
+   head_answered("h-elsewhere", EMPTY_REPLY("301 Moved Permanently", "Location: /pub/g\r\n"), false, NOT_TOLD,
+                 close_each);
+   head_answered("h-nowhere", EMPTY_REPLY("302 Found", ""), false, NOT_TOLD, close_each);
+   head_answered("h-dir", EMPTY_REPLY("301 Moved Permanently", "Location: /pub/f/\r\n"), false, IS_DIR("f"),
+                 close_each);
+   head_answered("h-dir-relative", EMPTY_REPLY("302 Found", "Location: f/\r\n"), false, IS_DIR("f"), close_each);
+   head_answered("h-dir-url", EMPTY_REPLY("308 Permanent Redirect", "Location: https://other.example/pub/f/?x=1\r\n"),
+                 false, IS_DIR("f"), close_each);
+   head_answered("h-garbage", "<html>200 OK</html>\r\n\r\n", true, NOT_TOLD, close_each);
+   head_answered("h-cut", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", true, "max-retries exceeded", close_each);
+   head_answered("h-503", EMPTY_REPLY("503 Service Unavailable", ""), false, "max-retries exceeded", close_each);
+}
+
+// Names which are written otherwise in a request and in an answer.
+static void test_rm_names(int dav, int close_each)
+{
+   new_case(looped("rm-names", dav, close_each));
+   MockHttpServer srv;
+   static const char *const names[] = { "sp ace", "per%cent", "q?#&=+", "\xc3\xa9", "sub/~x", "~bob", "x.tgz" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      srv.tree.AddFile(xstring::format("/pub/%s", names[i]), "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   const bool ok = in_pub(srv, "rm 'sp ace' per%cent 'q?#&=+' \xc3\xa9 sub/~x ./~bob x.tgz");
+   CHECK(ok);
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      CHECK(!srv.tree.Has(xstring::format("/pub/%s", names[i])));
+   if(!ok)
+      show_failure(srv);
+}
+
+// The connection (cN) of the request which starts like this, 0 if none does.
+static int connection_of(const MockHttpServer &srv, const char *request)
+{
+   const char *log = srv.log.get();
+   const char *at = log ? strstr(log, request) : 0;
+   if(!at)
+      return 0;
+   while(at > log && !(at[0] == 'c' && isdigit(static_cast<unsigned char>(at[1])) && at[-1] == '\n'))
+      at--;
+   return atoi(at + 1);
+}
+
+// FTP through an HTTP proxy. use_head no: the HEAD is a GET, of which nothing is
+// read.
+static void test_rm_hftp(const char *name, bool use_head)
+{
+   new_case(name);
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/full/f", "kept");
+   const char *const head = use_head ? "HEAD" : "GET";
+   xstring cmd;
+   cmd.setf(RM_SETUP "set hftp:use-head %s; set hftp:proxy http://127.0.0.1:%d; open hftp://ftp.invalid/; rm pub/a",
+            use_head ? "yes" : "no", srv.Port());
+   const int before = failures;
+   {
+      Lftp lftp("-c", cmd, SEPARATE);
+      CHECK(finish(srv, lftp));
+      CHECK(lftp.Succeeded() && !srv.tree.Has("/pub/a"));
+   }
+   CHECK(srv.Saw("PROPFIND ftp://ftp.invalid/pub/a HTTP/1.1"));
+   CHECK(srv.Saw(xstring::format("%s ftp://ftp.invalid/pub/a HTTP/1.1", head)));
+   CHECK(srv.Saw("DELETE ftp://ftp.invalid/pub/a HTTP/1.1"));
+   if(!use_head) {
+      const int got = connection_of(srv, "GET ftp://ftp.invalid/pub/a ");
+      CHECK(got != 0 && got != connection_of(srv, "DELETE ftp://ftp.invalid/pub/a "));
+   }
+   cmd.setf(RM_SETUP "set hftp:use-head %s; set hftp:proxy http://127.0.0.1:%d; open hftp://ftp.invalid/; rm pub/full",
+            use_head ? "yes" : "no", srv.Port());
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(!lftp.Succeeded() && said("is a directory") && srv.tree.Has("/pub/full/f"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// A lost DELETE: the question comes again, and the tries have an end.
+static void test_rm_lost_delete(int dav, int close_each)
+{
+   new_case(looped("rm-lost", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.LoseDeletes(1);
+   const int before = failures;
+   CHECK(in_pub(srv, "rm a", "", "set net:max-retries 3; ") && !srv.tree.Has("/pub/a"));
+   CHECK(sent(srv, "PROPFIND", "a") == 2 && sent(srv, "DELETE", "a") == 2);
+   CHECK(sent(srv, "HEAD", "a") == (dav ? 0 : 2));
+
+   srv.tree.AddFile("/pub/b", "data");
+   srv.LoseDeletes(1000);
+   CHECK(!in_pub(srv, "rm b", "", "set net:max-retries 3; ") && said("max-retries exceeded"));
+   CHECK(sent(srv, "DELETE", "b") >= 2 && sent(srv, "DELETE", "b") <= 4);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// The server asks for a login on the DELETE: the questions come again.
+static void test_rm_delete_auth(int dav, int close_each)
+{
+   new_case(looped("rm-auth", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.RequireAuthForDelete("u", "right");
+   const int before = failures;
+   CHECK(in_pub(srv, "rm a", "u:right@", "set net:max-retries 3; ") && !srv.tree.Has("/pub/a"));
+   CHECK(sent(srv, "PROPFIND", "a") == 2);
+   srv.tree.AddFile("/pub/b", "data");
+   CHECK(!in_pub(srv, "rm b", "u:wrong@", "set net:max-retries 5; "));
+   CHECK(said("401") && srv.tree.Has("/pub/b"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// A server which closes after every answer: the next request goes out at once,
+// and neither the wait before a new connection nor the count of tries holds it.
+static void test_rm_close_each(int dav)
+{
+   new_case(looped("rm-at-once", dav, 1));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/b", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = true;
+   CHECK(in_pub(srv, "rm a b", "", "set net:reconnect-interval-base 1000; "));
+   CHECK(!srv.tree.Has("/pub/a") && !srv.tree.Has("/pub/b"));
+}
+
+// mmv -e removes the target first. A target which is not there, or about which
+// the server does not tell, is no reason to leave the source where it is.
+static void test_mmv_remove_target(int dav, int close_each)
+{
+   new_case(looped("mmv-e", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "new a");
+   srv.tree.AddFile("/pub/b", "new b");
+   srv.tree.AddFile("/pub/to/b", "old b");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   const int before = failures;
+   CHECK(in_pub(srv, "mmv -e a b to/"));
+   CHECK(srv.tree.Has("/pub/to/a") && srv.tree.Has("/pub/to/b") && !srv.tree.Has("/pub/a") && !srv.tree.Has("/pub/b"));
+   CHECK(sent(srv, "DELETE", "to/a") == 0 && sent(srv, "DELETE", "to/b") == 1);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// What rm -r costs for a hundred files.
+static void test_rm_r_requests(int dav)
+{
+   new_case(looped("rm-r-100", dav, 0));
+   MockHttpServer srv;
+   for(int i = 0; i < 100; i++)
+      srv.tree.AddFile(xstring::format("/pub/t/f%03d", i), "x");
+   if(dav)
+      srv.EnablePropfind();
+   const bool ok = in_pub(srv, "rm -r t");
+   const int propfind = srv.Count("PROPFIND /pub/"), head = srv.Count("HEAD /pub/t/f"),
+             remove = srv.Count("DELETE /pub/"), get = srv.Count("GET /pub/");
+   fprintf(stderr, "rm -r of 100 files, %s: GET %d, PROPFIND %d, HEAD %d, DELETE %d, %d connections\n",
+           dav ? "WebDAV" : "no PROPFIND", get, propfind, head, remove, srv.accepted);
+   // one question for the directory, too, which only a WebDAV server lets go
+   CHECK(ok == (dav != 0));
+   CHECK(propfind == 101 && head == (dav ? 0 : 100) && remove == (dav ? 101 : 100));
+   CHECK(srv.accepted <= 5);   // as many as without the questions
+}
+
+static void test_rm()
+{
+   for(int dav = 0; dav < 2; dav++) {
+      for(int close_each = 0; close_each < 2; close_each++) {
+         test_rm_plain(dav, close_each);
+         test_rm_r_index_lies(dav, close_each);
+         test_move_index_lies("--Move", dav, close_each);
+         test_move_index_lies("--Remove-source-files", dav, close_each);
+         test_get_E(dav, close_each);
+         test_rm_names(dav, close_each);
+         test_rm_lost_delete(dav, close_each);
+         test_rm_delete_auth(dav, close_each);
+         test_mmv_remove_target(dav, close_each);
+      }
+      test_rm_close_each(dav);
+      test_rm_r_requests(dav);
+   }
+   for(int close_each = 0; close_each < 2; close_each++) {
+      test_mirror_e_index_lies(close_each);
+      test_rm_refused_answers(close_each);
+      test_rm_accepted_answers(close_each);
+      test_rm_head_answers(close_each);
+   }
+   test_rm_hftp("rm-hftp", true);
+   test_rm_hftp("rm-hftp-get", false);
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -1067,7 +1634,8 @@ int main()
    test_auth();
    test_close_each();
    test_one_connection("one-connection", "rmdir empty & rmdir empty2 & wait all", 2);
-   test_one_connection("one-connection-mirror", "mirror --Move --parallel=2 src tree", 3);
+   test_one_connection("one-connection-mirror", "mirror --Move --parallel=2 src tree", 5);
+   test_rm();
 
    const pid_t rm = fork();
    if(rm == 0) {

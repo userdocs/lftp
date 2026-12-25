@@ -505,6 +505,12 @@ class MockHttpServer {
    bool propfind_garbage;
    xstring propfind_reply;      // if set: the whole answer to a PROPFIND with Depth: 1
    bool propfind_reply_close;
+   xstring propfind0_reply;     // the same for Depth: 0, of propfind0_path or of any path
+   bool propfind0_close;
+   xstring_c propfind0_path;
+   xstring head_reply;          // if set: the whole answer to a HEAD of head_path
+   bool head_close;
+   xstring_c head_path;
    int lose_deletes;
    xstring_c delete_appears;    // a file that is there once a DELETE was not carried out
    xstring_c delete_user, delete_pass;
@@ -744,8 +750,19 @@ class MockHttpServer {
       plain.set(path.get());
       while(plain.length() > 1 && plain.last_char() == '/')
          plain.truncate(plain.length() - 1);
+      if(head && head_reply.length() > 0 && !strcmp(path.get(), head_path.get())) {
+         c.out.append(head_reply);
+         if(head_close)
+            c.closing = true;
+         return;
+      }
       if(!strcmp(method.get(), "PROPFIND")) {
-         if(propfind_reply.length() > 0 && strstr(raw.get(), "\r\nDepth: 1\r\n")) {
+         if(propfind0_reply.length() > 0 && strstr(raw.get(), "\r\nDepth: 0\r\n")
+            && (!propfind0_path.get() || !strcmp(path.get(), propfind0_path.get()))) {
+            c.out.append(propfind0_reply);
+            if(propfind0_close)
+               c.closing = true;
+         } else if(propfind_reply.length() > 0 && strstr(raw.get(), "\r\nDepth: 1\r\n")) {
             c.out.append(propfind_reply);
             if(propfind_reply_close)
                c.closing = true;
@@ -1057,7 +1074,7 @@ public:
    }
 
    MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false),
-                      propfind_reply_close(false), lose_deletes(0), accepted(0)
+                      propfind_reply_close(false), propfind0_close(false), head_close(false), lose_deletes(0), accepted(0)
    {
       log.set("");
       g_mock_log = &log;
@@ -1085,6 +1102,20 @@ public:
    {
       propfind_reply.set(reply);
       propfind_reply_close = then_close;
+   }
+   // The same for Depth: 0; with `path` only for the request for that path.
+   void SetPropfind0Reply(const xstring &reply, bool then_close = false, const char *path = 0)
+   {
+      propfind0_reply.set(reply);
+      propfind0_close = then_close;
+      propfind0_path.set(path);
+   }
+   // A HEAD of exactly `path` is answered with these bytes.
+   void SetHeadReply(const char *path, const xstring &reply, bool then_close = false)
+   {
+      head_path.set(path);
+      head_reply.set(reply);
+      head_close = then_close;
    }
    // The next `count` DELETE requests are not carried out, their connections
    // close. `appears`: a file another client has made meanwhile.

@@ -49,6 +49,9 @@ int CopyJob::Do()
    }
    if(c->Done())
    {
+      if(c->SourceKept() && !quiet)
+	 eprintf(_("%s: %s: the source is not removed: %s\n"),op.get(),
+	    GetDispName(),c->SourceKept());
       done=true;
       return MOVED;
    }
@@ -66,7 +69,7 @@ int CopyJob::Do()
 }
 int CopyJob::ExitCode()
 {
-   if(c->Error())
+   if(c->Error() || c->SourceKept())
       return 1;
    return 0;
 }
@@ -188,6 +191,7 @@ CopyJobEnv::CopyJobEnv(FileAccess *s,ArgV *a,bool cont1)
    done=false;
    cp=0;
    errors=0;
+   sources_kept=0;
    count=0;
    parallel=ResMgr::Query("xfer:parallel",0);
    bytes=0;
@@ -234,6 +238,8 @@ int CopyJobEnv::Do()
    }
    if(j->Error())
       errors++;
+   else if(j->ExitCode()!=0)
+      sources_kept++;	// transferred all the same
    count++;
    bytes+=j->GetBytesCount();
    if(cp==j)

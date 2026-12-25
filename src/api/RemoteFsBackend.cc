@@ -302,11 +302,21 @@ fs_poll_t RemoteFsBackend::Poll(ApiStatus *error)
          const bool refused_move = !strncmp(status, prefix, strlen(prefix))
                                    && !strncmp(status + strlen(prefix), "412 ", 4) && is_http_family(fa->GetProto())
                                    && fa->TargetGuard() == FileAccess::GUARD_ABSENT;
-         api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
-         last_error = ApiStatus::Error(exists || refused_move ? LFTP_API_ERR_CONFLICT : api_map_access_error(res),
-                                       refused_move ? "the target exists; if the connection was lost during the move, "
-                                                      "it can be the moved file: look at the source"
-                                       : text.get() && *text.get() ? text.get() : "the change failed");
+         // Core asks an HTTP server before a DELETE: a collection which the API's own look has
+         // taken for a file has the code and the words of that check.
+         const char *collection = _("is a directory");
+         if(fa->OpenMode() == FileAccess::REMOVE && is_http_family(fa->GetProto())
+            && !strncmp(status, prefix, strlen(prefix))
+            && !strncmp(status + strlen(prefix), collection, strlen(collection))) {
+            last_error = ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+                                          "the path is not a plain file: a directory is removed with rm and recursive", "path");
+         } else {
+            api_redact_error_text(fa->StrError(res), fa->GetPassword(), text);
+            last_error = ApiStatus::Error(exists || refused_move ? LFTP_API_ERR_CONFLICT : api_map_access_error(res),
+                                          refused_move ? "the target exists; if the connection was lost during the move, "
+                                                         "it can be the moved file: look at the source"
+                                          : text.get() && *text.get() ? text.get() : "the change failed");
+         }
          fa->Close();
          state = FAILED;
          *error = last_error;

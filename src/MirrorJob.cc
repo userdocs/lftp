@@ -348,7 +348,9 @@ void MirrorJob::TransferFinished(Job *j)
    for(int i=0; i<replacing.count(); i++) {
       if(replacing[i]->job!=j)
 	 continue;
-      if(j->ExitCode()==0 && replacing[i]->job->GetPut()->ReplacedTarget()) {
+      // (a source which is kept does not undo what the transfer has replaced)
+      if((j->ExitCode()==0 || replacing[i]->job->GetCopy()->SourceKept())
+      && replacing[i]->job->GetPut()->ReplacedTarget()) {
 	 if(!replaced_links)
 	    replaced_links=new FileSet();
 	 replaced_links->Add(new FileInfo(replacing[i]->name));

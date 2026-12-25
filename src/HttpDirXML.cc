@@ -47,10 +47,26 @@ struct xml_context
    bool is_collection;
    bool failed_status;
 
+   // For the question whether base_dir is a collection: of the responses which
+   // name it, of the current response and of the current propstat.
+   bool self_names_collection;	// DAV:collection, anywhere in one of them
+   bool self_type_told;		// a resourcetype of status 200
+   bool self_type_doubted;	// a resourcetype of another status, or of none
+   bool self_has_slash;		// its href ends in "/"
+   bool names_collection;
+   bool type_told;
+   bool type_doubted;
+   bool has_slash;
+   bool has_type;
+   int propstat_status;		// 1: 200, -1: another, 0: none
+
    xml_context()
       : multistatus(false), self_count(0), other_count(0), unreadable_count(0),
 	self_is_collection(false), href_count(0), has_name(false), named_self(false),
-	is_collection(false), failed_status(false) {}
+	is_collection(false), failed_status(false), self_names_collection(false),
+	self_type_told(false), self_type_doubted(false), self_has_slash(false),
+	names_collection(false), type_told(false), type_doubted(false),
+	has_slash(false), has_type(false), propstat_status(0) {}
 
    void count_response();
    void push(const char *);
@@ -102,15 +118,29 @@ void xml_context::push(const char *s)
       fi=new FileInfo;
       href_count=0;
       has_name=named_self=is_collection=failed_status=false;
+      names_collection=type_told=type_doubted=has_slash=false;
       if(stack.count()!=2)
 	 unreadable_count++;
    }
    else if(in("DAV:href","DAV:response"))
       href_count++;
+   else if(in("DAV:propstat","DAV:response"))
+   {
+      has_type=false;
+      propstat_status=0;
+   }
+   else if(in("DAV:resourcetype"))
+   {
+      if(top(1).eq("DAV:prop") && top(2).eq("DAV:propstat"))
+	 has_type=true;
+      else
+	 type_doubted=true;
+   }
    else if(in("DAV:collection") && fi)	// none outside of a response
    {
       fi->SetType(fi->DIRECTORY);
       fi->SetMode(0755);
+      names_collection=true;
       if(in("DAV:collection","DAV:resourcetype"))
 	 is_collection=true;
    }
@@ -129,6 +159,10 @@ void xml_context::count_response()
    {
       self_count++;
       self_is_collection=is_collection;
+      self_names_collection|=names_collection;
+      self_type_told|=type_told;
+      self_type_doubted|=type_doubted;
+      self_has_slash|=has_slash;
    }
 }
 
@@ -136,6 +170,13 @@ void xml_context::pop()
 {
    if(has_chardata())
       process_chardata();
+   if(in("DAV:propstat","DAV:response") && has_type)
+   {
+      if(propstat_status>0)
+	 type_told=true;
+      else
+	 type_doubted=true;
+   }
    if(in("DAV:response"))
    {
       count_response();
@@ -173,6 +214,7 @@ void xml_context::process_chardata()
       if(s.begins_with("/~"))
 	 s.set_substr(0,1,"",0);
       has_name=true;
+      has_slash=is_directory;
       // the whole path: a child can have the name of its parent
       named_self=(s && base_dir.eq(s));
       fi->SetName(base_dir.eq(s) && is_directory ? "." : basename_ptr(s));
@@ -182,6 +224,12 @@ void xml_context::process_chardata()
       int status=0;
       if(sscanf(chardata,"HTTP/%*s %d",&status)!=1 || status/100!=2)
 	 failed_status=true;
+   }
+   else if(in("DAV:status","DAV:propstat"))
+   {
+      int status=0;
+      const bool ok=(sscanf(chardata,"HTTP/%*s %d",&status)==1 && status==200);
+      propstat_status=(ok && propstat_status>=0) ? 1 : -1;
    }
    else if(in("DAV:getcontentlength"))
    {
@@ -249,18 +297,18 @@ FileSet *HttpListInfo::ParseProps(const char *b,int len,const char *base_dir)
    return ctx.fs.borrow();
 }
 
-// request_path: the decoded path of the PROPFIND request with Depth: 1.
-// Only a document which names that collection and nothing else says that it is
-// empty. A server or a proxy often writes another scheme and host into an href,
-// so only the paths are compared; the request goes where it was sent anyway.
-HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,const char *request_path)
+// Reads the reply to a PROPFIND for request_path, the decoded path of the
+// request. False unless it is a complete multi-status document, every response
+// of which can be told apart and one of which names that path. A server or a
+// proxy often writes another scheme and host into an href, so only the paths are
+// compared; the request goes where it was sent anyway.
+static bool read_answer(const char *b,int len,const char *request_path,xml_context &ctx)
 {
    XML_Parser p = XML_ParserCreateNS(0,0);
    if(!p)
-      return EMPTINESS_UNKNOWN;
+      return false;
    xstring dir(request_path);
    dir.rtrim('/');
-   xml_context ctx;
    ctx.set_base_dir(dir);
    XML_SetUserData(p,&ctx);
    XML_SetElementHandler(p, start_handle, end_handle);
@@ -273,12 +321,39 @@ HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,con
 	      XML_ErrorString(XML_GetErrorCode(p)));
    XML_ParserFree(p);
 
-   if(!parsed || !ctx.multistatus || ctx.unreadable_count>0 || ctx.self_count==0)
+   return parsed && ctx.multistatus && ctx.unreadable_count==0 && ctx.self_count>0;
+}
+
+// Depth: 1. Only a document which names that collection and nothing else says
+// that it is empty.
+HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,const char *request_path)
+{
+   xml_context ctx;
+   if(!read_answer(b,len,request_path,ctx))
       return EMPTINESS_UNKNOWN;
    if(ctx.other_count>0 || ctx.self_count>1)
       return DIR_NOT_EMPTY;
    // the answer for a file can look like that of an empty directory
    return ctx.self_is_collection ? DIR_EMPTY : EMPTINESS_UNKNOWN;
+}
+
+// Depth: 0. "No collection" needs one response, about the name asked for, whose
+// resourcetype was reported and names none.
+HttpListInfo::kind_t HttpListInfo::ParseKind(const char *b,int len,const char *request_path)
+{
+   xml_context ctx;
+   if(!read_answer(b,len,request_path,ctx))
+      return KIND_UNKNOWN;
+   if(ctx.self_names_collection)
+      return COLLECTION;
+   if(ctx.other_count>0 || ctx.self_count>1
+   || !ctx.self_type_told || ctx.self_type_doubted)
+      return KIND_UNKNOWN;
+   // "name/" for "name" is a directory, whatever the type says
+   const int asked=strlen(request_path);
+   if(ctx.self_has_slash && !(asked>0 && request_path[asked-1]=='/'))
+      return KIND_UNKNOWN;
+   return NO_COLLECTION;
 }
 
 void HttpDirList::ParsePropsFormat(const char *b,int len,bool eof)
@@ -337,6 +412,10 @@ FileSet *HttpListInfo::ParseProps(const char *b,int len,const char *base_dir) { 
 HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,const char *request_path)
 {
    return EMPTINESS_UNKNOWN;   // no XML parser to read the answer with
+}
+HttpListInfo::kind_t HttpListInfo::ParseKind(const char *b,int len,const char *request_path)
+{
+   return KIND_UNKNOWN;
 }
 void HttpDirList::ParsePropsFormat(const char *b,int len,bool eof) {}
 #endif // !USE_EXPAT

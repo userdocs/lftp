@@ -38,6 +38,9 @@ public:
    // What a PROPFIND reply says about the emptiness of the collection.
    enum emptiness_t { DIR_EMPTY, DIR_NOT_EMPTY, EMPTINESS_UNKNOWN };
    static emptiness_t ParseEmptiness(const char *buf,int len,const char *request_path);
+   // What a PROPFIND reply with Depth: 0 says about the kind of the resource.
+   enum kind_t { NO_COLLECTION, COLLECTION, KIND_UNKNOWN };
+   static kind_t ParseKind(const char *buf,int len,const char *request_path);
 };
 
 class ParsedURL;
