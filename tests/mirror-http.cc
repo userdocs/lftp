@@ -701,6 +701,28 @@ static void answered(const char *name, const xstring &reply, bool then_close, co
       show_failure(srv);
 }
 
+// The error names the directory, also when its words happen to contain the name.
+static void test_rmdir_says_which()
+{
+   new_case("rmdir-which");
+   MockHttpServer srv;
+   static const char *const names[] = { "empty", "full", "dir", "t" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      srv.tree.AddFile(xstring::format("/pub/%s/f", names[i]), "kept");
+   srv.EnablePropfind();
+   CHECK(!in_pub(srv, "rmdir empty full dir t"));
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      CHECK(said(xstring::format("directory not empty (%s)", names[i])));
+
+   xstring reply;
+   make_reply(reply, "405 Method Not Allowed", "", 0);
+   srv.SetPropfindReply(reply);
+   CHECK(!in_pub(srv, "rmdir t") && said("405 Method Not Allowed (t)"));
+   make_207(reply, "");
+   srv.SetPropfindReply(reply);
+   CHECK(!in_pub(srv, "rmdir the") && said("whether the directory is empty (the)"));
+}
+
 #define NOT_EMPTY "directory not empty"
 #define UNTOLD "does not tell whether the directory is empty"
 
@@ -940,6 +962,33 @@ static void test_close_each()
    CHECK(srv.Count("PROPFIND ") == 2 && srv.Count("DELETE ") == 2);
 }
 
+// Two removals at once under net:connection-limit 1, with a server which closes
+// after every answer. Both get there, and neither goes on asking.
+static void test_one_connection(const char *name, const char *commands, int most)
+{
+   new_case(name);
+   MockHttpServer srv;
+   srv.tree.AddDir("/pub/empty");
+   srv.tree.AddDir("/pub/empty2");
+   srv.tree.AddFile("/pub/src/d1/a", "data");
+   srv.tree.AddFile("/pub/src/d2/b", "data");
+   srv.EnablePropfind();
+   srv.close_each = true;
+   xstring cmd;
+   cmd.setf(RM_SETUP "set net:connection-limit 1; open http://127.0.0.1:%d/pub/; %s", srv.Port(), commands);
+   Lftp lftp("-c", cmd, SEPARATE);
+   const int before = failures;
+   CHECK(serve_until(srv, lftp, [&] { return lftp.Ended() || srv.Count("PROPFIND ") > most; }));
+   CHECK(lftp.Succeeded());
+   CHECK(srv.Count("PROPFIND ") <= most);
+   if(!strncmp(commands, "rmdir", 5))
+      CHECK(!srv.tree.Has("/pub/empty") && !srv.tree.Has("/pub/empty2"));
+   else
+      CHECK(!srv.tree.Has("/pub/src"));
+   if(failures != before)
+      show_failure(srv);
+}
+
 // The directories of LFTP_MODULE_PATH, absolute: lftp runs in other ones.
 static void absolute_module_path()
 {
@@ -1001,6 +1050,7 @@ int main()
    test_rm_r();
    test_rm_r_hidden();
    test_mirror_reverse();
+   test_rmdir_says_which();
    test_refused_answers();
    test_question_unavailable();
    test_accepted_answers();
@@ -1016,6 +1066,8 @@ int main()
    test_delete_auth_wrong();
    test_auth();
    test_close_each();
+   test_one_connection("one-connection", "rmdir empty & rmdir empty2 & wait all", 2);
+   test_one_connection("one-connection-mirror", "mirror --Move --parallel=2 src tree", 3);
 
    const pid_t rm = fork();
    if(rm == 0) {

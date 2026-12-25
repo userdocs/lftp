@@ -231,7 +231,7 @@ void Http::DisconnectLL()
    // A reply which stops half way proves nothing, and asking again could go on
    // for ever: reading a part of it counts as a success.
    if(AskingIfEmpty() && propfind && !Error())
-      SetError(NO_ACCESS,_("the server does not tell whether the directory is empty"));
+      RefuseRemoveDir(_("the server does not tell whether the directory is empty"));
    if(conn)
    {
       LogNote(7,_("Closing HTTP connection"));
@@ -290,8 +290,12 @@ void Http::Close()
       return;
    if(conn && conn->recv_buf)
       conn->recv_buf->Roll();	// try to read any remaining data
+   // Requests for information on several files are sent ahead of the replies:
+   // unless the last one has been dealt with, more can be on the way, and they
+   // would be read as the replies to the next requests.
    if(conn && keep_alive && (keep_alive_max>0 || keep_alive_max==-1)
-   && !ModeIs(STORE) && !conn->recv_buf->Eof() && (state==RECEIVING_BODY || state==DONE))
+   && !ModeIs(STORE) && !(ModeIs(ARRAY_INFO) && state!=DONE)
+   && !conn->recv_buf->Eof() && (state==RECEIVING_BODY || state==DONE))
    {
       conn->recv_buf->Resume();
       conn->recv_buf->Roll();
@@ -881,12 +885,21 @@ void Http::SendRequest(const char *connection,const char *f)
 	 efile.append('/');
       if(rmdir_empty) {
 	 rmdir_empty=false;   // one answer, one DELETE
-	 SendMethod("DELETE",efile);
-      } else {
-	 // asked even if http:use-propfind is off
-	 content_encoding.set(0);
-	 SendPropfind(efile,1);
+	 if(!rmdir_answered.Passed(RMDIR_ANSWER_SECONDS)) {
+	    SendMethod("DELETE",efile);
+	    break;
+	 }
+	 // Something can have been put there meanwhile: ask again. It counts
+	 // as a try, so that this cannot go on for ever.
+	 if(!NextTry())
+	    return;
       }
+      // asked even if http:use-propfind is off
+      content_encoding.set(0);
+      // the answer is read from its start, not from where a cut one had got to
+      pos=real_pos=0;
+      entity_size=NO_SIZE;
+      SendPropfind(efile,1);
       break;
 
    case ARRAY_INFO:
@@ -1032,13 +1045,25 @@ bool Http::CanAskAgain() const
       && conn && conn->recv_buf->Size()==0 && !conn->recv_buf->Eof();
 }
 
+// The name is written into the text here: SetError() leaves it out of a text
+// which happens to contain it, and these words are common ones.
+void Http::RefuseRemoveDir(const char *why)
+{
+   xstring err;
+   if(file && file[0])
+      err.setf("%s (%s)",why,file.get());
+   else
+      err.setf("%s (%s%s)",why,cwd.path.get(),(last_char(cwd)=='/')?"":"/");
+   SetError(NO_ACCESS,err);
+}
+
 // The answer to the question of REMOVE_DIR has been read.
 void Http::ProceedRemoveDir(int emptiness)
 {
    content_encoding.set(0);  // it was of this reply only
    if(emptiness!=HttpListInfo::DIR_EMPTY)
    {
-      SetError(NO_ACCESS,emptiness==HttpListInfo::DIR_NOT_EMPTY
+      RefuseRemoveDir(emptiness==HttpListInfo::DIR_NOT_EMPTY
 	 ? _("directory not empty")
 	 : _("the server does not tell whether the directory is empty"));
       return;
@@ -1074,6 +1099,7 @@ void Http::ProceedRemoveDir(int emptiness)
    }
    status_code=0;
    rmdir_empty=true;
+   rmdir_answered=SMTask::now;
 }
 
 void Http::NewAuth(const char *hdr,HttpAuth::target_t target,const char *user,const char *pass)
@@ -1371,7 +1397,7 @@ int Http::Do()
 	 }
 	 if(mode==REMOVE_DIR)
 	 {
-	    SetError(NO_ACCESS,propfind_error);
+	    RefuseRemoveDir(propfind_error);
 	    return MOVED;
 	 }
 	 if(propfind_fatal)
@@ -1959,7 +1985,7 @@ int Http::Do()
 	    ": ",status+status_consumed,NULL);
 	 state=RECEIVING_BODY;
 	 LogErrorText();
-	 SetError(NO_ACCESS,err);
+	 RefuseRemoveDir(err);
 	 return MOVED;
       }
 

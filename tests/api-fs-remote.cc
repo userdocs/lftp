@@ -6396,6 +6396,191 @@ static void test_http_recursive_keeps_the_unlisted()
    close_session(f, sid);
 }
 
+// ---- the question of an HTTP rmdir, on a core session of its own ------------
+
+static FileAccess *http_session(const MockHttpServer &srv)
+{
+   FileAccess *s = FileAccess::New("http");
+   s->Connect("127.0.0.1", xstring::format("%d", srv.Port()));
+   s->Chdir("/pub", false);
+   return s;
+}
+
+static void step(MockHttpServer &srv)
+{
+   srv.Step();
+   SMTask::Schedule();
+   SMTask::CollectGarbage();
+   srv.Step();
+   usleep(300);
+}
+
+template<typename F> static void step_until(MockHttpServer &srv, const char *what, F done)
+{
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      if(done())
+         return;
+      step(srv);
+   }
+   fail_wait(what);
+}
+
+// Runs a removal to its end. Each of the first `old` answers lies for a minute
+// (of lftp's clock) before the connection for the DELETE is made; `appears` is
+// a file which another client makes in that minute. The server closes after
+// every answer, so the answer has been taken when the connection is gone.
+static void remove_with_old_answers(MockHttpServer &srv, FileAccess *s, int old, const char *appears)
+{
+   bool connected = false;
+   step_until(srv, "the removal to end", [&] {
+      if(s->Done() != FileAccess::IN_PROGRESS)
+         return true;
+      if(s->IsConnected())
+         connected = true;
+      else if(connected && old > 0) {
+         connected = false;
+         old--;
+         if(appears && !srv.tree.Has(appears))
+            srv.tree.AddFile(appears, "new");
+         for(int i = 0; i < PUMP_LIMIT && s->IsConnected() != 2 && s->Done() == FileAccess::IN_PROGRESS; i++) {
+            SMTask::now += TimeDiff(60, 0);
+            SMTask::Roll(s);
+            usleep(300);
+         }
+      }
+      return false;
+   });
+}
+
+// An answer which has grown old is asked for again, and that counts as a try.
+static void test_http_rmdir_old_answer()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   struct { const char *appears; int old; int questions; int deletes; } const cases[] = {
+      { "/pub/empty/new", 1, 2, 0 },   // something is there now: it stays
+      { 0, 1, 2, 1 },                  // still empty: removed after all
+      { 0, 1000, 0, 0 },               // always too old: it ends
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      srv.close_each = true;
+      srv.tree.AddDir("/pub/empty");
+      SMTaskRef<FileAccess> s(http_session(srv));
+      s->Open("empty", FileAccess::REMOVE_DIR);
+      remove_with_old_answers(srv, s.get_non_const(), cases[i].old, cases[i].appears);
+      CHECK(srv.Count("DELETE ") == cases[i].deletes);
+      if(cases[i].old > 1) {
+         CHECK(s->Done() < 0 && strstr(s->StrError(s->Done()), "max-retries exceeded") != 0);
+         CHECK(srv.Count("PROPFIND ") >= 2 && srv.Count("PROPFIND ") <= 4);
+      } else {
+         CHECK(srv.Count("PROPFIND ") == cases[i].questions);
+         CHECK((s->Done() == FileAccess::OK) == (cases[i].deletes == 1));
+      }
+      CHECK(srv.tree.Has("/pub/empty") == (cases[i].deletes == 0));
+      s->Close();
+   }
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
+// Requests for information are pipelined. A session closed while one is still
+// unanswered does not take that answer for the one to its next question.
+static void test_http_rmdir_after_cut_info()
+{
+   assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddDir("/pub/b");
+   srv.tree.AddFile("/pub/x/kept", "kept");
+   SMTaskRef<FileAccess> s(http_session(srv));
+   FileSet set;
+   static const char *const names[] = { "a", "b", "x" };
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      FileInfo *fi = new FileInfo(names[i]);
+      fi->Need(FileInfo::TYPE);
+      set.Add(fi);
+   }
+   srv.HoldMethod("PROPFIND /pub/x");
+   s->GetInfoArray(&set);
+   step_until(srv, "the request for x", [&] { return srv.Saw("PROPFIND /pub/x"); });
+   step_until(srv, "the reply for b", [&] { return s->GetPos() > 0; });
+   s->Close();
+   srv.Release();   // the reply for x comes late
+   for(int i = 0; i < 20; i++) {
+      srv.Step();
+      usleep(1000);
+   }
+   s->Open("x", FileAccess::REMOVE_DIR);
+   step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   CHECK(srv.tree.Has("/pub/x/kept"));
+   CHECK(!srv.Saw("DELETE "));
+   CHECK(s->Done() == FileAccess::NO_ACCESS && strstr(s->StrError(s->Done()), "directory not empty") != 0);
+   s->Close();
+
+   // information which has all come leaves the connection for the next request
+   FileSet again;
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+      FileInfo *fi = new FileInfo(names[i]);
+      fi->Need(FileInfo::TYPE);
+      again.Add(fi);
+   }
+   s->GetInfoArray(&again);
+   step_until(srv, "the information", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   CHECK(s->Done() == FileAccess::OK);
+   s->Close();
+   const int connections = srv.accepted;
+   s->Open("b", FileAccess::REMOVE_DIR);
+   step_until(srv, "the removal of b", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   CHECK(s->Done() == FileAccess::OK && !srv.tree.Has("/pub/b"));
+   CHECK(srv.accepted == connections);
+   s->Close();
+   assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
+}
+
+// A session of higher priority takes the connection while half an answer has
+// been read: the next answer is read from its start.
+static void test_http_rmdir_taken_over()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, "0") == 0);
+   assert(ResMgr::Set("net:connection-limit", 0, "1") == 0);
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddDir("/pub/empty");
+   srv.tree.AddDir("/pub/other");
+   static const char body[] =
+      "<?xml version=\"1.0\"?>\n<D:multistatus xmlns:D=\"DAV:\">\n<D:response><D:href>/pub/empty/</D:href>"
+      "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>"
+      "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>\n</D:multistatus>\n";
+   xstring half;
+   half.setf("HTTP/1.1 207 Multi-Status\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n",
+             static_cast<int>(strlen(body)));
+   half.append(body, strlen(body) / 2);
+   srv.SetPropfindReply(half);
+
+   SMTaskRef<FileAccess> low(http_session(srv));
+   low->Open("empty", FileAccess::REMOVE_DIR);
+   step_until(srv, "half an answer", [&] { return low->GetPos() > 0; });
+   xstring whole;   // from now on PROPFIND is answered as usual
+   whole.set("");
+   srv.SetPropfindReply(whole);
+   SMTaskRef<FileAccess> high(http_session(srv));
+   high->SetPriority(1);
+   high->Open("other", FileAccess::REMOVE_DIR);
+   step_until(srv, "both removals to end", [&] {
+      return low->Done() != FileAccess::IN_PROGRESS && high->Done() != FileAccess::IN_PROGRESS;
+   });
+   CHECK(srv.Count("PROPFIND /pub/empty/") == 2);   // it was taken over
+   CHECK(low->Done() == FileAccess::OK && high->Done() == FileAccess::OK);
+   CHECK(!srv.tree.Has("/pub/empty") && !srv.tree.Has("/pub/other"));
+   low->Close();
+   high->Close();
+   assert(ResMgr::Set("net:connection-limit", 0, "0") == 0);
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, "15") == 0);
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
 // A change that is still scanning, and one with a change in flight: cancel, close and destroy
 // (how: 0 close, 1 destroy, 2 cancel). Nothing more is sent, and the memory is given back.
 static void ftp_change_lifecycle(int how, bool changing)
@@ -10436,6 +10621,9 @@ int main(int argc, char **argv)
    RUN(test_ftp_arrow_end_link);
    RUN(test_http_recursive);
    RUN(test_http_recursive_keeps_the_unlisted);
+   RUN(test_http_rmdir_old_answer);
+   RUN(test_http_rmdir_after_cut_info);
+   RUN(test_http_rmdir_taken_over);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);
    RUN(test_sftp_file_as_parent);

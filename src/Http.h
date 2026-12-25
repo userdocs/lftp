@@ -190,10 +190,15 @@ class Http : public NetAccess
    // REMOVE_DIR: a server deletes a collection with everything below it (RFC
    // 4918, 9.6.1), so a PROPFIND asks first whether it is empty.
    bool rmdir_empty;	  // it just said so: the next request is the DELETE
+   Time rmdir_answered;	  // when it said so
+   // An older answer is asked for again: the session may have been suspended,
+   // or the connection for the DELETE slow to make.
+   enum { RMDIR_ANSWER_SECONDS=5 };
    bool AskingIfEmpty() const {
       return mode==REMOVE_DIR && !xstrcmp(last_method,"PROPFIND");
    }
    bool CanAskAgain() const;
+   void RefuseRemoveDir(const char *why);
    void ProceedRemoveDir(int emptiness);
 
    long retry_after;
