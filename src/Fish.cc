@@ -1172,9 +1172,9 @@ int Fish::HandleReplies()
    if(recv_buf==0)
       return m;
    // No more is read ahead than this: many short lines arrive faster than one
-   // per step is handled. A line which is accepted fits, and what a transfer
-   // collects (max_buf).
-   recv_buf->SetMaxBuffered((max_buf>0x100000?max_buf:0x100000)+MAX_LINE_LENGTH);
+   // per step is handled. A line which is accepted fits, and so does what a
+   // transfer collects.
+   recv_buf->SetMaxBuffered(0x100000+MAX_LINE_LENGTH);
    if(state==FILE_RECV) {
       const char *err;
       int err_len;

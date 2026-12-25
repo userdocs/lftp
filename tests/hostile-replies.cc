@@ -2059,6 +2059,27 @@ static void ftp_info_date_month_99()
    finish(fa.get_non_const(), r);
    CHECK(r.code == 0);
    check_no_date(&set, "f");
+   CHECK(set.FindByName("f")->answered); // the name is there all the same
+   fa->Close();
+}
+
+// The date which a listing gave stays when the server's answer to the question
+// for a more exact one is no date.
+static void ftp_info_date_keeps_listed()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("month-99"));
+   FileSet set;
+   FileInfo *fi = new FileInfo("f");
+   fi->SetDate(1577836800, 30);
+   fi->Need(fi->DATE);
+   set.Add(fi);
+   fa->GetInfoArray(&set);
+   Result r;
+   finish(fa.get_non_const(), r);
+   CHECK(r.code == 0);
+   const FileInfo *f = set.FindByName("f");
+   CHECK(f && f->Has(f->DATE));
+   CHECK(f->date.ts == 1577836800 && f->date.ts_prec == 30);
    fa->Close();
 }
 
@@ -2495,8 +2516,8 @@ static const Case cases[] = {
    CASE(sftp_dates_listing), CASE(sftp_date_huge), CASE(sftp_date_year_10000), CASE(sftp_date_negative),
    CASE(sftp_date_v3_unasked), CASE(sftp_handle_too_long), CASE(sftp_idle_long_line), CASE(sftp_banner),
    CASE(iso_date_out_of_range), CASE(ls_date_range), CASE(ftp_ls_dates), CASE(ftp_mdtm_month_99),
-   CASE(ftp_mdtm_year_9999), CASE(ftp_info_date_month_99), CASE(ftp_utime_huge), CASE(ftp_utime_year_10000),
-   CASE(ftp_utime_negative), CASE(ftp_copy_month_99), CASE(ftp_bare_lf_many), CASE(ftp_ls_negative_sizes),
+   CASE(ftp_mdtm_year_9999), CASE(ftp_info_date_month_99), CASE(ftp_info_date_keeps_listed), CASE(ftp_utime_huge),
+   CASE(ftp_utime_year_10000), CASE(ftp_utime_negative), CASE(ftp_copy_month_99), CASE(ftp_bare_lf_many), CASE(ftp_ls_negative_sizes),
    CASE(ftp_list_negative_size),
    // what a valid server may send
    CASE(sftp_name_at_limit), CASE(sftp_many_names), CASE(sftp_data_1m), CASE(sftp_data_17m),

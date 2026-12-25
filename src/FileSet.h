@@ -108,7 +108,7 @@ public:
    // its files (see FileSet::GetSpecial), where only the API looks at it.
    bool special;
    // The server answered for this name and told nothing else about it (FTP SIZE
-   // of an empty file): the name exists. Only the API looks at it.
+   // of an empty file, or an MDTM time which is no date): the name exists. Only the API looks at it.
    bool answered;
 
    // The longest name (or link target) that a server's listing may give: later

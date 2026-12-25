@@ -966,7 +966,14 @@ void Ftp::CatchDATE(int act)
    if(is2XX(act))
    {
       if(line.length()>4 && is_ascii_digit(line[4]))
-	 fi->SetDate(ConvertFtpDate(line+4),0);
+      {
+	 time_t date=ConvertFtpDate(line+4);
+	 // otherwise the date of the listing stays, if there is one
+	 if(date!=NO_DATE)
+	    fi->SetDate(date,0);
+	 else
+	    fi->answered=true;	// all the same, the name is there
+      }
    }
    else	if(is5XX(act))
    {
