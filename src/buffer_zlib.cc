@@ -22,6 +22,10 @@
 
 void DataInflator::PutTranslated(Buffer *target,const char *put_buf,int size)
 {
+   // There is no such thing to add. Nothing added (0) still goes on with what
+   // is held.
+   if(size<0)
+      return;
    bool from_untranslated=false;
    if(Size()>0)
    {

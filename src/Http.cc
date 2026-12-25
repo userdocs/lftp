@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <time.h>
 #include <fnmatch.h>
@@ -119,7 +120,73 @@ enum {
 #define EINPROGRESS -1
 #endif
 
-enum { CHUNK_SIZE_UNKNOWN=-1 };
+enum { CHUNK_SIZE_UNKNOWN=-1 };  // no parsed size is negative
+
+// A received line of a reply header or of a chunk size, and all header lines of
+// one reply with its trailer. Real ones are far shorter; the limits keep a
+// reply from growing without end.
+enum { MAX_LINE_LENGTH=0x10000, MAX_HEADER_SIZE=0x100000 };
+
+// The number at *s, as strtoll() reads it, and *s is moved behind it. 0 when
+// there is none, -1 when it does not fit in off_t.
+static int parse_off(const char **s,long long *n)
+{
+   char *end;
+   errno=0;
+   *n=strtoll(*s,&end,10);
+   if(end==*s)
+      return 0;
+   *s=end;
+   return errno==ERANGE || (long long)off_t(*n)!=*n ? -1 : 1;
+}
+
+// "unit first-last/size". 1 when the three numbers are there, 0 when not, -1
+// when one of them does not fit.
+static int parse_content_range(const char *s,long long *first,long long *last,long long *size)
+{
+   while(is_ascii_space(*s))
+      s++;
+   while(*s && !is_ascii_space(*s))
+      s++;
+   const int res1=parse_off(&s,first);
+   if(res1==0 || *s++!='-')
+      return 0;
+   const int res2=parse_off(&s,last);
+   if(res2==0 || *s++!='/')
+      return 0;
+   const int res3=parse_off(&s,size);
+   if(res3==0)
+      return 0;
+   return res1<0 || res2<0 || res3<0 ? -1 : 1;
+}
+
+// The size of a chunk, from its line of `len' bytes without the "\n": 1 to 16
+// hex digits, then blanks, an extension after ";" and "\r". False for anything
+// else.
+static bool parse_chunk_size(const char *s,int len,off_t *size)
+{
+   const unsigned long long max=(1ULL<<(sizeof(off_t)*8-1))-1;
+   unsigned long long n=0;
+   int i=0;
+   for( ; i<len && is_ascii_xdigit(s[i]); i++)
+   {
+      const int digit=(s[i]<='9' ? s[i]-'0' : (s[i]|0x20)-'a'+10);
+      if(i>=16 || n>(max-digit)/16)
+	 return false;
+      n=n*16+digit;
+   }
+   if(i==0)
+      return false;
+   while(i<len && (s[i]==' ' || s[i]=='\t'))
+      i++;
+   if(i<len && s[i]!=';')
+   {
+      if(s[i]!='\r' || i+1<len)
+	 return false;
+   }
+   *size=n;
+   return true;
+}
 
 Http::Connection::Connection(int s,const char *c)
    : closure(c), sock(s)
@@ -163,6 +230,7 @@ void Http::Init()
    chunked_trailer=false;
    chunk_size=CHUNK_SIZE_UNKNOWN;
    chunk_pos=0;
+   header_size=0;
 
    request_pos=0;
 
@@ -281,6 +349,7 @@ void Http::ResetRequestData()
    chunked_trailer=false;
    chunk_size=CHUNK_SIZE_UNKNOWN;
    chunk_pos=0;
+   header_size=0;
    request_pos=0;
    propfind=0;
    inflate=0;
@@ -650,11 +719,20 @@ void Http::SendPropfindBody()
    Send(allprop);
 }
 
+// The years which a date of HTTP can name.
+bool Http::IsDate(time_t t)
+{
+   const struct tm *tm=gmtime(&t);
+   return tm && tm->tm_year>=1-1900 && tm->tm_year<=9999-1900;
+}
+
 const xstring& Http::FormatLastModified(time_t lm)
 {
    static const char weekday_names[][4]={
       "Sun","Mon","Tue","Wed","Thu","Fri","Sat"
    };
+   if(!IsDate(lm))
+      return xstring::get_tmp("");
    const struct tm *t=gmtime(&lm);
    return xstring::format("%s, %2d %s %04d %02d:%02d:%02d GMT",
       weekday_names[t->tm_wday],t->tm_mday,month_names[t->tm_mon],
@@ -842,7 +920,7 @@ void Http::SendRequest(const char *connection,const char *f)
 		     (long long)((limit==FILE_END || limit>entity_size ? entity_size : limit)-1),
 		     (long long)entity_size);
       }
-      if(entity_date!=NO_DATE)
+      if(entity_date!=NO_DATE && IsDate(entity_date))
       {
 	 Send("Last-Modified: %s\r\n",FormatLastModified(entity_date).get());
 	 Send("X-OC-MTime: %ld\r\n",(long)entity_date);	 // for OwnCloud
@@ -961,6 +1039,7 @@ void Http::SendRequest(const char *connection,const char *f)
    chunked_trailer=false;
    chunk_size=CHUNK_SIZE_UNKNOWN;
    chunk_pos=0;
+   header_size=0;
    request_pos=0;
    inflate=0;
    no_ranges=!QueryBool("use-range",hostname);
@@ -1039,6 +1118,7 @@ void Http::ProceedArrayInfo()
       // we'll have to receive next header, unset the status
       status.set(0);
       status_code=0;
+      header_size=0;
 
       state=CONNECTED;
       SendArrayInfoRequest();
@@ -1253,11 +1333,18 @@ void Http::HandleHeaderLine(const char *name,const char *value)
 #define case_hh(S,C) case hhc((S),(C)): if(strcasecmp(name,(S))) break;
    switch(hh(strlen(name),c_toupper(name[0]))) {
    case_hh("Content-Length",'C') {
+      const char *scan=value;
       long long bs=0;
-      if(1!=sscanf(value,"%lld",&bs))
+      const int res=parse_off(&scan,&bs);
+      if(res==0)
 	 return;
-      if(bs<0) // try to workaround broken servers
+      if(res>0 && bs<0) // try to workaround broken servers
 	 bs+=0x100000000LL;
+      if(res<0 || bs<0)
+      {
+	 Fatal(_("invalid server response format"));
+	 return;
+      }
       body_size=bs;
       if(mode==ARRAY_INFO && H_2XX(status_code)
       && xstrcmp(last_method,"PROPFIND"))
@@ -1272,18 +1359,34 @@ void Http::HandleHeaderLine(const char *name,const char *value)
       long long first,last,fsize;
       if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code))
       {
-	 if(sscanf(value,"%*[^/]/%lld",&fsize)!=1)
+	 const char *scan=strchr(value,'/');
+	 if(!scan || scan==value)
+	    return;
+	 scan++;
+	 if(parse_off(&scan,&fsize)!=1 || fsize<0)
 	    return;
 	 if(opt_size)
 	    *opt_size=fsize;
 	 return;
       }
-      if(sscanf(value,"%*s %lld-%lld/%lld",&first,&last,&fsize)!=3)
+      const int res=parse_content_range(value,&first,&last,&fsize);
+      if(res==0)
 	 return;
+      // The data is taken to begin at `first': behind the position which was
+      // asked for, there would be a gap before it.
+      const bool takes_data=!ModeIs(STORE) && !ModeIs(MAKE_DIR) && mode!=ARRAY_INFO;
+      if(res<0 || first<0 || fsize<0
+      || (last!=-1 && (last<first || last-first==LLONG_MAX))
+      || (takes_data && first>pos))
+      {
+	 if(H_2XX(status_code))
+	    Fatal(_("invalid server response format"));
+	 return;
+      }
       real_pos=first;
       if(last==-1)
 	 last=fsize-first-1;
-      if(body_size<0)
+      if(body_size<0 && last>=first-1)
 	 body_size=last-first+1;
       if(!ModeIs(STORE) && !ModeIs(MAKE_DIR))
 	 entity_size=fsize;
@@ -1443,19 +1546,28 @@ void Http::HandleHeaderLine(const char *name,const char *value)
 static
 const char *find_eol(const char *p,int len,int *eol_size)
 {
-   *eol_size=1;
-   for(int i=0; i<len; i++,p++)
+   // memchr: an unfinished line is searched again with every packet
+   const char *nl=(const char*)memchr(p,'\n',len);
+   if(!nl)
    {
-      if(p[0]=='\n')
-	 return p;
-      if(i+1<len && p[1]=='\n' && p[0]=='\r')
-      {
-	 *eol_size=2;
-	 return p;
-      }
+      *eol_size=0;
+      return 0;
    }
-   *eol_size=0;
-   return 0;
+   if(nl>p && nl[-1]=='\r')
+   {
+      *eol_size=2;
+      return nl-1;
+   }
+   *eol_size=1;
+   return nl;
+}
+
+// The reply cannot be used, nor the connection it came over.
+void Http::RefuseReply(const char *why)
+{
+   LogError(0,"%s",why);
+   Fatal(why);
+   Disconnect();
 }
 
 void Http::GetBetterConnection(int level)
@@ -1893,6 +2005,14 @@ int Http::Do()
       timeout_timer.Reset(conn->recv_buf->EventTime());
       if(CheckTimeout())
 	 return MOVED;
+      // A line is taken at a time. While more is there than the longest line
+      // needs, nothing more is read, so the buffer does not grow without end.
+      // It can also have been left suspended while a body was received, with
+      // the trailer still to be read.
+      if(conn->recv_buf->Size()>2*MAX_LINE_LENGTH)
+	 conn->recv_buf->Suspend();
+      else if(conn->recv_buf->IsSuspended())
+	 conn->recv_buf->Resume();
       conn->recv_buf->Get(&buf,&len);
       if(!buf)
       {
@@ -1908,6 +2028,12 @@ int Http::Do()
       {
 	 int eol_size;
 	 const char *eol=find_eol(buf,len,&eol_size);
+	 // a line without its end can have the "\r" of it already
+	 if(eol ? eol-buf>MAX_LINE_LENGTH : len>MAX_LINE_LENGTH+1)
+	 {
+	    RefuseReply(_("a line of the server is too long"));
+	    return MOVED;
+	 }
 	 if(eol)
 	 {
 	    // empty line indicates end of headers.
@@ -1979,8 +2105,8 @@ int Http::Do()
 		     state=DONE;
 		     Disconnect();
 		     state=DONE;
-		     if(ModeIs(STORE) && entity_date!=NO_DATE && !entity_date_set
-		     && use_propfind_now) {
+		     if(ModeIs(STORE) && entity_date!=NO_DATE && IsDate(entity_date)
+		     && !entity_date_set && use_propfind_now) {
 			// send PROPPATCH in a separate request.
 			sending_proppatch=true;
 			state=DISCONNECTED;
@@ -1999,6 +2125,12 @@ int Http::Do()
 	       goto pre_RECEIVING_BODY;
 	    }
 	    len=eol-buf;
+	    header_size+=len+eol_size;
+	    if(header_size>MAX_HEADER_SIZE)
+	    {
+	       RefuseReply(_("the reply header of the server is too long"));
+	       return MOVED;
+	    }
 	    line.nset(buf,len);
 
 	    conn->recv_buf->Skip(len+eol_size);
@@ -2103,6 +2235,11 @@ int Http::Do()
 		  while(*value==' ')
 		     value++;
 		  HandleHeaderLine(line,value);
+		  if(Error())
+		  {
+		     Disconnect();
+		     return MOVED;
+		  }
 	       }
 	    }
 	 }
@@ -2332,14 +2469,14 @@ void Http::HandleRedirection()
       const char *scan=file+5;
       while(*scan==' ')
 	 scan++;
-      char *the_post_file=alloca_strdup(scan);
-      char *space=strchr(the_post_file,' ');
-      if(space)
-	 *space=0;
+      xstring the_post_file(scan);
+      the_post_file.truncate_at(' ');
       the_file=the_post_file;
 
-      char *new_location=alloca_strdup2(GetConnectURL(),
-			   strlen(the_file)+strlen(location));
+      xstring url_buf;
+      url_buf.set(GetConnectURL());
+      url_buf.get_space(url_buf.length()+strlen(the_file)+strlen(location));
+      char *new_location=url_buf.get_non_const();
       int p_ind=url::path_index(new_location);
       if(location[0]=='/')
 	 strcpy(new_location+p_ind,location);
@@ -2462,7 +2599,9 @@ get_again:
 	 Disconnect();
 	 return DO_AGAIN;
       }
-      return 0;
+      if(!inflate || inflate->Size()==0)
+	 return 0;
+      size1=0;	 // what has been inflated is still to be given out
    }
    if(!chunked)
    {
@@ -2490,60 +2629,76 @@ get_again:
 	 nl=(const char*)memchr(buf1,'\n',size1);
 	 if(nl==0)  // not yet
 	 {
+	    if(size1>=MAX_LINE_LENGTH)
+	    {
+	       RefuseReply(_("chunked format violated"));
+	       return FATAL;
+	    }
 	 not_yet:
 	    if(conn->recv_buf->Eof())
 	       Disconnect();	 // connection closed too early
 	    return DO_AGAIN;
 	 }
-	 if(!is_ascii_xdigit(*buf1)
-	 || sscanf(buf1,"%lx",&chunk_size)!=1)
+	 if(nl-buf1>MAX_LINE_LENGTH || !parse_chunk_size(buf1,nl-buf1,&chunk_size))
 	 {
-	    Fatal(_("chunked format violated"));
+	    RefuseReply(_("chunked format violated"));
 	    return FATAL;
 	 }
 	 conn->recv_buf->Skip(nl-buf1+1);
 	 chunk_pos=0;
-	 LogNote(9,"next chunk size: %ld",chunk_size);
+	 LogNote(9,"next chunk size: %lld",(long long)chunk_size);
 	 goto get_again;
       }
       if(chunk_size==0) // eof
       {
-	 LogNote(9,_("Received last chunk"));
-	 // headers may follow
-	 chunked_trailer=true;
-	 state=RECEIVING_HEADER;
-	 body_size=bytes_received;
-	 Timeout(0);
-	 return DO_AGAIN;
+	 // The body ends here, but what has been inflated is given out first.
+	 if(!inflate || inflate->Size()==0)
+	 {
+	    LogNote(9,_("Received last chunk"));
+	    // headers may follow
+	    chunked_trailer=true;
+	    state=RECEIVING_HEADER;
+	    body_size=bytes_received;
+	    Timeout(0);
+	    return DO_AGAIN;
+	 }
+	 size1=0;
       }
-      if(chunk_pos==chunk_size)
+      else if(chunk_pos==chunk_size)
       {
 	 if(size1<2)
 	    goto not_yet;
 	 if(buf1[0]!='\r' || buf1[1]!='\n')
 	 {
-	    Fatal(_("chunked format violated"));
+	    RefuseReply(_("chunked format violated"));
 	    return FATAL;
 	 }
 	 conn->recv_buf->Skip(2);
 	 chunk_size=CHUNK_SIZE_UNKNOWN;
 	 goto get_again;
       }
-      // ok, now we may get portion of data
-      if(size1>chunk_size-chunk_pos)
-	 size1=chunk_size-chunk_pos;
+      else
+      {
+	 // ok, now we may get portion of data; never more than was received
+	 const off_t rest=chunk_size-chunk_pos;
+	 if(rest<size1)
+	    size1=(rest>0 ? (int)rest : 0);
+      }
    }
 
-   if(!chunked)
+   if(!chunked && body_size>=0)
    {
       // limit by body_size.
-      if(body_size>=0 && size1+bytes_received>=body_size)
-	 size1=body_size-bytes_received;
+      const off_t rest=body_size-bytes_received;
+      if(rest<size1)
+	 size1=(rest>0 ? (int)rest : 0);
    }
 
    int bytes_allowed=0x10000000;
    if(rate_limit)
       bytes_allowed=rate_limit->BytesAllowedToGet();
+   if(bytes_allowed<0)
+      bytes_allowed=0;
 
    if(inflate) {
       // do the inflation, if there are not enough inflated data
@@ -2837,7 +2992,8 @@ bool Http::CookieClosureMatch(const char *closure_c,
 {
    if(!closure_c)
       return true;
-   char *closure=alloca_strdup2(closure_c,1);
+   xstring closure_buf(closure_c);
+   char *closure=closure_buf.get_non_const();
    char *path=0;
 
    char *scan=closure;
@@ -2872,7 +3028,8 @@ bool Http::CookieClosureMatch(const char *closure_c,
 
 void Http::CookieMerge(xstring &all,const char *cookie_c)
 {
-   char *value=alloca_strdup(cookie_c);
+   xstring value_buf(cookie_c);
+   char *value=value_buf.get_non_const();
 
    for(char *entry=strtok(value,";"); entry; entry=strtok(0,";"))
    {
@@ -2947,7 +3104,9 @@ void Http::MakeCookie(xstring &all_cookies,const char *hostname,const char *efil
 
 void Http::SetCookie(const char *value_const)
 {
-   char *value=alloca_strdup(value_const);
+   // path and domain point into it, strtok has finished with what it has given
+   xstring value_buf(value_const);
+   char *value=value_buf.get_non_const();
    const char *domain=hostname;
    const char *path=0;
    bool secure=false;
@@ -2971,13 +3130,13 @@ void Http::SetCookie(const char *value_const)
 
       if(!strncasecmp(entry,"path=",5))
       {
-	 path=alloca_strdup(entry+5);
+	 path=entry+5;
 	 continue;
       }
 
       if(!strncasecmp(entry,"domain=",7))
       {
-	 char *new_domain=alloca_strdup(entry+6);
+	 char *new_domain=entry+6;
 	 if(new_domain[1]=='.')
 	    new_domain[0]='*';
 	 else
@@ -3075,8 +3234,8 @@ void Http::LogErrorText()
    if(size<=0)
       return;
    tmpbuf.SpaceAdd(size);
-   const char *buf0=tmpbuf.Get();
-   char *buf=alloca_strdup(buf0);
+   xstring text(tmpbuf.Get());
+   char *buf=text.get_non_const();
    remove_tags(buf);
    for(char *line=strtok(buf,"\n"); line; line=strtok(0,"\n")) {
       rtrim(line);
@@ -3186,6 +3345,8 @@ Http::atotm (const char *time_string)
 
    setlocale(LC_TIME,"");  // restore locale
 
+   if(ut!=ATOTM_ERROR && !IsDate(ut))
+      ut=ATOTM_ERROR;
    return ut;
 }
 

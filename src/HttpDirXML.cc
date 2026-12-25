@@ -46,6 +46,7 @@ struct xml_context
    bool named_self;	    // the current response
    bool is_collection;
    bool failed_status;
+   int responses;	    // open DAV:response elements
 
    // For the question whether base_dir is a collection: of the responses which
    // name it, of the current response and of the current propstat.
@@ -63,7 +64,7 @@ struct xml_context
    xml_context()
       : multistatus(false), self_count(0), other_count(0), unreadable_count(0),
 	self_is_collection(false), href_count(0), has_name(false), named_self(false),
-	is_collection(false), failed_status(false), self_names_collection(false),
+	is_collection(false), failed_status(false), responses(0), self_names_collection(false),
 	self_type_told(false), self_type_doubted(false), self_has_slash(false),
 	names_collection(false), type_told(false), type_doubted(false),
 	has_slash(false), has_type(false), propstat_status(0) {}
@@ -120,9 +121,27 @@ void xml_context::push(const char *s)
    if(stack.count()==1)
       multistatus=in("DAV:multistatus");
    if(in("DAV:response"))
+      responses++;
+   // A response inside a response is about no entry: nothing in it is read,
+   // and the document cannot be told apart.
+   if(responses>1)
    {
-      delete fi;
-      fi=new FileInfo;
+      if(in("DAV:response"))
+	 unreadable_count++;
+      chardata.truncate();
+      return;
+   }
+   // A status holds text only. With elements in it, it cannot be read.
+   if(top(1).eq("DAV:status"))
+   {
+      if(top(2).eq("DAV:propstat"))
+	 propstat_status=-1;
+      else
+	 failed_status=true;
+   }
+   if(in("DAV:response"))
+   {
+      fi=new FileInfo;	// an entry which got no name is deleted here
       href_count=0;
       has_name=named_self=is_collection=failed_status=false;
       names_collection=type_told=type_doubted=has_slash=false;
@@ -179,8 +198,17 @@ void xml_context::count_response()
 
 void xml_context::pop()
 {
+   if(responses>1)
+   {
+      if(in("DAV:response"))
+	 responses--;
+      chardata.truncate();
+      stack.chop();
+      return;
+   }
    if(has_chardata())
       process_chardata();
+   chardata.truncate();   // it is of this element, not of the one around it
    if(in("DAV:propstat","DAV:response") && has_type)
    {
       if(propstat_status>0)
@@ -190,13 +218,15 @@ void xml_context::pop()
    }
    if(in("DAV:response"))
    {
+      responses--;
       count_response();
       if(fi && fi->name)
       {
 	 if(!fs)
 	    fs=new FileSet;
-	 fs->Add(fi.borrow());
+	 fs->AddListed(fi.borrow());
       }
+      fi=0;	 // what follows belongs to no entry
    }
    log_tag_end();
    stack.chop();
@@ -210,10 +240,30 @@ void xml_context::process_chardata()
       if(strspn(chardata," \t\r\n")<chardata.length())
 	 type_doubted=true;
    }
+   else if(in("DAV:status","DAV:response"))
+   {
+      int status=0;
+      if(sscanf(chardata,"HTTP/%*s %d",&status)!=1 || status/100!=2)
+	 failed_status=true;
+   }
+   else if(in("DAV:status","DAV:propstat"))
+   {
+      int status=0;
+      const bool ok=(sscanf(chardata,"HTTP/%*s %d",&status)==1 && status==200);
+      propstat_status=(ok && propstat_status>=0) ? 1 : -1;
+   }
+   else if(!fi)
+   {
+      // No response is open, so there is no entry to write to.
+      return;
+   }
    else if(in("DAV:href","DAV:response"))
    {
       ParsedURL u(chardata,true,true,false);
       xstring& s=u.path;
+      // no path: "scheme://host" or "ftp://host/c:/x"
+      if(!s)
+	 return;
       bool is_directory=false;
       if(s.last_char()=='/')
       {
@@ -235,22 +285,10 @@ void xml_context::process_chardata()
       named_self=(s && base_dir.eq(s));
       fi->SetName(base_dir.eq(s) && is_directory ? "." : basename_ptr(s));
    }
-   else if(in("DAV:status","DAV:response"))
-   {
-      int status=0;
-      if(sscanf(chardata,"HTTP/%*s %d",&status)!=1 || status/100!=2)
-	 failed_status=true;
-   }
-   else if(in("DAV:status","DAV:propstat"))
-   {
-      int status=0;
-      const bool ok=(sscanf(chardata,"HTTP/%*s %d",&status)==1 && status==200);
-      propstat_status=(ok && propstat_status>=0) ? 1 : -1;
-   }
    else if(in("DAV:getcontentlength"))
    {
       long long size_ll=0;
-      if(sscanf(chardata,"%lld",&size_ll)==1)
+      if(sscanf(chardata,"%lld",&size_ll)==1 && size_ll>=0)
 	 fi->SetSize(size_ll);
    }
    else if(in("DAV:getlastmodified"))

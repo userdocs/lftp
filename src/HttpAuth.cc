@@ -182,6 +182,27 @@ void HttpAuthDigest::MakeHA1()
    HA1.c_lc();
 }
 
+// The protections which a challenge offers are separated by commas and blanks.
+static const char qop_separators[]=", \t";
+
+bool HttpAuthDigest::IsValid() const
+{
+   if(HA1.length()==0)
+      return false;
+   // A challenge which cannot be answered is not taken: every retry would get
+   // it again, without end.
+   const xstring& qop_options=chal->GetParam("qop");
+   if(!qop_options)
+      return true;
+   xstring split;
+   split.set(qop_options);
+   for(char *qop1=strtok(split.get_non_const(),qop_separators); qop1; qop1=strtok(NULL,qop_separators)) {
+      if(!strcmp(qop1,"auth"))	 // "auth-int" needs a hash of the data
+	 return true;
+   }
+   return false;
+}
+
 bool HttpAuthDigest::Update(const char *p_method,const char *p_uri,const char *entity_hash)
 {
    const xstring& qop_options=chal->GetParam("qop");
@@ -190,7 +211,7 @@ bool HttpAuthDigest::Update(const char *p_method,const char *p_uri,const char *e
       // choose qop
       xstring split;	 // the server's text
       split.set(qop_options);
-      for(char *qop1=strtok(split.get_non_const(),","); qop1; qop1=strtok(NULL,",")) {
+      for(char *qop1=strtok(split.get_non_const(),qop_separators); qop1; qop1=strtok(NULL,qop_separators)) {
 	 if(!strcmp(qop1,"auth-int") &&	entity_hash) {
 	    qop.set(qop1);
 	    break;

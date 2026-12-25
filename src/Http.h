@@ -155,8 +155,11 @@ class Http : public NetAccess
 
    bool chunked;
    bool chunked_trailer;
-   long chunk_size;
+   off_t chunk_size;
    off_t chunk_pos;
+   int header_size;	 // bytes of the header lines of the reply so far
+
+   void RefuseReply(const char *why);
 
    off_t request_pos;
 
@@ -279,6 +282,7 @@ public:
 
    static const time_t ATOTM_ERROR = -1;
    static time_t atotm (const char *time_string);
+   static bool IsDate(time_t t);  // of the years 1 to 9999
 };
 
 class HFtp : public Http

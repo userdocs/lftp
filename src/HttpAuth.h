@@ -104,7 +104,7 @@ class HttpAuthDigest : public HttpAuth
 public:
    HttpAuthDigest(target_t t,const char *p_uri,Challenge *p_chal,const char *p_user,const char *p_pass)
       :  HttpAuth(t,p_uri,p_chal,p_user,p_pass), nc(0) { MakeHA1(); }
-   bool IsValid() const { return HA1.length()>0; }
+   bool IsValid() const;
    bool Update(const char *p_method,const char *p_uri,const char *entity_hash);
 };
 

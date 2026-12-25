@@ -739,6 +739,8 @@ static void test_refused_answers()
       { "no-response", DOCUMENT(""), UNTOLD },
       { "no-href", DOCUMENT(SELF "<D:response>" COLLECTION "</D:response>"), UNTOLD },
       { "empty-href", DOCUMENT(SELF "<D:response><D:href/>" A_FILE "</D:response>"), UNTOLD },
+      // the entry which got no name is dropped once, when the next one starts
+      { "no-href-first", DOCUMENT("<D:response>" A_FILE "</D:response>" SELF), UNTOLD },
       { "two-hrefs", DOCUMENT("<D:response><D:href>/pub/empty/f</D:href><D:href>/pub/empty/</D:href>"
                               COLLECTION "</D:response>"), UNTOLD },
       { "failed-status", DOCUMENT(RESPONSE("/pub/empty/", "<D:status>HTTP/1.1 403 Forbidden</D:status>")), UNTOLD },
@@ -1459,6 +1461,7 @@ static void test_rm_refused_answers(bool close_each)
       { "r-collection-deep", TYPED("<x><D:collection/></x>"), IS_DIR("f") },
       { "r-no-response", DOCUMENT(""), NOT_TOLD },
       { "r-no-href", DOCUMENT("<D:response>" A_FILE "</D:response>"), NOT_TOLD },
+      { "r-no-href-first", DOCUMENT("<D:response>" A_FILE "</D:response>" FILE_SELF), NOT_TOLD },
       { "r-no-multistatus", "<?xml version=\"1.0\"?>\n<D:prop xmlns:D=\"DAV:\">" FILE_SELF "</D:prop>", NOT_TOLD },
       { "r-malformed", "<?xml version=\"1.0\"?>\n<D:multistatus xmlns:D=\"DAV:\">" FILE_SELF, NOT_TOLD },
       { "r-no-body", "", NOT_TOLD },

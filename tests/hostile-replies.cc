@@ -54,6 +54,9 @@
 #include "misc.h"
 #include "network.h"
 #include "url.h"
+#if !defined(WITH_MODULES)
+# include "HttpDir.h"
+#endif
 
 // A count taken from a server must not become a huge allocation: the builder
 // overcommits, so the memory a case may take is limited.
@@ -1754,7 +1757,7 @@ static void serve_http(int fd, const char *mode)
 {
    xstring line, auth, long_qop;
    if(!strcmp(mode, "long-qop")) {
-      fill(long_qop, 'x', LONG_TEXT);
+      fill(long_qop, 'x', 60u << 10);   // within the limit for one header line
       static const char head[] = "Digest realm=\"r\", nonce=\"n\", qop=\"";
       memcpy(long_qop.get_non_const(), head, sizeof(head) - 1);
       long_qop.append(",auth\"");
@@ -1789,6 +1792,8 @@ static void serve_http(int fd, const char *mode)
    }
 }
 
+static void serve_reply(int fd, const char *mode);   // the HTTP replies below
+
 static int start_server(const char *proto, const char *mode)
 {
    int port = 0;
@@ -1805,6 +1810,8 @@ static int start_server(const char *proto, const char *mode)
             continue;
          if(!strcmp(proto, "http"))
             serve_http(fd, mode);
+         else if(!strcmp(proto, "reply"))
+            serve_reply(fd, mode);
          else
             FtpMock(mode, lfd, fd).serve();
          close(fd);
@@ -2487,6 +2494,1027 @@ static void stdout_long_output()
    CHECK(out->Size() == 0);
 }
 
+// ---------------------------------------------------------------------------
+// HTTP replies: chunk sizes, header lines, lengths and ranges, listings
+// ---------------------------------------------------------------------------
+
+static const char CHUNKS[] = "chunked format violated";
+static const char HEADER_TOO_LONG[] = "reply header of the server is too long";
+static const size_t MANY = 200000;   // more than a line of a header may have
+
+// The gzip form of `head` followed by `zs` times 258 bytes "z": one block with
+// the fixed Huffman codes of RFC 1951.
+class Gzip {
+   xstring out;
+   unsigned acc;
+   int held;
+
+   void bits(unsigned v, int n)
+   {
+      for(int i = 0; i < n; i++) {
+         acc |= ((v >> i) & 1u) << held;
+         if(++held == 8) {
+            out.append(static_cast<char>(acc));
+            acc = 0;
+            held = 0;
+         }
+      }
+   }
+   void code(unsigned v, int n)   // a Huffman code: the highest bit first
+   {
+      while(n-- > 0)
+         bits((v >> n) & 1u, 1);
+   }
+   void literal(unsigned char c)
+   {
+      if(c < 144)
+         code(0x30u + c, 8);
+      else
+         code(0x190u + c - 144u, 9);
+   }
+   static unsigned crc_of(unsigned crc, unsigned char c)
+   {
+      crc ^= c;
+      for(int i = 0; i < 8; i++)
+         crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+      return crc;
+   }
+   void le32(unsigned v)
+   {
+      for(int i = 0; i < 4; i++)
+         out.append(static_cast<char>((v >> (8 * i)) & 0xFFu));
+   }
+
+public:
+   Gzip(const char *head, size_t len, int zs = 0) : acc(0), held(0)
+   {
+      static const char start[10] = { '\x1f', '\x8b', 8, 0, 0, 0, 0, 0, 0, '\xff' };
+      out.set("");
+      out.append(start, sizeof(start));
+      bits(1, 1);   // the last block
+      bits(1, 2);   // fixed codes
+      unsigned crc = 0xFFFFFFFFu;
+      size_t total = len;
+      for(size_t i = 0; i < len; i++) {
+         literal(static_cast<unsigned char>(head[i]));
+         crc = crc_of(crc, static_cast<unsigned char>(head[i]));
+      }
+      if(zs > 0) {
+         literal('z');
+         crc = crc_of(crc, 'z');
+         total++;
+         for(int i = 0; i < zs; i++) {
+            code(0xC5u, 8);   // length 258
+            code(0u, 5);      // distance 1
+            for(int k = 0; k < 258; k++)
+               crc = crc_of(crc, 'z');
+            total += 258;
+         }
+      }
+      code(0u, 7);   // end of the block
+      if(held > 0)
+         bits(0, 8 - held);
+      le32(~crc);
+      le32(static_cast<unsigned>(total));
+   }
+   const char *get() const { return out.get(); }
+   size_t length() const { return out.length(); }
+};
+
+static const int BIG_ZS = 16000;   // 4 MB of "z" from 26 KB
+static const size_t BIG_SIZE = 4 + 1 + BIG_ZS * 258u;
+
+// The body which the split and the length cases send: some text which does not
+// shrink much.
+static void plain_text(xstring &text, size_t n)
+{
+   text.set("");
+   for(size_t i = 0; i < n; i++)
+      text.append(static_cast<char>('a' + (i * 7 + i / 26) % 26));
+}
+
+#define XML_HEAD "<?xml version=\"1.0\"?><multistatus xmlns=\"DAV:\">"
+#define XML_TAIL "</multistatus>"
+#define XML_OK "<status>HTTP/1.1 200 OK</status>"
+#define XML_COLL "<propstat><prop><resourcetype><collection/></resourcetype></prop>" XML_OK "</propstat>"
+#define XML_FILE(size) "<propstat><prop><resourcetype/><getcontentlength>" size "</getcontentlength></prop>" XML_OK "</propstat>"
+#define XML_DIR_SELF "<response><href>/dir/</href>" XML_COLL "</response>"
+
+// A response without a usable href, then a good one.
+static const char DOC_NAMELESS[] = XML_HEAD "<response/><response><href>/dir/a</href>" XML_FILE("7") "</response>" XML_TAIL;
+// A response inside a property which is outside of any response.
+static const char DOC_WRAPPED[] = XML_HEAD "<creator-displayname><response><href>/dir/a</href></response></creator-displayname>" XML_TAIL;
+// Properties after a response, outside of any response.
+static const char DOC_AFTER[] = XML_HEAD "<response><href>/dir/f</href>" XML_FILE("5") "</response>"
+   "<propstat><prop><getcontentlength>999</getcontentlength><resourcetype><collection/></resourcetype>"
+   "</prop>" XML_OK "</propstat><creator-displayname>nobody</creator-displayname>"
+   "<getlastmodified>Thu, 29 Jan 1998 22:12:57 GMT</getlastmodified>" XML_TAIL;
+// A response inside another one.
+static const char DOC_NESTED[] = XML_HEAD "<response><href>/dir/a</href>"
+   "<response><href>/dir/b</href>" XML_COLL "</response>" XML_FILE("5") "</response>" XML_TAIL;
+
+static void listing_of(xstring &doc, int count)
+{
+   doc.set(XML_HEAD XML_DIR_SELF);
+   for(int i = 0; i < count; i++)
+      doc.appendf("<response><href>/dir/file-%05d</href>" XML_FILE("%d") "</response>", i, i);
+   doc.append(XML_TAIL);
+}
+
+static int note_fd = -1;   // the server tells here which requests it got
+
+static bool reply_head(int fd, const char *status, const char *fields, long long length)
+{
+   xstring head;
+   head.setf("HTTP/1.1 %s\r\n%s", status, fields);
+   if(length >= 0)
+      head.appendf("Content-Length: %lld\r\n", length);
+   head.append("\r\n");
+   return write_all(fd, head.get(), head.length());
+}
+
+static bool reply_body(int fd, const char *status, const char *fields, const char *body, size_t len)
+{
+   return reply_head(fd, status, fields, static_cast<long long>(len)) && write_all(fd, body, len);
+}
+
+static bool reply_text(int fd, const char *status, const char *fields, const char *body)
+{
+   return reply_body(fd, status, fields, body, strlen(body));
+}
+
+static bool put_chunk(int fd, const char *data, size_t len, const char *size_format = "%zx\r\n")
+{
+   char size[64];
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-nonliteral"
+   snprintf(size, sizeof(size), size_format, len);
+#pragma GCC diagnostic pop
+   return put(fd, size) && write_all(fd, data, len) && put(fd, "\r\n");
+}
+
+static void put_for_ever(int fd, const char *text)
+{
+   while(put(fd, text)) {
+   }
+}
+
+static const char CHUNKED[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+static const char CHUNKED_GZIP[] =
+   "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n";
+
+// One reply. False: the connection is to be closed.
+static bool http_reply(int fd, const char *mode, const xstring &method, const xstring &sent, long long from,
+                       int connection, int request)
+{
+   const bool propfind = method.eq("PROPFIND");
+   xstring text, big;
+
+#define IS(m) (!strcmp(mode, m))
+   // chunk sizes which are none
+   const char *size_line = IS("chunk-negative") ? "FFFFFFFF00080000\r\n"
+                           : IS("chunk-sign") ? "-5\r\n"
+                           : IS("chunk-space") ? " 5\r\n"
+                           : IS("chunk-0x") ? "0x5\r\n"
+                           : IS("chunk-17-digits") ? "00000000000000005\r\n"
+                           : IS("chunk-empty") ? "\r\n"
+                           : IS("chunk-junk") ? "5g\r\n"
+                           : IS("chunk-top-bit") ? "8000000000000000\r\n"
+                                                 : 0;
+   if(size_line) {
+      put(fd, CHUNKED) && put(fd, size_line) && put(fd, "hello\r\n0\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-negative-gzip")) {
+      const Gzip z("PROBE\n", 6);
+      put(fd, CHUNKED_GZIP) && put(fd, "FFFFFFFF00080000\r\n") && write_all(fd, z.get(), z.length())
+         && put(fd, "\r\n0\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-negative-gzip-short")) {
+      const Gzip z("PROBE\n", 6);
+      put(fd, CHUNKED_GZIP) && put(fd, "FFFFFFFF00001000\r\n") && write_all(fd, z.get(), z.length())
+         && put(fd, "\r\n0\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-line-endless")) {
+      put(fd, CHUNKED) && put_long(fd, "", '0', MANY, "");
+      pause();
+   }
+
+   // headers without an end
+   if(IS("header-line-endless")) {
+      put_long(fd, "HTTP/1.1 200 OK\r\nX-Mock: ", 'x', MANY, "");
+      pause();
+   }
+   if(IS("header-line-long")) {
+      put_long(fd, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Mock: ", 'x', 70000, "\r\n\r\ny");
+      return false;
+   }
+   if(IS("header-line-12m")) {
+      put_long(fd, "HTTP/1.1 200 OK\r\nX-Mock: ", 'x', 12u << 20, "");
+      pause();
+   }
+   if(IS("header-endless")) {
+      put(fd, "HTTP/1.1 200 OK\r\n") && put(fd, "");
+      put_for_ever(fd, "X-Mock: and another one, and another one, and another one\r\n");
+      return false;
+   }
+   if(IS("tunnel-endless")) {
+      put(fd, "HTTP/1.1 200 Connection established\r\n");
+      put_for_ever(fd, "X-Mock: and another one, and another one, and another one\r\n");
+      return false;
+   }
+   if(IS("continue-endless")) {
+      // long lines: the client takes one at a time
+      put_for_ever(fd, "HTTP/1.1 100 Continue\r\n"
+                       "X-Mock: and another one, and another one, and another one, and another one, and another one,"
+                       " and another one, and another one, and another one, and another one, and another one\r\n\r\n");
+      return false;
+   }
+   if(IS("trailer-endless")) {
+      put(fd, CHUNKED) && put_chunk(fd, "hello", 5) && put(fd, "0\r\n");
+      put_for_ever(fd, "X-Mock: and another one, and another one, and another one\r\n");
+      return false;
+   }
+   if(IS("location-long-scheme")) {
+      put_long(fd, "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ", 'h', 9u << 20, "://h/~x\r\n\r\n");
+      return false;
+   }
+
+   // lengths and ranges which cannot be used
+   if(IS("length-negative") || IS("length-overflow")) {
+      xstring head;
+      head.setf("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %s\r\n\r\nx",
+                IS("length-negative") ? "-5000000000" : "99999999999999999999");
+      put(fd, head);
+      return false;
+   }
+   if(IS("length-32bit")) {
+      // 20 - 2^32, what a server with 32 bit numbers makes of a large length
+      put(fd, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: -4294967276\r\n\r\n01234567890123456789");
+      return false;
+   }
+   const char *range = IS("range-ahead") ? "bytes 15-19/20"
+                       : IS("range-reversed") ? "bytes 10-5/20"
+                       : IS("range-negative") ? "bytes -5-19/20"
+                       : IS("range-overflow") ? "bytes 10-99999999999999999999/100000000000000000000"
+                       : IS("range-size-negative") ? "bytes 10-19/-5"
+                                                   : 0;
+   if(range) {
+      xstring head;
+      head.setf("HTTP/1.1 206 Partial Content\r\nConnection: close\r\nContent-Range: %s\r\n\r\nfghij", range);
+      put(fd, head);
+      return false;
+   }
+   if(IS("range-resume") || IS("range-behind")) {
+      static const char file[] = "abcdefghijklmnopqrst";
+      const long long first = IS("range-behind") ? 0 : from < 0 ? 0 : from;
+      xstring field;
+      field.setf("Content-Range: bytes %lld-19/20\r\n", first);
+      return reply_text(fd, "206 Partial Content", field, file + first);
+   }
+
+   // challenges with something missing
+   const char *challenge = IS("challenge-empty") ? "WWW-Authenticate: \r\n"
+                           : IS("challenge-scheme-only") ? "WWW-Authenticate: Digest\r\n"
+                           : IS("challenge-no-params") ? "WWW-Authenticate: Digest \r\nWWW-Authenticate: Basic \r\n"
+                           : IS("challenge-empty-values") ? "WWW-Authenticate: Digest realm=, nonce=, qop=\r\n"
+                                                        : 0;
+   if(challenge)
+      return reply_text(fd, "401 Unauthorized", challenge, "");
+
+   if(IS("challenge-qop-unusable"))
+      return reply_text(fd, "401 Unauthorized",
+                        "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"\r\n", "");
+   if(IS("challenge-qop-list")) {
+      if(strstr(sent, "Authorization: Digest ") && strstr(sent, "qop=auth,"))
+         return reply_text(fd, "200 OK", "", "in");
+      return reply_text(fd, "401 Unauthorized",
+                        "WWW-Authenticate: Digest realm=\"r\", nonce=\"n\", qop=\"auth-int, auth\"\r\n", "");
+   }
+
+   // PROPFIND documents
+   const char *doc = IS("rmdir-nameless") || IS("list-nameless") ? DOC_NAMELESS
+                     : IS("rmdir-wrapped") || IS("list-wrapped") ? DOC_WRAPPED
+                     : IS("rmdir-after") || IS("list-after") ? DOC_AFTER
+                     : IS("rmdir-nested") || IS("list-nested") ? DOC_NESTED
+                     : IS("rmdir-empty") ? XML_HEAD XML_DIR_SELF XML_TAIL
+                     : IS("list-no-path")
+                        ? XML_HEAD "<response><href>ftp://h</href></response>"
+                                   "<response><href>/dir/a</href>" XML_FILE("7") "</response>" XML_TAIL
+                                         : 0;
+   if(doc) {
+      if(propfind)
+         return reply_text(fd, "207 Multi-Status", "Content-Type: text/xml\r\n", doc);
+      return reply_head(fd, "204 No Content", "", -1);
+   }
+   if(IS("list-5000")) {
+      listing_of(text, 5000);
+      return reply_body(fd, "207 Multi-Status", "Content-Type: text/xml\r\n", text, text.length());
+   }
+
+   // HTML listings
+   if(IS("html-anchor-at-end")) {
+      // "</a>" ends at byte 1000, which is where the parser takes its first
+      // slice to, and a space follows.
+      text.set("<a href=\"x\">");
+      fill(big, 'i', 1000 - 4 - text.length());
+      text.append(big).append("</a> \n<a href=\"y\">y</a>\n");
+      return reply_body(fd, "200 OK", "Content-Type: text/html\r\n", text, text.length());
+   }
+   if(IS("html-odd-links")) {
+      static const char page[] =
+         "<html><a href=\"\">empty</a>\n<a href=''></a>\n<a href=\"&amp;\">a</a>\n"
+         "<a href=\"f\">f</a> -rw-r--r--   1 u g 5 Jan  1\n"
+         "<a href=\"l\">l -> t</a>lrwxrwxrwx 1 u g 1 Jan  1  2020\n</html>\n";
+      return reply_text(fd, "200 OK", "Content-Type: text/html\r\n", page);
+   }
+
+   // what a valid server may send
+   if(IS("chunked")) {
+      put(fd, CHUNKED) && put_chunk(fd, "hello ", 6) && put_chunk(fd, "from the ", 9) && put_chunk(fd, "mock\n", 5)
+         && put(fd, "0\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-digits")) {
+      fill(big, 'd', 0xABCDE);
+      put(fd, CHUNKED) && put_chunk(fd, big, big.length(), "%zX\r\n")
+         && put_chunk(fd, big, big.length(), "%016zx\r\n") && put(fd, "0\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-padded")) {
+      put(fd, CHUNKED) && put_chunk(fd, "hello ", 6, "%zx   \r\n") && put_chunk(fd, "from the ", 9, "%zx\t\r\n")
+         && put_chunk(fd, "mock\n", 5, "%zx\n") && put(fd, "0  \r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-extension")) {
+      put(fd, CHUNKED) && put_chunk(fd, "hello ", 6, "%zx;name=value\r\n")
+         && put_chunk(fd, "from the ", 9, "%zx ; q=\"a;b\"\r\n") && put_chunk(fd, "mock\n", 5, "%zx;\r\n")
+         && put(fd, "0;last\r\n\r\n");
+      return false;
+   }
+   if(IS("chunk-trailer")) {
+      put(fd, CHUNKED) && put_chunk(fd, "hello from the mock\n", 20)
+         && put(fd, "0\r\nX-Trailer: one\r\nX-Other: two\r\n\r\n");
+      return false;
+   }
+   if(IS("keep-alive")) {
+      text.setf("connection %d request %d", connection, request);
+      return put(fd, CHUNKED) && put_chunk(fd, text, text.length()) && put(fd, "0\r\n\r\n");
+   }
+   if(IS("chunked-gzip") || IS("chunked-gzip-large")) {
+      const Gzip z("head", 4, IS("chunked-gzip") ? 10 : BIG_ZS);
+      put(fd, CHUNKED_GZIP) && put_chunk(fd, z.get(), z.length()) && put(fd, "0\r\n\r\n");
+      return false;
+   }
+   if(IS("gzip-length") || IS("gzip-length-large")) {
+      const Gzip z("head", 4, IS("gzip-length") ? 10 : BIG_ZS);
+      return reply_body(fd, "200 OK", "Content-Encoding: gzip\r\n", z.get(), z.length());
+   }
+   if(IS("gzip-close-large")) {
+      const Gzip z("head", 4, BIG_ZS);
+      reply_head(fd, "200 OK", "Connection: close\r\nContent-Encoding: gzip\r\n", -1)
+         && write_all(fd, z.get(), z.length());
+      return false;
+   }
+   if(IS("gzip-split")) {
+      plain_text(text, 3000);
+      const Gzip z(text, text.length());
+      const size_t half = z.length() / 2;
+      xstring size;
+      size.setf("%zx\r\n", z.length());
+      put(fd, CHUNKED_GZIP) && put(fd, size) && write_all(fd, z.get(), half);
+      usleep(100000);
+      write_all(fd, z.get() + half, z.length() - half) && put(fd, "\r\n0\r\n\r\n");
+      return false;
+   }
+   if(IS("long-headers")) {
+      if(request > 1) {
+         // the cookie comes back
+         text.set(strstr(sent, "Cookie: c=vvv") ? "cookie" : "no cookie");
+         return reply_body(fd, "200 OK", "", text, text.length());
+      }
+      xstring fields, value;
+      fill(value, 'v', 32 << 10);
+      fields.vset("Set-Cookie: c=", value.get(), "; path=/; domain=127.0.0.1\r\n", (const char *)0);
+      for(int i = 0; i < 200; i++)
+         fields.appendf("X-Mock-%d: some value\r\n", i);
+      return reply_text(fd, "200 OK", fields, "first");
+   }
+   if(IS("post-redirect"))
+      return reply_text(fd, "302 Found", "Location: other\r\n", "");
+   if(IS("error-text"))
+      return reply_text(fd, "403 Forbidden", "Content-Type: text/html\r\n", "<p>not for you</p>\nnor for me\n");
+#undef IS
+   return false;
+}
+
+static void serve_reply(int fd, const char *mode)
+{
+   static int connections;
+   connections++;
+   xstring line, method, sent;
+   for(int request = 1;; request++) {
+      if(!net_line(fd, line))
+         return;
+      const char *space = strchr(line, ' ');
+      method.nset(line, space ? static_cast<int>(space - line.get()) : static_cast<int>(line.length()));
+      long long body = 0, from = -1;
+      sent.set("");
+      // net_line() keeps only the start of a long line
+      do {
+         if(!net_line(fd, line))
+            return;
+         sent.append(line).append('\n');
+         if(!strncasecmp(line, "Content-Length: ", 16))
+            body = atoll(line.get() + 16);
+         if(!strncasecmp(line, "Range: bytes=", 13))
+            from = atoll(line.get() + 13);
+      } while(line.length() > 0);
+      char c;
+      while(body-- > 0)
+         if(!read_all(fd, &c, 1))
+            return;
+      if(note_fd >= 0) {
+         xstring note;
+         note.vset(method.get(), "\n", (const char *)0);
+         write_all(note_fd, note, note.length());
+      }
+      // the answer to CONNECT needs no method of its own
+      if(!http_reply(fd, mode, method, sent, from, connections, request))
+         return;
+   }
+}
+
+// The client side.
+
+// Leaves bytes which no server sends all over the free memory: a reply which
+// shows any of them was not made of what the server sent.
+static void mark_free_memory()
+{
+   static void *blocks[400];
+   const int n = sizeof(blocks) / sizeof(*blocks);
+   for(int i = 0; i < n; i++) {
+      const size_t size = 2048 + (i % 30) * 4096;
+      char *p = static_cast<char *>(malloc(size));
+      for(size_t j = 0; j + 8 <= size; j += 8)
+         memcpy(p + j, "NOT-SENT", 8);
+      blocks[i] = p;
+   }
+   heap_fence = malloc(64);
+   for(int i = 0; i < n; i++)
+      free(blocks[i]);
+}
+
+struct HttpServer {
+   int port;
+   int notes;   // the methods of the requests, a line each
+};
+
+static HttpServer reply_server(const char *mode)
+{
+   int fds[2];
+   if(pipe(fds) != 0) {
+      perror("pipe");
+      _exit(3);
+   }
+   fcntl(fds[0], F_SETFL, O_NONBLOCK);
+   note_fd = fds[1];
+   const HttpServer server = { start_server("reply", mode), fds[0] };
+   close(fds[1]);
+   note_fd = -1;
+   return server;
+}
+
+static void requests_of(const HttpServer &server, xstring &notes)
+{
+   char buf[1024];
+   notes.set("");
+   ssize_t n;
+   while((n = read(server.notes, buf, sizeof(buf))) > 0)
+      notes.append(buf, static_cast<size_t>(n));
+}
+
+static void read_from(FileAccess *fa, const char *file, off_t pos, Result &r, double seconds = 8)
+{
+   r.code = TIMED_OUT;
+   r.err.set("");
+   r.data.set("");
+   fa->Open(file, FA::RETRIEVE, pos);
+   Buffer buf;
+   const double deadline = now() + seconds;
+   while(now() < deadline) {
+      step();
+      const int res = fa->Read(&buf, 0x10000);
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         continue;
+      }
+      if(res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      if(res < 0)
+         r.err.set(fa->StrError(res));
+      break;
+   }
+   const char *b;
+   int len;
+   buf.Get(&b, &len);
+   if(len > 0)
+      r.data.nset(b, len);
+}
+
+static void http_fetch(const char *mode, Result &r, off_t pos = 0, double seconds = 8)
+{
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   read_from(fa.get_non_const(), "f", pos, r, seconds);
+   fa->Close();
+}
+
+static void tell(const Result &r)
+{
+   fprintf(stderr, "  %s: code %d, error \"%.200s\", %d bytes of data, \"%.60s\"\n", case_name, r.code,
+           r.err.get(), static_cast<int>(r.data.length()), r.data.get());
+}
+
+static void http_refused(const char *mode, const char *what, off_t pos = 0)
+{
+   Result r;
+   http_fetch(mode, r, pos);
+   check_refused(r, what);
+   CHECK(r.data.length() == 0);
+   if(failures)
+      tell(r);
+}
+
+static void http_gives(const char *mode, const char *data, off_t pos = 0)
+{
+   Result r;
+   http_fetch(mode, r, pos);
+   CHECK(r.code == 0);
+   CHECK(r.data.eq(data));
+   if(failures)
+      tell(r);
+}
+
+static void http_chunk_negative() { http_refused("chunk-negative", CHUNKS); }
+static void http_chunk_sign() { http_refused("chunk-sign", CHUNKS); }
+static void http_chunk_space() { http_refused("chunk-space", CHUNKS); }
+static void http_chunk_0x() { http_refused("chunk-0x", CHUNKS); }
+static void http_chunk_17_digits() { http_refused("chunk-17-digits", CHUNKS); }
+static void http_chunk_empty() { http_refused("chunk-empty", CHUNKS); }
+static void http_chunk_junk() { http_refused("chunk-junk", CHUNKS); }
+static void http_chunk_top_bit() { http_refused("chunk-top-bit", CHUNKS); }
+static void http_chunk_line_endless() { http_refused("chunk-line-endless", CHUNKS); }
+
+// No byte which the server did not send reaches the reader.
+static void chunk_negative_gzip(const char *mode)
+{
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   mark_free_memory();
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.data.length() == 0 || r.data.eq("PROBE\n"));
+   if(failures) {
+      int marks = 0;
+      for(size_t i = 0; i + 8 <= r.data.length(); i++)
+         marks += !memcmp(r.data.get() + i, "NOT-SENT", 8);
+      fprintf(stderr, "  %d bytes for 6 sent, %d times the mark of the free memory\n",
+              static_cast<int>(r.data.length()), marks);
+      tell(r);
+   }
+   check_refused(r, CHUNKS);
+}
+
+static void http_chunk_negative_gzip() { chunk_negative_gzip("chunk-negative-gzip"); }
+static void http_chunk_negative_gzip_short() { chunk_negative_gzip("chunk-negative-gzip-short"); }
+
+static void http_header_line_endless() { http_refused("header-line-endless", LONG_LINE); }
+static void http_header_line_long() { http_refused("header-line-long", LONG_LINE); }
+static void http_header_endless() { http_refused("header-endless", HEADER_TOO_LONG); }
+static void http_continue_endless() { http_refused("continue-endless", HEADER_TOO_LONG); }
+static void http_location_long_scheme() { http_refused("location-long-scheme", LONG_LINE); }
+
+static void http_trailer_endless()
+{
+   Result r;
+   http_fetch("trailer-endless", r);
+   check_refused(r, HEADER_TOO_LONG);
+   CHECK(r.data.eq("hello"));
+}
+
+// A line of 12 MB without an end is given up early.
+static void http_header_line_12m()
+{
+   const double start = now();
+   Result r;
+   http_fetch("header-line-12m", r, 0, 40);
+   const double spent = now() - start;
+   check_refused(r, LONG_LINE);
+   CHECK(spent < 20);
+   fprintf(stderr, "  %s: %.1f s\n", case_name, spent);
+}
+
+#if USE_SSL
+// The reply to CONNECT goes through the same check.
+static void http_tunnel_header_endless()
+{
+   const HttpServer server = reply_server("tunnel-endless");
+   xstring proxy;
+   proxy.setf("http://127.0.0.1:%d", server.port);
+   ResMgr::Set("https:proxy", 0, proxy);
+   SMTaskRef<FileAccess> fa(FileAccess::New("https", "example.invalid"));
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   check_refused(r, HEADER_TOO_LONG);
+}
+#endif
+
+static void http_length_negative() { http_refused("length-negative", BAD_FORMAT); }
+static void http_length_overflow() { http_refused("length-overflow", BAD_FORMAT); }
+static void http_range_ahead() { http_refused("range-ahead", BAD_FORMAT, 10); }
+static void http_range_reversed() { http_refused("range-reversed", BAD_FORMAT, 10); }
+static void http_range_negative() { http_refused("range-negative", BAD_FORMAT, 10); }
+static void http_range_overflow() { http_refused("range-overflow", BAD_FORMAT, 10); }
+static void http_range_size_negative() { http_refused("range-size-negative", BAD_FORMAT, 10); }
+
+static void http_length_32bit() { http_gives("length-32bit", "01234567890123456789"); }
+static void http_range_resume() { http_gives("range-resume", "klmnopqrst", 10); }
+static void http_range_behind() { http_gives("range-behind", "klmnopqrst", 10); }
+
+static void http_chunked() { http_gives("chunked", "hello from the mock\n"); }
+static void http_chunk_padded() { http_gives("chunk-padded", "hello from the mock\n"); }
+static void http_chunk_extension() { http_gives("chunk-extension", "hello from the mock\n"); }
+static void http_chunk_trailer() { http_gives("chunk-trailer", "hello from the mock\n"); }
+
+static void http_chunk_digits()
+{
+   Result r;
+   http_fetch("chunk-digits", r);
+   xstring all;
+   fill(all, 'd', 2 * 0xABCDE);
+   CHECK(r.code == 0 && r.data.eq(all));
+}
+
+static void http_keep_alive()
+{
+   const HttpServer server = reply_server("keep-alive");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.code == 0 && r.data.eq("connection 1 request 1"));
+   fa->Close();
+   read_from(fa.get_non_const(), "g", 0, r);
+   CHECK(r.code == 0 && r.data.eq("connection 1 request 2"));
+   if(failures)
+      tell(r);
+}
+
+// "head", then 258 times `zs` bytes and one more.
+static void check_inflated(const char *mode, int zs)
+{
+   Result r;
+   http_fetch(mode, r, 0, 30);
+   const size_t size = 4 + 1 + zs * 258u;
+   CHECK(r.code == 0);
+   CHECK(r.data.length() == size);
+   size_t wrong = 0;
+   for(size_t i = 4; i < r.data.length(); i++)
+      wrong += (r.data[i] != 'z');
+   CHECK(wrong == 0 && r.data.begins_with("head"));
+   if(failures)
+      tell(r);
+}
+
+static void http_chunked_gzip() { check_inflated("chunked-gzip", 10); }
+static void http_chunked_gzip_large() { check_inflated("chunked-gzip-large", BIG_ZS); }
+static void http_gzip_length() { check_inflated("gzip-length", 10); }
+static void http_gzip_length_large() { check_inflated("gzip-length-large", BIG_ZS); }
+static void http_gzip_close_large() { check_inflated("gzip-close-large", BIG_ZS); }
+
+static void http_gzip_split()
+{
+   xstring text;
+   plain_text(text, 3000);
+   Result r;
+   http_fetch("gzip-split", r);
+   CHECK(r.code == 0 && r.data.eq(text));
+   if(failures)
+      tell(r);
+}
+
+static void http_long_headers()
+{
+   ResMgr::Set("http:set-cookies", 0, "yes");
+   const HttpServer server = reply_server("long-headers");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.code == 0 && r.data.eq("first"));
+   fa->Close();
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.code == 0 && r.data.eq("cookie"));
+   if(failures)
+      tell(r);
+}
+
+// The target of a redirected POST is made from the command and the Location.
+static void http_post_redirect()
+{
+   const HttpServer server = reply_server("post-redirect");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->Open("POST dir/form a=b", FA::QUOTE_CMD);
+   Result r;
+   const double deadline = now() + 8;
+   Buffer buf;
+   while(now() < deadline) {
+      step();
+      const int res = fa->Read(&buf, 0x10000);
+      if(res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      break;
+   }
+   CHECK(r.code == FA::FILE_MOVED);
+   const char *to = fa->GetNewLocation();
+   xstring expected;
+   expected.setf("http://u@127.0.0.1:%d/dir/other", server.port);
+   CHECK(to && expected.eq(to));
+   if(failures)
+      fprintf(stderr, "  %s: code %d, to \"%.200s\"\n", case_name, r.code, to ? to : "(none)");
+}
+
+static void http_error_text()
+{
+   Result r;
+   http_fetch("error-text", r);
+   CHECK(r.code == FA::NO_ACCESS && strstr(r.err, "403") != 0);
+}
+
+// A challenge with something missing: the reply is reported as it is.
+static void http_challenge(const char *mode)
+{
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+   CHECK(strstr(r.err, "401") != 0);
+   // and it is not asked again and again
+   xstring notes;
+   requests_of(server, notes);
+   CHECK(notes.length() <= 2 * sizeof("GET"));
+   if(failures)
+      tell(r);
+}
+
+static void http_challenge_empty() { http_challenge("challenge-empty"); }
+static void http_challenge_scheme_only() { http_challenge("challenge-scheme-only"); }
+static void http_challenge_no_params() { http_challenge("challenge-no-params"); }
+static void http_challenge_empty_values() { http_challenge("challenge-empty-values"); }
+static void http_challenge_qop_unusable() { http_challenge("challenge-qop-unusable"); }
+static void http_challenge_qop_list() { http_gives("challenge-qop-list", "in"); }
+
+// A removal of an empty directory is asked about with PROPFIND.
+static void http_rmdir(const char *mode, bool removed)
+{
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->Open("dir", FA::REMOVE_DIR);
+   Result r;
+   finish(fa.get_non_const(), r);
+   xstring notes;
+   requests_of(server, notes);
+   CHECK(notes.begins_with("PROPFIND\n"));
+   CHECK(removed ? r.code == 0 : r.code < 0 && r.code != TIMED_OUT);
+   CHECK((strstr(notes, "DELETE") != 0) == removed);
+   if(failures)
+      fprintf(stderr, "  %s: code %d, error \"%.200s\", requests \"%.100s\"\n", case_name, r.code, r.err.get(),
+              notes.get());
+}
+
+static void http_rmdir_empty() { http_rmdir("rmdir-empty", true); }
+static void http_rmdir_nameless() { http_rmdir("rmdir-nameless", false); }
+static void http_rmdir_wrapped() { http_rmdir("rmdir-wrapped", false); }
+static void http_rmdir_after() { http_rmdir("rmdir-after", false); }
+static void http_rmdir_nested() { http_rmdir("rmdir-nested", false); }
+
+static FileSet *http_list(const char *mode, Result &r)
+{
+   ResMgr::Set("http:use-propfind", 0, "yes");
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   FileSet *set = list(fa.get_non_const(), r);
+   CHECK(r.code == 0 && set != 0);
+   if(!set)
+      fprintf(stderr, "  %s: code %d, error \"%.200s\"\n", case_name, r.code, r.err.get());
+   return set;
+}
+
+// The entry `name` of `set` is a file of `size` bytes.
+static void check_file(const FileSet *set, const char *name, long long size)
+{
+   const FileInfo *fi = set ? set->FindByName(name) : 0;
+   CHECK(fi != 0);
+   if(!fi)
+      return;
+   CHECK(fi->Has(fi->TYPE) && fi->filetype == fi->NORMAL);
+   CHECK(fi->Has(fi->SIZE) && fi->size == size);
+   CHECK(!fi->Has(fi->USER));
+}
+
+static void http_list_entry(const char *mode, const char *name, long long size)
+{
+   Result r;
+   Ref<FileSet> set(http_list(mode, r));
+   check_file(set.get(), name, size);
+   CHECK(set && set->count() == 1);
+}
+
+static void http_list_nameless() { http_list_entry("list-nameless", "a", 7); }
+static void http_list_after() { http_list_entry("list-after", "f", 5); }
+static void http_list_nested() { http_list_entry("list-nested", "a", 5); }
+static void http_list_no_path() { http_list_entry("list-no-path", "a", 7); }
+
+static void http_list_wrapped()
+{
+   Result r;
+   Ref<FileSet> set(http_list("list-wrapped", r));
+   const FileInfo *fi = set ? set->FindByName("a") : 0;
+   CHECK(fi != 0);
+   CHECK(fi && !fi->Has(fi->USER));
+}
+
+static void http_list_5000()
+{
+   Result r;
+   Ref<FileSet> set(http_list("list-5000", r));
+   CHECK(set && set->count() >= 5000);
+   check_file(set.get(), "file-04999", 4999);
+}
+
+static void http_html_anchor_at_end()
+{
+   Result r;
+   const HttpServer server = reply_server("html-anchor-at-end");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Ref<FileSet> set(list(fa.get_non_const(), r));
+   CHECK(r.code == 0 && set);
+   CHECK(set && set->FindByName("x") && set->FindByName("y"));
+}
+
+static void http_html_odd_links()
+{
+   Result r;
+   const HttpServer server = reply_server("html-odd-links");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Ref<FileSet> set(list(fa.get_non_const(), r));
+   CHECK(r.code == 0 && set);
+   CHECK(set && set->FindByName("f"));
+   const FileInfo *link = set ? set->FindByName("l") : 0;
+   CHECK(link && link->Has(link->SYMLINK_DEF) && !xstrcmp(link->symlink, "t"));
+}
+
+// ---------------------------------------------------------------------------
+// The PROPFIND parser and the dates, called directly
+// ---------------------------------------------------------------------------
+
+#ifndef WITH_MODULES
+static FileSet *parse_doc(const char *doc)
+{
+   return HttpListInfo::ParseProps(doc, static_cast<int>(strlen(doc)), "/dir");
+}
+
+#define ASK(f, doc) HttpListInfo::f(doc, static_cast<int>(strlen(doc)), "/dir/")
+
+// What a document says which cannot be told apart is not acted on.
+static void check_doubtful(const char *doc)
+{
+   CHECK(ASK(ParseEmptiness, doc) == HttpListInfo::EMPTINESS_UNKNOWN);
+   CHECK(ASK(ParseKind, doc) == HttpListInfo::KIND_UNKNOWN);
+}
+
+static void propfind_nameless_first()
+{
+   Ref<FileSet> set(parse_doc(DOC_NAMELESS));
+   check_file(set.get(), "a", 7);
+   CHECK(set && set->count() == 1);
+   check_doubtful(DOC_NAMELESS);
+}
+
+static void propfind_wrapped_response()
+{
+   Ref<FileSet> set(parse_doc(DOC_WRAPPED));
+   const FileInfo *fi = set ? set->FindByName("a") : 0;
+   CHECK(fi && !fi->Has(fi->USER));
+   check_doubtful(DOC_WRAPPED);
+}
+
+static void propfind_properties_outside()
+{
+   Ref<FileSet> set(parse_doc(DOC_AFTER));
+   check_file(set.get(), "f", 5);
+   const FileInfo *fi = set ? set->FindByName("f") : 0;
+   CHECK(fi && !fi->Has(fi->DATE));
+}
+
+static void propfind_nested_response()
+{
+   Ref<FileSet> set(parse_doc(DOC_NESTED));
+   check_file(set.get(), "a", 5);
+   CHECK(set && set->count() == 1);
+   check_doubtful(DOC_NESTED);
+}
+
+static void propfind_href_without_path()
+{
+   static const char doc[] = XML_HEAD "<response><href>ftp://h</href></response>" XML_DIR_SELF XML_TAIL;
+   Ref<FileSet> set(parse_doc(doc));
+   CHECK(set && set->count() == 1);
+   check_doubtful(doc);
+}
+
+// A status which holds elements cannot be read.
+static void propfind_status_with_element()
+{
+   static const char doc[] = XML_HEAD "<response><href>/dir/</href>" XML_COLL
+      "<status><x>HTTP/1.1 404 Not Found</x></status></response>" XML_TAIL;
+   check_doubtful(doc);
+   static const char propstat[] = XML_HEAD "<response><href>/dir/</href><propstat><prop><resourcetype/></prop>"
+      "<status><x>HTTP/1.1 200 OK</x></status></propstat></response>" XML_TAIL;
+   CHECK(ASK(ParseKind, propstat) == HttpListInfo::KIND_UNKNOWN);
+}
+
+static void propfind_long_name()
+{
+   xstring doc, name;
+   fill(name, 'n', NAME_LIMIT + 1);
+   doc.vset(XML_HEAD XML_DIR_SELF "<response><href>/dir/", name.get(), "</href></response>"
+            "<response><href>/dir/a</href></response>" XML_TAIL, (const char *)0);
+   Ref<FileSet> set(parse_doc(doc));
+   CHECK(set && set->FindByName("a") && !set->FindByName(name));
+   CHECK(set && set->HasRejectedLines());
+   CHECK(ASK(ParseEmptiness, doc) == HttpListInfo::DIR_NOT_EMPTY);
+}
+
+static void propfind_negative_length()
+{
+   static const char doc[] = XML_HEAD "<response><href>/dir/f</href>" XML_FILE("-5") "</response>" XML_TAIL;
+   Ref<FileSet> set(parse_doc(doc));
+   const FileInfo *fi = set ? set->FindByName("f") : 0;
+   CHECK(fi && !fi->Has(fi->SIZE));
+}
+
+static void propfind_answers()
+{
+   static const char empty[] = XML_HEAD XML_DIR_SELF XML_TAIL;
+   static const char full[] = XML_HEAD XML_DIR_SELF "<response><href>/dir/a</href></response>" XML_TAIL;
+   static const char file[] = XML_HEAD "<response><href>/dir</href>" XML_FILE("5") "</response>" XML_TAIL;
+   CHECK(ASK(ParseEmptiness, empty) == HttpListInfo::DIR_EMPTY);
+   CHECK(ASK(ParseEmptiness, full) == HttpListInfo::DIR_NOT_EMPTY);
+   CHECK(ASK(ParseKind, empty) == HttpListInfo::COLLECTION);
+   CHECK(HttpListInfo::ParseKind(file, sizeof(file) - 1, "/dir") == HttpListInfo::NO_COLLECTION);
+}
+
+// A date outside the years 1 to 9999 is no date.
+static void date_years()
+{
+   CHECK(Http::atotm("Thu, 29 Jan 1998 22:12:57 GMT") != Http::ATOTM_ERROR);
+   CHECK(Http::atotm("Fri, 31 Dec 9999 23:59:59 GMT") != Http::ATOTM_ERROR);
+   CHECK(Http::atotm("Thu, 29 Jan 0000 22:12:57 GMT") == Http::ATOTM_ERROR);
+   static const char page[] = "<a href=\"f\">f</a> 5 29-Jan-123456789\n<a href=\"g\">g</a> 5 29-Jan-1998\n";
+   const HttpServer server = reply_server("chunked");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Ref<FileSet> set(fa->ParseLongList(page, sizeof(page) - 1));
+   const FileInfo *f = set ? set->FindByName("f") : 0;
+   const FileInfo *g = set ? set->FindByName("g") : 0;
+   CHECK(f && !f->Has(f->DATE));
+   CHECK(g && g->Has(g->DATE));
+}
+#endif // !WITH_MODULES
+
+// An upload of a file with such a date sends none.
+static void date_far_upload()
+{
+   const HttpServer server = reply_server("chunked");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->SetSize(1);
+   fa->SetDate(static_cast<time_t>(0x0FFFFFFFFFFFFFFFLL));   // no year holds it
+   fa->Open("f", FA::STORE);
+   const double deadline = now() + 8;
+   xstring notes;
+   notes.set("");
+   while(now() < deadline && !strstr(notes, "PUT")) {
+      step();
+      fa->Write("x", 1);
+      requests_of(server, notes);
+   }
+   CHECK(strstr(notes, "PUT") != 0);
+}
+
 struct Case {
    const char *name;
    void (*run)();
@@ -2494,6 +3522,35 @@ struct Case {
 
 static const Case cases[] = {
 #define CASE(f) { #f, f }
+   // HTTP replies which are refused or survived
+   CASE(http_chunk_negative_gzip), CASE(http_chunk_negative_gzip_short), CASE(http_chunk_negative), CASE(http_chunk_sign), CASE(http_chunk_space),
+   CASE(http_chunk_0x), CASE(http_chunk_17_digits), CASE(http_chunk_empty), CASE(http_chunk_junk),
+   CASE(http_chunk_top_bit), CASE(http_chunk_line_endless),
+   CASE(http_header_line_endless), CASE(http_header_line_long), CASE(http_header_endless),
+   CASE(http_continue_endless), CASE(http_trailer_endless), CASE(http_location_long_scheme),
+   CASE(http_header_line_12m),
+#if USE_SSL
+   CASE(http_tunnel_header_endless),
+#endif
+   CASE(http_length_negative), CASE(http_length_overflow), CASE(http_range_ahead), CASE(http_range_reversed),
+   CASE(http_range_negative), CASE(http_range_overflow), CASE(http_range_size_negative),
+   CASE(http_challenge_empty), CASE(http_challenge_scheme_only), CASE(http_challenge_no_params),
+   CASE(http_challenge_empty_values), CASE(http_challenge_qop_unusable),
+   CASE(http_rmdir_nameless), CASE(http_rmdir_wrapped), CASE(http_rmdir_after), CASE(http_rmdir_nested),
+   CASE(http_list_nameless), CASE(http_list_wrapped), CASE(http_list_after), CASE(http_list_nested),
+   CASE(http_list_no_path), CASE(http_html_anchor_at_end), CASE(http_html_odd_links),
+   CASE(date_far_upload),
+#ifndef WITH_MODULES
+   CASE(propfind_nameless_first), CASE(propfind_wrapped_response), CASE(propfind_properties_outside),
+   CASE(propfind_nested_response), CASE(propfind_href_without_path), CASE(propfind_status_with_element),
+   CASE(propfind_long_name), CASE(propfind_negative_length), CASE(propfind_answers), CASE(date_years),
+#endif
+   // what a valid HTTP server may send
+   CASE(http_chunked), CASE(http_chunk_digits), CASE(http_chunk_padded), CASE(http_chunk_extension),
+   CASE(http_chunk_trailer), CASE(http_keep_alive), CASE(http_chunked_gzip), CASE(http_chunked_gzip_large),
+   CASE(http_gzip_length), CASE(http_gzip_length_large), CASE(http_gzip_close_large), CASE(http_gzip_split),
+   CASE(http_length_32bit), CASE(http_range_resume), CASE(http_range_behind), CASE(http_long_headers),
+   CASE(http_post_redirect), CASE(http_error_text), CASE(http_challenge_qop_list), CASE(http_rmdir_empty), CASE(http_list_5000),
    CASE(sftp_length_mismatch), CASE(sftp_length_huge), CASE(sftp_length_negative), CASE(sftp_string_length),
    CASE(sftp_handle_length), CASE(sftp_version_short), CASE(sftp_ace_count), CASE(sftp_extended_count),
    CASE(sftp_data_too_long), CASE(sftp_attrs_for_open), CASE(sftp_data_for_readdir), CASE(sftp_name_for_read),

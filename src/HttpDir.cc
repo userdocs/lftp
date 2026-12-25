@@ -179,7 +179,7 @@ static void decode_amps(xstring& s)
    };
    const struct pair *scan;
 
-   for(const char *a=s; a; a=strchr(a,'&'))
+   for(const char *a=s; a && *a; a=strchr(a,'&'))
    {
       for(scan=table; scan->ch; scan++)
       {
@@ -395,8 +395,8 @@ static bool try_apache_unixlike(file_info &info,const char *buf,
 
    // Apache Unix-like listing (from apache proxy):
    //   Perms Nlnk user [group] size Mon DD (YYYY or hh:mm)
-   char year_or_time[6];
-   int consumed;
+   char year_or_time[6]="";
+   int consumed=-1;	 // set only when the whole line matched
 
    int n=sscanf(buf,"%11s %d %31s %31s %lld %3s %2d %5s%n",info.perms,&info.nlink,
 	       info.user,info.group,&info.size,info.month_name,&info.day,
@@ -407,7 +407,7 @@ static bool try_apache_unixlike(file_info &info,const char *buf,
       n=sscanf(buf,"%11s %d %31s %lld %3s %2d %5s%n",info.perms,&info.nlink,
 	    info.user,&info.size,info.month_name,&info.day,year_or_time,&consumed);
    }
-   if(n>=7 && -1!=parse_perms(info.perms+1)
+   if(n>=7 && consumed>=0 && -1!=parse_perms(info.perms+1)
    && -1!=(info.month=parse_month(info.month_name))
    && -1!=parse_year_or_time(year_or_time,&info.year,&info.hour,&info.minute))
    {
@@ -417,12 +417,15 @@ static bool try_apache_unixlike(file_info &info,const char *buf,
       else if(info.perms[0]=='l')
       {
 	 info.is_sym_link=true;
-	 char *str=string_alloca(more1-more);
-	 memcpy(str,more+1,more1-more-4);
-	 str[more1-more-4]=0;
-	 str=strstr(str," -> ");
-	 if(str)
-	    info.sym_link.set(str+4);
+	 const long anchor_len=more1-more-4;
+	 if(anchor_len>0)
+	 {
+	    xstring anchor;
+	    anchor.nset(more+1,anchor_len);
+	    const char *arrow=strstr(anchor," -> ");
+	    if(arrow)
+	       info.sym_link.set(arrow+4);
+	 }
       }
       info_string.nset(buf,consumed);
       debug("apache ftp over http proxy listing matched");
@@ -457,7 +460,8 @@ static bool try_roxen(file_info &info,const char *str)
 	 size_mod_i=1024*1024*1024;
       if(size_mod_i)
       {
-	 const char *old_size_str=alloca_strdup(info.size_str);
+	 char old_size_str[sizeof(info.size_str)];
+	 strcpy(old_size_str,info.size_str);
 	 snprintf(info.size_str,sizeof(info.size_str),"%s%s",old_size_str,size_mod);
 	 debug("Roxen web server listing matched");
 	 return true;
@@ -515,8 +519,8 @@ static bool try_wwwoffle_ftp(file_info &info,const char *buf,
    info.clear();
 
    //   Perms Nlnk user [group] size Mon DD (YYYY or hh:mm)
-   char year_or_time[6];
-   int consumed;
+   char year_or_time[6]="";
+   int consumed=-1;	 // set only when the whole line matched
 
    int n=sscanf(buf,"%11s %d %31s %31s %lld %3s %2d %5s%n",info.perms,&info.nlink,
 	       info.user,info.group,&info.size,info.month_name,&info.day,
@@ -527,7 +531,7 @@ static bool try_wwwoffle_ftp(file_info &info,const char *buf,
       n=sscanf(buf,"%11s %d %31s %lld %3s %2d %5s%n",info.perms,&info.nlink,
 	    info.user,&info.size,info.month_name,&info.day,year_or_time,&consumed);
    }
-   if(n>=7 && -1!=parse_perms(info.perms+1)
+   if(n>=7 && consumed>=0 && -1!=parse_perms(info.perms+1)
    && -1!=(info.month=parse_month(info.month_name))
    && -1!=parse_year_or_time(year_or_time,&info.year,&info.hour,&info.minute))
    {
@@ -907,7 +911,8 @@ parse_url_again:
       const char *p_path_c=prefix->path;
       if(p_path_c==0)
 	 p_path_c="~";
-      char *p_path=alloca_strdup(p_path_c);
+      xstring p_path_buf(p_path_c);
+      char *p_path=p_path_buf.get_non_const();
       int p_len=strlen(p_path);
       if(p_len>1 && p_path[p_len-1]=='/')
 	 p_path[--p_len]=0;
@@ -973,7 +978,7 @@ parse_url_again:
    {
       const char *more1;
       xstring str, str_with_tags;
-      char  *str2;
+      xstring str2;
       xstring line_add;
       xstring info_string;
       int type;
@@ -1016,7 +1021,8 @@ parse_url_again:
 	 more1=more1+2+(more-less);
 	 goto find_a_end;
       }
-      if(more1[1]==' ')
+      // `eol' can be the end of the data: nothing is read from there on
+      if(more1+1<eol && more1[1]==' ')
 	 more1++;
       while(more1+1+2<eol && more1[1]=='.' && more1[2]==' ')
 	 more1+=2;
@@ -1050,9 +1056,7 @@ parse_url_again:
 	 goto got_info;
       }
       // wwwoffle
-      str2=string_alloca(less-buf+1);
-      memcpy(str2,buf,less-buf);
-      str2[less-buf]=0;
+      str2.nset(buf,less-buf);
       if(try_wwwoffle_ftp(info,str2,str,info_string)
       && info.validate())
       {
@@ -1077,7 +1081,7 @@ parse_url_again:
 	 if(info.year==-1)
 	    info.year=guess_year(info.month,info.day,info.hour,info.minute);
       }
-      if(info.year!=-1 && info.month!=-1 && info.day!=-1)
+      if(info.year>=1 && info.year<=9999 && info.month!=-1 && info.day!=-1)
       {
 	 struct tm tm;
 	 memset(&tm,0,sizeof(tm));
@@ -1098,7 +1102,10 @@ parse_url_again:
 	       info.date_prec=0;
 	    }
 	 }
-	 info.date=mktime_from_utc(&tm);
+	 // the month of some listings is a number of any size
+	 const time_t t=mktime_from_utc(&tm);
+	 if(Http::IsDate(t))
+	    info.date=t;
       }
       if(info.size==-1)
       {
@@ -1211,7 +1218,7 @@ info_done:
 	 fi->SetUser(info.user);
       if(info.group[0])
 	 fi->SetGroup(info.group);
-      if(info.size!=-1)
+      if(info.size>=0)
 	 fi->SetSize(info.size);
       if(info.perms[0])
       {
