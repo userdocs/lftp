@@ -47,6 +47,8 @@ struct xml_context
    bool is_collection;
    bool failed_status;
    int responses;	    // open DAV:response elements
+   bool split_name;	    // the current response: an element inside its href
+   bool unnamed_self;	    // the current response: the root, without a path
 
    // For the question whether base_dir is a collection: of the responses which
    // name it, of the current response and of the current propstat.
@@ -64,12 +66,17 @@ struct xml_context
    xml_context()
       : multistatus(false), self_count(0), other_count(0), unreadable_count(0),
 	self_is_collection(false), href_count(0), has_name(false), named_self(false),
-	is_collection(false), failed_status(false), responses(0), self_names_collection(false),
+	is_collection(false), failed_status(false), responses(0), split_name(false),
+	unnamed_self(false), self_names_collection(false),
 	self_type_told(false), self_type_doubted(false), self_has_slash(false),
 	names_collection(false), type_told(false), type_doubted(false),
 	has_slash(false), has_type(false), propstat_status(0) {}
 
    void count_response();
+   void leave_out();
+   bool root_listed() const {
+      return base_dir.length()==0 || base_dir.eq("~");
+   }
    void push(const char *);
    void pop();
    void process_chardata();
@@ -113,10 +120,23 @@ struct xml_context
    }
 };
 
+// An entry of the document is missing from the result: nothing is to be
+// deleted on the strength of it.
+void xml_context::leave_out()
+{
+   if(!fs)
+      fs=new FileSet;
+   fs->SetRejectedLines();
+}
+
 void xml_context::push(const char *s)
 {
    stack.append(s);
    log_tag();
+
+   // An element inside a name: only parts of the name could be read.
+   if(top(1).eq("DAV:href") && top(2).eq("DAV:response"))
+      split_name=true;
 
    if(stack.count()==1)
       multistatus=in("DAV:multistatus");
@@ -127,7 +147,10 @@ void xml_context::push(const char *s)
    if(responses>1)
    {
       if(in("DAV:response"))
+      {
 	 unreadable_count++;
+	 leave_out();
+      }
       chardata.truncate();
       return;
    }
@@ -145,11 +168,16 @@ void xml_context::push(const char *s)
       href_count=0;
       has_name=named_self=is_collection=failed_status=false;
       names_collection=type_told=type_doubted=has_slash=false;
+      split_name=unnamed_self=false;
       if(stack.count()!=2)
 	 unreadable_count++;
    }
    else if(in("DAV:href","DAV:response"))
+   {
       href_count++;
+      if(fi && fi->name)   // the entry of the first name is lost
+	 leave_out();
+   }
    else if(in("DAV:propstat","DAV:response"))
    {
       has_type=false;
@@ -220,12 +248,14 @@ void xml_context::pop()
    {
       responses--;
       count_response();
-      if(fi && fi->name)
+      if(fi && fi->name.length()>0 && !split_name)
       {
 	 if(!fs)
 	    fs=new FileSet;
 	 fs->AddListed(fi.borrow());
       }
+      else if(!unnamed_self)
+	 leave_out();
       fi=0;	 // what follows belongs to no entry
    }
    log_tag_end();
@@ -259,11 +289,18 @@ void xml_context::process_chardata()
    }
    else if(in("DAV:href","DAV:response"))
    {
+      if(split_name)
+	 return;
       ParsedURL u(chardata,true,true,false);
       xstring& s=u.path;
       // no path: "scheme://host" or "ftp://host/c:/x"
       if(!s)
+      {
+	 // "scheme://host" and nothing more is the root
+	 if(root_listed() && !chardata[url::path_index(chardata)])
+	    unnamed_self=true;
 	 return;
+      }
       bool is_directory=false;
       if(s.last_char()=='/')
       {
@@ -283,7 +320,9 @@ void xml_context::process_chardata()
       has_slash=is_directory;
       // the whole path: a child can have the name of its parent
       named_self=(s && base_dir.eq(s));
-      fi->SetName(base_dir.eq(s) && is_directory ? "." : basename_ptr(s));
+      const bool self=is_directory
+	 && (base_dir.eq(s) || (s.length()==0 && root_listed()));
+      fi->SetName(self ? "." : basename_ptr(s));
    }
    else if(in("DAV:getcontentlength"))
    {

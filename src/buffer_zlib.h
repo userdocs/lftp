@@ -35,6 +35,7 @@ public:
    ~DataInflator();
    void PutTranslated(Buffer *dst,const char *buf,int size);
    void ResetTranslation();
+   bool Finished() const { return z_err==Z_STREAM_END; }  // the stream has ended
 };
 
 class DataDeflator : public DataTranslator

@@ -172,6 +172,19 @@ class Http : public NetAccess
 
    bool no_ranges;
    bool seen_ranges_bytes;
+   // No Range is asked for this file again: its body is decoded, so a place in
+   // it is none of what a Range counts. The whole file comes and what is there
+   // already is skipped.
+   bool whole_file;
+   // What a Content-Range in bytes said of the body; range_first<0: none did.
+   // range_total is NO_SIZE when the server does not tell it.
+   off_t range_first,range_last,range_total;
+   off_t range_asked;	   // where the Range header of the request began; <0: none
+   const char *RangeError() const;
+   off_t length_told;	   // the Content-Length of this reply; <0: none
+   bool DecodesBody() const;
+   bool StreamCutShort() const;
+   void RefuseCutStream();
    bool entity_date_set;
    bool sending_proppatch;
 

@@ -366,7 +366,7 @@ static bool try_mini_proxy(file_info &info,const char *buf)
 
    char PM[3];
    // Mini-Proxy web server.
-   if(7==sscanf(buf,"%d/%d/%d %d:%d %2s %30s",
+   if(7==sscanf(buf,"%2d/%2d/%4d %2d:%2d %2s %30s",
 	       &info.month,&info.day,&info.year,
 	       &info.hour,&info.minute,PM,info.size_str))
    {
@@ -1015,7 +1015,7 @@ parse_url_again:
       }
 
       // little workaround for squid's ftp listings
-      if(more1[1]==' ' && eol-more1>more-less+10
+      if(eol-more1>more-less+10 && more1[1]==' '
       && !strncmp(more1+2,less,more-less+1))
       {
 	 more1=more1+2+(more-less);

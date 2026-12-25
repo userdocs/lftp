@@ -140,9 +140,10 @@ static int parse_off(const char **s,long long *n)
    return errno==ERANGE || (long long)off_t(*n)!=*n ? -1 : 1;
 }
 
-// "unit first-last/size". 1 when the three numbers are there, 0 when not, -1
-// when one of them does not fit.
-static int parse_content_range(const char *s,long long *first,long long *last,long long *size)
+// "unit first-last/size", where size is "*" when the server does not tell it.
+// 1 when the numbers are there, 0 when not, -1 when one of them does not fit.
+static int parse_content_range(const char *s,long long *first,long long *last,
+   long long *size,bool *size_unknown)
 {
    while(is_ascii_space(*s))
       s++;
@@ -154,6 +155,14 @@ static int parse_content_range(const char *s,long long *first,long long *last,lo
    const int res2=parse_off(&s,last);
    if(res2==0 || *s++!='/')
       return 0;
+   while(is_ascii_space(*s))
+      s++;
+   *size_unknown=(*s=='*');
+   if(*size_unknown)
+   {
+      *size=NO_SIZE;
+      return res1<0 || res2<0 ? -1 : 1;
+   }
    const int res3=parse_off(&s,size);
    if(res3==0)
       return 0;
@@ -236,6 +245,10 @@ void Http::Init()
 
    no_ranges=false;
    seen_ranges_bytes=false;
+   whole_file=false;
+   range_first=range_last=range_total=-1;
+   range_asked=-1;
+   length_told=-1;
    entity_date_set=false;
    sending_proppatch=false;
 
@@ -407,6 +420,7 @@ void Http::Close()
    late_answers=0;
    delete_sent=false;
    found_absent=false;
+   whole_file=false;
    super::Close();
 }
 
@@ -881,7 +895,9 @@ void Http::SendRequest(const char *connection,const char *f)
    case RETRIEVE:
    retrieve:
       SendMethod("GET",efile);
-      if(pos>0 && !no_ranges)
+      range_first=-1;
+      range_asked=(pos>0 && !no_ranges && !whole_file ? pos : -1);
+      if(range_asked>0)
       {
 	 if(limit==FILE_END)
 	    Send("Range: bytes=%lld-\r\n",(long long)pos);
@@ -1310,7 +1326,10 @@ void Http::NewAuth(const char *hdr,HttpAuth::target_t target,const char *user,co
       return;
 
    // FIXME: keep a request queue, get the URI from the queue.
-   const char *uri=GetFileURL(file,NO_USER);
+   // A copy: GetFileURL() gives a shared temporary, which the parser of the
+   // challenge uses again.
+   xstring_c uri;
+   uri.set(GetFileURL(file,NO_USER));
 
    Ref<HttpAuth::Challenge> chal(new HttpAuth::Challenge(hdr));
    bool stale=chal->GetParam("stale").eq_nc("true");
@@ -1345,7 +1364,13 @@ void Http::HandleHeaderLine(const char *name,const char *value)
 	 Fatal(_("invalid server response format"));
 	 return;
       }
-      body_size=bs;
+      // Two lengths: the body cannot be told from what follows it.
+      if(length_told>=0 && bs!=length_told)
+      {
+	 Fatal(_("invalid server response format"));
+	 return;
+      }
+      body_size=length_told=bs;
       if(mode==ARRAY_INFO && H_2XX(status_code)
       && xstrcmp(last_method,"PROPFIND"))
       {
@@ -1357,35 +1382,52 @@ void Http::HandleHeaderLine(const char *name,const char *value)
    }
    case_hh("Content-Range",'C') {
       long long first,last,fsize;
+      range_first=-1;
       if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code))
       {
 	 const char *scan=strchr(value,'/');
 	 if(!scan || scan==value)
 	    return;
 	 scan++;
-	 if(parse_off(&scan,&fsize)!=1 || fsize<0)
-	    return;
-	 if(opt_size)
-	    *opt_size=fsize;
+	 if(parse_off(&scan,&fsize)==1 && fsize>=0)
+	    range_total=fsize;
 	 return;
       }
-      const int res=parse_content_range(value,&first,&last,&fsize);
-      if(res==0)
+      bool size_unknown=false;
+      const int res=parse_content_range(value,&first,&last,&fsize,&size_unknown);
+      // only a part may leave the size open, and then it names its last byte
+      if(res==0 || (size_unknown && !(H_PARTIAL(status_code) && last>=first)))
 	 return;
-      // The data is taken to begin at `first': behind the position which was
-      // asked for, there would be a gap before it.
-      const bool takes_data=!ModeIs(STORE) && !ModeIs(MAKE_DIR) && mode!=ARRAY_INFO;
-      if(res<0 || first<0 || fsize<0
-      || (last!=-1 && (last<first || last-first==LLONG_MAX))
-      || (takes_data && first>pos))
+      // "0--1/0" and "20-19/20" are parts of nothing
+      if(res<0 || first<0 || (!size_unknown && fsize<0)
+      || (last!=-1 && (last-first==LLONG_MAX
+		       || (last<first && !(first==fsize && last==first-1)))))
       {
 	 if(H_2XX(status_code))
 	    Fatal(_("invalid server response format"));
 	 return;
       }
+      // the unit has no case
+      const char *unit=value+strspn(value," \t");
+      if(!strncasecmp(unit,"bytes",5) && (unit[5]==' ' || unit[5]=='\t'))
+      {
+	 range_first=first;
+	 range_last=(last==-1 && !size_unknown ? fsize-1 : last);
+	 range_total=fsize;
+      }
       real_pos=first;
+      if(size_unknown)
+      {
+	 if(body_size<0)
+	    body_size=last-first+1;
+	 return;
+      }
+      // A size which the range itself contradicts is not taken: the body ends
+      // where its own framing ends it, and is not cut at that size.
+      if(last>=fsize)
+	 return;
       if(last==-1)
-	 last=fsize-first-1;
+	 last=fsize-1;
       if(body_size<0 && last>=first-1)
 	 body_size=last-first+1;
       if(!ModeIs(STORE) && !ModeIs(MAKE_DIR))
@@ -2069,6 +2111,7 @@ int Http::Do()
 	       }
 	       if(H_CONTINUE(status_code))
 	       {
+		  body_size=-1;	 // such a reply has none
 		  status.set(0);
 		  status_code=0;
 		  return MOVED;
@@ -2142,6 +2185,10 @@ int Http::Do()
 	    {
 	       // it's status line
 	       status.set(line);
+	       // of this reply only
+	       content_encoding.set(0);
+	       range_first=range_last=range_total=-1;
+	       length_told=-1;
 	       int ver_major,ver_minor;
 	       if(3!=sscanf(status,"HTTP/%d.%d %n%d",&ver_major,&ver_minor,
 		     &status_consumed,&status_code))
@@ -2227,12 +2274,14 @@ int Http::Do()
 	    else
 	    {
 	       // header line.
+	       while(line.chomp(' ') || line.chomp('\t'))
+		  ;
 	       char *colon=strchr(line.get_non_const(),':');
 	       if(colon)
 	       {
 		  *colon=0; // terminate the header tag
 		  const char *value=colon+1;
-		  while(*value==' ')
+		  while(*value==' ' || *value=='\t')
 		     value++;
 		  HandleHeaderLine(line,value);
 		  if(Error())
@@ -2265,7 +2314,29 @@ int Http::Do()
 
       if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !Asking())
       {
+	 if(mode==RETRIEVE || mode==LONG_LIST)
+	 {
+	    if(range_asked<0)
+	    {
+	       SetError(FATAL,_("the server refused a range which was not asked for"));
+	       Disconnect();
+	       return MOVED;
+	    }
+	    // The file ends where the range was to begin only if that is its
+	    // size. Otherwise the place may be one in decoded data: the whole
+	    // file is asked for, and what is there already is skipped.
+	    if(range_total!=range_asked)
+	    {
+	       whole_file=true;
+	       retries--;
+	       Disconnect();
+	       DontSleep();
+	       return MOVED;
+	    }
+	 }
 	 // file is smaller than requested
+	 if(opt_size && range_total>=0)
+	    *opt_size=range_total;
 	 state=DONE;
 	 // More replies to requests sent ahead can be on the way: they must not
 	 // be read as the replies to the next requests.
@@ -2353,6 +2424,16 @@ int Http::Do()
 	    SetError(code,err);
 	 return MOVED;
       }
+      if(mode==RETRIEVE || mode==LONG_LIST)
+      {
+	 const char *bad=RangeError();
+	 if(bad)
+	 {
+	    SetError(FATAL,bad);
+	    Disconnect();
+	    return MOVED;
+	 }
+      }
       if(!xstrcmp(last_method,"PROPFIND")
       && (mode==ARRAY_INFO || mode==CHANGE_DIR || mode==REMOVE || mode==REMOVE_DIR)) {
 	 LogNote(9,"accepting XML for PROPFIND...");
@@ -2370,8 +2451,9 @@ int Http::Do()
       // Many servers send application/x-gzip with x-gzip encoding,
       // don't decode in such a case. The answer to the question before a DELETE
       // is XML, whatever the name says.
-      if(CompressedContentEncoding() && (Asking() || !CompressedContentType())
-      && QueryBool("decode",hostname)) {
+      if(DecodesBody()) {
+	 if(mode==RETRIEVE || mode==LONG_LIST)
+	    whole_file=true;
 	 // inflated size is unknown beforehand
 	 entity_size=NO_SIZE;
 	 if(opt_size)
@@ -2392,7 +2474,8 @@ int Http::Do()
       rate_limit=new RateLimit(hostname);
       if(real_pos<0) // assume Range: did not work
       {
-	 if(!ModeIs(STORE) && !ModeIs(MAKE_DIR) && body_size>=0)
+	 // (the length of a body which is decoded is not the size of the file)
+	 if(!ModeIs(STORE) && !ModeIs(MAKE_DIR) && body_size>=0 && !inflate)
 	 {
 	    entity_size=body_size;
 	    if(opt_size && H_2XX(status_code))
@@ -2455,6 +2538,60 @@ system_error:
    SetError(SEE_ERRNO,0);
    Disconnect();
    return MOVED;
+}
+
+bool Http::DecodesBody() const
+{
+   return CompressedContentEncoding() && (Asking() || !CompressedContentType())
+      && QueryBool("decode",hostname);
+}
+
+// A body which holds other bytes of the file than the reader takes it for
+// damages what it is written to: such an answer gives no data at all.
+const char *Http::RangeError() const
+{
+   const bool part=(status_code==H_Partial_Content);
+   if(part && (range_first<0 || (entity_content_type
+	 && !strncasecmp(entity_content_type,"multipart/byteranges",20))))
+      return _("the server sent a part of the file without saying which part");
+   // an earlier start is skipped by _Read()
+   if(real_pos>pos)
+      return _("the server sent a later part of the file than asked for");
+   // A range of a compressed body counts its bytes, not those of the file.
+   if(part && range_asked>=0 && DecodesBody())
+      return _("the server sent a part of the compressed file");
+   // Unasked, only the whole file is one (scripts often give a last byte too
+   // high). Asked, the part must reach the offset, unless the file ends there:
+   // a part of nothing, or the whole file for an ignored Range.
+   // (Not `pos`: a reader that saw "bytes 0-" may have moved it back by now.)
+   if(part && (range_asked>=0
+	       ? range_last<range_asked
+		  && !(range_total==range_asked && range_last+1==range_total)
+	       : range_first!=0 || range_total<0 || range_last+1<range_total))
+      return _("the server sent another part of the file than asked for");
+   return 0;
+}
+
+// Asked where the framing of a body ends it: true when the compressed stream in
+// it does not end there, too. A body which is empty by its framing holds no
+// stream at all.
+bool Http::StreamCutShort() const
+{
+   if(!inflate || (bytes_received==0 && (chunked || body_size>=0)))
+      return false;
+   const DataTranslator *t=inflate->GetTranslator().get();
+   return !static_cast<const DataInflator*>(t)->Finished();
+}
+
+void Http::RefuseCutStream()
+{
+   if(Asking())
+   {
+      RefuseRemove(Untold());
+      Disconnect();
+   }
+   else
+      RefuseReply(_("the compressed data of the server ends too early"));
 }
 
 void Http::HandleRedirection()
@@ -2580,6 +2717,14 @@ int Http::_Read(Buffer *buf,int size)
    const char *buf1;
    int size1;
    Buffer *src_buf=conn->recv_buf.get_non_const();
+   // A part which holds nothing (see RangeError) may come with a chunked body,
+   // which no length ends. None of it is data of the file.
+   if(chunked && status_code==H_Partial_Content && range_total>=0
+   && range_asked==range_total && pos==range_asked)
+   {
+      keep_alive=false;	 // the body stays unread
+      return 0;
+   }
 get_again:
    if(conn->recv_buf->Size()==0 && conn->recv_buf->Error())
    {
@@ -2600,7 +2745,18 @@ get_again:
 	 return DO_AGAIN;
       }
       if(!inflate || inflate->Size()==0)
-	 return 0;
+      {
+	 if(!StreamCutShort())
+	    return 0;
+	 if(body_size<0)   // only the end of the connection ends this body
+	 {
+	    LogError(0,_("Received not enough data, retrying"));
+	    Disconnect();
+	    return DO_AGAIN;
+	 }
+	 RefuseCutStream();
+	 return error_code;
+      }
       size1=0;	 // what has been inflated is still to be given out
    }
    if(!chunked)
@@ -2608,6 +2764,11 @@ get_again:
       if(body_size>=0 && bytes_received>=body_size
       && (!inflate || inflate->Size()==0))
       {
+	 if(StreamCutShort())
+	 {
+	    RefuseCutStream();
+	    return error_code;
+	 }
 	 LogNote(9,_("Received all"));
 	 return 0; // all received
       }
@@ -2654,6 +2815,11 @@ get_again:
 	 // The body ends here, but what has been inflated is given out first.
 	 if(!inflate || inflate->Size()==0)
 	 {
+	    if(StreamCutShort())
+	    {
+	       RefuseCutStream();
+	       return error_code;
+	    }
 	    LogNote(9,_("Received last chunk"));
 	    // headers may follow
 	    chunked_trailer=true;

@@ -850,7 +850,7 @@ class MockHttpServer {
          const size_t total = n->content.length();
          const char *range = strstr(raw.get(), "\r\nRange: bytes=");
          if(range && !head && !no_length) {
-            const long long first = atoll(range + 16);
+            const long long first = atoll(range + 15);
             if(first >= static_cast<long long>(total)) {
                hdr.appendf("Content-Range: bytes */%d\r\n", static_cast<int>(total));
                Answer(c, 416, hdr, "text/plain", "", false);

@@ -739,7 +739,7 @@ static void test_refused_answers()
       { "no-response", DOCUMENT(""), UNTOLD },
       { "no-href", DOCUMENT(SELF "<D:response>" COLLECTION "</D:response>"), UNTOLD },
       { "empty-href", DOCUMENT(SELF "<D:response><D:href/>" A_FILE "</D:response>"), UNTOLD },
-      // the entry which got no name is dropped once, when the next one starts
+      // an entry without a name: the answer is not taken
       { "no-href-first", DOCUMENT("<D:response>" A_FILE "</D:response>" SELF), UNTOLD },
       { "two-hrefs", DOCUMENT("<D:response><D:href>/pub/empty/f</D:href><D:href>/pub/empty/</D:href>"
                               COLLECTION "</D:response>"), UNTOLD },
