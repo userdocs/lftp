@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <stddef.h>
+#include <errno.h>
 #include "trio.h"
 #include "ResMgr.h"
 #include "misc.h"
@@ -48,116 +49,229 @@ Bookmark::~Bookmark()
    Close();
 }
 
-void Bookmark::Refresh()
+int Bookmark::Lock(int type,bool wait)
 {
-   if(!bm_file)
-      return;
-   struct stat st;
-   if((bm_fd==-1 ? stat(bm_file,&st) : fstat(bm_fd,&st)) == -1)
-      return;
-   if(st.st_mtime==stamp)
-      return;
-   Load();
+   if(KeyValueDB::Lock(bm_fd,type,wait)!=-1)
+      return 0;
+   if(!wait && (errno==EACCES || E_RETRY(errno)))
+      return EAGAIN;
+   return errno;
 }
 
-void Bookmark::Load()
+int Bookmark::Refresh(bool command_line)
 {
-   super::Empty();
    if(!bm_file)
-      return;
+      return 0;
+   struct stat st;
+   if((bm_fd==-1 ? stat(bm_file,&st) : fstat(bm_fd,&st)) == -1)
+      return (errno==ENOENT || errno==ENOTDIR) ? 0 : errno;
+   if(st.st_mtime==stamp)
+      return 0;
+   return Load(command_line);
+}
+
+int Bookmark::Load(bool command_line)
+{
+   if(!bm_file)
+   {
+      super::Empty();
+      return 0;
+   }
    if(bm_fd==-1)
    {
       bm_fd=open(bm_file,O_RDONLY);
       if(bm_fd==-1)
-	 return;
+      {
+	 if(errno!=ENOENT && errno!=ENOTDIR)
+	    return errno;
+	 super::Empty();
+	 stamp=(time_t)-1;
+	 return 0;
+      }
       fcntl(bm_fd,F_SETFD,FD_CLOEXEC);
-      if(Lock(F_RDLCK)==-1)
+      int err=Lock(F_RDLCK,command_line);
+      if(err)
+      {
+	 if(!command_line)
+	 {
+	    Close();
+	    return err;
+	 }
 	 fprintf(stderr,"%s: lock for reading failed, trying to read anyway\n",bm_file.get());
+      }
    }
    struct stat st;
-   fstat(bm_fd,&st);
+   if(fstat(bm_fd,&st)==-1 || lseek(bm_fd,0,SEEK_SET)==-1 || ReadFrom(bm_fd,true)==-1)
+      return errno;
    stamp=st.st_mtime;
-   lseek(bm_fd,0,SEEK_SET);
-   super::Read(dup(bm_fd));   // Read closes file
+   return 0;
 }
 
-
-static bool auto_sync;
-void Bookmark::PreModify()
+// Opens and locks the file for a change, and reads what it holds now.
+int Bookmark::PreModify(bool command_line)
 {
-   if(!bm_file)
-      return;
-
-   auto_sync=ResMgr::QueryBool("bmk:auto-sync",0);
-   if(!auto_sync)
-      return;
-
    Close();
    bm_fd=open(bm_file,O_RDWR|O_CREAT,0600);
    if(bm_fd==-1)
-      return;
-   if(Lock(F_WRLCK)==-1)
+      return errno;
+   fcntl(bm_fd,F_SETFD,FD_CLOEXEC);
+   int err=Lock(F_WRLCK,command_line);
+   if(err)
    {
-      fprintf(stderr,"%s: lock for writing failed\n",bm_file.get());
-      Close();
-      return;
+      if(command_line)
+      {
+	 fprintf(stderr,"%s: lock for writing failed\n",bm_file.get());
+	 err=EAGAIN;	// reported
+      }
    }
-   Refresh();
-}
-void Bookmark::PostModify()
-{
-   if(!bm_file)
-      return;
-
-   if(!auto_sync)
-      return;
-
-   // PreModify could not open or lock the file: do not truncate what it did not read.
-   if(bm_fd==-1)
-      return;
-
-   // the file is already locked in PreModify.
-   lseek(bm_fd,0,SEEK_SET);
-
-#ifdef HAVE_FTRUNCATE
-   if(ftruncate(bm_fd,0)==-1) // note the following statement
-#endif
-   close(open(bm_file,O_WRONLY|O_TRUNC));
-
-   super::Write(bm_fd);
-   bm_fd=-1;   // Write closes file
+   else
+      err=Refresh(command_line);
+   if(err)
+      Close();
+   return err;
 }
 
-void Bookmark::UserSave()
+static int write_all(int fd,const char *data,size_t len)
 {
-   if(!bm_file)
-      return;
+   while(len>0)
+   {
+      ssize_t n=write(fd,data,len);
+      if(n<0 && errno==EINTR)
+	 continue;
+      if(n<=0)
+	 return n<0 ? errno : ENOSPC;
+      data+=n;
+      len-=n;
+   }
+   return 0;
+}
+
+// Writes the memory into the locked file. The file cannot be replaced by a new
+// one, as the lock is on the old one, so it is rewritten in place. The new text
+// is first written completely beside it: that shows that there is room, and it
+// stays there if the file itself may have been damaged.
+int Bookmark::Store()
+{
+   xstring_ca text(KeyValueDB::Format());
+   const size_t len=strlen(text.get());
+   struct stat st;
+   if(fstat(bm_fd,&st)==-1)
+      return errno;
+   if(!S_ISREG(st.st_mode))   // a link to /dev/null, say: nothing to keep
+      return write_all(bm_fd,text.get(),len);
+
+   const xstring_c copy(xstring::cat(bm_file.get(),".new",NULL));
+   (void)unlink(copy);   // a leftover one; only done while the lock is held
+   int fd=open(copy,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+   if(fd==-1)
+      return errno;
+   int err=write_all(fd,text.get(),len);
+   if(close(fd)==-1 && !err)
+      err=errno;
+   if(err)
+   {
+      (void)unlink(copy);
+      return err;
+   }
+
+   const size_t old_len=st.st_size;
+   if(len>old_len)
+   {
+      // what makes the file longer goes first: if that fails, cut it off again
+      if(lseek(bm_fd,old_len,SEEK_SET)==-1)
+	 err=errno;
+      else
+	 err=write_all(bm_fd,text.get()+old_len,len-old_len);
+      if(err)
+      {
+	 if(ftruncate(bm_fd,old_len)==0)
+	    (void)unlink(copy);
+	 return err;
+      }
+   }
+   if(lseek(bm_fd,0,SEEK_SET)==-1)
+      return errno;
+   err=write_all(bm_fd,text.get(),len<old_len ? len : old_len);
+   if(err)
+      return err;
+   if(ftruncate(bm_fd,len)==-1)
+      return errno;
+   (void)unlink(copy);
+   return 0;
+}
+
+int Bookmark::PostModify()
+{
+   int err=Store();
+   if(close(bm_fd)==-1 && !err)
+      err=errno;
+   bm_fd=-1;
+   return err;
+}
+
+int Bookmark::Change(const char *id,const char *value,bool command_line)
+{
+   // copies: reading the file again replaces the pairs
+   const xstring_c name(id);
+   const xstring_c new_value(value);
+   const bool sync=bm_file && ResMgr::QueryBool("bmk:auto-sync",0);
+
+   int err=sync ? PreModify(command_line) : 0;
+   if(!err)
+   {
+      const char *v=KeyValueDB::Lookup(name);
+      const bool had=(v!=0);
+      const xstring_c old_value(v);
+      if(value)
+	 super::Add(name,new_value);
+      else
+	 super::Remove(name);
+      if(sync)
+	 err=PostModify();
+      if(err)
+      {
+	 if(had)
+	    super::Add(name,old_value);
+	 else
+	    super::Remove(name);
+      }
+   }
+   // EAGAIN has been reported by PreModify
+   if(err && err!=EAGAIN && command_line)
+      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
+   return err;
+}
+
+int Bookmark::UserLoad()
+{
+   int err=Load(true);
    Close();
-   bm_fd=open(bm_file,O_RDWR|O_CREAT|O_TRUNC,0600);
+   return err;
+}
+
+int Bookmark::UserSave()
+{
+   if(!bm_file)
+      return 0;
+   Close();
+   int err=0;
+   bm_fd=open(bm_file,O_RDWR|O_CREAT,0600);
    if(bm_fd==-1)
-      return;
-   if(Lock(F_WRLCK)==-1)
+      err=errno;
+   else
    {
-      fprintf(stderr,"%s: lock for writing failed\n",bm_file.get());
-      Close();
-      return;
+      fcntl(bm_fd,F_SETFD,FD_CLOEXEC);
+      if(Lock(F_WRLCK,true))
+      {
+	 fprintf(stderr,"%s: lock for writing failed\n",bm_file.get());
+	 Close();
+	 return EAGAIN;
+      }
+      err=PostModify();
    }
-   super::Write(bm_fd);
-   bm_fd=-1;   // Write closes file
-}
-
-void Bookmark::Add(const char *key,const char *value)
-{
-   PreModify();
-   super::Add(key,value);
-   PostModify();
-}
-
-void Bookmark::Remove(const char *key)
-{
-   PreModify();
-   super::Remove(key);
-   PostModify();
+   if(err)
+      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
+   return err;
 }
 
 void Bookmark::Close()
@@ -169,13 +283,13 @@ void Bookmark::Close()
    }
 }
 
-void Bookmark::AutoSync()
+int Bookmark::Sync(bool command_line)
 {
-   if(ResMgr::QueryBool("bmk:auto-sync",0))
-   {
-      Refresh();
-      Close();
-   }
+   if(!ResMgr::QueryBool("bmk:auto-sync",0))
+      return 0;
+   int err=Refresh(command_line);
+   Close();
+   return err;
 }
 
 const char *Bookmark::Lookup(const char *key)
@@ -187,7 +301,7 @@ const char *Bookmark::Lookup(const char *key)
 #if 0
 void Bookmark::List()
 {
-   Refresh();
+   Refresh(true);
    Close();
    super::Write(dup(0));
 }

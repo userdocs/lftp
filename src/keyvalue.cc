@@ -24,22 +24,43 @@
 #include <fcntl.h>
 #include <errno.h>
 
-int KeyValueDB::Read(int fd)
+int KeyValueDB::ReadFrom(int fd,bool replace)
 {
+   xstring data("");
+   char buf[0x1000];
+   for(;;)
+   {
+      int n=read(fd,buf,sizeof(buf));
+      if(n==0)
+	 break;
+      if(n<0)
+      {
+	 if(errno==EINTR)
+	    continue;
+	 return -1;
+      }
+      data.append(buf,n);
+   }
+
+   if(replace)
+      Empty();
+
+   const char *p=data.get();
+   const char *const end=p+data.length();
+#define NEXT() (p<end ? (unsigned char)*p++ : EOF)
+
    xstring key;
    xstring value;
 
    int c;
 
-   FILE *f=fdopen(fd,"r");
-
    for(;;)
    {
-      c=getc(f);
+      c=NEXT();
 
       // skip leading space
       while(c!=EOF && (c==' ' || c=='\t'))
-	 c=getc(f);
+	 c=NEXT();
 
       if(c==EOF)
 	 break;
@@ -50,7 +71,7 @@ int KeyValueDB::Read(int fd)
       for(;;)
       {
 	 key.append(c);
-	 c=getc(f);
+	 c=NEXT();
 	 if(c==EOF)
 	    break;
 	 if(c==' ' || c=='\t' || c=='\n')
@@ -62,7 +83,7 @@ int KeyValueDB::Read(int fd)
 
       // skip space in mid
       while(c!=EOF && (c==' ' || c=='\t'))
-	 c=getc(f);
+	 c=NEXT();
 
       if(c==EOF || c=='\n')
 	 break;
@@ -71,7 +92,7 @@ int KeyValueDB::Read(int fd)
       for(;;)
       {
 	 value.append(c);
-	 c=getc(f);
+	 c=NEXT();
 	 if(c==EOF)
 	    break;
 	 if(c=='\n')
@@ -83,8 +104,23 @@ int KeyValueDB::Read(int fd)
       if(c==EOF)
 	 break;
    }
-   fclose(f);
+#undef NEXT
    return 0;
+}
+
+int KeyValueDB::Read(int fd)
+{
+   int res=ReadFrom(fd,false);
+   close(fd);
+   return res;
+}
+
+int KeyValueDB::Count() const
+{
+   int count=0;
+   for(const Pair *p=chain; p; p=p->next)
+      count++;
+   return count;
 }
 
 int KeyValueDB::VKeyCompare(const void *a,const void *b)
@@ -180,7 +216,7 @@ const char *KeyValueDB::Lookup(const char *key) const
    return p ? (*p)->value.get() : 0;
 }
 
-int KeyValueDB::Lock(int fd,int type)
+int KeyValueDB::Lock(int fd,int type,bool wait)
 {
    struct flock	lk;
    lk.l_type=type;
@@ -188,7 +224,7 @@ int KeyValueDB::Lock(int fd,int type)
    lk.l_start=0;
    lk.l_len=0;
    int res=fcntl(fd,F_SETLK,&lk);
-   if(res==-1 && E_RETRY(errno))
+   if(res==-1 && wait && E_RETRY(errno))
    {
       int retries=5;
       bool echo=true;

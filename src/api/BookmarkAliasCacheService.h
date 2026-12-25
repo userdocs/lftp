@@ -28,6 +28,11 @@
 
 namespace lftp_api {
 
+// Limits of the process-wide stores; what holds more can be read and shortened.
+const int kMaxBookmarks = 1000;
+const int kMaxAliases = 1000;          // those of the command line count too
+const size_t kMaxStoreTextBytes = 4096; // every name, url and alias value
+
 struct ApiBookmarkEntry {
    xstring_c name;
    xstring_c url;             // redacted via ApiPolicy

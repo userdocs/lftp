@@ -18,10 +18,14 @@
  */
 
 #include <config.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 #include "api/BookmarkAliasCacheService.h"
 #include "FileAccess.h"
 #include "LsCache.h"
@@ -288,6 +292,27 @@ bool is_plain_site(const char *s)
    return *s == 0;
 }
 
+// Whether a site in plain form is clearly one, and not what is left of a
+// password: an IPv6 address, "localhost" or a dotted host name.
+bool is_clear_site(const char *s)
+{
+   if(s[0] == '[') {
+      const char *end = strchr(s, ']');
+      xstring a;
+      a.nset(s + 1, end ? static_cast<int>(end - s - 1) : 0);
+      struct in6_addr addr;
+      return inet_pton(AF_INET6, a.get(), &addr) == 1;
+   }
+   const char *at = strchr(s, '@');
+   if(at)
+      s = at + 1;
+   const size_t n = strcspn(s, ":/");
+   if(n == 9 && !strncasecmp(s, "localhost", 9))
+      return true;
+   const char *dot = static_cast<const char *>(memchr(s, '.', n));
+   return dot && dot != s && dot != s + n - 1;
+}
+
 // `-u` / `--user` argument: mask everything after the first ',' or ':'.
 void mask_user_spec(const char *spec, xstring &out)
 {
@@ -324,13 +349,14 @@ void redact_open_args(TokList &t, bool &fail)
    int n = t.count();
    // open takes one site. After an option with a user or a password, another
    // argument can be the rest of a password split by a space ("my user,pw" too), so
-   // it is shown only in the plain form of a site, not as a URL, and the value of a
-   // later option only as a plain word. What stays visible is a rest of that form:
-   // "-u alice,pa ss", "-u alice pw", "--password pa ss", "pa s@s", "pa -p ss",
-   // "pa [12:34:]". A user after a password can be such a rest too and is masked.
+   // it must have the plain form of a site, not of a URL, and the value of a later
+   // option that of a plain word (a number for a port). After a password even these
+   // are masked, unless they are clearly a site (is_clear_site): "pa ss" is not
+   // told from a password and a host of one word.
    bool secret = false;
    bool have_user = false;
    bool have_password = false;
+   bool after_password = false;
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
@@ -339,7 +365,10 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
-         redact_alias_token(s, t[i]->out, fail);
+         if(after_password && !is_clear_site(s))
+            t[i]->out.set("***");
+         else
+            redact_alias_token(s, t[i]->out, fail);
          continue;
       }
       const bool user_option = s[1] == 'u' || !strncmp(s, "--user", 6);
@@ -360,6 +389,7 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
+         after_password = after_password || strpbrk(t[i + 1]->text.get(), ",:") != 0;
          mask_user_spec(t[i + 1]->text.get(), t[i + 1]->out);
          i++;
       } else if(s[1] == 'u' && s[2]) {
@@ -367,6 +397,7 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
+         after_password = after_password || strpbrk(s + 2, ",:") != 0;
          xstring m;
          mask_user_spec(s + 2, m);
          t[i]->out.set("-u");
@@ -376,6 +407,7 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
+         after_password = after_password || strpbrk(s + 7, ",:") != 0;
          xstring m;
          mask_user_spec(s + 7, m);
          t[i]->out.set("--user=");
@@ -385,24 +417,40 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
+         after_password = true;
          t[i + 1]->out.set("***");
          i++;
       } else if(!strncmp(s, "--password=", 11)) {
+         after_password = true;
          t[i]->out.set("--password=***");
       } else if(!strcmp(s, "-p") || !strcmp(s, "--port") || !strcmp(s, "-s") || !strcmp(s, "--slot")) {
+         const bool port = !strcmp(s, "-p") || !strcmp(s, "--port");
          if(i + 1 >= n || t[i + 1]->text.get()[0] == '-'
             || (secret && !is_plain_word(t[i + 1]->text.get()))) {
             fail = true;
             return;
          }
-         redact_alias_token(t[i + 1]->text.get(), t[i + 1]->out, fail);
-         i++;
-      } else if(!strncmp(s, "--port=", 7) || !strncmp(s, "--slot=", 7)) {
-         if(secret && !is_plain_word(s + 7)) {
+         const char *v = t[i + 1]->text.get();
+         if(after_password && port && !all_digits(v, strlen(v))) {
             fail = true;
             return;
          }
-         redact_alias_token(s, t[i]->out, fail);
+         if(after_password && !port)
+            t[i + 1]->out.set("***");
+         else
+            redact_alias_token(v, t[i + 1]->out, fail);
+         i++;
+      } else if(!strncmp(s, "--port=", 7) || !strncmp(s, "--slot=", 7)) {
+         const bool port = s[2] == 'p';
+         if((secret && !is_plain_word(s + 7))
+            || (after_password && port && !all_digits(s + 7, strlen(s + 7)))) {
+            fail = true;
+            return;
+         }
+         if(after_password && !port)
+            t[i]->out.set("--slot=***");
+         else
+            redact_alias_token(s, t[i]->out, fail);
       } else if(!strcmp(s, "-B") || !strcmp(s, "--no-bookmark") || !strcmp(s, "-d")
              || !strcmp(s, "--debug") || !strcmp(s, "--env-password")) {
          // harmless flags
@@ -719,6 +767,38 @@ bool valid_bookmark_name(const char *name)
    return strstr(name, "://") == 0;
 }
 
+bool too_long(const char *s)
+{
+   return s && strlen(s) > kMaxStoreTextBytes;
+}
+
+ApiStatus text_too_long(const char *field)
+{
+   return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "string is too long", field);
+}
+
+// The result of Bookmark::Sync, Add or Remove; never holds the path.
+ApiStatus bookmark_file_status(int err, const char *what)
+{
+   if(!err)
+      return ApiStatus::Ok();
+   if(err == EAGAIN)
+      return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the bookmark file is in use");
+   xstring msg(what);
+   msg.append(": ");
+   msg.append(strerror(err));
+   const bool denied = err == EACCES || err == EPERM || err == EROFS;
+   return ApiStatus::Error(denied ? LFTP_API_ERR_POLICY_DENIED : LFTP_API_ERR_INTERNAL, msg, 0, err);
+}
+
+// Brings the bookmarks in memory up to date without waiting for a lock.
+ApiStatus sync_bookmarks()
+{
+   return bookmark_file_status(lftp_bookmarks.Sync(false), "cannot read the bookmark file");
+}
+
+const char *const kWriteFailed = "cannot write the bookmark file";
+
 ApiStatus bad_name(const char *field)
 {
    return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "invalid name", field);
@@ -854,7 +934,9 @@ BookmarkAliasCacheService::~BookmarkAliasCacheService()
 ApiStatus BookmarkAliasCacheService::ListBookmarks(xarray_p<ApiBookmarkEntry> &out) const
 {
    out.truncate();
-   (void)lftp_bookmarks.Lookup("");   // triggers the auto-sync refresh
+   ApiStatus st = sync_bookmarks();
+   if(!st.ok())
+      return st;
    lftp_bookmarks.KeyValueDB::Rewind();
    for(const char *k = lftp_bookmarks.CurrentKey(); k; k = lftp_bookmarks.CurrentKey()) {
       ApiBookmarkEntry *e = new ApiBookmarkEntry;
@@ -873,9 +955,14 @@ ApiStatus BookmarkAliasCacheService::GetBookmark(const char *name, ApiBookmarkEn
 {
    if(!valid_bookmark_name(name))
       return bad_name("name");
+   if(too_long(name))
+      return text_too_long("name");
    if(!out)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "output pointer is null", "out");
-   const char *v = lftp_bookmarks.Lookup(name);
+   ApiStatus st = sync_bookmarks();
+   if(!st.ok())
+      return st;
+   const char *v = lftp_bookmarks.KeyValueDB::Lookup(name);
    if(!v)
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "bookmark not found", "name");
    xstring red;
@@ -889,6 +976,10 @@ ApiStatus BookmarkAliasCacheService::SetBookmark(const char *name, const char *u
 {
    if(!valid_bookmark_name(name))
       return bad_name("name");
+   if(too_long(name))
+      return text_too_long("name");
+   if(too_long(url))
+      return text_too_long("url");
    ParsedURL u;
    ApiStatus st = validate_bookmark_url(policy, url, u);
    if(!st.ok())
@@ -905,18 +996,27 @@ ApiStatus BookmarkAliasCacheService::SetBookmark(const char *name, const char *u
          return invalid_url("url credentials are not understood");
       stored.set(stripped.get());
    }
-   lftp_bookmarks.Add(name, stored.get());
-   return ApiStatus::Ok();
+   st = sync_bookmarks();
+   if(!st.ok())
+      return st;
+   if(!lftp_bookmarks.KeyValueDB::Lookup(name) && lftp_bookmarks.Count() >= kMaxBookmarks)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many bookmarks");
+   return bookmark_file_status(lftp_bookmarks.Add(name, stored.get(), false), kWriteFailed);
 }
 
 ApiStatus BookmarkAliasCacheService::DeleteBookmark(const char *name)
 {
    if(!valid_bookmark_name(name))
       return bad_name("name");
-   if(!lftp_bookmarks.Lookup(name))
+   ApiStatus st = sync_bookmarks();
+   if(!st.ok())
+      return st;
+   if(!lftp_bookmarks.KeyValueDB::Lookup(name)) {
+      if(too_long(name))
+         return text_too_long("name");
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "bookmark not found", "name");
-   lftp_bookmarks.Remove(name);
-   return ApiStatus::Ok();
+   }
+   return bookmark_file_status(lftp_bookmarks.Remove(name, false), kWriteFailed);
 }
 
 ApiStatus BookmarkAliasCacheService::LookupValidatedBookmarkRawUrl(const char *name, xstring_c *raw_url_out) const
@@ -925,11 +1025,16 @@ ApiStatus BookmarkAliasCacheService::LookupValidatedBookmarkRawUrl(const char *n
       return bad_name("name");
    if(!raw_url_out)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "output pointer is null", "raw_url_out");
-   const char *v = lftp_bookmarks.Lookup(name);
+   if(too_long(name))
+      return text_too_long("name");
+   ApiStatus st = sync_bookmarks();
+   if(!st.ok())
+      return st;
+   const char *v = lftp_bookmarks.KeyValueDB::Lookup(name);
    if(!v)
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "bookmark not found", "name");
    ParsedURL u;
-   ApiStatus st = validate_bookmark_url(policy, v, u);
+   st = validate_bookmark_url(policy, v, u);
    if(!st.ok())
       return st;
    raw_url_out->set(v);
@@ -954,6 +1059,8 @@ ApiStatus BookmarkAliasCacheService::GetAlias(const char *name, ApiAliasEntry *o
 {
    if(!valid_alias_name(name))
       return bad_name("name");
+   if(too_long(name))
+      return text_too_long("name");
    if(!out)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "output pointer is null", "out");
    const char *v = Alias::Find(name);
@@ -970,6 +1077,10 @@ ApiStatus BookmarkAliasCacheService::SetAlias(const char *name, const char *valu
 {
    if(!valid_alias_name(name))
       return bad_name("name");
+   if(too_long(name))
+      return text_too_long("name");
+   if(too_long(value))
+      return text_too_long("value");
    if(!value || !*value)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "alias value is empty", "value");
    bool blank = true;
@@ -989,6 +1100,13 @@ ApiStatus BookmarkAliasCacheService::SetAlias(const char *name, const char *valu
       if(!st.ok())
          return st;
    }
+   if(!Alias::Find(name)) {
+      int count = 0;
+      for(const Alias *a = Alias::First(); a; a = a->Next())
+         count++;
+      if(count >= kMaxAliases)
+         return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many aliases");
+   }
    Alias::Add(name, value);
    return ApiStatus::Ok();
 }
@@ -997,8 +1115,11 @@ ApiStatus BookmarkAliasCacheService::DeleteAlias(const char *name)
 {
    if(!valid_alias_name(name))
       return bad_name("name");
-   if(!Alias::Find(name))
+   if(!Alias::Find(name)) {
+      if(too_long(name))
+         return text_too_long("name");
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "alias not found", "name");
+   }
    Alias::Del(name);
    return ApiStatus::Ok();
 }

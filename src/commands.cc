@@ -3011,8 +3011,7 @@ CMD(bookmark)
 	    eprintf(_("%s: spaces in bookmark name are not allowed\n"),args->a0());
 	    return 0;
 	 }
-	 lftp_bookmarks.Add(key,value);
-	 exit_code=0;
+	 exit_code=lftp_bookmarks.Add(key,value)?1:0;
       }
    }
    else if(!strcasecmp(op,"delete"))
@@ -3024,8 +3023,7 @@ CMD(bookmark)
 	 eprintf(_("%s: no such bookmark `%s'\n"),args->a0(),key);
       else
       {
-	 lftp_bookmarks.Remove(key);
-	 exit_code=0;
+	 exit_code=lftp_bookmarks.Remove(key)?1:0;
       }
    }
    else if(!strcasecmp(op,"edit"))
@@ -3053,13 +3051,14 @@ CMD(bookmark)
    }
    else if(!strcasecmp(op,"load"))
    {
-      lftp_bookmarks.UserLoad();
-      exit_code=0;
+      int err=lftp_bookmarks.UserLoad();
+      if(err)
+	 eprintf("%s: %s\n",args->a0(),strerror(err));
+      exit_code=err?1:0;
    }
    else if(!strcasecmp(op,"save"))
    {
-      lftp_bookmarks.UserSave();
-      exit_code=0;
+      exit_code=lftp_bookmarks.UserSave()?1:0;
    }
    return 0;
 }

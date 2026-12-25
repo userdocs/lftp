@@ -1487,4 +1487,28 @@ for method in PROPFIND HEAD; do
       bad "$method does not name what DELETE names:"; cat "$c/log"; }
 done
 
+# A bookmark file which cannot be written is an error of the command, with one
+# line about it; the file and the list in memory stay as they were.
+new_case bookmark-unwritable
+bm=$HOME/.local/share/lftp/bookmarks
+mkdir -p "$bm.new" || exit 1
+echo "old	file:$s" > "$bm"
+run "bookmark add new file:$s"
+[ "$status" != 0 ] || bad "bookmark add succeeded"
+[ "$(wc -l < "$c/out")" -eq 1 ] || { bad "not one line:"; cat "$c/out"; }
+has "$bm" "old	file:$s"
+for cmd in "delete old" save; do
+   run "bookmark $cmd"
+   [ "$status" != 0 ] || bad "bookmark $cmd succeeded"
+   has "$bm" "old	file:$s"
+done
+run "bookmark add new file:$s; bookmark list"
+grep "^new" "$c/out" >/dev/null && { bad "the bookmark is in memory:"; cat "$c/out"; }
+grep "^old" "$c/out" >/dev/null || { bad "the old bookmark is gone:"; cat "$c/out"; }
+rmdir "$bm.new"
+run "bookmark add new file:$s"
+ok
+grep "^new" "$bm" >/dev/null || bad "not saved"
+absent "$bm.new"
+
 exit $failed

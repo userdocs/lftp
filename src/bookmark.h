@@ -29,29 +29,36 @@ class Bookmark : public KeyValueDB
    int bm_fd;
    time_t stamp;
 
-   void Save();
-   void Load();
-   void Refresh();
-   int Lock(int type) { return KeyValueDB::Lock(bm_fd,type); }
-   void PreModify();
-   void PostModify();
+   // All of these give 0 or an errno value. With command_line a held lock is
+   // waited for and failures are printed; without it nothing waits or is
+   // printed, and EAGAIN means that another process holds the file.
+   int Load(bool command_line);
+   int Refresh(bool command_line);
+   int Lock(int type,bool wait);
+   int PreModify(bool command_line);
+   int PostModify();
+   int Store();
+   int Change(const char *id,const char *value,bool command_line);
    void Close();
-   void AutoSync();
+   void AutoSync() { (void)Sync(true); }
 public:
-   void Add(const char *id,const char *value);
-   void Remove(const char *id);
+   // Reads the file anew if it has changed (with bmk:auto-sync).
+   int Sync(bool command_line);
+   // A change which fails leaves both the file and the memory as they were.
+   int Add(const char *id,const char *value,bool command_line=true) { return Change(id,value,command_line); }
+   int Remove(const char *id,bool command_line=true) { return Change(id,0,command_line); }
    const char *Lookup(const char *id);
    char *Format();
    char *FormatHidePasswords();
-   void UserLoad() { Load(); Close(); }
-   void UserSave();
+   int UserLoad();
+   int UserSave();
 
    Bookmark();
    ~Bookmark();
 
    void Rewind()
       {
-	 Refresh();
+	 (void)Refresh(true);
 	 KeyValueDB::Rewind();
       }
 

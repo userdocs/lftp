@@ -356,7 +356,19 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
  * Redaction: URL passwords in bookmark urls and alias values are returned as
  * "***". lftp_api_bookmark_set stores no password unless save_password is
  * non-zero or the setting bmk:save-passwords is true. Aliases that would run
- * host commands (and bookmarks that would recurse or inject) are refused.
+ * host commands (and bookmarks that would recurse or inject) are refused. In an
+ * alias, what may be the rest of a password split by a space is "***" too.
+ *
+ * Bookmark file: no bookmark function, and no session open by bookmark name,
+ * waits for the lock of another process; they fail with LFTP_API_ERR_CONFLICT.
+ * A file which cannot be read or written is LFTP_API_ERR_INTERNAL, or
+ * LFTP_API_ERR_POLICY_DENIED where access is refused; a change which fails leaves
+ * the file and the stored bookmarks as they were.
+ *
+ * Limits: 1000 bookmarks and 1000 aliases (those of the command line count),
+ * names, urls and values of up to 4096 bytes (LFTP_API_ERR_INVALID_ARGUMENT).
+ * A new entry above the number is LFTP_API_ERR_RATE_LIMITED; entries that exist
+ * can always be overwritten and deleted.
  */
 typedef struct lftp_api_bookmark_entry {
    const char *name;

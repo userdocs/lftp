@@ -70,7 +70,9 @@ protected:
 	 return new Pair(id,value);
       }
 
-   int Lock(int fd,int type);
+   // With wait false a lock held by another process fails at once (EACCES or
+   // EAGAIN) and nothing is written to stderr.
+   int Lock(int fd,int type,bool wait=true);
 
    Pair *chain;
 
@@ -86,7 +88,13 @@ public:
 	    Purge(&chain);
       }
    int Write(int fd);
-   int Read(int fd);
+   int Read(int fd);	// closes fd
+   // Adds the pairs found in fd from its position on, in place of the present
+   // ones with `replace`. fd stays open: closing any descriptor of a file drops
+   // the process's locks on it. -1 and errno if the read fails, and then
+   // nothing is changed.
+   int ReadFrom(int fd,bool replace);
+   int Count() const;
    void Sort();
    char *Format(StringMangler m=0); // returns formatted contents (malloc'ed)
 
