@@ -25,7 +25,7 @@ Also for compiling lftp you will need these libraries:
 
 ## Building with CMake
 
-Autotools (above) remains the reference build. CMake builds, tests and installs `lftp` and `liblftp-api` on Linux with glibc, without `bootstrap`. It needs CMake 3.28 or later, Ninja, `bison`, `pkg-config`, the libraries listed above and the gnulib sources (default `/usr/share/gnulib`, the Debian/Ubuntu `gnulib` package).
+Autotools (above) remains the reference build. CMake builds, tests and installs `lftp` and `liblftp-api` on Linux with glibc or musl, without `bootstrap`. It needs CMake 3.28 or later, Ninja, `bison`, `pkg-config`, the libraries listed above and the gnulib sources (default `/usr/share/gnulib`, the Debian/Ubuntu `gnulib` package).
 
 ```sh
 cmake --preset static
@@ -78,3 +78,27 @@ int main(int argc, char **argv)
 ```
 
 Configure it with `-DCMAKE_PREFIX_PATH=/opt/lftp`. `lftp::api` links `lftp::jobs` and `lftp::tasks`; the project needs C++ enabled (`C CXX`).
+
+### Alpine Linux (musl)
+
+The CMake build also works natively on Alpine. Install the build packages:
+
+```sh
+apk add build-base git cmake samurai bison gettext gettext-dev pkgconf linux-headers \
+  readline-dev ncurses-dev gnutls-dev expat-dev zlib-dev libidn2-dev
+```
+
+Use `openssl-dev` instead of `gnutls-dev` with `-DLFTP_TLS=openssl`.
+
+Alpine has no gnulib package. Copy the directory `/usr/share/gnulib` of Ubuntu 26.04's `gnulib` package to the same place, or point CMake to it with `-DLFTP_GNULIB_DIR=<directory>`. `tools/dev/Dockerfile.alpine` shows how to take it from an Ubuntu image.
+
+```sh
+cmake --preset static
+cmake --build --preset static
+```
+
+The result is linked dynamically: it needs musl and the shared libraries of the packages above (`readline`, `gnutls` and so on) on the computer where it runs.
+
+The tests need `bash`, `perl`, `tzdata` and `util-linux-misc` as well. To build and test in a container: `bash tools/dev/verify-alpine.sh` (the image: see the header of `tools/dev/Dockerfile.alpine`).
+
+musl knows fewer character sets than glibc. lftp refuses a setting such as `fish:charset GBK` there with "this encoding is not supported".
