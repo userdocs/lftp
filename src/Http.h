@@ -187,6 +187,15 @@ class Http : public NetAccess
    bool use_propfind_now;
    xstring allprop;
 
+   // REMOVE_DIR: a server deletes a collection with everything below it (RFC
+   // 4918, 9.6.1), so a PROPFIND asks first whether it is empty.
+   bool rmdir_empty;	  // it just said so: the next request is the DELETE
+   bool AskingIfEmpty() const {
+      return mode==REMOVE_DIR && !xstrcmp(last_method,"PROPFIND");
+   }
+   bool CanAskAgain() const;
+   void ProceedRemoveDir(int emptiness);
+
    long retry_after;
 
    const char *user_agent;

@@ -1250,7 +1250,14 @@ that.
 .B rmdir
 \fIdir(s)\fP
 .PP
-Remove remote directories.
+Remove remote directories. Only an empty directory is removed. Over http and
+https a WebDAV server deletes a directory with everything in it, so \fBlftp\fP
+first asks it with `PROPFIND' whether the directory is empty, also when
+http:use\-propfind is off, and removes it only if the server says so. A server
+which does not tell, such as one without WebDAV, keeps the directory with an
+error; so does FTP through an HTTP proxy (hftp). Another client can still add a file
+between the question and the removal: HTTP offers no better. The same holds for
+the directories which \fBrm \-r\fP and \fBmirror\fP remove.
 
 .B scache
 [\fIsession\fP]

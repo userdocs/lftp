@@ -1095,8 +1095,8 @@ full
 relative"
 
 # A listed DIRECTORY "~" of a web server is not its root either. The server here
-# is a WebDAV one on a directory of the case; in the "noself" mode a listing does
-# not name the listed directory itself. In the "absolute", "path" and "relative"
+# is a WebDAV one on a directory of the case; in the "noself" mode a listing with
+# entries does not name the listed directory itself. In the "absolute", "path" and "relative"
 # modes a directory asked for without the final "/" is answered with a redirection
 # to it, in that form, and "/go" always with one to "/~/". Each request is logged,
 # and its cookie.
@@ -1184,6 +1184,9 @@ while(1) {
 	       $xml.=response(($path eq '/' ? '' : $path)."/$_","$real/$_");
 	    }
 	 }
+	 # an empty directory is named in every mode: lftp removes one only when the
+	 # answer names it and nothing else
+	 $xml=response($path,$real) if $xml eq '';
 	 ($status,$body)=('207 Multi-Status',
 	    "<?xml version=\"1.0\"?><multistatus xmlns=\"DAV:\">$xml</multistatus>");
       } else {

@@ -34,6 +34,25 @@ struct xml_context
    xstring base_dir;
    xstring chardata;
 
+   // What a listing does not need, for the question whether a directory is
+   // empty: there every response counts, also one which gives no entry.
+   bool multistatus;	    // the root element is DAV:multistatus
+   int self_count;	    // responses which name base_dir
+   int other_count;	    // responses which name something else
+   int unreadable_count;    // responses which do not tell what they are about
+   bool self_is_collection;
+   int href_count;	    // of the current response
+   bool has_name;	    // the current response: its href is not empty
+   bool named_self;	    // the current response
+   bool is_collection;
+   bool failed_status;
+
+   xml_context()
+      : multistatus(false), self_count(0), other_count(0), unreadable_count(0),
+	self_is_collection(false), href_count(0), has_name(false), named_self(false),
+	is_collection(false), failed_status(false) {}
+
+   void count_response();
    void push(const char *);
    void pop();
    void process_chardata();
@@ -75,17 +94,42 @@ void xml_context::push(const char *s)
    stack.append(s);
    log_tag();
 
+   if(stack.count()==1)
+      multistatus=in("DAV:multistatus");
    if(in("DAV:response"))
    {
       delete fi;
       fi=new FileInfo;
+      href_count=0;
+      has_name=named_self=is_collection=failed_status=false;
+      if(stack.count()!=2)
+	 unreadable_count++;
    }
-   else if(in("DAV:collection"))
+   else if(in("DAV:href","DAV:response"))
+      href_count++;
+   else if(in("DAV:collection") && fi)	// none outside of a response
    {
       fi->SetType(fi->DIRECTORY);
       fi->SetMode(0755);
+      if(in("DAV:collection","DAV:resourcetype"))
+	 is_collection=true;
    }
    chardata.truncate();
+}
+
+// A response with several names, or one which says that it failed, does not
+// tell whether it stands for base_dir itself or for something in it.
+void xml_context::count_response()
+{
+   if(href_count!=1 || !has_name || failed_status)
+      unreadable_count++;
+   else if(!named_self)
+      other_count++;
+   else
+   {
+      self_count++;
+      self_is_collection=is_collection;
+   }
 }
 
 void xml_context::pop()
@@ -94,6 +138,7 @@ void xml_context::pop()
       process_chardata();
    if(in("DAV:response"))
    {
+      count_response();
       if(fi && fi->name)
       {
 	 if(!fs)
@@ -127,7 +172,16 @@ void xml_context::process_chardata()
       }
       if(s.begins_with("/~"))
 	 s.set_substr(0,1,"",0);
+      has_name=true;
+      // the whole path: a child can have the name of its parent
+      named_self=(s && base_dir.eq(s));
       fi->SetName(base_dir.eq(s) && is_directory ? "." : basename_ptr(s));
+   }
+   else if(in("DAV:status","DAV:response"))
+   {
+      int status=0;
+      if(sscanf(chardata,"HTTP/%*s %d",&status)!=1 || status/100!=2)
+	 failed_status=true;
    }
    else if(in("DAV:getcontentlength"))
    {
@@ -195,6 +249,38 @@ FileSet *HttpListInfo::ParseProps(const char *b,int len,const char *base_dir)
    return ctx.fs.borrow();
 }
 
+// request_path: the decoded path of the PROPFIND request with Depth: 1.
+// Only a document which names that collection and nothing else says that it is
+// empty. A server or a proxy often writes another scheme and host into an href,
+// so only the paths are compared; the request goes where it was sent anyway.
+HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,const char *request_path)
+{
+   XML_Parser p = XML_ParserCreateNS(0,0);
+   if(!p)
+      return EMPTINESS_UNKNOWN;
+   xstring dir(request_path);
+   dir.rtrim('/');
+   xml_context ctx;
+   ctx.set_base_dir(dir);
+   XML_SetUserData(p,&ctx);
+   XML_SetElementHandler(p, start_handle, end_handle);
+   XML_SetCharacterDataHandler(p, chardata_handle);
+
+   const bool parsed=XML_Parse(p, b, len, /*eof*/1);
+   if(!parsed)
+      Log::global->Format(0, "XML Parse error at line %d: %s\n",
+	      (int)XML_GetCurrentLineNumber(p),
+	      XML_ErrorString(XML_GetErrorCode(p)));
+   XML_ParserFree(p);
+
+   if(!parsed || !ctx.multistatus || ctx.unreadable_count>0 || ctx.self_count==0)
+      return EMPTINESS_UNKNOWN;
+   if(ctx.other_count>0 || ctx.self_count>1)
+      return DIR_NOT_EMPTY;
+   // the answer for a file can look like that of an empty directory
+   return ctx.self_is_collection ? DIR_EMPTY : EMPTINESS_UNKNOWN;
+}
+
 void HttpDirList::ParsePropsFormat(const char *b,int len,bool eof)
 {
    if(len==0)
@@ -248,5 +334,9 @@ end:
 }
 #else // !USE_EXPAT
 FileSet *HttpListInfo::ParseProps(const char *b,int len,const char *base_dir) { return 0; }
+HttpListInfo::emptiness_t HttpListInfo::ParseEmptiness(const char *b,int len,const char *request_path)
+{
+   return EMPTINESS_UNKNOWN;   // no XML parser to read the answer with
+}
 void HttpDirList::ParsePropsFormat(const char *b,int len,bool eof) {}
 #endif // !USE_EXPAT

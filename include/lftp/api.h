@@ -631,9 +631,12 @@ typedef struct lftp_api_fs_cat_params {
    by mmv and never changed; mv and ln do not ask the server about their source),
    an entry of unknown type (REMOTE_PROTOCOL, or the reason why it
    could not be read), and a change that the server or system refuses. An entry
-   that is reached twice is handled once. On HTTP, removing a directory removes
-   everything in it, also what the server's index does not show; an entry that
-   the index shows as a file is asked about before it is removed or moved by mmv.
+   that is reached twice is handled once. On HTTP, where a DELETE of a directory
+   takes everything in it, a directory is removed only when a PROPFIND has just
+   shown it to be empty: what the server's index does not show stays, and so
+   does the directory (REMOTE_PROTOCOL), as does every directory on a server
+   that does not answer PROPFIND. An entry that the index shows as a file is
+   asked about before it is removed or moved by mmv.
    rm of a file and mmv first ask an HTTP server about "name/" for what they
    remove or move; mv and mmv ask about "to/" for the target, with overwrite
    always, without it when the index lacks the name. A server that answers that
@@ -833,7 +836,8 @@ lftp_api_err_t lftp_api_fs_op_read(
    lftp_api_ctx_t *ctx, const char *op_id, long long offset, long long max_bytes,
    void **out_data, size_t *out_size);
 /* The changes: see "Mutations" above. rmdir, ln and chmod are refused at the
- * start on HTTP (REMOTE_PROTOCOL); a DELETE of a directory takes its tree. */
+ * start on HTTP (REMOTE_PROTOCOL); rm with recursive removes directories there
+ * that are empty. */
 lftp_api_err_t lftp_api_fs_mkdir(
    lftp_api_ctx_t *ctx, const char *session_id,
    const lftp_api_fs_paths_params_t *params, lftp_api_fs_op_t **out_op);

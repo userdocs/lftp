@@ -6336,6 +6336,7 @@ static void test_ftp_arrow_end_link()
 static void test_http_recursive()
 {
    MockHttpServer srv;
+   srv.EnablePropfind();   // a directory is removed only if the server says that it is empty
    srv.tree.AddFile("/pub/clean/x", "x");
    srv.tree.AddFile("/pub/clean/s/y", "y");
    srv.tree.AddFile("/pub/tree/a", "a");
@@ -6369,6 +6370,29 @@ static void test_http_recursive()
    const char *top = strstr(log, "DELETE /pub/clean/ ");
    CHECK(y && s && x && top && y < s && s < top && x < top);
    CHECK(!srv.tree.Has("/pub/clean/x"));
+   close_session(f, sid);
+}
+
+// The index is not the whole directory. A DELETE of the collection would take the
+// entry that was not walked, so the server is asked and the directory stays.
+static void test_http_recursive_keeps_the_unlisted()
+{
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/t/a", "a");
+   srv.tree.AddFile("/pub/t/s/unseen", "kept");
+   srv.HideFromIndex("/pub/t/s/unseen");
+   RemoteFixture f;
+   f.servers.http = &srv;
+   xstring url, sid;
+   http_url(srv, "", "/pub/", url);
+   open_session(f, url, sid);
+   ScanRun r;
+   s_rm(f, sid, r, "t", false, true);
+   CHECK_RUN(r, r.op.state == LFTP_API_FS_FAILED);
+   CHECK(has_error(r, "t/s", LFTP_API_ERR_REMOTE_PROTOCOL) && has_error(r, "t", LFTP_API_ERR_CONFLICT));
+   CHECK(srv.tree.Has("/pub/t/s/unseen") && !srv.tree.Has("/pub/t/a"));
+   CHECK(!srv.Saw("DELETE /pub/t/s/ ") && !srv.Saw("DELETE /pub/t/ "));
    close_session(f, sid);
 }
 
@@ -8894,6 +8918,7 @@ static void test_http_own_dir_controls()
       const HttpOwnDir &t = calls[i].call;
       MockHttpServer srv;
       own_dir_tree(srv, false);
+      srv.EnablePropfind();   // a directory is removed only if the server says that it is empty
       RemoteFixture f;
       f.servers.http = &srv;
       xstring url, sid;
@@ -9252,6 +9277,7 @@ static void test_given_cwd_ftp_and_http()
          dir_b.setf("%s/b", root);
          if(http) {
             twin_tree(web.tree, root);
+            web.EnablePropfind();   // a directory is removed only if the server says that it is empty
             f.servers.http = &web;
             http_url(web, "", "/pub/a/", url);
          } else {
@@ -9441,6 +9467,7 @@ static void protected_run(bool http, bool verified, const char *given_text, cons
    xstring url, sid, a, b;
    if(http) {
       protected_tree(web.tree, root);
+      web.EnablePropfind();   // a directory is removed only if the server says that it is empty
       f.servers.http = &web;
       http_url(web, "", "/pub/a/", url);
    } else {
@@ -10408,6 +10435,7 @@ int main(int argc, char **argv)
    RUN(test_ftp_newline_target_link);
    RUN(test_ftp_arrow_end_link);
    RUN(test_http_recursive);
+   RUN(test_http_recursive_keeps_the_unlisted);
    RUN(test_recursive_lifecycle);
    RUN(test_ftp_file_as_parent);
    RUN(test_sftp_file_as_parent);

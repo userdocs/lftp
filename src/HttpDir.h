@@ -35,6 +35,9 @@ public:
 	 get_time_for_dirs=false;
       }
    static FileSet *ParseProps(const char *buf,int len,const char *base_dir);
+   // What a PROPFIND reply says about the emptiness of the collection.
+   enum emptiness_t { DIR_EMPTY, DIR_NOT_EMPTY, EMPTINESS_UNKNOWN };
+   static emptiness_t ParseEmptiness(const char *buf,int len,const char *request_path);
 };
 
 class ParsedURL;

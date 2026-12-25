@@ -72,10 +72,11 @@ struct MockNode {
    long long mtime;
    bool hidden;         // left out of HTTP index pages
    bool noslash;        // a directory that HTTP index pages list as a plain name, without the "/"
+   bool unindexed;      // left out of HTTP index pages only: PROPFIND shows it
    char special;        // SPECIAL_NODE: the letter of `ls -l`: 'p' FIFO, 's' socket, 'c', 'b' device
    bool no_target;      // a link that HTTP index pages show as one without its target (Netscape proxy form)
-   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false), special(0),
-                no_target(false)
+   MockNode() : kind(FILE_NODE), mode(0644), mtime(MOCK_MTIME), hidden(false), noslash(false), unindexed(false),
+                special(0), no_target(false)
    {
       content.set("");
    }
@@ -502,6 +503,17 @@ class MockHttpServer {
    xstring_c hold_method;
    bool propfind_on;
    bool propfind_garbage;
+   xstring propfind_reply;      // if set: the whole answer to a PROPFIND with Depth: 1
+   bool propfind_reply_close;
+   int lose_deletes;
+   xstring_c delete_appears;    // a file that is there once a DELETE was not carried out
+   xstring_c delete_user, delete_pass;
+
+   void Appear()
+   {
+      if(delete_appears.get() && !tree.Has(delete_appears.get()))
+         tree.AddFile(delete_appears.get(), "new");
+   }
 
    MockHttpServer(const MockHttpServer &);
    MockHttpServer &operator=(const MockHttpServer &);
@@ -570,8 +582,10 @@ class MockHttpServer {
                     size_t len, bool head_only)
    {
       xstring r;
-      r.setf("HTTP/1.1 %d %s\r\nContent-Length: %d\r\nContent-Type: %s\r\n%s\r\n", code, Reason(code),
-             static_cast<int>(len), type, extra_headers);
+      r.setf("HTTP/1.1 %d %s\r\nContent-Length: %d\r\nContent-Type: %s\r\n%s%s\r\n", code, Reason(code),
+             static_cast<int>(len), type, extra_headers, close_each ? "Connection: close\r\n" : "");
+      if(close_each)
+         c.closing = true;
       if(!head_only)
          r.append(body, len);
       c.out.append(r);
@@ -637,7 +651,7 @@ class MockHttpServer {
       page.append("<a href=\"../\">../</a>\n");
       for(int i = 0; i < kids.count(); i++) {
          const MockNode *k = kids[i];
-         if(k->hidden)
+         if(k->hidden || k->unindexed)
             continue;
          xstring esc;
          Escape(k->name.get(), esc);
@@ -731,7 +745,11 @@ class MockHttpServer {
       while(plain.length() > 1 && plain.last_char() == '/')
          plain.truncate(plain.length() - 1);
       if(!strcmp(method.get(), "PROPFIND")) {
-         if(propfind_on)
+         if(propfind_reply.length() > 0 && strstr(raw.get(), "\r\nDepth: 1\r\n")) {
+            c.out.append(propfind_reply);
+            if(propfind_reply_close)
+               c.closing = true;
+         } else if(propfind_on)
             Propfind(c, raw.get(), plain.get(), path.last_char() == '/');
          else
             Answer(c, 405, "Allow: GET, HEAD, DELETE, MKCOL, MOVE\r\n", "text/plain", "no", false);
@@ -807,6 +825,22 @@ class MockHttpServer {
          return;
       }
       if(!strcmp(method.get(), "DELETE")) {
+         if(lose_deletes > 0) {
+            lose_deletes--;
+            Appear();
+            Drop(c);
+            return;
+         }
+         if(delete_user.get()) {
+            xstring token, needle;
+            BasicToken(delete_user.get(), delete_pass.get(), token);
+            needle.setf("\r\nAuthorization: Basic %s\r\n", token.get());
+            if(!strstr(raw.get(), needle.get())) {
+               Appear();
+               Answer(c, 401, "WWW-Authenticate: Basic realm=\"mock\"\r\n", "text/plain", "auth required", false);
+               return;
+            }
+         }
          const MockNode *n = tree.Find(plain);
          if(!n) {
             Answer(c, 404, "", "text/plain", "", false);
@@ -998,6 +1032,7 @@ public:
    long long drop_put_after = -1;      // once: the connection closes after this many bytes of a body
    bool drop_every_put = false;        // drop_put_after is not used up
    bool no_length = false;             // a file is sent without its length, whatever Range asks for
+   bool close_each = false;            // every answer closes its connection and says so
 
    // The base64 text after "Authorization: Basic " for user and password.
    static void BasicToken(const char *user, const char *pass, xstring &out)
@@ -1021,7 +1056,8 @@ public:
       }
    }
 
-   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false), accepted(0)
+   MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false),
+                      propfind_reply_close(false), lose_deletes(0), accepted(0)
    {
       log.set("");
       g_mock_log = &log;
@@ -1042,6 +1078,34 @@ public:
    {
       propfind_on = true;
       propfind_garbage = garbage;
+   }
+   // A PROPFIND with Depth: 1 is answered with these bytes, then_close: and the
+   // connection is closed.
+   void SetPropfindReply(const xstring &reply, bool then_close = false)
+   {
+      propfind_reply.set(reply);
+      propfind_reply_close = then_close;
+   }
+   // The next `count` DELETE requests are not carried out, their connections
+   // close. `appears`: a file another client has made meanwhile.
+   void LoseDeletes(int count, const char *appears = 0)
+   {
+      lose_deletes = count;
+      delete_appears.set(appears);
+   }
+   // A DELETE without this login is answered with 401, and `appears` is made.
+   void RequireAuthForDelete(const char *user, const char *pass, const char *appears = 0)
+   {
+      delete_user.set(user);
+      delete_pass.set(pass);
+      delete_appears.set(appears);
+   }
+   // Index pages leave this entry out, PROPFIND shows it.
+   void HideFromIndex(const char *path)
+   {
+      MockNode *n = tree.Find(path);
+      assert(n != 0);
+      n->unindexed = true;
    }
    // GET and HEAD of `path` answer with a redirect.
    void AddRedirect(const char *path, int code, const char *location)
