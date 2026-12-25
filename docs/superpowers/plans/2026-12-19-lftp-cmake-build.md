@@ -271,9 +271,9 @@ Starts only when Tasks 1-5 are complete, and does not block Milestone 3: if it r
 - Consumes: the `static` and `modules` presets from Task 5 and `tests/cmake-consumer` from Task 4.
 - Produces: image `lftp-api-builder:alpine-3.25`; `bash tools/dev/verify-alpine.sh` (prints `PASS alpine` or `FAIL alpine`, log in `.superpowers/verify/alpine.log`).
 
-- [ ] **Step 1: Make the image.** `FROM alpine:3.25` with `build-base bash git cmake bison gettext gettext-dev pkgconf linux-headers readline-dev ncurses-dev gnutls-dev openssl-dev expat-dev zlib-dev libidn2-dev tzdata`, and `samurai` or `ninja-build`, whichever puts `ninja` on `PATH`. Alpine has no gnulib package: fetch a pinned gnulib commit in the Dockerfile to `/usr/share/gnulib`. Choose the commit that Ubuntu 26.04's `gnulib` package was made from, so both platforms compile the same files.
+- [x] **Step 1: Make the image.** `FROM alpine:3.25` with `build-base bash git cmake bison gettext gettext-dev pkgconf linux-headers readline-dev ncurses-dev gnutls-dev openssl-dev expat-dev zlib-dev libidn2-dev tzdata`, and `samurai` or `ninja-build`, whichever puts `ninja` on `PATH`. Alpine has no gnulib package: fetch a pinned gnulib commit in the Dockerfile to `/usr/share/gnulib`. Choose the commit that Ubuntu 26.04's `gnulib` package was made from, so both platforms compile the same files.
 
-- [ ] **Step 2: Write the failing gate.** `verify-alpine.sh` runs the image with `--network=none`, copies the tracked and untracked non-ignored files as `verify.sh` does, and runs `alpine-gate.sh`. It does not run `bootstrap`. The gate uses `set -euo pipefail` and contains:
+- [x] **Step 2: Write the failing gate.** `verify-alpine.sh` runs the image with `--network=none`, copies the tracked and untracked non-ignored files as `verify.sh` does, and runs `alpine-gate.sh`. It does not run `bootstrap`. The gate uses `set -euo pipefail` and contains:
 
 ```bash
 for p in static modules; do
@@ -292,17 +292,17 @@ build/consumer/consumer
 Run: `bash tools/dev/verify-alpine.sh`
 Expected: `FAIL alpine` with "supports Linux with glibc only".
 
-- [ ] **Step 3: Accept musl.** musl defines no identifying macro. When `__GLIBC__` is missing, accept the system only if `${CMAKE_C_COMPILER} -dumpmachine` contains `musl`; otherwise stop with an error naming glibc and musl as the supported C libraries.
+- [x] **Step 3: Accept musl.** musl defines no identifying macro. When `__GLIBC__` is missing, accept the system only if `${CMAKE_C_COMPILER} -dumpmachine` contains `musl`; otherwise stop with an error naming glibc and musl as the supported C libraries.
 
-- [ ] **Step 4: Fix configuration and gnulib.** Let probes decide; do not add a "musl" branch where a feature test works. Check these first: whether `gettext()` needs `-lintl` (use `find_package(Intl)`), what `setlocale_null.h` needs, the `iconv`, `openpty` and `res_search` probes, and the file-type macros in `gnulib-compat.h`. If musl needs an additional gnulib file, compile it only when its probe fails, so the glibc build stays at 18 files. The message for a missing gnulib must also say how to get it on Alpine.
+- [x] **Step 4: Fix configuration and gnulib.** Let probes decide; do not add a "musl" branch where a feature test works. Check these first: whether `gettext()` needs `-lintl` (use `find_package(Intl)`), what `setlocale_null.h` needs, the `iconv`, `openpty` and `res_search` probes, and the file-type macros in `gnulib-compat.h`. If musl needs an additional gnulib file, compile it only when its probe fails, so the glibc build stays at 18 files. The message for a missing gnulib must also say how to get it on Alpine.
 
-- [ ] **Step 5: Make the tests pass.** Fix assumptions about GNU tools or glibc in the tests themselves. Do not skip a test that runs on Ubuntu without giving the reason in the task report. Core `src/` changes must be small and correct on both C libraries.
+- [x] **Step 5: Make the tests pass.** Fix assumptions about GNU tools or glibc in the tests themselves. Do not skip a test that runs on Ubuntu without giving the reason in the task report. Core `src/` changes must be small and correct on both C libraries.
 
-- [ ] **Step 6: Run both platforms.**
+- [x] **Step 6: Run both platforms.**
 
 Run: `bash tools/dev/verify-alpine.sh`, then `bash tools/dev/verify.sh`
 Expected: `PASS alpine`, and `PASS` for `c99 static modules noapi asan tidy cmake`.
 
-- [ ] **Step 7: CI and documentation.** Add an `alpine` job that builds `Dockerfile.alpine` and runs the gate. `README.md`: the Alpine packages, how to get the pinned gnulib commit, and that the result is linked dynamically. `AGENTS.md` section 3: the Alpine gate.
+- [x] **Step 7: CI and documentation.** Add an `alpine` job that builds `Dockerfile.alpine` and runs the gate. `README.md`: the Alpine packages, how to get the pinned gnulib commit, and that the result is linked dynamically. `AGENTS.md` section 3: the Alpine gate.
 
-- [ ] **Step 8: Commit:** `build(cmake): support native Alpine (musl) builds`
+- [x] **Step 8: Commit:** `build(cmake): support native Alpine (musl) builds`
