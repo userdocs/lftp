@@ -2699,6 +2699,9 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
    xstring text, big;
 
 #define IS(m) (!strcmp(mode, m))
+   // a change which is answered as if it had a range
+   if(IS("416-change") && !propfind)
+      return reply_text(fd, "416 Requested Range Not Satisfiable", "Content-Range: bytes */0\r\n", "");
    // chunk sizes which are none
    const char *size_line = IS("chunk-negative") ? "FFFFFFFF00080000\r\n"
                            : IS("chunk-sign") ? "-5\r\n"
@@ -2827,7 +2830,7 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
                      : IS("rmdir-wrapped") || IS("list-wrapped") ? DOC_WRAPPED
                      : IS("rmdir-after") || IS("list-after") ? DOC_AFTER
                      : IS("rmdir-nested") || IS("list-nested") ? DOC_NESTED
-                     : IS("rmdir-empty") ? XML_HEAD XML_DIR_SELF XML_TAIL
+                     : IS("rmdir-empty") || IS("416-change") ? XML_HEAD XML_DIR_SELF XML_TAIL
                      : IS("rmdir-split-first") || IS("list-split-first") ? DOC_SPLIT_FIRST
                      : IS("rmdir-split-middle") || IS("list-split-middle") ? DOC_SPLIT_MIDDLE
                      : IS("list-only-nameless") ? XML_HEAD XML_DIR_SELF "<response/>" XML_TAIL
@@ -3570,6 +3573,52 @@ static void http_416_complete() { http_416("416-complete", 20, "GET\n"); }
 static void http_416_without_size() { http_416("416-silent", 20, "GET\nGET\n"); }
 static void http_416_unasked() { http_refused("416-unasked", "range which was not asked for"); }
 
+// No change has a range: with such a reply it was not done.
+static void http_416_change()
+{
+   static const struct {
+      FA::open_mode mode;
+      const char *method;
+   } changes[] = {
+      { FA::STORE, "PUT\n" }, { FA::MAKE_DIR, "MKCOL\n" }, { FA::RENAME, "MOVE\n" }, { FA::REMOVE_DIR, "DELETE\n" },
+   };
+   ResMgr::Set("http:use-mkcol", 0, "yes");
+   for(size_t i = 0; i < sizeof(changes) / sizeof(changes[0]); i++) {
+      const HttpServer server = reply_server("416-change");
+      SMTaskRef<FileAccess> fa(net_session("http", server.port));
+      Result r;
+      if(changes[i].mode == FA::STORE) {
+         fa->SetSize(1);
+         fa->Open("f", FA::STORE);
+         bool written = false;
+         const double deadline = now() + 8;
+         while(now() < deadline) {
+            step();
+            const int res = written ? fa->StoreStatus() : fa->Write("x", 1);
+            if(!written && res == 1)
+               written = true;
+            else if(res != FA::DO_AGAIN && res != FA::IN_PROGRESS) {
+               r.code = res;
+               break;
+            }
+         }
+      } else {
+         if(changes[i].mode == FA::RENAME)
+            fa->Open2("f", "g", FA::RENAME);
+         else
+            fa->Open("dir", changes[i].mode);
+         finish(fa.get_non_const(), r, 8);
+      }
+      xstring notes;
+      requests_of(server, notes);
+      const bool refused = r.code < 0 && r.code != TIMED_OUT;
+      CHECK(refused);
+      CHECK(strstr(notes, changes[i].method) != 0);
+      if(failures)
+         fprintf(stderr, "  %s: code %d, requests \"%.100s\"\n", changes[i].method, r.code, notes.get());
+   }
+}
+
 // Compressed bodies.
 
 // The file of the "gzip-" modes from `pos` on, and nothing else.
@@ -4022,7 +4071,7 @@ static const Case cases[] = {
    CASE(http_range_unasked_part), CASE(http_range_short), CASE(http_range_other_unit), CASE(http_range_last_unset),
    CASE(http_range_nothing), CASE(http_range_nothing_chunked), CASE(http_range_end_one_high),
    CASE(http_range_end_beyond), CASE(http_range_end_beyond_length), CASE(http_range_limit),
-   CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked),
+   CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change),
    CASE(http_gzip_resume), CASE(http_gzip_lost), CASE(http_gzip_lost_416), CASE(http_gzip_resume_416),
    CASE(http_gzip_lost_refused), CASE(http_gzip_range_part), CASE(http_gzip_short_close),
    CASE(http_gzip_short_close_once), CASE(http_gzip_short_chunked), CASE(http_gzip_short_length),

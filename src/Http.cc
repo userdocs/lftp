@@ -2312,7 +2312,9 @@ int Http::Do()
 	 // FIXME.
       }
 
-      if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !Asking())
+      // Only what is read has a range. For a change this is a refusal.
+      if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !Asking()
+      && (mode==RETRIEVE || mode==LONG_LIST || mode==ARRAY_INFO))
       {
 	 if(mode==RETRIEVE || mode==LONG_LIST)
 	 {
