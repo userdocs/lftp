@@ -110,14 +110,17 @@ lftp_api_err_t lftp_api_policy_allow_host_exec(lftp_api_ctx_t *ctx, int allow);
 /* The local folders. A context has none: every local path (also of a file:
    session) is LFTP_API_ERR_POLICY_DENIED until one is added. Refused with
    LFTP_API_ERR_INVALID_ARGUMENT, whatever else is allowed: "/", a home
-   directory and what is above it, and a folder which is, holds or lies in
+   directory and what is above it, a folder which is, holds or lies in
    ~/.ssh, lftp's configuration, data or cache directory, the system
    configuration directory lftp was built with (SYSCONFDIR), /proc, /sys or
-   /dev. lftp's directories are those which the environment names when the
-   folder is added. The absolute path given, when it has no "..", keeps working
+   /dev, and a folder which holds a link that one of these leads through.
+   Every folder is refused while where one of these leads cannot be followed.
+   lftp's directories are those which the environment names when the folder is
+   added. The absolute path given, when it has no "..", keeps working
    as a name of the folder although it leads through a link; other links to the
    folder do not. Where the name lies inside another folder, it stands for the
-   folder it was added for, and the link cannot be changed. */
+   folder it was added for, and the link cannot be changed, nor can a
+   directory above the link be removed, renamed or have its mode changed. */
 lftp_api_err_t lftp_api_policy_clear_allowed_local_dirs(lftp_api_ctx_t *ctx);
 lftp_api_err_t lftp_api_policy_add_allowed_local_dir(lftp_api_ctx_t *ctx, const char *dir_path);
 void lftp_api_ctx_seal(lftp_api_ctx_t *ctx);

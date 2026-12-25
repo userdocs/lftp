@@ -350,7 +350,8 @@ ApiStatus LocalFsBackend::OpenParent(const char *abs_path, ConfinedDir &parent_d
 }
 
 // mkdir -p: from the root down, one component at a time, never through a symlink.
-// A component that is there must be a directory.
+// A component that is there must be a directory, and none is made where an
+// allowed directory or a name of one belongs.
 ApiStatus LocalFsBackend::MakeDirs(const char *abs_path) const
 {
    const char *root = policy.ContainingRoot(abs_path);
@@ -379,6 +380,15 @@ ApiStatus LocalFsBackend::MakeDirs(const char *abs_path) const
       int err = 0;
       int next = fs_open_dir_step(cur, comp, O_RDONLY, &err);
       if(next < 0 && err == ENOENT) {
+         xstring made;
+         made.nset(abs_path, static_cast<int>(end ? end - abs_path : strlen(abs_path)));
+         for(int i = 0; i < policy.UnchangeableCount(); i++) {
+            if(!strcmp(policy.UnchangeableAt(i), made)) {
+               close(cur);
+               return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "an allowed directory itself cannot be changed",
+                                       "path");
+            }
+         }
          if(mkdirat(cur, comp, 0777) != 0 && errno != EEXIST) {
             int e = errno;
             close(cur);

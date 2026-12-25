@@ -208,54 +208,47 @@ static bool make_absolute(const char *path, xstring &out)
    return true;
 }
 
-// The real path of the deepest part of `abs_path` that has one, with the rest
-// appended as text. A link which leads to nothing that exists counts as its
-// target. False when such a link cannot be read, or after 40 of them.
-static bool resolve_existing_part(const char *abs_path, xstring &out)
+// Follows `abs_path` one component at a time and adds to `links` where each
+// link met is: the real directory and the name. `out` is where the path ends: the
+// real path of what is there, with the rest appended as text. False when a link
+// cannot be read, or after 40 of them.
+static bool resolve_place(const char *abs_path, xstring &out, StringSet &links)
 {
-   xstring path(abs_path), head(abs_path), tail("");
-   int links = 0;
-   for(;;) {
-      char *real = realpath(head, 0);
-      if(real) {
-         xstring joined(real);
-         free(real);
-         joined.append(tail);
-         normalize_path(joined, out);
-         return true;
-      }
-      const char *slash = strrchr(head, '/');
-      if(!slash || !strcmp(head, "/")) {
-         normalize_path(path, out);
-         return true;
-      }
-      const size_t above = slash == head.get() ? 1 : static_cast<size_t>(slash - head.get());
-      struct stat st;
-      if(lstat(head, &st) != 0 || !S_ISLNK(st.st_mode)) {
-         xstring longer(slash);
-         longer.append(tail);
-         tail.set(longer);
-         head.truncate(above);
+   xstring rest(abs_path), real(""), name, next;
+   const char *p = rest.get();
+   int count = 0;
+   while(take_name(p, name)) {
+      if(!strcmp(name, "..")) {
+         const char *slash = strrchr(real, '/');
+         real.truncate(slash ? static_cast<size_t>(slash - real.get()) : 0);
          continue;
       }
+      next.setf("%s/%s", real.get(), name.get());
+      struct stat st;
+      if(lstat(next, &st) != 0) {
+         next.append(p);
+         normalize_path(next, out);
+         return true;
+      }
+      if(!S_ISLNK(st.st_mode)) {
+         real.set(next);
+         continue;
+      }
+      links.Append(next);
       char target[4096];
-      const ssize_t len = ++links > kMaxLocalLinks ? -1 : readlink(head, target, sizeof(target));
+      const ssize_t len = ++count > kMaxLocalLinks ? -1 : readlink(next, target, sizeof(target));
       if(len <= 0 || len >= static_cast<ssize_t>(sizeof(target)))
          return false;
       target[len] = 0;
-      path.set("");
-      if(target[0] != '/') {   // read from the real directory of the link
-         head.truncate(above);
-         char *dir = realpath(head, 0);
-         if(!dir)
-            return false;
-         path.setf("%s/", dir);
-         free(dir);
-      }
-      path.append(target).append(tail);
-      head.set(path);
-      tail.set("");
+      if(target[0] == '/')
+         real.set("");
+      xstring longer(target);
+      longer.append(p);
+      rest.set(longer);
+      p = rest.get();
    }
+   out.set(real.length() ? real.get() : "/");
+   return true;
 }
 
 static void add_place(const char *path, StringSet &places)
@@ -321,11 +314,16 @@ void ApiPolicy::ForbiddenLocalDirs(StringSet &homes, StringSet &trees)
    trees.Append("/dev");
 }
 
-// Whether a folder, given as `text` (absolute, normalised) with the real path
-// `real`, is a home or above one, or is, holds or lies in another refused place.
-// Each place counts by its text and by its real path.
-static bool is_refused_folder(const char *text, const char *real)
+// Why a folder, given as `text` (absolute, normalised) with the real path
+// `real`, cannot be allowed; 0 when it can. It cannot when it is a home or above
+// one, or is, holds or lies in another refused place, each place counting by its
+// text and by where it leads; nor when it is or holds a link which a place goes
+// through, or when where a place leads is not known. The text names no path.
+static const char *folder_refusal(const char *text, const char *real)
 {
+   static const char refused[] =
+      "this directory cannot be allowed: it is or holds a home directory, or it is, holds or lies in a directory"
+      " of logins, lftp's own files or system files";
    const char *const folder[2] = { text, real };
    StringSet homes, trees;
    ApiPolicy::ForbiddenLocalDirs(homes, trees);
@@ -333,19 +331,25 @@ static bool is_refused_folder(const char *text, const char *real)
       const StringSet &places = pass ? trees : homes;
       for(int i = 0; i < places.Count(); i++) {
          xstring as_text, as_real;
+         StringSet links;
          normalize_path(places[i], as_text);
-         if(!resolve_existing_part(places[i], as_real))
-            return true;   // where the place leads is not known
+         if(!resolve_place(places[i], as_real, links))
+            return "no local directory can be allowed: where a home directory, or a directory of logins, lftp's own"
+                   " files or system files, leads cannot be followed (too many links, or one cannot be read)";
          const char *const place[2] = { as_text, as_real };
          for(int f = 0; f < 2; f++) {
             for(int k = 0; k < 2; k++) {
                if(path_is_within(place[k], folder[f]) || (pass && path_is_within(folder[f], place[k])))
-                  return true;
+                  return refused;
             }
+            // nothing lies below a link: only holding it counts
+            for(int l = 0; l < links.Count(); l++)
+               if(path_is_within(links[l], folder[f]))
+                  return refused;
          }
       }
    }
-   return !strcmp(text, "/") || !strcmp(real, "/");
+   return !strcmp(text, "/") || !strcmp(real, "/") ? refused : 0;
 }
 
 ApiStatus ApiPolicy::NoLocalDirError(const char *field)
@@ -393,11 +397,10 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
                               cwd_errno);
    }
    normalize_path(given, text);
-   if(is_refused_folder(text, canon)) {
+   const char *refusal = folder_refusal(text, canon);
+   if(refusal) {
       free(canon);
-      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
-         "this directory cannot be allowed: it is or holds a home directory, or it is, holds or lies in a directory"
-         " of logins, lftp's own files or system files", "dir_path");
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, refusal, "dir_path");
    }
 
    // The text given stays a name of the folder, unless it depends on the
@@ -972,6 +975,7 @@ bool ApiPolicy::IsAllowedDirName(const char *abs_path, const char *canonical) co
 // The real path of `path` (absolute, normalised, rewritten), looking only at
 // names which lie in an allowed directory or on the way to one: every other name
 // is outside, whatever is or is not there. A link counts only inside a folder.
+// Where a name of a folder is reached, it means the folder, whatever is there.
 ApiStatus ApiPolicy::WalkLocalPath(const char *path, xstring &canonical) const
 {
    int names = count_names(path);
@@ -999,6 +1003,20 @@ ApiStatus ApiPolicy::WalkLocalPath(const char *path, xstring &canonical) const
          continue;
       }
       child.setf("%s/%s", at.Dir(), name.get());
+      const char *folder = HasFolderNames() ? FolderOfName(child) : 0;
+      if(folder) {   // taken as a link to the folder
+         if(++links > kMaxLocalLinks)
+            return dangling_link_error(ELOOP);
+         names += count_names(folder);
+         if(names > kMaxLocalComponents)
+            return too_many_components_error();
+         xstring next(folder);
+         next.append('/').append(in_link);
+         link.set(next);
+         in_link = link.get();
+         at.ToRoot();
+         continue;
+      }
       const bool inside = is_canonical_path_allowed(child, allowed_local_dirs);
       if(!inside && !is_strict_ancestor_of_any(child, allowed_local_dirs))
          return outside_allowed_dirs_error();

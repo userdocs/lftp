@@ -8415,6 +8415,81 @@ static void test_directory_above_name()
    remove_all(base);
 }
 
+static void soft_check(bool ok, const char *what, int &failed)
+{
+   if(!ok) {
+      (void)fprintf(stderr, "another spelling: %s\n", what);
+      failed++;
+   }
+}
+
+static bool resolves_to(const ApiPolicy &policy, const char *path, const char *want)
+{
+   xstring_c canon;
+   return policy.ValidateLocalPath(path, &canon).ok() && !strcmp(canon, want);
+}
+
+// R/pub leads through R/a to S, and R/self to R. The name stands for S also
+// where it is reached through another spelling of R, whatever has become of what
+// it led through, and no directory is made where a name is.
+static void test_name_by_another_spelling()
+{
+   xstring base, r, s, a, pub, p, deep, file;
+   make_base(base);
+   join_path(r, base, "r");
+   make_dir(r);
+   join_path(s, base, "s");
+   make_dir(s);
+   join_path(file, s, "f");
+   write_text(file, "s");
+   join_path(a, r, "a");
+   make_link(s, a);
+   join_path(pub, r, "pub");
+   make_link(a, pub);
+   join_path(p, r, "self");
+   make_link(".", p);
+   join_path(p, r, "via");
+   make_link("pub/f", p);
+   join_path(deep, r, "d");
+   make_dir(deep);
+   join_path(p, deep, "pub");
+   make_link(s, p);
+   {
+      xstring deep_pub;
+      join_path(deep_pub, deep, "pub");
+      const char *roots[] = { r.get(), pub.get(), deep_pub.get() };
+      RootsFixture f(roots, 3, r);
+      int failed = 0;
+
+      // what the name led through is replaced by a directory
+      assert(unlink(a) == 0);
+      make_dir(a);
+      join_path(p, a, "f");
+      write_text(p, "a");
+      soft_check(resolves_to(f.policy, under(r, "pub/f"), file), "R/pub/f", failed);
+      soft_check(resolves_to(f.policy, under(r, "self/pub/f"), file), "R/self/pub/f", failed);
+      soft_check(resolves_to(f.policy, under(r, "via"), file), "a link to pub/f", failed);
+      soft_check(resolves_to(f.policy, under(r, "self/pub"), s), "R/self/pub", failed);
+      expect_done(run_rm(f.fs, f.sid, "self/pub/f"), 1);
+      soft_check(!path_exists(file) && path_exists(under(a, "f")), "rm self/pub/f", failed);
+
+      // the link of the name is gone
+      assert(unlink(pub) == 0);
+      expect_done(run_mkdir(f.fs, f.sid, "self/pub/x", true), 1);
+      soft_check(!path_exists(pub), "mkdir -p self/pub/x made R/pub", failed);
+      soft_check(path_is_dir(under(s, "x")), "mkdir -p self/pub/x", failed);
+
+      // and so is the directory which held it
+      assert(unlink(under(deep, "pub")) == 0 && rmdir(deep) == 0);
+      const ApiFsOperation op = run_mkdir(f.fs, f.sid, "self/d/pub/x", true);
+      soft_check(op.state == LFTP_API_FS_FAILED && op.error_code == LFTP_API_ERR_POLICY_DENIED,
+                 "mkdir -p self/d/pub/x is not refused", failed);
+      soft_check(!path_exists(under(deep, "pub")), "mkdir -p self/d/pub/x made R/d/pub", failed);
+      assert(failed == 0);
+   }
+   remove_all(base);
+}
+
 #define RUN(t) \
    do { \
       if(!g_only || !strcmp(g_only, #t)) \
@@ -8490,6 +8565,7 @@ int main(int argc, char **argv)
    RUN(test_name_inside_folder);
    RUN(test_name_through_linked_parent);
    RUN(test_directory_above_name);
+   RUN(test_name_by_another_spelling);
    RUN(test_mv_and_ln_targets);
    RUN(test_chmod_modes);
    RUN(test_chmod_special_bits_swap);

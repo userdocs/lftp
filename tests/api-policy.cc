@@ -500,7 +500,8 @@ static void test_no_default_root() {
 }
 
 // The home which the password database names, when a test asks for one; the
-// program's getpwuid() is this one, so that the library sees it too.
+// program's getpwuid() is this one, so that the library sees it too. A fully
+// static musl link may see it as a second definition of getpwuid().
 static const char *fake_pw_dir;
 
 extern "C" struct passwd *getpwuid(uid_t uid)
@@ -804,17 +805,30 @@ static void behind_40_links(const xstring &base)
    check_leads_into_vol(base);
 }
 
-// What cannot be followed to its end refuses every folder.
+// What cannot be followed to its end refuses every folder, and the text says so.
+static void expect_unfollowable(const char *dir, const char *secret_part)
+{
+   using namespace lftp_api;
+   ApiPolicy p;
+   const ApiStatus st = p.AddAllowedLocalDir(dir);
+   if(st.code != LFTP_API_ERR_INVALID_ARGUMENT || !strstr(st.message, "cannot be followed")) {
+      (void)fprintf(stderr, "not reported as unfollowable: %s (%s)\n", dir, st.ok() ? "added" : st.message.get());
+      abort();
+   }
+   assert(p.AllowedLocalDirCount() == 0);
+   assert(strstr(st.message, secret_part) == 0);
+}
+
 static void behind_41_links(const xstring &base)
 {
    chain_to_vol(base, 41);
-   expect_refused(in(base, "vol/side"), base);
+   expect_unfollowable(in(base, "vol/side"), base);
 }
 
 static void behind_loop(const xstring &base)
 {
    add_link(".config", base, "h/.config");
-   expect_refused(in(base, "vol/side"), base);
+   expect_unfollowable(in(base, "vol/side"), base);
 }
 
 static void behind_loop_of_two(const xstring &base)
@@ -822,7 +836,93 @@ static void behind_loop_of_two(const xstring &base)
    add_link("l2", base, "l1");
    add_link("l1", base, "l2");
    add_link(in(base, "l1"), base, "h/.ssh");
-   expect_refused(in(base, "vol/side"), base);
+   expect_unfollowable(in(base, "vol/side"), base);
+}
+
+// A place leads through srv/cfg, a link, to mnt/cfg: the directory which holds
+// that link is refused like the one which holds the end, whether the end is
+// there or not. Their other directories are accepted, as is one below the home.
+static void check_middle_link(const xstring &base)
+{
+   add_dir(base, "h/docs");
+   for(int there = 0; there < 2; there++) {
+      if(there)
+         add_dir(base, "mnt/cfg");
+      expect_refused(in(base, "srv"), base);
+      expect_refused(in(base, "mnt"), base);
+      expect_accepted(in(base, "srv/other"));
+      expect_accepted(in(base, "mnt/other"));
+      expect_accepted(in(base, "h/docs"));
+      expect_accepted(in(base, "vol"));
+   }
+   expect_refused(in(base, "srv/cfg"), base);
+}
+
+static void middle_dirs(const xstring &base)
+{
+   static const char *const dirs[] = { "srv", "srv/other", "mnt", "mnt/other" };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
+      add_dir(base, dirs[i]);
+}
+
+static void srv_to_mnt(const xstring &base)
+{
+   middle_dirs(base);
+   add_link(in(base, "mnt/cfg"), base, "srv/cfg");
+}
+
+static void middle_config(const xstring &base)
+{
+   srv_to_mnt(base);
+   add_link(in(base, "srv/cfg"), base, "h/.config");
+   check_middle_link(base);
+}
+
+static void middle_ssh(const xstring &base)
+{
+   srv_to_mnt(base);
+   add_link(in(base, "srv/cfg"), base, "h/.ssh");
+   check_middle_link(base);
+}
+
+static void middle_lftp_home(const xstring &base)
+{
+   srv_to_mnt(base);
+   add_link(in(base, "srv/cfg"), base, "lh");
+   EnvGuard::Set("LFTP_HOME", in(base, "lh"));
+   check_middle_link(base);
+}
+
+static void middle_relative(const xstring &base)
+{
+   middle_dirs(base);
+   add_link("../mnt/cfg", base, "srv/cfg");
+   add_link("../srv/cfg", base, "h/.ssh");
+   check_middle_link(base);
+}
+
+// The middle link is a directory on the way, not the last name of the target.
+static void middle_directory(const xstring &base)
+{
+   srv_to_mnt(base);
+   add_link(in(base, "srv/cfg/keys"), base, "h/.ssh");
+   check_middle_link(base);
+}
+
+// HOME itself is a link to a link to the home.
+static void middle_home(const xstring &base)
+{
+   middle_dirs(base);
+   add_dir(base, "h/docs");
+   add_link(in(base, "h"), base, "srv/cfg");
+   add_link(in(base, "srv/cfg"), base, "hl");
+   EnvGuard::Only(in(base, "hl"));
+   expect_refused(in(base, "srv"), base);
+   expect_refused(in(base, "h"), base);
+   expect_accepted(in(base, "srv/other"));
+   expect_accepted(in(base, "h/docs"));
+   expect_accepted(in(base, "hl/docs"));
+   expect_accepted(in(base, "vol"));
 }
 
 // Runs one environment in a child of its own, with HOME at base/h; 1 if it failed.
@@ -868,6 +968,12 @@ static void test_refused_behind_dangling_links()
       { "41 links", behind_41_links },
       { "loop", behind_loop },
       { "loop of two", behind_loop_of_two },
+      { "middle link of ~/.config", middle_config },
+      { "middle link of ~/.ssh", middle_ssh },
+      { "middle link of LFTP_HOME", middle_lftp_home },
+      { "relative middle link", middle_relative },
+      { "middle link which is a directory", middle_directory },
+      { "middle link of HOME", middle_home },
    };
    int failed = 0;
    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
@@ -1332,7 +1438,7 @@ static void test_no_search_permission() {
    }
    const ApiStatus st = p.ValidateLocalPath(in(root, "peek"));
    if(geteuid() == 0)
-      assert(st.ok());
+      assert(st.ok() || is_dangling(st, EACCES));   // root may lack the capability
    else
       assert(is_dangling(st, EACCES));
    assert(chmod(in(root, "closed"), 0700) == 0);
