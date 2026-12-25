@@ -1,0 +1,34 @@
+# Alpine (musl) builder for the CMake build. BuildKit is needed (it skips the
+# stage that is not used). Build it from the repository root with
+#
+#   docker build -t lftp-api-builder:alpine-3.25 -f tools/dev/Dockerfile.alpine tools/dev
+#
+# Alpine has no gnulib package. The files are taken from Ubuntu 26.04's, so
+# both platforms compile the same gnulib code. By default a stage installs that
+# package (as CI does). On a computer that already has the Ubuntu builder image
+# (tools/dev/Dockerfile), take it from there and download nothing from Ubuntu:
+#
+#   docker build --build-arg GNULIB_STAGE=lftp-api-builder:ubuntu-26.04 \
+#     -t lftp-api-builder:alpine-3.25 -f tools/dev/Dockerfile.alpine tools/dev
+ARG GNULIB_STAGE=gnulib-ubuntu
+
+FROM ubuntu:26.04 AS gnulib-ubuntu
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 update && \
+    apt-get -o Acquire::http::Pipeline-Depth=0 -o Acquire::Retries=3 install -y --no-install-recommends \
+    gnulib \
+    && rm -rf /var/lib/apt/lists/*
+
+FROM ${GNULIB_STAGE} AS gnulib
+
+FROM alpine:3.25
+# setpriv: the gate runs builds and tests as a normal user. util-linux-misc:
+# script(1), which some tests need for a terminal, and perl, for the servers of
+# tests/lftp-url-names (Ubuntu has both by default).
+RUN apk add --no-cache \
+    build-base bash git cmake samurai bison gettext gettext-dev pkgconf linux-headers \
+    readline-dev ncurses-dev gnutls-dev openssl-dev expat-dev zlib-dev libidn2-dev \
+    tzdata setpriv util-linux-misc perl \
+    && command -v ninja && command -v script && command -v perl
+COPY --from=gnulib /usr/share/gnulib /usr/share/gnulib
+WORKDIR /work

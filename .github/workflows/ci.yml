@@ -145,6 +145,25 @@ jobs:
       - name: Build with the tidy preset and run clang-tidy
         run: bash tools/dev/tidy-gate.sh "$(nproc)"
 
+  # The CMake build on Alpine (musl), in the image of tools/dev/Dockerfile.alpine.
+  alpine:
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the Alpine builder image
+        run: docker build -t lftp-api-builder:alpine-3.25 -f tools/dev/Dockerfile.alpine tools/dev
+
+      - name: Build and test on Alpine
+        run: bash tools/dev/verify-alpine.sh
+
+      - name: Show the end of the log
+        if: failure()
+        run: tail -n 200 .superpowers/verify/alpine.log
+
   sonarqube:
     runs-on: ubuntu-26.04
     env:

@@ -33,7 +33,7 @@
 #define VERSION "@LFTP_VERSION@"
 #define DEFAULT_PAGER "exec more"
 
-/* Linux/glibc only: always true there. */
+/* Linux with glibc or musl only: always true there. */
 #define STDC_HEADERS 1
 
 /* C++ has no `restrict`; gnulib headers (xstrtol.h) use it. gcc and clang

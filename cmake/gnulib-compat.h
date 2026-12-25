@@ -31,7 +31,7 @@
 # define S_IRWXUGO (S_IRWXU | S_IRWXG | S_IRWXO)
 #endif
 
-/* File types that glibc does not have. */
+/* File types that Linux C libraries do not have. */
 #define S_ISCTG(m) 0
 #define S_ISDOOR(m) 0
 #define S_ISMPB(m) 0
@@ -42,11 +42,13 @@
 #define S_ISWHT(m) 0
 #define S_ISOFD(m) 0
 #define S_ISOFL(m) 0
-#define S_TYPEISTMO(p) 0
+#ifndef S_TYPEISTMO   /* musl has it */
+# define S_TYPEISTMO(p) 0
+#endif
 
 /* The helper macros that gnulib's own config.h defines (gnulib-common.m4 and
    extern-inline.m4 write them into it). gcc and clang only: this build is
-   limited to Linux/glibc. The headers copied from gnulib (timespec.h,
+   limited to Linux. The headers copied from gnulib (timespec.h,
    parse-datetime.h) use them, so they are needed in lftp sources as well. */
 #define _GL_GNUC_PREREQ(major, minor) \
   ((__GNUC__ << 16) + __GNUC_MINOR__ >= ((major) << 16) + (minor))
@@ -92,7 +94,7 @@ static inline bool memeq (const void *a, const void *b, size_t n)
 static inline void mbszero (mbstate_t *state)
 { memset (state, 0, sizeof *state); }
 
-/* glibc has no c32* functions with these names; wchar_t is 32 bits wide. */
+/* The system C library does not provide these; wchar_t is 32 bits wide. */
 #define c32width(c) wcwidth ((wchar_t) (c))
 #define c32isprint(c) iswprint ((wint_t) (c))
 #define c32iscntrl(c) iswcntrl ((wint_t) (c))

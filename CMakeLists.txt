@@ -10,15 +10,26 @@ lftp_read_version(LFTP_VERSION)
 message(STATUS "lftp version: ${LFTP_VERSION}")
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  message(FATAL_ERROR "This CMake build supports Linux with glibc only "
+  message(FATAL_ERROR "This CMake build supports Linux with glibc or musl only "
           "(found ${CMAKE_SYSTEM_NAME}). Use the Autotools build instead.")
 endif()
+# glibc is known by its macro. musl defines none, so without __GLIBC__ the
+# compiler's target triplet must name musl.
 include(CheckSymbolExists)
 check_symbol_exists(__GLIBC__ features.h LFTP_HAVE_GLIBC)
 if(NOT LFTP_HAVE_GLIBC)
-  message(FATAL_ERROR "This CMake build supports Linux with glibc only "
-          "(__GLIBC__ is not defined by <features.h>). "
-          "Use the Autotools build instead.")
+  execute_process(COMMAND "${CMAKE_C_COMPILER}" -dumpmachine
+                  OUTPUT_VARIABLE lftp_c_machine
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(CMAKE_C_COMPILER_TARGET)
+    set(lftp_c_machine "${CMAKE_C_COMPILER_TARGET}")
+  endif()
+  if(NOT lftp_c_machine MATCHES "musl")
+    message(FATAL_ERROR "This CMake build supports the C libraries glibc and "
+            "musl only (__GLIBC__ is not defined by <features.h>, and the "
+            "compiler's target '${lftp_c_machine}' does not name musl). "
+            "Use the Autotools build instead.")
+  endif()
 endif()
 
 # ---- Options ---------------------------------------------------------------

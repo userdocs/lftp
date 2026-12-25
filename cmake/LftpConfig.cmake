@@ -3,7 +3,7 @@
 # Produces <build>/config.h and <build>/configmake.h, and these targets:
 #   lftp_config     include paths, HAVE_CONFIG_H, the forced shim header and
 #                   the compile flags every lftp target shares
-#   lftp_syslibs    libraries the system functions need (resolv, util, dl)
+#   lftp_syslibs    libraries the system functions need (resolv, util, dl, intl)
 #   lftp_terminfo   the terminfo/termcap library
 #   lftp_readline, lftp_zlib, lftp_tls, lftp_expat, lftp_idn2
 include(CheckIncludeFiles)
@@ -184,7 +184,7 @@ check_symbol_exists(clock_gettime time.h HAVE_CLOCK_GETTIME)
 check_symbol_exists(timespec_get time.h HAVE_TIMESPEC_GET)
 check_symbol_exists(CODESET langinfo.h HAVE_LANGINFO_CODESET)
 
-# iconv is in glibc. ICONV_CONST is `const` when iconv() takes const char **.
+# iconv is in the C library. ICONV_CONST is `const` when iconv() takes const char **.
 check_function_exists(iconv_open HAVE_ICONV)
 check_c_source_compiles("
 #include <stddef.h>
@@ -343,6 +343,16 @@ if(NOT LFTP_READLINE_FOUND)
           "later), install the readline development package")
 endif()
 
+# gettext() is in glibc. musl has a small one of its own, but where GNU
+# gettext's libintl.h is installed, that header needs libintl.
+find_package(Intl)
+if(Intl_FOUND AND Intl_LIBRARIES)
+  list(APPEND lftp_syslib_list ${Intl_LIBRARIES})
+elseif(LFTP_ENABLE_NLS AND NOT Intl_FOUND)
+  message(FATAL_ERROR "gettext() was not found. Install the gettext "
+          "development package, or configure with -DLFTP_ENABLE_NLS=OFF.")
+endif()
+
 find_package(ZLIB REQUIRED)
 
 find_package(EXPAT)
@@ -414,6 +424,10 @@ target_include_directories(lftp_config INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/src"
   "${CMAKE_CURRENT_SOURCE_DIR}/trio")
 target_compile_definitions(lftp_config INTERFACE HAVE_CONFIG_H)
+# Every lftp target, shared libraries and modules too, may call gettext().
+if(Intl_LIBRARIES)
+  target_link_libraries(lftp_config INTERFACE ${Intl_LIBRARIES})
+endif()
 target_compile_options(lftp_config INTERFACE
   "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/cmake/gnulib-compat.h"
   "$<$<COMPILE_LANGUAGE:C>:-Wall>"

@@ -53,6 +53,8 @@ docker run --rm --network=none -e LFTP_VERIFY_INNER=1 -v "C:/git/userdocs/lftp:/
 
 The `cmake` gate builds the CMake presets in `CMakePresets.json` (`static`, `modules`, `noapi`, `asan`) and compares them with Autotools; `tidy` uses the `tidy` preset (`tools/dev/tidy-gate.sh`). A new source file must be added to both `Makefile.am` and `src/sources.cmake` (the gate fails if they differ).
 
+**Alpine (musl):** `bash tools/dev/verify-alpine.sh` builds and tests the CMake presets `static` and `modules` in the image `lftp-api-builder:alpine-3.25` and prints `PASS alpine` or `FAIL alpine` (log: `.superpowers/verify/alpine.log`; `LFTP_VERIFY_JOBS` limits the jobs). It is not part of `verify.sh`. How to build the image: the header of `tools/dev/Dockerfile.alpine`.
+
 **Output discipline:** never stream raw `configure`/`make` output into an agent's context. For one-off container commands, redirect to a file under `.superpowers/` and grep it.
 
 ## 4. Cross-Agent Handoff Protocol (Gemini & Claude)

@@ -41,7 +41,9 @@ if(lftp_gnulib_missing)
     "gnulib file(s) not found: ${lftp_gnulib_missing_text}\n"
     "LFTP_GNULIB_DIR is '${LFTP_GNULIB_DIR}'. Set LFTP_GNULIB_DIR to the "
     "directory that contains gnulib's lib/ (Ubuntu: apt install gnulib, "
-    "default /usr/share/gnulib). The version must provide the files above.")
+    "default /usr/share/gnulib; Alpine has no gnulib package: copy that "
+    "directory from Ubuntu's, as tools/dev/Dockerfile.alpine does). The "
+    "version must provide the files above.")
 endif()
 
 find_package(BISON REQUIRED)
@@ -51,6 +53,14 @@ foreach(name IN LISTS lftp_gnulib_headers)
   configure_file("${LFTP_GNULIB_DIR}/lib/${name}"
                  "${LFTP_GNULIB_INCLUDE_DIR}/${name}" COPYONLY)
 endforeach()
+
+# Some of the files include <error.h>, which musl does not have.
+include(CheckIncludeFiles)
+check_include_files(error.h lftp_have_error_h LANGUAGE C)
+if(NOT lftp_have_error_h)
+  configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/gnulib-error.h"
+                 "${LFTP_GNULIB_INCLUDE_DIR}/error.h" COPYONLY)
+endif()
 
 # Plain bison, not BISON_TARGET: that one also writes a parse-datetime.h that
 # would hide gnulib's header of the same name.
