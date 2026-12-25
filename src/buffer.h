@@ -157,7 +157,8 @@ public:
    DataRecoder(const char *from_code,const char *to_code,bool translit=true);
    ~DataRecoder();
 
-   // Converts all of `s` at once, and fails where PutTranslated() writes "?".
+   // Converts all of `s` at once, and fails where PutTranslated() writes "?" or
+   // iconv() writes a stand-in of its own.
    // 1: done, -1: there is no such conversion, 0: `to_code` cannot hold it, or
    // it could not be asked.
    static int Convert(const char *from_code,const char *to_code,const char *s,size_t len,xstring &res);

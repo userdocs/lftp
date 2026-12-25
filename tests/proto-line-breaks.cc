@@ -152,6 +152,22 @@ static void check_refused(FileAccess *fa, int res)
 }
 
 // --------------------------------------------------------------------------
+// The conversion which FISH asks about a name
+
+// iconv() may write a stand-in for a character which the charset lacks, and say
+// so only in what it returns (musl does; glibc fails).
+static void test_convert()
+{
+#ifdef HAVE_ICONV
+   case_name = "convert";
+   xstring res;
+   CHECK(DataRecoder::Convert("UTF-8", "ISO-8859-1", "a\xc3\xa9", 3, res) == 1);
+   CHECK(res.eq("a\xe9"));
+   CHECK(DataRecoder::Convert("UTF-8", "ISO-8859-1", "a\xf0\x9f\x98\x80", 5, res) == 0);
+#endif
+}
+
+// --------------------------------------------------------------------------
 // FTP
 
 static void ftp_tree(MockFtpServer &srv)
@@ -674,6 +690,7 @@ int main()
       test_ftp_home(static_cast<home_case_t>(c));
    test_ftp_charset("ftp charset, LF", "\xe2\x97\x99" "DELE victim");
    test_ftp_charset("ftp charset, CR", "\xe2\x99\xaa" "DELE victim");
+   test_convert();
 
    fish_setup();
    // The second line runs as a command; joined by the shell, "x\nkeep" is "xkeep"

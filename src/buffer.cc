@@ -349,7 +349,9 @@ int DataRecoder::Convert(const char *from_code,const char *to_code,const char *s
    char *const space=res.add_space(room);
    char *out=space;
    const char *in=s;
-   const bool done=iconv(cd,const_cast<ICONV_CONST char**>(&in),&len,&out,&room)!=(size_t)-1
+   // 0 for the text and nothing else: iconv() may write a stand-in of its own for
+   // a character which to_code lacks, and returns how many (musl writes "*")
+   const bool done=iconv(cd,const_cast<ICONV_CONST char**>(&in),&len,&out,&room)==0
       && iconv(cd,0,0,&out,&room)!=(size_t)-1;	// back to the initial state
    iconv_close(cd);
    res.add_commit(out-space);
