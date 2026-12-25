@@ -151,6 +151,38 @@ bool sockaddr_u::is_loopback() const
 #endif
    return false;
 }
+// Private, for an address which a server names for a data connection: unique
+// local IPv6 (fc00::/7) counts too.
+static bool private_data_address(const sockaddr_u &a)
+{
+#if INET6
+   if(a.family()==AF_INET6 && (a.in6.sin6_addr.s6_addr[0]&0xfe)==0xfc)
+      return true;
+#endif
+   return a.is_private();
+}
+// True if this address, which the server at `peer' named for a data connection,
+// is not to be connected to: a reserved or multicast one, and with match_peer
+// one which is not private or loopback exactly when the peer is.
+bool sockaddr_u::is_bad_data_address(const sockaddr_u &peer,bool match_peer) const
+{
+   if(is_reserved() || is_multicast())
+      return true;
+   if(!match_peer)
+      return false;
+   sockaddr_u p=peer;
+#if INET6
+   // a V4-mapped peer is an IPv4 host
+   if(p.family()==AF_INET6 && IN6_IS_ADDR_V4MAPPED(&p.in6.sin6_addr))
+   {
+      p.clear();
+      p.in.sin_family=AF_INET;
+      memcpy(&p.in.sin_addr,&peer.in6.sin6_addr.s6_addr[12],4);
+   }
+#endif
+   return private_data_address(*this)!=private_data_address(p)
+       || is_loopback()!=p.is_loopback();
+}
 bool sockaddr_u::is_compatible(const sockaddr_u& o) const
 {
    return family()==o.family()

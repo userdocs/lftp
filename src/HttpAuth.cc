@@ -38,6 +38,8 @@ HttpAuth::Challenge::Challenge(const char *p_chal)
    const char *auth_param=space+1;
    while(auth_param<end) {
       const char *eq=strchr(auth_param,'=');
+      if(!eq)
+	 break;	 // no parameter: what was read so far stays
       xstring& key=xstring::get_tmp(auth_param,eq-auth_param).c_lc();
       SetParam(key,HttpHeader::extract_quoted_value(eq+1,&space));
       while(space<end && (*space==' ' || *space==','))
@@ -186,8 +188,9 @@ bool HttpAuthDigest::Update(const char *p_method,const char *p_uri,const char *e
    xstring qop;
    if(qop_options) {
       // choose qop
-      char *qop_options_split=alloca_strdup(qop_options);
-      for(char *qop1=strtok(qop_options_split,","); qop1; qop1=strtok(NULL,",")) {
+      xstring split;	 // the server's text
+      split.set(qop_options);
+      for(char *qop1=strtok(split.get_non_const(),","); qop1; qop1=strtok(NULL,",")) {
 	 if(!strcmp(qop1,"auth-int") &&	entity_hash) {
 	    qop.set(qop1);
 	    break;

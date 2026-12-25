@@ -409,6 +409,8 @@ void Ftp::TransferCheck(int act)
       //    Status: XXX bytes transferred
       //
       // find the first number.
+      if(line.length()<=4)
+	 return;
       for(const char *b=line+4; ; b++)
       {
 	 if(*b==0)
@@ -419,7 +421,7 @@ void Ftp::TransferCheck(int act)
 	    break;
       }
    found_offset:
-      if(copy_mode==COPY_DEST)
+      if(copy_mode==COPY_DEST && p>=0)
 	 real_pos=pos=p;
       return;
    }
@@ -623,8 +625,6 @@ static void normalize_path_vms(char *path)
 
 char *Ftp::ExtractPWD()
 {
-   char *pwd=string_alloca(line.length()+1);
-
    const char *scan=strchr(line,'"');
    if(scan==0)
       return 0;
@@ -633,6 +633,10 @@ char *Ftp::ExtractPWD()
    if(!right_quote)
       return 0;
 
+   // not on the stack: the text is the server's
+   xstring unquoted;
+   unquoted.get_space(line.length());
+   char *pwd=unquoted.get_non_const();
    char *store=pwd;
    while(scan<right_quote)
    {
@@ -644,6 +648,10 @@ char *Ftp::ExtractPWD()
 
    if(store==pwd)
       return 0;	  // empty home not allowed.
+   // A name longer than a listing may give is not used: later code copies
+   // names onto the stack. (With bare LF a reply can be longer than a line.)
+   if(size_t(store-pwd)>FileInfo::MAX_NAME_LENGTH)
+      return 0;
    *store=0;
 
    int dev_len=device_prefix_len(pwd);
@@ -695,7 +703,10 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 	 }
       }
       LogNote(9,"using URL path `%s'",path_url);
-      char *path_url1=alloca_strdup(path_url); // to split it
+      // the copies are not on the stack: a path holds names which a server gave
+      xstring path_url_copy;
+      path_url_copy.set(path_url);
+      char *path_url1=path_url_copy.get_non_const(); // to split it
       xstring path2("~");
       for(char *dir_url=strtok(path_url1,"/"); dir_url; dir_url=strtok(NULL,"/")) {
 	 const char *dir=url::decode(dir_url);
@@ -710,8 +721,13 @@ int Ftp::SendCWD(const char *path,const char *path_url,Expect::expect_t c)
 	 cwd_count++;
       }
    } else {
-      char *path1=alloca_strdup(path); // to split it
-      char *path2=alloca_strdup2(path, 2); // to re-assemble + add space for potential ~/ prefix
+      xstring path1_copy;
+      path1_copy.set(path);
+      char *path1=path1_copy.get_non_const(); // to split it
+      xstring path2_copy;
+      path2_copy.get_space(strlen(path)+2);
+      char *path2=path2_copy.get_non_const(); // to re-assemble + add space for potential ~/ prefix
+      strcpy(path2,path);
       bool home_user=false;  // the first component is "~user": it names a home directory
       if(AbsolutePath(path)) {
 	 if(real_cwd && !strncmp(real_cwd,path,real_cwd.length())
@@ -826,48 +842,46 @@ Ftp::pasv_state_t Ftp::Handle_PASV()
    a[0]=a0; a[1]=a1; a[2]=a2; a[3]=a3;
    p[0]=p0; p[1]=p1;
 
-   bool ignore_pasv_address = QueryBool("ignore-pasv-address",hostname);
-   if(ignore_pasv_address)
+   CheckPasvAddress();
+   return PASV_HAVE_ADDRESS;
+}
+
+// The checks of an address which the server named for the data connection (in
+// the reply to PASV, or to EPSV with CEPR). One which does not pass them is
+// replaced by the address of the control connection; the port stays.
+void Ftp::CheckPasvAddress()
+{
+   bool use_peer=QueryBool("ignore-pasv-address",hostname);
+   if(use_peer)
       LogNote(2,"Address returned by PASV is ignored according to ftp:ignore-pasv-address setting");
-   else if(conn->data_sa.is_reserved() || conn->data_sa.is_multicast()
-	   || (QueryBool("fix-pasv-address",hostname) && !conn->proxy_is_http
-	       && (conn->data_sa.is_private() != conn->peer_sa.is_private()
-		   || conn->data_sa.is_loopback() != conn->peer_sa.is_loopback())))
+   else if(conn->data_sa.is_bad_data_address(conn->peer_sa,
+	    QueryBool("fix-pasv-address",hostname) && !conn->proxy_is_http))
    {
       // broken server, try to fix up
-      ignore_pasv_address=true;
+      use_peer=true;
+      // should the connection fail all the same, passive mode is switched off
       conn->fixed_pasv=true;
       LogNote(2,"Address returned by PASV seemed to be incorrect and has been fixed");
    }
 
-   if(ignore_pasv_address)
+   if(use_peer)
    {
-      if(conn->data_sa.sa.sa_family==AF_INET)
-	 memcpy(a,&conn->peer_sa.in.sin_addr,sizeof(conn->peer_sa.in.sin_addr));
-#if INET6
-      else if(conn->data_sa.in.sin_family==AF_INET6) // peer_sa should be V4MAPPED
-	 memcpy(a,&conn->peer_sa.in6.sin6_addr.s6_addr[12],4);
-#endif
+      const int port=conn->data_sa.port();
+      conn->data_sa=conn->peer_sa;
+      conn->data_sa.set_port(port);
    }
-
-   return PASV_HAVE_ADDRESS;
 }
 
 Ftp::pasv_state_t Ftp::Handle_EPSV()
 {
-   char delim;
-   char *format=alloca_strdup("|||%u|");
-   unsigned port;
-
    const char *c=strchr(line,'(');
    c=c?c+1:line+4;
-   delim=*c;
 
-   for(char *p=format; *p; p++)
-      if(*p=='|')
-	 *p=delim;
-
-   if(sscanf(c,format,&port)!=1)
+   // RFC 2428: <d><d><d><port><d>, <d> a delimiter of the server's choice
+   const char delim=c[0];
+   unsigned long long port=0;
+   if(!delim || c[1]!=delim || c[2]!=delim
+   || sscanf(c+3,"%llu",&port)!=1 || port<1 || port>65535)
    {
       LogError(0,_("cannot parse EPSV response"));
       Disconnect(_("cannot parse EPSV response"));
@@ -891,41 +905,52 @@ Ftp::pasv_state_t Ftp::Handle_EPSV()
 
 Ftp::pasv_state_t Ftp::Handle_EPSV_CEPR()
 {
-   unsigned port, proto;
+   unsigned proto=0;
+   unsigned long long port=0;
    char pasv_addr[40];
 
    const char *c_start=strchr(line,'(');
-   if(sscanf(c_start, "(|%u|%39[^'|']|%u|)", &proto, pasv_addr, &port)!=3)
+   bool parsed=(c_start
+      && sscanf(c_start,"(|%u|%39[^'|']|%llu|)",&proto,pasv_addr,&port)==3
+      && port>=1 && port<=65535);
+
+   sockaddr_u addr;
+   if(parsed)
+   {
+      void *dst=0;
+      // V4 / AF_INET
+      if(proto==1)
+      {
+	 addr.sa.sa_family=AF_INET;
+	 dst=&addr.in.sin_addr;
+      }
+#if INET6
+      // V6 / AF_INET6
+      else if(proto==2)
+      {
+	 addr.sa.sa_family=AF_INET6;
+	 dst=&addr.in6.sin6_addr;
+	 if(conn->peer_sa.sa.sa_family==AF_INET6)
+	    addr.in6.sin6_scope_id=conn->peer_sa.in6.sin6_scope_id;
+      }
+#endif
+      else
+      {
+	 Disconnect("unsupported address family");
+	 return PASV_NO_ADDRESS_YET;
+      }
+      parsed=(inet_pton(addr.sa.sa_family,pasv_addr,dst)==1);
+   }
+   if(!parsed)
    {
       LogError(0,_("cannot parse custom EPSV response"));
       Disconnect(_("cannot parse custom EPSV response"));
       return PASV_NO_ADDRESS_YET;
    }
 
-   conn->data_sa=conn->peer_sa;
-   // V4 / AF_INET
-   if (proto == 1)
-   {
-      inet_pton(AF_INET, pasv_addr, &conn->data_sa.in.sin_addr);
-      // conn->data_sa.
-      conn->data_sa.in.sin_port=htons(port);
-      conn->data_sa.sa.sa_family=AF_INET;
-   }
-#if INET6
-   // V6 / AF_INET6
-   else if (proto == 2)
-   {
-      inet_pton(AF_INET6, pasv_addr, &conn->data_sa.in6.sin6_addr);
-      conn->data_sa.in6.sin6_port=htons(port);
-      conn->data_sa.sa.sa_family=AF_INET6;
-   }
-#endif
-   else
-   {
-      Disconnect("unsupported address family");
-      return PASV_NO_ADDRESS_YET;
-   }
-
+   addr.set_port(port);
+   conn->data_sa=addr;
+   CheckPasvAddress();
    return PASV_HAVE_ADDRESS;
 }
 
@@ -2812,7 +2837,9 @@ void Ftp::SendAuth(const char *auth)
 
    if(conn->auth_args_supported)
    {
-      char *a=alloca_strdup(conn->auth_args_supported);
+      xstring args;	 // the server's text, to split
+      args.set(conn->auth_args_supported);
+      char *a=args.get_non_const();
       bool saw_ssl=false;
       bool saw_tls=false;
       for(a=strtok(a,";"); a; a=strtok(0,";"))
@@ -3016,6 +3043,17 @@ int Ftp::ReplyLogPriority(int code) const
    return 4;
 }
 
+// Final: a new connection would be sent the same line.
+void Ftp::RefuseLongLine()
+{
+   const char *e=_("a line of the server is too long");
+   LogError(0,"%s",e);
+   DisconnectNow();
+   // an idle connection has no operation to fail
+   if(mode!=CLOSED)
+      SetError(FATAL,e);
+}
+
 int Ftp::ReceiveOneLine()
 {
    const char *resp;
@@ -3034,8 +3072,15 @@ int Ftp::ReceiveOneLine()
    int skip_len=0;
    // find <CR><NL> pair
    const char *nl=find_char(resp,resp_size,'\n');
+   const char *start=resp;	 // of the line which `nl' ends
    for(;;)
    {
+      if((nl?nl-start:resp+resp_size-start)>MAX_LINE_LENGTH
+      || (nl?nl-resp:resp_size)>MAX_TEXT_LENGTH)
+      {
+	 RefuseLongLine();
+	 return -1;
+      }
       if(!nl)
       {
 	 if(conn->control_recv->Eof())
@@ -3059,7 +3104,8 @@ int Ftp::ReceiveOneLine()
 	 skip_len=nl-resp+1;
 	 break;
       }
-      nl=find_char(nl+1,resp_size-(nl+1-resp),'\n');
+      start=nl+1;
+      nl=find_char(start,resp_size-(start-resp),'\n');
    }
 
    line.nset(resp,line_len);
@@ -3119,8 +3165,10 @@ int  Ftp::ReceiveResp()
 
       int log_prio=ReplyLogPriority(conn->multiline_code?conn->multiline_code:code);
 
-      bool is_first_line=(line[3]=='-' && conn->multiline_code==0);
-      bool is_last_line=(line[3]!='-' && code!=0);
+      // what follows the code: a line can be shorter than that
+      const char mark=(line.length()>3?line[3]:0);
+      bool is_first_line=(mark=='-' && conn->multiline_code==0);
+      bool is_last_line=(mark!='-' && code!=0);
 
       bool is_data=(!expect->IsEmpty() && expect->FirstIs(Expect::QUOTED) && conn->data_iobuf);
       int data_offset=0;
@@ -3159,13 +3207,13 @@ int  Ftp::ReceiveResp()
       if(code==0)
 	 continue;
 
-      if(line[3]=='-')
+      if(mark=='-')
       {
 	 if(conn->multiline_code==0)
 	    conn->multiline_code=code;
 	 continue;
       }
-      if(conn->multiline_code && line[3]!=' ')
+      if(conn->multiline_code && mark!=' ')
 	 continue; // The space is required to terminate multiline reply
       conn->multiline_code=0;
 
@@ -3235,6 +3283,11 @@ bool Ftp::HttpProxyReplyCheck(const SMTaskRef<IOBuffer>& buf)
    int s;
    buf->Get(&b,&s);
    const char *nl=b?(const char*)memchr(b,'\n',s):0;
+   if((nl?nl-b:s)>MAX_LINE_LENGTH)
+   {
+      RefuseLongLine();
+      return false;
+   }
    if(!nl)
    {
       if(buf->Error())
@@ -3250,16 +3303,20 @@ bool Ftp::HttpProxyReplyCheck(const SMTaskRef<IOBuffer>& buf)
       return false;
    }
 
-   char *line=string_alloca(nl-b);
-   memcpy(line,b,nl-b-1);	 // don't copy \r
-   line[nl-b-1]=0;
-   buf->Skip(nl-b+1);	 // skip \r\n too.
+   // the line ends in CR LF, or in LF alone
+   int len=nl-b;
+   if(len>0 && b[len-1]=='\r')
+      len--;
+   xstring header;
+   header.nset(b,len);
+   const char *text=header;
+   buf->Skip(nl-b+1);
 
-   Log::global->Format(4,"<--+ %s\n",line);
+   Log::global->Format(4,"<--+ %s\n",text);
 
    if(!http_proxy_status_code)
    {
-      if(1!=sscanf(line,"HTTP/%*d.%*d %d",&http_proxy_status_code)
+      if(1!=sscanf(text,"HTTP/%*d.%*d %d",&http_proxy_status_code)
       || !is2XX(http_proxy_status_code))
       {
 	 // check for retriable codes
@@ -3271,11 +3328,11 @@ bool Ftp::HttpProxyReplyCheck(const SMTaskRef<IOBuffer>& buf)
 	    DisconnectNow();
 	    return false;
 	 }
-	 SetError(FATAL,line);
+	 SetError(FATAL,text);
 	 return false;
       }
    }
-   if(!*line)
+   if(!*text)
       return true;
    return false;
 }
@@ -4136,7 +4193,9 @@ void  Ftp::MoveConnectionHere(Ftp *o)
 
 void Ftp::SendOPTS_MLST()
 {
-   char *facts=alloca_strdup(conn->mlst_attr_supported);
+   xstring copy;	 // the server's text, to split
+   copy.set(conn->mlst_attr_supported);
+   char *facts=copy.get_non_const();
    char *store=facts;
    bool differs=false;
    for(char *tok=strtok(facts,";"); tok; tok=strtok(0,";"))
@@ -5073,11 +5132,12 @@ void Ftp::Reconfig(const char *name)
 void Ftp::SetError(int ec,const char *e)
 {
    // join multiline error message into single line, removing `550-' prefix.
+   xstring joined;	 // not on the stack: the server's text
    if(e && strchr(e,'\n'))
    {
-      char *joined=string_alloca(strlen(e)+1);
+      joined.get_space(strlen(e));
       const char *prefix=e;
-      char *store=joined;
+      char *store=joined.get_non_const();
       while(*e)
       {
 	 if(*e=='\n')
@@ -5094,7 +5154,7 @@ void Ftp::SetError(int ec,const char *e)
 	 }
       }
       *store=0;
-      e=joined;
+      e=joined.get();
    }
    super::SetError(ec,e);
 
@@ -5179,9 +5239,11 @@ const char *Ftp::make_skey_reply()
    LogNote(9,"found s/key substring");
 
    int skey_sequence=0;
-   char *buf=string_alloca(strlen(cp));
+   char buf[256];	 // the seed; RFC 2289 allows 16 characters
 
-   if(sscanf(cp,"%d %s",&skey_sequence,buf)!=2 || skey_sequence<1)
+   // The sequence number is the count of hash rounds, done here and now.
+   if(sscanf(cp,"%d %255s",&skey_sequence,buf)!=2 || skey_sequence<1
+   || skey_sequence>100000)
       return 0;
 
    return calculate_skey_response(skey_sequence,buf,pass);

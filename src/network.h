@@ -97,6 +97,7 @@ union sockaddr_u
    bool is_multicast() const;
    bool is_loopback() const;
    bool is_private() const;
+   bool is_bad_data_address(const sockaddr_u &peer,bool match_peer) const;
    bool is_compatible(const sockaddr_u&) const;
    const xstring& to_xstring() const;
    const char *to_string() const { return to_xstring(); }

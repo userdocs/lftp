@@ -18,27 +18,41 @@
  */
 
 // Malformed server replies are refused, and unusual valid ones still work.
-// The servers are this program itself, run as "ssh" through
-// sftp:connect-program and fish:connect-program. Every case runs in a child
+// The servers are this program itself: run as "ssh" through
+// sftp:connect-program and fish:connect-program, or forked to listen on the
+// loopback address (FTP, HTTP). Every case runs in a child
 // process of its own, so that one crash does not hide the others.
 // "hostile-replies <case>" runs one case.
 
 #include <config.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <errno.h>
+#include "ArgV.h"
 #include "FileAccess.h"
 #include "FileSet.h"
+#include "Job.h"
+#include "LsCache.h"
 #include "ResMgr.h"
 #include "SMTask.h"
 #include "buffer.h"
+#include "buffer_std.h"
 #include "log.h"
+#include "misc.h"
+#include "network.h"
+#include "url.h"
 
 // A count taken from a server must not become a huge allocation: the builder
 // overcommits, so the memory a case may take is limited.
@@ -571,7 +585,14 @@ static int mock_fish(const char *mode)
       } else if(command.begins_with("#VER")) {
          must_write(1, "### 000\n");
       } else if(command.begins_with("#PWD")) {
-         if(!strcmp(mode, "reply-endless") || !strcmp(mode, "reply-line")) {
+         if(!strcmp(mode, "home-long")) {
+            fill(big, 'x', 99);
+            big.append('\n');
+            must_write(1, "/");
+            for(int i = 0; i < 2000; i++)
+               must_write(1, big.get(), big.length());
+            must_write(1, "### 200\n");
+         } else if(!strcmp(mode, "reply-endless") || !strcmp(mode, "reply-line")) {
             fill(big, 'x', 100000);
             must_write(1, big.get(), big.length());
             if(!strcmp(mode, "reply-line"))
@@ -579,6 +600,12 @@ static int mock_fish(const char *mode)
          } else {
             must_write(1, "/home/test\n### 200\n");
          }
+      } else if(command.begins_with("#CWD") && !strcmp(mode, "many-reply-lines")) {
+         fill(big, 'x', 999);
+         big.append('\n');
+         for(int i = 0; i < 3000; i++)
+            must_write(1, big.get(), big.length());
+         must_write(1, "### 500\n");
       } else if(command.begins_with("#LIST")) {
          const char *marker = 0;
          for(const char *s = line.get(); (s = strstr(s, "echo '")) != 0; s += 6)
@@ -974,6 +1001,27 @@ static void fish_listing(const char *mode, bool rejected)
 static void fish_long_name() { fish_listing("list-long-name", true); }
 static void fish_long_lines_legit() { fish_listing("long-lines-legit", false); }
 
+// A home directory of many lines, none of which is too long.
+static void fish_home_too_long()
+{
+   SMTaskRef<FileAccess> fa(session("fish", "home-long"));
+   Result r;
+   Ref<FileSet> set(list(fa.get_non_const(), r));
+   CHECK(r.code == 0 && set);
+   CHECK(xstrlen(fa->GetHome()) <= NAME_LIMIT);
+}
+
+// Reply lines without end: what is kept of them has a limit.
+static void fish_many_reply_lines()
+{
+   SMTaskRef<FileAccess> fa(session("fish", "many-reply-lines"));
+   fa->Chdir("d");
+   Result r;
+   finish(fa.get_non_const(), r);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+   CHECK(r.err.length() > 0 && r.err.length() <= (1u << 20) + 0x20000);
+}
+
 // The parser of "ls -l" lines, which SFTP, FISH and FTP share.
 static void ls_long_line()
 {
@@ -1019,6 +1067,791 @@ static void listed_name_too_long()
    CHECK(links.count() == 0 && links.HasRejectedLines());
 }
 
+// ---------------------------------------------------------------------------
+// The FTP server, on the loopback address: a process of its own with blocking
+// sockets. It is killed with the case that started it.
+// ---------------------------------------------------------------------------
+
+static const char FTP_FILE[] = "hello from the mock\n";
+
+static int listen_loopback(int *port)
+{
+   const int fd = socket(AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_in sa;
+   memset(&sa, 0, sizeof(sa));
+   sa.sin_family = AF_INET;
+   sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+   socklen_t len = sizeof(sa);
+   if(fd < 0 || bind(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0 || listen(fd, 8) != 0
+      || getsockname(fd, reinterpret_cast<struct sockaddr *>(&sa), &len) != 0) {
+      perror("listen");
+      _exit(3);
+   }
+   *port = ntohs(sa.sin_port);
+   return fd;
+}
+
+static int accept_within(int lfd, int seconds)
+{
+   struct pollfd p = { lfd, POLLIN, 0 };
+   if(poll(&p, 1, seconds * 1000) != 1)
+      return -1;
+   return accept(lfd, 0, 0);
+}
+
+// A line without its end. Only the start of a long one is kept.
+static bool net_line(int fd, xstring &line)
+{
+   line.set("");
+   char c;
+   while(read_all(fd, &c, 1)) {
+      if(c == '\n') {
+         line.chomp('\r');
+         return true;
+      }
+      if(line.length() < 4096)
+         line.append(c);
+   }
+   return false;
+}
+
+static bool put(int fd, const char *s) { return write_all(fd, s, strlen(s)); }
+
+// `head`, `n` times the byte `c`, `tail`.
+static bool put_long(int fd, const char *head, char c, size_t n, const char *tail)
+{
+   xstring big;
+   fill(big, c, n);
+   return put(fd, head) && write_all(fd, big.get(), big.length()) && put(fd, tail);
+}
+
+static const size_t HUGE_LINE = 12u << 20;   // more than a stack holds
+
+// Where 12 MiB would take too long to get through: a smaller stack, and a text
+// which is larger than that.
+static const size_t LONG_TEXT = 512u << 10;
+static void small_stack()
+{
+   struct rlimit limit = { 256u << 10, 256u << 10 };
+   setrlimit(RLIMIT_STACK, &limit);
+}
+
+class FtpMock {
+   const char *mode;
+   int lfd;
+   int ctl;
+   int data_lfd;
+   int data_fd;     // through the proxy: the connection which CONNECT opened
+
+   bool is(const char *m) const { return !strcmp(mode, m); }
+   bool starts(const char *m) const { return !strncmp(mode, m, strlen(m)); }
+   bool reply(const char *s) { return put(ctl, s) && put(ctl, "\r\n"); }
+
+   static void skip_headers(int fd)
+   {
+      xstring line;
+      while(net_line(fd, line) && line.length() > 0) {
+      }
+   }
+   void proxy_answer(int fd)
+   {
+      if(is("proxy-bare-lf"))
+         put(fd, "HTTP/1.0 200 OK\nX-Mock: 1\n\n");
+      else if(is("proxy-line-endless"))
+         put_long(fd, "HTTP/1.0 200 OK\r\nX-Mock: ", 'x', 200000, "");
+      else if(is("proxy-line-stack"))
+         put_long(fd, "HTTP/1.0 200 OK\r\nX-Mock: ", 'x', HUGE_LINE, "\r\n\r\n");
+      else
+         put(fd, "HTTP/1.0 200 OK\r\nX-Mock: 1\r\n\r\n");
+   }
+
+   void greeting()
+   {
+      if(is("short-lines"))
+         put(ctl, "\r\n1\r\n220 mock\r\n");
+      else if(is("greeting-endless-line"))
+         put_long(ctl, "220 ", 'x', 200000, "");
+      else if(is("bare-lf-flood")) {
+         xstring text, x;
+         text.set("");
+         fill(x, 'x', 99);
+         x.append('\n');
+         for(int i = 0; i < 15000; i++)   // 1.5 MB, and no CR LF
+            text.append("220-").append(x);
+         write_all(ctl, text.get(), text.length());
+      } else if(is("lf-only"))
+         put(ctl, "220-first\n220-second\n220 mock\n");
+      else if(is("long-lines-legit")) {
+         put_long(ctl, "220-", 'x', 60000, "\r\n");
+         put(ctl, "220 mock\r\n");
+      } else if(is("endless-multiline")) {
+         while(put(ctl, "220-again\r\n220-and again\r\n")) {
+         }
+      } else
+         reply("220 mock");
+   }
+
+   void feat()
+   {
+      if(starts("epsv"))
+         reply("211-Features:\r\n EPSV\r\n211 End");
+      else if(starts("cepr"))
+         reply("211-Features:\r\n EPSV\r\n CEPR\r\n211 End");
+      else if(is("mlst-facts-stack"))
+         put_long(ctl, "211-Features:\r\n MLST ", 'x', HUGE_LINE, "\r\n211 End\r\n");
+      else if(is("auth-args-stack"))
+         put_long(ctl, "211-Features:\r\n AUTH ", 'x', HUGE_LINE, "\r\n211 End\r\n");
+      else if(is("long-lines-legit")) {
+         put(ctl, "211-Features:\r\n");
+         for(int i = 0; i < 200; i++)
+            put(ctl, " X-MOCK-FEATURE\r\n");
+         reply("211 End");
+      } else
+         reply("500 no FEAT");
+   }
+
+   void pwd()
+   {
+      if(is("reply-line-long"))
+         put_long(ctl, "257 \"/\" ", 'x', 100000, "\r\n");
+      else if(is("pwd-stack"))
+         put_long(ctl, "257 \"/", 'x', HUGE_LINE, "\"\r\n");
+      else if(is("pwd-home-long")) {
+         // no single line is too long: the name holds bare LF
+         xstring text, x;
+         fill(x, 'x', 99);
+         x.append('\n');
+         text.set("257 \"/");
+         for(int i = 0; i < 2000; i++)
+            text.append(x);
+         text.append("\"\r\n");
+         write_all(ctl, text.get(), text.length());
+      } else
+         reply("257 \"/\" is the current directory");
+   }
+
+   void pasv()
+   {
+      int port = 0;
+      if(starts("proxy"))
+         port = 2000;   // through the proxy it is only named
+      else {
+         if(data_lfd >= 0)
+            close(data_lfd);
+         data_lfd = listen_loopback(&port);
+      }
+      const char *host = is("pasv-private") ? "10,1,2,3" : "127,0,0,1";
+      xstring msg;
+      msg.setf("227 Entering Passive Mode (%s,%d,%d)", host, port / 256, port % 256);
+      reply(msg);
+      if(starts("proxy")) {
+         data_fd = accept_within(lfd, 5);
+         if(data_fd >= 0) {
+            skip_headers(data_fd);
+            proxy_answer(data_fd);
+         }
+      }
+   }
+
+   void epsv()
+   {
+      if(data_lfd >= 0)
+         close(data_lfd);
+      int port = 0;
+      data_lfd = listen_loopback(&port);
+      const int large = port + 0x10000;   // the low 16 bits are the port
+      xstring msg;
+      if(is("epsv-ok"))
+         msg.setf("229 Entering Extended Passive Mode (|||%d|)", port);
+      else if(is("epsv-port-large"))
+         msg.setf("229 Entering Extended Passive Mode (|||%d|)", large);
+      else if(is("cepr-no-paren"))
+         msg.setf("229 Entering Extended Passive Mode |1|127.0.0.1|%d|", port);
+      else if(is("cepr-port-large"))
+         msg.setf("229 Entering Extended Passive Mode (|1|127.0.0.1|%d|)", large);
+      else if(is("cepr-port-zero"))
+         msg.set("229 Entering Extended Passive Mode (|1|127.0.0.1|0|)");
+      else {
+         const char *host = is("cepr-bad-address") || is("cepr-bad-address-v6") ? "nonsense"
+                            : is("cepr-private") ? "10.1.2.3"
+                            : is("cepr-public") ? "192.0.2.7"
+                            : is("cepr-reserved") ? "240.0.0.1"
+                            : is("cepr-multicast") ? "224.0.0.1"
+                            : is("cepr-unique-local") ? "fd00::1"
+                                                      : "127.0.0.1";
+         const int proto = is("cepr-bad-address-v6") || is("cepr-unique-local") ? 2 : 1;
+         msg.setf("229 Entering Extended Passive Mode (|%d|%s|%d|)", proto, host, port);
+      }
+      reply(msg);
+   }
+
+   void transfer(const char *data, size_t size)
+   {
+      if(!starts("proxy")) {
+         if(data_lfd < 0) {
+            reply("425 no data connection");
+            return;
+         }
+         reply("150 here it comes");
+         data_fd = accept_within(data_lfd, 5);
+      } else
+         reply("150 here it comes");
+      if(data_fd < 0) {
+         reply("425 no data connection");
+         return;
+      }
+      write_all(data_fd, data, size);
+      close(data_fd);
+      data_fd = -1;
+      reply("226 done");
+   }
+
+   void listing(bool names)
+   {
+      if(is("short-list-name") && !names) {
+         const char junk[] = "?\r\n?\r\n";   // no parser reads it: NLST follows
+         transfer(junk, sizeof(junk) - 1);
+      } else if(is("short-list-name")) {
+         xstring text;
+         fill(text, 'n', HUGE_LINE);
+         text.append("\r\na\r\n");
+         transfer(text.get(), text.length());
+      } else {
+         const char ok[] = "-rw-r--r-- 1 u g 5 Jan  1  2020 a\r\n";
+         transfer(ok, sizeof(ok) - 1);
+      }
+   }
+
+public:
+   FtpMock(const char *m, int l, int c) : mode(m), lfd(l), ctl(c), data_lfd(-1), data_fd(-1) {}
+   ~FtpMock()
+   {
+      if(data_lfd >= 0)
+         close(data_lfd);
+      if(data_fd >= 0)
+         close(data_fd);
+   }
+
+   void serve()
+   {
+      if(starts("proxy")) {
+         skip_headers(ctl);
+         proxy_answer(ctl);
+      }
+      greeting();
+      xstring line, password;
+      while(net_line(ctl, line)) {
+         const char *arg = strchr(line, ' ');
+         arg = arg ? arg + 1 : "";
+         if(line.begins_with("USER ")) {
+            if(is("netkey-long"))
+               put_long(ctl, "331 encrypt challenge, ", '7', 60000, ", then the password\r\n");
+            else if(is("netkey-legit"))
+               reply("331 encrypt challenge, 1234567, then the password");
+            else if(is("skey-huge"))
+               reply("331 S/Key MD5 2000000000 alpha");
+            else if(is("skey-legit"))
+               reply("331 S/Key MD5 99 alpha");
+            else
+               reply("331 password");
+         } else if(line.begins_with("PASS ")) {
+            bool good = true;
+            if(is("netkey-legit"))
+               good = !strcmp(arg, "6f124aea");   // the challenge under the password "x"
+            if(is("skey-legit")) {
+               int spaces = 0;
+               for(const char *s = arg; *s; s++)
+                  spaces += (*s == ' ');
+               good = spaces == 5;
+            }
+            reply(good ? "230 logged in" : "530 wrong password");
+         } else if(line.begins_with("FEAT"))
+            feat();
+         else if(line.begins_with("PWD"))
+            pwd();
+         else if(line.begins_with("TYPE ") || line.begins_with("OPTS ") || line.begins_with("CEPR "))
+            reply("200 done");
+         else if(line.begins_with("CWD"))
+            reply("250 changed");
+         else if(line.begins_with("SIZE ")) {
+            if(is("multiline-error-stack"))
+               put_long(ctl, "550-no\r\n550 ", 'x', HUGE_LINE, "\r\n");
+            else {
+               xstring msg;
+               msg.setf("213 %d", static_cast<int>(sizeof(FTP_FILE) - 1));
+               reply(msg);
+            }
+         } else if(line.begins_with("MDTM "))
+            reply("213 20200101000000");
+         else if(line.begins_with("PASV"))
+            pasv();
+         else if(line.begins_with("EPSV"))
+            epsv();
+         else if(line.begins_with("RETR ")) {
+            if(is("multiline-error-stack"))
+               put_long(ctl, "550-no\r\n550 ", 'x', HUGE_LINE, "\r\n");
+            else
+               transfer(FTP_FILE, sizeof(FTP_FILE) - 1);
+         } else if(line.begins_with("LIST"))
+            listing(false);
+         else if(line.begins_with("NLST"))
+            listing(true);
+         else if(line.begins_with("REST "))
+            reply("350 restarting");
+         else if(line.begins_with("ABOR"))
+            reply("226 aborted");
+         else if(line.begins_with("QUIT")) {
+            reply("221 bye");
+            break;
+         } else
+            reply("502 not implemented");
+      }
+   }
+};
+
+// The HTTP server: it asks for a login, and the body of the next reply is the
+// line which the client sent for it.
+static void serve_http(int fd, const char *mode)
+{
+   xstring line, auth, long_qop;
+   if(!strcmp(mode, "long-qop")) {
+      fill(long_qop, 'x', LONG_TEXT);
+      static const char head[] = "Digest realm=\"r\", nonce=\"n\", qop=\"";
+      memcpy(long_qop.get_non_const(), head, sizeof(head) - 1);
+      long_qop.append(",auth\"");
+   }
+   for(;;) {
+      auth.set("");
+      if(!net_line(fd, line))
+         return;
+      do {
+         if(line.begins_with("Authorization: "))
+            auth.set(line.get() + 15);
+         if(!net_line(fd, line))
+            return;
+      } while(line.length() > 0);
+      xstring head;
+      if(auth.length() == 0) {
+         const char *challenge = long_qop.length() > 0 ? long_qop.get()
+                                 : !strcmp(mode, "bare-param") ? "Digest realm=\"r\", nonce=\"n\", stale"
+                                 : !strcmp(mode, "no-params") ? "Negotiate abcdef"
+                                 : !strcmp(mode, "basic-bare") ? "Basic realm"
+                                 : !strcmp(mode, "basic") ? "Basic realm=\"r\""
+                                 : !strcmp(mode, "digest") ? "Digest realm=\"r\", nonce=\"n\", qop=\"auth\""
+                                                           : "Digest qop=\"auth\"";
+         if(!put(fd, "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: ") || !put(fd, challenge)
+            || !put(fd, "\r\nContent-Length: 0\r\n\r\n"))
+            return;
+      } else {
+         head.setf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", static_cast<int>(auth.length()));
+         if(!put(fd, head) || !put(fd, auth))
+            return;
+      }
+   }
+}
+
+static int start_server(const char *proto, const char *mode)
+{
+   int port = 0;
+   const int lfd = listen_loopback(&port);
+   const pid_t pid = fork();
+   if(pid == 0) {
+      prctl(PR_SET_PDEATHSIG, SIGKILL);
+      alarm(60);
+      const int null = open("/dev/null", O_WRONLY);
+      dup2(null, 1);
+      for(;;) {
+         const int fd = accept(lfd, 0, 0);
+         if(fd < 0)
+            continue;
+         if(!strcmp(proto, "http"))
+            serve_http(fd, mode);
+         else
+            FtpMock(mode, lfd, fd).serve();
+         close(fd);
+      }
+   }
+   close(lfd);
+   return port;
+}
+
+// ---------------------------------------------------------------------------
+// FTP and HTTP cases
+// ---------------------------------------------------------------------------
+
+static FileAccess *net_session(const char *proto, int port)
+{
+   char text[16];
+   snprintf(text, sizeof(text), "%d", port);
+   FileAccess *fa = FileAccess::New(proto, "127.0.0.1", text);
+   fa->Login("u", "x");
+   return fa;
+}
+
+static FileAccess *ftp_session(const char *mode)
+{
+   if(!strncmp(mode, "epsv", 4) || !strncmp(mode, "cepr", 4))
+      ResMgr::Set("ftp:prefer-epsv", 0, "yes");
+   if(!strcmp(mode, "auth-args-stack"))
+      ResMgr::Set("ftp:ssl-allow", 0, "yes");
+   const int port = start_server("ftp", mode);
+   if(strncmp(mode, "proxy", 5))
+      return net_session("ftp", port);
+   xstring proxy;
+   proxy.setf("http://127.0.0.1:%d", port);
+   ResMgr::Set("ftp:use-hftp", 0, "no");
+   ResMgr::Set("ftp:proxy", 0, proxy);
+   FileAccess *fa = FileAccess::New("ftp", "ftp.invalid");   // the proxy looks it up
+   fa->Login("u", "x");
+   return fa;
+}
+
+static void ftp_download(const char *mode, double seconds = 8)
+{
+   SMTaskRef<FileAccess> fa(ftp_session(mode));
+   Result r;
+   retrieve(fa.get_non_const(), r, seconds);
+   CHECK(r.code == 0);
+   CHECK(r.data.eq(FTP_FILE));
+   if(failures)
+      fprintf(stderr, "  %s: code %d, error \"%.200s\", %d bytes\n", case_name, r.code, r.err.get(),
+              static_cast<int>(r.data.length()));
+}
+
+static void ftp_refused(const char *mode, const char *what)
+{
+   SMTaskRef<FileAccess> fa(ftp_session(mode));
+   Result r;
+   retrieve(fa.get_non_const(), r);
+   check_refused(r, what);
+}
+
+// A reply to EPSV which cannot be used: the error names the reply. (The log
+// says "cannot parse ... response".)
+static const char BAD_EPSV[] = "max-retries exceeded (229 Entering Extended Passive Mode";
+
+static void ftp_epsv_ok() { ftp_download("epsv-ok"); }
+static void ftp_epsv_port_large() { ftp_refused("epsv-port-large", BAD_EPSV); }
+static void ftp_cepr_ok() { ftp_download("cepr-ok"); }
+static void ftp_cepr_no_paren() { ftp_refused("cepr-no-paren", BAD_EPSV); }
+static void ftp_cepr_bad_address() { ftp_refused("cepr-bad-address", BAD_EPSV); }
+static void ftp_cepr_bad_address_v6() { ftp_refused("cepr-bad-address-v6", BAD_EPSV); }
+static void ftp_cepr_port_large() { ftp_refused("cepr-port-large", BAD_EPSV); }
+static void ftp_cepr_port_zero() { ftp_refused("cepr-port-zero", BAD_EPSV); }
+// An address which the server may not name: the peer of the control
+// connection is used, with the port of the reply.
+static void ftp_cepr_private() { ftp_download("cepr-private"); }
+static void ftp_cepr_public() { ftp_download("cepr-public"); }
+static void ftp_cepr_reserved() { ftp_download("cepr-reserved"); }
+static void ftp_cepr_multicast() { ftp_download("cepr-multicast"); }
+static void ftp_cepr_unique_local() { ftp_download("cepr-unique-local"); }
+static void ftp_pasv_private() { ftp_download("pasv-private"); }
+
+static void ftp_short_lines() { ftp_download("short-lines"); }
+static void ftp_greeting_endless_line() { ftp_refused("greeting-endless-line", LONG_LINE); }
+static void ftp_reply_line_long() { ftp_refused("reply-line-long", LONG_LINE); }
+static void ftp_bare_lf_flood() { ftp_refused("bare-lf-flood", LONG_LINE); }
+static void ftp_pwd_stack() { ftp_refused("pwd-stack", LONG_LINE); }
+static void ftp_mlst_facts_stack() { ftp_refused("mlst-facts-stack", LONG_LINE); }
+static void ftp_auth_args_stack() { ftp_refused("auth-args-stack", LONG_LINE); }
+static void ftp_multiline_error_stack() { ftp_refused("multiline-error-stack", LONG_LINE); }
+
+static void ftp_pwd_home_too_long()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("pwd-home-long"));
+   Result r;
+   retrieve(fa.get_non_const(), r);
+   CHECK(r.code == 0 && r.data.eq(FTP_FILE));
+   CHECK(xstrlen(fa->GetHome()) <= NAME_LIMIT);
+}
+
+static void ftp_long_lines_legit() { ftp_download("long-lines-legit"); }
+// A server which ends its lines with a bare LF: it is waited for 5 seconds.
+static void ftp_lf_only_greeting() { ftp_download("lf-only", 20); }
+
+// A reply which never ends must not keep the event loop from returning.
+static void ftp_endless_multiline()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("endless-multiline"));
+   fa->Open("f", FA::RETRIEVE);
+   const double start = now();
+   int steps = 0;
+   while(now() < start + 2) {
+      step();
+      steps++;
+   }
+   CHECK(steps > 100);
+}
+
+static void ftp_netkey_long_challenge() { ftp_download("netkey-long"); }
+static void ftp_netkey_legit() { ftp_download("netkey-legit"); }
+static void ftp_skey_huge_sequence() { ftp_download("skey-huge"); }
+static void ftp_skey_legit() { ftp_download("skey-legit"); }
+
+// A path of names which listings gave.
+static void ftp_deep_path()
+{
+   small_stack();
+   SMTaskRef<FileAccess> fa(ftp_session("plain"));
+   xstring path;
+   fill(path, 'd', LONG_TEXT);
+   path.get_non_const()[0] = '/';
+   fa->Chdir(path);
+   Result r;
+   finish(fa.get_non_const(), r, 30);
+   CHECK(r.code == 0);
+   fa->Close();
+}
+
+static void ftp_proxy_legit() { ftp_download("proxy"); }
+static void ftp_proxy_bare_lf() { ftp_download("proxy-bare-lf"); }
+static void ftp_proxy_line_endless() { ftp_refused("proxy-line-endless", LONG_LINE); }
+static void ftp_proxy_line_stack() { ftp_refused("proxy-line-stack", LONG_LINE); }
+
+// A short listing (NLST) with a name which no stack holds.
+static void ftp_short_list_name()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("short-list-name"));
+   Result r;
+   Ref<FileSet> set(list(fa.get_non_const(), r, 30));
+   CHECK(r.code == 0 && set);
+   if(!set) {
+      fprintf(stderr, "  %s: code %d, error \"%.200s\"\n", case_name, r.code, r.err.get());
+      return;
+   }
+   CHECK(set->count() == 1 && set->FindByName("a"));
+   CHECK(set->HasRejectedLines());
+}
+
+// What "ls" makes of the lines of an FTP listing. The listing is put into the
+// cache: all of it is there at once.
+static void dir_list(const xstring &listing, bool color, xstring &out)
+{
+   ResMgr::Set("cache:enable", 0, "yes");
+   ResMgr::Set("cache:size", 0, "100M");
+   SMTaskRef<FileAccess> fa(net_session("ftp", 1));
+   FileAccess::cache->Add(fa, "", FA::LONG_LIST, FA::OK, listing.get(), static_cast<int>(listing.length()));
+   SMTaskRef<DirList> dl(fa->MakeDirList(new ArgV("ls")));
+   dl->UseColor(color);
+   out.set("");
+   const double deadline = now() + 8;
+   while(now() < deadline && !dl->Eof()) {
+      step();
+      const char *b;
+      int len;
+      dl->Get(&b, &len);
+      if(b && len > 0) {
+         out.append(b, len);
+         dl->Skip(len);
+      }
+   }
+   CHECK(dl->Eof());
+}
+
+static void dir_list_long(const char *head, const char *tail, bool color)
+{
+   xstring listing, out;
+   fill(listing, 'n', HUGE_LINE);
+   memcpy(listing.get_non_const(), head, strlen(head));
+   listing.append(tail);
+   dir_list(listing, color, out);
+   CHECK(out.length() >= HUGE_LINE - strlen(head));
+}
+
+static void ftp_ls_eplf_line() { dir_list_long("+r,s5,\t", "\r\n", false); }
+static void ftp_ls_plain_line() { dir_list_long("x", "\r\n", false); }
+static void ftp_ls_color_line() { dir_list_long("-rw-r--r-- 1 u g 5 Jan  1  2020 ", "\r\n", true); }
+
+static void ftp_ls_formats()
+{
+   xstring listing, out;
+   listing.set("+r,s280,\teplf.txt\ntype=file;size=5;modify=20200101000000; mlsd.txt\n"
+               "-rw-r--r-- 1 u g 5 Jan  1  2020 long.txt\nsome other line\n");
+   dir_list(listing, false, out);
+   CHECK(strstr(out, "eplf.txt\r\n") != 0);
+   CHECK(strstr(out, "mlsd.txt\r\n") != 0 && !strstr(out, "type=file"));
+   CHECK(strstr(out, "-rw-r--r-- 1 u g 5 Jan  1  2020 long.txt\n") != 0);
+   CHECK(strstr(out, "some other line\n") != 0);
+   // with colours the name of an "ls" line is set apart from the rest
+   xstring again;
+   dir_list(listing, true, again);
+   CHECK(strstr(again, "-rw-r--r-- 1 u g 5 Jan  1  2020 ") != 0 && strstr(again, "long.txt") != 0);
+}
+
+// With modules the address checks are in a library which this program does not
+// link (that would change the order in which the libraries are torn down).
+#ifndef WITH_MODULES
+static sockaddr_u address(const char *text)
+{
+   sockaddr_u a;
+   void *dst;
+   if(strchr(text, ':')) {
+      a.sa.sa_family = AF_INET6;
+      dst = &a.in6.sin6_addr;
+   } else {
+      a.sa.sa_family = AF_INET;
+      dst = &a.in.sin_addr;
+   }
+   CHECK(inet_pton(a.sa.sa_family, text, dst) == 1);
+   return a;
+}
+
+// Which address a server may name for a data connection, for the peers which a
+// test on the loopback cannot have.
+static void ftp_data_address_rules()
+{
+   static const struct {
+      const char *data, *peer;
+      bool match_peer, bad;
+   } rows[] = {
+      { "198.51.100.1", "203.0.113.9", true, false },   // another public host
+      { "192.168.1.5", "10.0.0.1", true, false },       // another private one
+      { "192.168.1.5", "203.0.113.9", true, true },
+      { "203.0.113.9", "10.0.0.1", true, true },        // behind NAT
+      { "192.168.1.5", "203.0.113.9", false, false },   // ftp:fix-pasv-address no
+      { "127.0.0.1", "203.0.113.9", true, true },
+      { "127.0.0.1", "127.0.0.1", true, false },
+      { "127.0.0.2", "203.0.113.9", false, true },
+      { "0.1.2.3", "203.0.113.9", false, true },
+      { "224.0.0.1", "203.0.113.9", false, true },
+      { "240.0.0.1", "203.0.113.9", false, true },
+      { "2001:db8::1", "2001:db8::2", true, false },
+      { "fd00::1", "2001:db8::2", true, true },         // unique local
+      { "fc00::1", "2001:db8::2", true, true },
+      { "2001:db8::1", "fd00::2", true, true },
+      { "fc00::1", "fd00::2", true, false },
+      { "fe80::1", "fd00::2", true, false },
+      { "fd00::1", "2001:db8::2", false, false },
+      { "::1", "2001:db8::2", true, true },
+      { "::", "2001:db8::2", false, true },
+      { "ff02::1", "2001:db8::2", false, true },
+      { "::ffff:203.0.113.9", "203.0.113.9", false, true },
+      { "10.0.0.2", "::ffff:10.0.0.1", true, false },
+      { "203.0.113.9", "::ffff:10.0.0.1", true, true },
+   };
+   for(size_t i = 0; i < sizeof(rows) / sizeof(*rows); i++) {
+      const bool bad = address(rows[i].data).is_bad_data_address(address(rows[i].peer), rows[i].match_peer);
+      CHECK(bad == rows[i].bad);
+      if(bad != rows[i].bad)
+         fprintf(stderr, "  %s: %s from %s\n", case_name, rows[i].data, rows[i].peer);
+   }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// HTTP authentication
+// ---------------------------------------------------------------------------
+
+static void http_get(const char *mode, Result &r)
+{
+   SMTaskRef<FileAccess> fa(net_session("http", start_server("http", mode)));
+   retrieve(fa.get_non_const(), r);
+   if(!r.data.begins_with("Basic ") && !r.data.begins_with("Digest "))
+      fprintf(stderr, "  %s: code %d, error \"%.200s\", data \"%.100s\"\n", case_name, r.code, r.err.get(),
+              r.data.get());
+}
+
+// The parameters before the one without "=" are used.
+static void http_auth_bare_param()
+{
+   Result r;
+   http_get("bare-param", r);
+   CHECK(r.code == 0 && r.data.begins_with("Digest "));
+   CHECK(strstr(r.data, "realm=\"r\"") != 0 && strstr(r.data, "nonce=\"n\"") != 0);
+}
+
+static void http_auth_no_params()
+{
+   Result r;
+   http_get("no-params", r);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+}
+
+static void http_auth_basic_bare()
+{
+   Result r;
+   http_get("basic-bare", r);
+   CHECK(r.code == 0 && r.data.eq("Basic dTp4"));
+}
+
+static void http_auth_basic()
+{
+   Result r;
+   http_get("basic", r);
+   CHECK(r.code == 0 && r.data.eq("Basic dTp4"));
+}
+
+static void http_auth_digest()
+{
+   Result r;
+   http_get("digest", r);
+   CHECK(r.code == 0 && r.data.begins_with("Digest ") && strstr(r.data, "qop=auth") != 0);
+}
+
+// A list of protection qualities which no stack holds.
+static void http_auth_long_qop()
+{
+   small_stack();
+   Result r;
+   http_get("long-qop", r);
+   CHECK(r.code == 0 && r.data.begins_with("Digest ") && strstr(r.data, "qop=auth") != 0);
+}
+
+static void http_auth_digest_no_realm()
+{
+   Result r;
+   http_get("digest-no-realm", r);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+}
+
+// ---------------------------------------------------------------------------
+// Names and URLs which came from a server, and output to stdout
+// ---------------------------------------------------------------------------
+
+static void url_long_protocol()
+{
+   xstring proto;
+   fill(proto, 'h', HUGE_LINE);
+   CHECK(!url::dir_needs_trailing_slash(proto));
+   CHECK(url::dir_needs_trailing_slash("http") && url::dir_needs_trailing_slash("HTTPS:x"));
+   CHECK(!url::dir_needs_trailing_slash("ftp") && !url::dir_needs_trailing_slash("httpx"));
+}
+
+// url_file() of its own result.
+static void url_file_of_long_url()
+{
+   xstring name;
+   fill(name, 'n', HUGE_LINE);
+   const char *first = url_file("ftp://h/d", name);
+   const size_t len = strlen(first);
+   CHECK(strlen(url_file(first, "f")) == len + 2);
+}
+
+static void output_name_long()
+{
+   xstring name;
+   fill(name, 'n', HUGE_LINE);
+   CHECK(strlen(output_file_name(name, 0, true, 0, false)) == name.length());
+}
+
+class NullJob : public Job {
+public:
+   int Do() { return STALL; }
+   int Done() { return 0; }
+};
+
+static void stdout_long_output()
+{
+   xstring text;
+   fill(text, 'n', HUGE_LINE);
+   text.append('\n');
+   CHECK(freopen("/dev/null", "w", stdout) != 0);
+   SMTaskRef<NullJob> job(new NullJob);
+   SMTaskRef<IOBuffer> out(new IOBuffer_STDOUT(job.get_non_const()));
+   out->Put(text.get(), static_cast<int>(text.length()));
+   CHECK(out->Size() == 0);
+}
+
 struct Case {
    const char *name;
    void (*run)();
@@ -1033,12 +1866,29 @@ static const Case cases[] = {
    CASE(sftp_longname_stack), CASE(sftp_name_too_long), CASE(sftp_home_too_long), CASE(sftp_symlink_too_long),
    CASE(sftp_negative_size),
    CASE(fish_greeting_line), CASE(fish_reply_endless), CASE(fish_reply_line), CASE(fish_pty_line),
-   CASE(fish_long_name),
+   CASE(fish_long_name), CASE(fish_home_too_long), CASE(fish_many_reply_lines),
    CASE(ls_long_line), CASE(ls_line_length), CASE(ls_negative_size), CASE(listed_name_too_long),
+   CASE(ftp_epsv_port_large), CASE(ftp_cepr_no_paren), CASE(ftp_cepr_bad_address), CASE(ftp_cepr_bad_address_v6),
+   CASE(ftp_cepr_port_large), CASE(ftp_cepr_port_zero), CASE(ftp_cepr_private), CASE(ftp_cepr_public),
+   CASE(ftp_cepr_reserved), CASE(ftp_cepr_multicast), CASE(ftp_cepr_unique_local),
+   CASE(ftp_short_lines), CASE(ftp_greeting_endless_line), CASE(ftp_reply_line_long), CASE(ftp_bare_lf_flood),
+   CASE(ftp_pwd_stack), CASE(ftp_pwd_home_too_long), CASE(ftp_mlst_facts_stack), CASE(ftp_auth_args_stack),
+   CASE(ftp_multiline_error_stack), CASE(ftp_netkey_long_challenge), CASE(ftp_skey_huge_sequence),
+   CASE(ftp_deep_path), CASE(ftp_proxy_bare_lf), CASE(ftp_proxy_line_endless), CASE(ftp_proxy_line_stack),
+   CASE(ftp_short_list_name), CASE(ftp_ls_eplf_line), CASE(ftp_ls_plain_line), CASE(ftp_ls_color_line),
+   CASE(http_auth_bare_param), CASE(http_auth_no_params), CASE(http_auth_basic_bare), CASE(http_auth_long_qop),
+   CASE(url_long_protocol), CASE(url_file_of_long_url), CASE(output_name_long), CASE(stdout_long_output),
    // what a valid server may send
    CASE(sftp_name_at_limit), CASE(sftp_many_names), CASE(sftp_data_1m), CASE(sftp_data_17m),
    CASE(sftp_size_read_huge), CASE(sftp_bare_status), CASE(sftp_attributes_v3), CASE(sftp_attributes_v4),
    CASE(sftp_long_lines_legit), CASE(fish_long_lines_legit),
+   CASE(ftp_epsv_ok), CASE(ftp_cepr_ok), CASE(ftp_pasv_private), CASE(ftp_long_lines_legit),
+   CASE(ftp_lf_only_greeting), CASE(ftp_endless_multiline), CASE(ftp_netkey_legit), CASE(ftp_skey_legit),
+   CASE(ftp_proxy_legit), CASE(ftp_ls_formats), CASE(http_auth_basic), CASE(http_auth_digest),
+   CASE(http_auth_digest_no_realm),
+#ifndef WITH_MODULES
+   CASE(ftp_data_address_rules),
+#endif
 #undef CASE
 };
 
@@ -1053,6 +1903,14 @@ int main(int argc, char **argv)
    }
    if(argc >= 3 && !strcmp(argv[1], "--mock-fish"))
       return mock_fish(argv[2]);
+   // for a run of lftp itself against a mock server: "--serve ftp <mode>"
+   // prints the port and serves until it is killed
+   if(argc >= 4 && !strcmp(argv[1], "--serve")) {
+      printf("%d\n", start_server(argv[2], argv[3]));
+      fflush(stdout);
+      pause();
+      return 0;
+   }
 
    const ssize_t n = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
    if(n <= 0)
@@ -1065,6 +1923,8 @@ int main(int argc, char **argv)
    ResMgr::Set("net:reconnect-interval-base", 0, "1");
    ResMgr::Set("cache:enable", 0, "no");
    ResMgr::Set("file:charset", 0, "UTF-8");
+   ResMgr::Set("ftp:ssl-allow", 0, "no");
+   ResMgr::Set("ftp:auto-passive-mode", 0, "no");
 
    int failed = 0;
    for(size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {

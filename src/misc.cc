@@ -87,9 +87,10 @@ const char *dir_file(const char *dir,const char *file)
 const char *url_file(const char *url,const char *file)
 {
    static xstring buf;
+   xstring url_copy;	 // not on the stack: a URL holds names which a server gave
 
    if(buf && url==buf) // it is possible to url_file(url_file(url,dir),file)
-      url=alloca_strdup(url);
+      url=url_copy.set(url);
 
    if(!url || url[0]==0)
    {
@@ -181,7 +182,8 @@ const char *output_file_name(const char *src,const char *dst,bool dst_local,
 	 base++;
    }
    // The name is the source's: "~x" is no home directory there.
-   base=alloca_strdup(listing_name(base));
+   xstring base_copy;
+   base=base_copy.set(listing_name(base));
    const char *dir=dst?dst:dst_base;
    if(!dir || !dir[0])
       base=non_url_name(base);	// there is no directory to prevent a URL

@@ -45,7 +45,7 @@ ftp_mirror_links_LDADD = $(LIBTASKS)
 ftp_list_marks_LDADD = $(PROTO_FTP) $(LIBTASKS)
 url_round_trip_LDADD = $(LIBTASKS)
 upload_resume_LDADD = $(PROTO_FTP) $(LIBTASKS)
-hostile_replies_LDADD = $(PROTO_SFTP) $(PROTO_FISH) $(LIBTASKS)
+hostile_replies_LDADD = $(PROTO_FTP) $(PROTO_HTTP) $(PROTO_SFTP) $(PROTO_FISH) $(LIBJOBS) $(LIBTASKS)
 if WITH_API
   api_policy_SOURCES = api-policy.cc
   api_policy_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow

@@ -409,12 +409,9 @@ bool url::dir_needs_trailing_slash(const char *proto_c)
 {
    if(!proto_c)
       return false;
-   char *proto=alloca_strdup(proto_c);
-   char *colon=strchr(proto,':');
-   if(colon)
-      *colon=0;
-   return !strcasecmp(proto,"http")
-       || !strcasecmp(proto,"https");
+   const size_t len=strcspn(proto_c,":");
+   return (len==4 && !strncasecmp(proto_c,"http",4))
+       || (len==5 && !strncasecmp(proto_c,"https",5));
 }
 
 // "~" or "~/...", but not "~user".

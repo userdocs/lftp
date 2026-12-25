@@ -37,9 +37,8 @@ int IOBuffer_STDOUT::Put_LL(const char *buf,int size)
 	    return 0;
       }
    }
-   char *str=string_alloca(size+1);
-   memcpy(str,buf,size);
-   str[size]=0;
-   master->printf("%s",str);
+   xstring str;	 // not on the stack: much may have collected
+   str.nset(buf,size);
+   master->printf("%s",str.get());
    return size;
 }

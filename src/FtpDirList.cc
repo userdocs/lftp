@@ -176,9 +176,9 @@ bool FtpDirList::TryEPLF(const char *line_c, int len)
    if(line_c[0]!='+')
       return false;
 
-   char *line=string_alloca(len+1);
-   strncpy(line,line_c,len);
-   line[len]=0;
+   // not on the stack, here and below: a line of a listing has no limit
+   xstring copy;
+   char *line=copy.nset(line_c,len).get_non_const();
 
    int err=0;
    FileInfo *fi=ParseFtpLongList_EPLF(line,&err,0);
@@ -195,9 +195,8 @@ bool FtpDirList::TryColor(const char *line_c,int len)
    if(!color)
       return false;
 
-   char *line=string_alloca(len+1);
-   strncpy(line,line_c,len);
-   line[len]=0;
+   xstring copy;
+   char *line=copy.nset(line_c,len).get_non_const();
    if(len>0 && line[len-1]=='\r')
       line[len-1]=0;
 
@@ -240,9 +239,8 @@ bool FtpDirList::TryColor(const char *line_c,int len)
       else if(perms[0]=='-')
 	 type=FileInfo::NORMAL;
       buf->Put(line,consumed+1);
-      char *name=string_alloca(name_len+1);
-      strncpy(name,line+name_start,name_len);
-      name[name_len]=0;
+      xstring name;
+      name.nset(line+name_start,name_len);
       DirColors::GetInstance()->PutColored(buf,name,type);
       buf->Put(line+name_start+name_len);
       buf->Put("\r\n");
@@ -255,9 +253,8 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *);
 
 bool FtpDirList::TryMLSD(const char *line_c,int len)
 {
-   char *line=string_alloca(len+1);
-   strncpy(line,line_c,len);
-   line[len]=0;
+   xstring copy;
+   char *line=copy.nset(line_c,len).get_non_const();
 
    int err=0;
    FileInfo *fi=ParseFtpLongList_MLSD(line,&err,0);

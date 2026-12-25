@@ -1296,9 +1296,11 @@ int Fish::HandleReplies()
    LogRecv(ReplyLogPriority(code),line);
    if(code==-1)
    {
+      // The diagnostics of one reply (data and listings are not collected
+      // here): after MAX_MESSAGE_LENGTH the rest is dropped.
       if(message==0)
 	 message.set(line);
-      else {
+      else if(message.length()<=MAX_MESSAGE_LENGTH) {
 	 message.append('\n');
 	 message.append(line);
       }
@@ -1321,7 +1323,8 @@ int Fish::HandleReplies()
       /* nothing yet */
       break;;
    case EXPECT_PWD:
-      if(!message)
+      // a name longer than a listing may give is not used (as in SFtp.cc)
+      if(!message || message.length()>FileInfo::MAX_NAME_LENGTH)
 	 break;
       home_auto.set(message);
       LogNote(9,"home set to %s\n",home_auto.get());

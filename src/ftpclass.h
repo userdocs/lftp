@@ -318,6 +318,7 @@ class Ftp : public NetAccess
    pasv_state_t Handle_PASV();
    pasv_state_t Handle_EPSV();
    pasv_state_t Handle_EPSV_CEPR();
+   void CheckPasvAddress();
 
    bool ServerSaid(const char *) const;
    bool NonError5XX(int act) const;
@@ -355,6 +356,13 @@ private:
    void SendPROT(char want_prot);
 
    const char *QueryStringWithUserAtHost(const char *);
+
+   // One line of the server or of an HTTP proxy holds at most MAX_LINE_LENGTH
+   // bytes; the text of a server which ends its lines with a bare LF holds at
+   // most MAX_TEXT_LENGTH without a CR LF. More is not waited for: it would be
+   // buffered without end.
+   enum { MAX_LINE_LENGTH=0x10000, MAX_TEXT_LENGTH=0x100000 };
+   void	 RefuseLongLine();
 
    int	 ReceiveOneLine();
    // If a response is received, it checks it for accordance with

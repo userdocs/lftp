@@ -98,6 +98,7 @@ class Fish : public SSH_Access
    void MoveConnectionHere(Fish *o);
 
    xstring line;
+   enum { MAX_MESSAGE_LENGTH=0x100000 };
    xstring message;
 
    // What ends a listing, a download or the output of "quote" whose reply is in

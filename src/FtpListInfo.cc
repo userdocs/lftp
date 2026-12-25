@@ -221,8 +221,7 @@ leave:
 FileSet *FtpListInfo::ParseShortList(const char *buf,int len)
 {
    FileSet *set=new FileSet;
-   char *line=0;
-   int line_alloc=0;
+   xstring line;	 // not on the stack: a line of a listing has no limit
    int line_len;
    for(;;)
    {
@@ -259,17 +258,14 @@ FileSet *FtpListInfo::ParseShortList(const char *buf,int len)
 	 buf=nl+1;
 	 continue;
       }
-      if(line_alloc<line_len+1)
-	 line=string_alloca(line_alloc=line_len+128);
-      memcpy(line,buf,line_len);
-      line[line_len]=0;
+      line.nset(buf,line_len);
 
       len-=nl+1-buf;
       buf=nl+1;
 
       if(!strchr(line,'/'))
       {
-	 FileInfo *fi=new FileInfo(line);
+	 FileInfo *fi=new FileInfo(line.get());
 	 if(type!=fi->UNKNOWN)
 	    fi->SetType(type);
 	 set->AddListed(fi);

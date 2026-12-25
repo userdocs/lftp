@@ -192,7 +192,7 @@ block_cipher(char expanded_key[128], char text[8], int decrypting)
 	} else
 		key_offset = 0;
 	for (i = 0; i < 16; i++) {
-		temp = (right << 1) | ((right >> 31) & 1);
+		temp = ((unsigned)right << 1) | ((right >> 31) & 1);
 		crypto  = s0p[(temp         & 0x3f) ^ *key++];
 		crypto |= s1p[((temp >>  4) & 0x3f) ^ *key++];
 		crypto |= s2p[((temp >>  8) & 0x3f) ^ *key++];
@@ -231,7 +231,7 @@ ip_low(char block[8])
 	l = 0;
 	for(i = 0; i < 8; i++){
 		l |= iptab[(block[i] >> 4) & 7] >> i;
-		l |= iptab[block[i] & 7] << (16 - i);
+		l |= (unsigned)iptab[block[i] & 7] << (16 - i);
 	}
 	return l;
 }
@@ -245,7 +245,7 @@ ip_high(char block[8])
 	l = 0;
 	for(i = 0; i < 8; i++){
 		l |= iptab[(block[i] >> 5) & 7] >> i;
-		l |= iptab[(block[i] >> 1) & 7] << (16 - i);
+		l |= (unsigned)iptab[(block[i] >> 1) & 7] << (16 - i);
 	}
 	return l;
 }
@@ -420,7 +420,9 @@ char * calculate_netkey_response( const char* pass,
   static char response[32];
 
   passtokey( key, pass );
-  strcpy( response, challenge );
+  /* the server's text: netcrypt reads its first 7 characters only */
+  strncpy( response, challenge, sizeof(response)-1 );
+  response[sizeof(response)-1] = '\0';
   netcrypt( key, response );
 
   return response;
