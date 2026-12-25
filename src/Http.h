@@ -200,8 +200,12 @@ class Http : public NetAccess
    // REMOVE_QUESTION_SECONDS of its question: a suspended session reads a waiting
    // answer late. And the next request is made only within REMOVE_ANSWER_SECONDS
    // of that: the session may be suspended in between, or the connection slow to
-   // make. Otherwise the question is asked again.
-   enum { REMOVE_QUESTION_SECONDS=30, REMOVE_ANSWER_SECONDS=5 };
+   // make. Otherwise the question is asked again, REMOVE_LATE_ANSWERS-1 times in
+   // one removal.
+   enum { REMOVE_QUESTION_SECONDS=30, REMOVE_ANSWER_SECONDS=5, REMOVE_LATE_ANSWERS=3 };
+   int late_answers;	       // answers of this removal which were too old
+   bool delete_sent;	       // a DELETE of this removal may have been carried out
+   bool found_absent;	       // and then the name was not there: see NoFileMeansAbsent()
    // True while the reply awaited is one to a question before a DELETE.
    bool Asking() const {
       return (mode==REMOVE || mode==REMOVE_DIR) && last_method
@@ -213,6 +217,7 @@ class Http : public NetAccess
    bool RedirectsToDirectory() const;
    void RefuseRemove(const char *why);
    void ProceedRemove(remove_step_t next);
+   bool MayAskLateAgain();
    void HandleQuestionStatus();
 
    long retry_after;
@@ -236,7 +241,7 @@ public:
    ~Http();
 
    const char *GetProto() const { return "http"; }
-   bool NoFileMeansAbsent() const { return true; }   // 404 and 410 only
+   bool NoFileMeansAbsent() const { return found_absent; }
 
    FileAccess *Clone() const { return new Http(this); }
    static FileAccess *New();

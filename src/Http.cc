@@ -180,6 +180,9 @@ void Http::Init()
    use_propfind_now=true;
    remove_step=ASK_PROPFIND;
    webdav_seen=false;
+   late_answers=0;
+   delete_sent=false;
+   found_absent=false;
 
    retry_after=0;
 
@@ -332,6 +335,9 @@ void Http::Close()
    special_data.set(0);
    sending_proppatch=false;
    remove_step=ASK_PROPFIND;
+   late_answers=0;
+   delete_sent=false;
+   found_absent=false;
    super::Close();
 }
 
@@ -892,13 +898,13 @@ void Http::SendRequest(const char *connection,const char *f)
 	       break;
 	    }
 	    SendMethod("DELETE",efile);
+	    delete_sent=true;
 	    if(mode==REMOVE)
 	       Send("Depth: 0\r\n"); // deny directory removal
 	    break;
 	 }
-	 // Something can have been put there meanwhile: ask again. It counts
-	 // as a try, so that this cannot go on for ever.
-	 if(!NextTry())
+	 // Something can have been put there meanwhile: ask again.
+	 if(!MayAskLateAgain() || !NextTry())
 	    return;
       }
       // asked even if http:use-propfind is off
@@ -1112,6 +1118,18 @@ void Http::RefuseRemove(const char *why)
    SetError(NO_ACCESS,err);
 }
 
+// An answer was too old to act on. It can be asked for again, but by a count of
+// its own: not every such try reaches NextTry() (a borrowed connection), and
+// net:max-retries is high, so a server which is always this slow would be asked
+// for hours. False: the removal has ended in an error.
+bool Http::MayAskLateAgain()
+{
+   if(++late_answers<REMOVE_LATE_ANSWERS)
+      return true;
+   RefuseRemove(_("the server answers too slowly"));
+   return false;
+}
+
 // An answer lets the next request of the removal go.
 void Http::ProceedRemove(remove_step_t next)
 {
@@ -1120,13 +1138,14 @@ void Http::ProceedRemove(remove_step_t next)
    // If that is long ago (the job or the whole program stood still, the machine
    // slept, the server was very slow), it is not acted on. A resume would not
    // tell all of this, and buffers suspend and resume a session by themselves.
-   // The connection for the new question counts as a try, so that a server which
-   // is always this slow is not asked for ever. (An answer from well before its
-   // question: the clock has been set back, and the age is not known.)
+   // (An answer from well before its question: the clock has been set back, and
+   // the age is not known.)
    if(remove_asked.Passed(REMOVE_QUESTION_SECONDS)
    || SMTask::now+TimeDiff(REMOVE_QUESTION_SECONDS,0)<remove_asked)
    {
-      LogNote(2,"the answer is too old to act on, asking again");
+      if(MayAskLateAgain())
+	 LogNote(2,"the answer is too old to act on, asking again");
+      real_pos=-1;   // nothing is cut off, also for a fragile session
       Disconnect();
       DontSleep();
       return;
@@ -2030,6 +2049,12 @@ int Http::Do()
 		  if(H_CONTINUE(status_code))
 		     return MOVED;
 
+		  // The reply to a DELETE which was not carried out is not a
+		  // lost one. A gateway may have lost that of the server.
+		  if(!xstrcmp(last_method,"DELETE") && status_code!=H_Bad_Gateway
+		  && status_code!=H_Gateway_Timeout)
+		     delete_sent=false;
+
 		  if(H_5XX(status_code)) // server failed, try another
 		     NextPeer();
 		  if(status_code==H_Gateway_Timeout)
@@ -2040,7 +2065,7 @@ int Http::Do()
 			if(mode!=ARRAY_INFO)
 			{
 			   // (no NO_FILE for a removal: it says nothing about the name)
-			   SetError(ModeIs(REMOVE)?NO_ACCESS:NO_FILE,
+			   SetError(ModeIs(REMOVE) || ModeIs(REMOVE_DIR)?NO_ACCESS:NO_FILE,
 			      _("Object is not cached and http:cache-control has only-if-cached"));
 			   return MOVED;
 			}
@@ -2168,6 +2193,10 @@ int Http::Do()
 	    }
 	    else if(status_code!=H_Not_Found && status_code!=H_Gone)
 	       code=NO_ACCESS; // refused or failed: nothing is known about the file
+	    // Gone for the question which follows our DELETE: the reply to that
+	    // was lost. Over FTP through a proxy 404 can be any refusal.
+	    if(code==NO_FILE && Asking() && delete_sent && !hftp)
+	       found_absent=true;   // told after the connection has gone, too
 	    if(closure && closure[0])
 	       err.setf("%s (%s)",status+status_consumed,closure);
 	    else

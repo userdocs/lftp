@@ -517,6 +517,8 @@ class MockHttpServer {
    xstring_c delete_user, delete_pass;
    xstring head_late;           // of head_reply: what follows with the next reply
    xstring delete_reply;        // if set: the whole answer to a DELETE, which is not carried out
+   bool delete_reply_hides;
+   xstring lose_done_reply;     // of lose_done_path: the answer, if the connection is not lost
    int lose_done_deletes;
    xstring_c lose_done_path;
    xstring_c head_user, head_pass, head_auth_path;
@@ -746,8 +748,12 @@ class MockHttpServer {
          cut.set(slash ? slash : "/");
          target.set(cut.get());
       }
+      // A literal "?" starts the query, which names no file (a "?" of a name comes as %3F).
+      xstring named;
+      named.set(target.get());
+      named.truncate_at('?');
       xstring path;
-      path.set(url::decode(target.get()).get());
+      path.set(url::decode(named.get()).get());
       // hftp names the root of the FTP server "/%2F".
       if(scheme_len == 6 && !strncmp(path.get(), "//", 2)) {
          xstring from_root;
@@ -890,6 +896,10 @@ class MockHttpServer {
          }
          if(delete_reply.length() > 0) {
             c.out.append(delete_reply);
+            if(delete_reply_hides) {
+               propfind0_reply.set("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+               propfind0_path.set(path.get());
+            }
             return;
          }
          // like a WebDAV server: a directory goes with everything below it
@@ -899,7 +909,10 @@ class MockHttpServer {
             tree.Remove(plain);
          if(lose_done_deletes > 0 && !strcmp(plain.get(), lose_done_path.get())) {
             lose_done_deletes--;
-            Drop(c);
+            if(lose_done_reply.length() > 0)
+               c.out.append(lose_done_reply);
+            else
+               Drop(c);
             return;
          }
          Answer(c, 204, "", "text/plain", "", false);
@@ -1125,7 +1138,7 @@ public:
 
    MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false),
                       propfind_reply_close(false), propfind0_close(false), head_close(false), lose_deletes(0),
-                      lose_done_deletes(0), put_spoils_gone(false),
+                      delete_reply_hides(false), lose_done_deletes(0), put_spoils_gone(false),
                       head_for_get(false), accepted(0)
    {
       log.set("");
@@ -1169,19 +1182,24 @@ public:
       head_reply.set(reply);
       head_close = then_close;
    }
-   // The next `count` DELETE requests are not carried out, their connections
-   // close. `appears`: a file another client has made meanwhile.
    // The head of a HEAD reply is followed by `body` only once the next request
    // has come on that connection.
    void SetLateHeadBody(const char *body) { head_late.set(body); }
    void AnswerGetAsHead() { head_for_get = true; }
-   void SetDeleteReply(const char *reply) { delete_reply.set(reply); }
+   // A DELETE is answered with this and not carried out; then_hidden: from then on
+   // the Depth 0 PROPFIND of the name says 404.
+   void SetDeleteReply(const char *reply, bool then_hidden = false)
+   {
+      delete_reply.set(reply);
+      delete_reply_hides = then_hidden;
+   }
    // The DELETE of `path` is carried out, and the connection is lost instead of
-   // the answer.
-   void LoseDoneDeletes(int count, const char *path)
+   // the answer; with `reply` that is the answer, as of a gateway.
+   void LoseDoneDeletes(int count, const char *path, const char *reply = 0)
    {
       lose_done_deletes = count;
       lose_done_path.set(path);
+      lose_done_reply.set(reply);
    }
    void RequireAuthForHead(const char *path, const char *user, const char *pass)
    {
@@ -1196,6 +1214,8 @@ public:
       put_spoils.set(local);
       put_spoils_gone = gone;
    }
+   // The next `count` DELETE requests are not carried out, their connections
+   // close. `appears`: a file another client has made meanwhile.
    void LoseDeletes(int count, const char *appears = 0)
    {
       lose_deletes = count;

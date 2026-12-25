@@ -1150,6 +1150,8 @@ static void test_mirror_e_index_lies(int close_each)
       show_failure(srv);
 }
 
+#define EMPTY_REPLY(status, headers) "HTTP/1.1 " status "\r\n" headers "Content-Length: 0\r\n\r\n"
+
 // get -E: the download stands, a source which is not removed is an error.
 static void test_get_E(int dav, int close_each)
 {
@@ -1243,6 +1245,112 @@ static void test_get_E_only_if_cached(int close_each)
    CHECK(!in_pub(srv, "get -E a", "", "set http:cache-control only-if-cached; "));
    CHECK(said("could not remove the source") && said("only-if-cached"));
    CHECK(srv.tree.Has("/pub/a") && !srv.Saw("DELETE ") && exists(in_work("a")));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// ---- "not found" and a source which is still there ---------------------------
+
+// get -E of /pub/a, into the local file a, where a 404 comes and a stays on the
+// server: that is told, and the command fails.
+static void kept_source(MockHttpServer &srv, const char *command, const char *login, int deletes)
+{
+   const int before = failures;
+   CHECK(!in_pub(srv, command, login, "set net:max-retries 3; "));
+   CHECK(said("could not remove the source") && said("404"));
+   CHECK(srv.tree.Has("/pub/a") && exists(in_work("a")));
+   CHECK(srv.Count("DELETE ") == deletes);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// The removal names no query: it asks for "a%3Fid=5", which is not there.
+static void test_get_E_query(int dav, int close_each)
+{
+   new_case(looped("get-E-query", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   xstring cmd;
+   cmd.setf("get -E \"http://127.0.0.1:%d/pub/a?id=5\" -o a", srv.Port());
+   kept_source(srv, cmd, "", 0);
+   CHECK(srv.Saw("GET /pub/a?id=5 "));
+}
+
+// A server whose PROPFIND says 404 while GET works.
+static void test_get_E_propfind_404(int close_each)
+{
+   new_case(looped("get-E-propfind-404", 1, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.EnablePropfind();
+   srv.close_each = close_each;
+   xstring reply;
+   reply.set(EMPTY_REPLY("404 Not Found", ""));
+   srv.SetPropfind0Reply(reply, false, "/pub/a");
+   kept_source(srv, "get -E a", "", 0);
+}
+
+// The DELETE itself says 404, right after the question has found the file.
+static void test_get_E_delete_404(int dav, int close_each)
+{
+   new_case(looped("get-E-delete-404", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.SetDeleteReply(EMPTY_REPLY("404 Not Found", ""));
+   kept_source(srv, "get -E a", "", 1);
+}
+
+// A DELETE which the server has said it did not carry out is no lost reply.
+static void test_get_E_delete_refused(const char *name, const char *reply, const char *login, int close_each)
+{
+   new_case(looped(name, 1, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.SetDeleteReply(reply, true);
+   kept_source(srv, "get -E a", login, 1);
+}
+
+// A gateway which loses the server's reply says so: that is a lost reply.
+static void test_get_E_gateway(const char *name, const char *reply, int close_each)
+{
+   new_case(looped(name, 1, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.EnablePropfind();
+   srv.close_each = close_each;
+   srv.LoseDoneDeletes(1, "/pub/a", reply);
+   const int before = failures;
+   CHECK(in_pub(srv, "get -E a", "", "set net:max-retries 3; "));
+   CHECK(exists(in_work("a")) && !srv.tree.Has("/pub/a") && !said("remove the source"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// Over FTP through an HTTP proxy a 404 can be the server's "permission denied":
+// also after a lost reply it is told.
+static void test_get_E_hftp(int close_each)
+{
+   new_case(looped("get-E-hftp", 0, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.close_each = close_each;
+   srv.LoseDoneDeletes(1, "/pub/a");
+   xstring cmd;
+   cmd.setf(RM_SETUP "set net:max-retries 3; set hftp:use-type no; set hftp:proxy http://127.0.0.1:%d; open hftp://ftp.invalid/; get -E pub/a",
+            srv.Port());
+   const int before = failures;
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(!lftp.Succeeded() && said("could not remove the source") && said("404"));
+   CHECK(exists(in_work("a")) && srv.Saw("DELETE ftp://ftp.invalid/pub/a HTTP/1.1"));
    if(failures != before)
       show_failure(srv);
 }
@@ -1463,8 +1571,6 @@ static void head_answered(const char *name, const char *answer, bool then_close,
    if(failures != before)
       show_failure(srv);
 }
-
-#define EMPTY_REPLY(status, headers) "HTTP/1.1 " status "\r\n" headers "Content-Length: 0\r\n\r\n"
 
 static void test_rm_head_answers(bool close_each)
 {
@@ -1763,6 +1869,8 @@ static void test_rm()
          test_move_index_lies("--Remove-source-files", dav, close_each);
          test_get_E(dav, close_each);
          test_get_E_lost_reply(dav, close_each);
+         test_get_E_query(dav, close_each);
+         test_get_E_delete_404(dav, close_each);
          test_rm_names(dav, close_each);
          test_rm_lost_delete(dav, close_each);
          test_rm_delete_auth(dav, close_each);
@@ -1778,6 +1886,13 @@ static void test_rm()
       test_rm_head_answers(close_each);
       test_move_lost_reply(close_each);
       test_get_E_only_if_cached(close_each);
+      test_get_E_propfind_404(close_each);
+      test_get_E_delete_refused("get-E-429-gone", EMPTY_REPLY("429 Too Many Requests", ""), "", close_each);
+      test_get_E_delete_refused("get-E-401-gone",
+         EMPTY_REPLY("401 Unauthorized", "WWW-Authenticate: Basic realm=\"mock\"\r\n"), "u:pw@", close_each);
+      test_get_E_gateway("get-E-502", EMPTY_REPLY("502 Bad Gateway", ""), close_each);
+      test_get_E_gateway("get-E-gw-504", EMPTY_REPLY("504 Gateway Timeout", ""), close_each);
+      test_get_E_hftp(close_each);
       test_rm_head_auth(close_each);
       test_rm_405_lost(close_each);
       test_rm_no_head(close_each);

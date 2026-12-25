@@ -6465,33 +6465,53 @@ static void remove_with_old_answers(MockHttpServer &srv, FileAccess *s, int old,
    });
 }
 
-// An answer which has grown old is asked for again, and that counts as a try.
+// An answer which has grown old is asked for again: twice. The third one ends the
+// removal, far below net:max-retries. A new removal starts to count again.
 static void test_http_rmdir_old_answer()
 {
-   assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   assert(ResMgr::Set("net:max-retries", 0, "100") == 0);
    struct { const char *appears; int old; int questions; int deletes; } const cases[] = {
-      { "/pub/empty/new", 1, 2, 0 },   // something is there now: it stays
-      { 0, 1, 2, 1 },                  // still empty: removed after all
-      { 0, 1000, 0, 0 },               // always too old: it ends
+      { "/pub/x/new", 1, 2, 0 },   // something is there now: it stays
+      { 0, 1, 2, 1 },              // still empty: removed after all
+      { 0, 2, 3, 1 },              // twice too old
+      { 0, 1000, 3, 0 },           // always too old: it ends
    };
-   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-      MockHttpServer srv;
-      srv.EnablePropfind();
-      srv.close_each = true;
-      srv.tree.AddDir("/pub/empty");
-      SMTaskRef<FileAccess> s(http_session(srv));
-      s->Open("empty", FileAccess::REMOVE_DIR);
-      remove_with_old_answers(srv, s.get_non_const(), cases[i].old, cases[i].appears);
-      CHECK(srv.Count("DELETE ") == cases[i].deletes);
-      if(cases[i].old > 1) {
-         CHECK(s->Done() < 0 && strstr(s->StrError(s->Done()), "max-retries exceeded") != 0);
-         CHECK(srv.Count("PROPFIND ") >= 2 && srv.Count("PROPFIND ") <= 4);
-      } else {
-         CHECK(srv.Count("PROPFIND ") == cases[i].questions);
-         CHECK((s->Done() == FileAccess::OK) == (cases[i].deletes == 1));
+   for(int dir = 0; dir < 2; dir++) {
+      for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+         if(!dir && cases[i].appears)
+            continue;
+         const FileAccess::open_mode mode = dir ? FileAccess::REMOVE_DIR : FileAccess::REMOVE;
+         MockHttpServer srv;
+         srv.EnablePropfind();
+         srv.close_each = true;
+         if(dir)
+            srv.tree.AddDir("/pub/x");
+         else
+            srv.tree.AddFile("/pub/x", "data");
+         SMTaskRef<FileAccess> s(http_session(srv));
+         for(int round = 0; round < 2; round++) {
+            srv.log.set("");
+            s->Open("x", mode);
+            remove_with_old_answers(srv, s.get_non_const(), cases[i].old, cases[i].appears);
+            CHECK(srv.Count("DELETE ") == cases[i].deletes);
+            CHECK(srv.Count("PROPFIND ") == cases[i].questions);
+            if(cases[i].old > 2)
+               CHECK(s->Done() == FileAccess::NO_ACCESS
+                     && strstr(s->StrError(s->Done()), "the server answers too slowly (x)") != 0);
+            else
+               CHECK((s->Done() == FileAccess::OK) == (cases[i].deletes == 1));
+            CHECK(srv.tree.Has("/pub/x") == (cases[i].deletes == 0));
+            s->Close();
+            if(cases[i].appears)
+               break;
+            if(cases[i].deletes) {
+               if(dir)
+                  srv.tree.AddDir("/pub/x");
+               else
+                  srv.tree.AddFile("/pub/x", "data");
+            }
+         }
       }
-      CHECK(srv.tree.Has("/pub/empty") == (cases[i].deletes == 0));
-      s->Close();
    }
    assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
 }
@@ -6682,11 +6702,14 @@ static void open_removal(MockHttpServer &srv, FileAccess *s, const char *name, F
 static void test_http_remove_late_answer()
 {
    assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
-   static const struct { bool dir; int shift; int questions; } cases[] = {
-      { false, -60, 2 },   // long ago
-      { false, 60, 2 },    // the clock was set back
-      { false, -20, 1 },   // a slow server: taken
-      { true, -60, 2 },    // the question of rmdir
+   static const struct { bool dir; int shift; int questions; bool fragile; } cases[] = {
+      { false, -60, 2, false },   // long ago
+      { false, 60, 2, false },    // the clock was set back
+      { false, -20, 1, false },   // a slow server: taken
+      { true, -60, 2, false },    // the question of rmdir
+      // a session which gives up where a reply is cut (get -E after a temporary redirect)
+      { false, -60, 2, true },
+      { true, -60, 2, true },
    };
    for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
       MockHttpServer srv;
@@ -6696,6 +6719,8 @@ static void test_http_remove_late_answer()
       else
          srv.tree.AddFile("/pub/x", "data");
       SMTaskRef<FileAccess> s(http_session(srv));
+      if(cases[i].fragile)
+         s->SetFragile();
       open_removal(srv, s.get_non_const(), "x", cases[i].dir ? FileAccess::REMOVE_DIR : FileAccess::REMOVE);
       ask_shifted(s.get_non_const(), cases[i].shift);
       for(int k = 0; k < 5; k++) {   // the request leaves lftp
@@ -6726,35 +6751,97 @@ static void test_http_remove_late_answer()
    }
 }
 
-// A server whose every answer comes too late: each new question counts as a try.
+// A server whose every answer comes too late: the third one ends the removal.
 static void test_http_remove_late_always()
 {
+   assert(ResMgr::Set("net:max-retries", 0, "100") == 0);
+   for(int dir = 0; dir < 2; dir++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      if(dir)
+         srv.tree.AddDir("/pub/x");
+      else
+         srv.tree.AddFile("/pub/x", "data");
+      srv.close_each = true;
+      SMTaskRef<FileAccess> s(http_session(srv));
+      open_removal(srv, s.get_non_const(), "x", dir ? FileAccess::REMOVE_DIR : FileAccess::REMOVE);
+      ask_shifted(s.get_non_const(), 60);
+      bool connected = true;
+      int again = 0;   // without an end of the tries the test ends all the same
+      step_until(srv, "the removal to end", [&] {
+         if(s->Done() != FileAccess::IN_PROGRESS)
+            return true;
+         if(s->IsConnected())
+            connected = true;
+         else if(connected && ++again <= 8) {
+            connected = false;
+            ask_shifted(s.get_non_const(), 60);
+         }
+         return false;
+      });
+      CHECK(s->Done() == FileAccess::NO_ACCESS
+            && strstr(s->StrError(s->Done()), "the server answers too slowly (x)") != 0);
+      CHECK(srv.Count("PROPFIND ") == 3);
+      CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x"));
+      s->Close();
+   }
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
+// NO_FILE says that the name is removed only after a DELETE of the same removal
+// whose reply was lost.
+static void test_http_remove_absent()
+{
    assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, "0") == 0);
    MockHttpServer srv;
    srv.EnablePropfind();
    srv.tree.AddFile("/pub/x", "data");
-   srv.close_each = true;
+   srv.tree.AddFile("/pub/y", "data");
    SMTaskRef<FileAccess> s(http_session(srv));
-   open_removal(srv, s.get_non_const(), "x", FileAccess::REMOVE);
-   ask_shifted(s.get_non_const(), 60);
-   bool connected = true;
-   int again = 0;   // without an end of the tries the test ends all the same
-   step_until(srv, "the removal to end", [&] {
-      if(s->Done() != FileAccess::IN_PROGRESS)
-         return true;
-      if(s->IsConnected())
-         connected = true;
-      else if(connected && ++again <= 8) {
-         connected = false;
-         ask_shifted(s.get_non_const(), 60);
-      }
-      return false;
-   });
-   CHECK(s->Done() < 0 && strstr(s->StrError(s->Done()), "max-retries exceeded") != 0);
-   CHECK(srv.Count("PROPFIND ") >= 2 && srv.Count("PROPFIND ") <= 4);
-   CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x"));
-   s->Close();
+   static const struct { const char *name; int result; bool absent; } cases[] = {
+      { "x", FileAccess::OK, false },
+      { "gone", FileAccess::NO_FILE, false },   // the DELETE of x does not count here
+      { "y", FileAccess::NO_FILE, true },       // its reply is lost
+      { "gone", FileAccess::NO_FILE, false },
+   };
+   srv.LoseDoneDeletes(1, "/pub/y");
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      s->Open(cases[i].name, FileAccess::REMOVE);
+      step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+      CHECK(s->Done() == cases[i].result);
+      CHECK(s->NoFileMeansAbsent() == cases[i].absent);
+      s->Close();
+   }
+   assert(ResMgr::Set("net:reconnect-interval-base", 0, "15") == 0);
    assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
+// A proxy which has no copy of the answer says 504: the server has refused
+// nothing, and nothing is said about the name.
+static void test_http_remove_only_if_cached()
+{
+   assert(ResMgr::Set("http:cache-control", 0, "only-if-cached") == 0);
+   xstring reply;
+   reply.set("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n");
+   for(int dir = 0; dir < 2; dir++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      if(dir) {
+         srv.tree.AddDir("/pub/x");
+         srv.SetPropfindReply(reply);
+      } else {
+         srv.tree.AddFile("/pub/x", "data");
+         srv.SetPropfind0Reply(reply);
+      }
+      SMTaskRef<FileAccess> s(http_session(srv));
+      s->Open("x", dir ? FileAccess::REMOVE_DIR : FileAccess::REMOVE);
+      step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+      CHECK(s->Done() == FileAccess::NO_ACCESS && strstr(s->StrError(s->Done()), "only-if-cached") != 0);
+      CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x"));
+      s->Close();
+   }
+   assert(ResMgr::Set("http:cache-control", 0, "") == 0);
 }
 
 // Runs a removal to its end. The answers whose bit is set in `old` (bit 0: the
@@ -10944,6 +11031,8 @@ int main(int argc, char **argv)
    RUN(test_http_rm_old_answer);
    RUN(test_http_remove_late_answer);
    RUN(test_http_remove_late_always);
+   RUN(test_http_remove_absent);
+   RUN(test_http_remove_only_if_cached);
    RUN(test_http_remove_answer_from_the_future);
    RUN(test_http_remove_after_416_info);
    RUN(test_recursive_lifecycle);
