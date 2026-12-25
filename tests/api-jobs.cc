@@ -1207,7 +1207,7 @@ static void test_label_forms_and_escapes()
    static const struct { const char *piece, *shown, *tail; int times, kept; } cuts[] = {
       { "a", "a", "\"", 251, 251 },          // exactly 256
       { "a", "a", "...", 252, 249 },
-      { "a/", "a/", "a...", 1000, 124 },
+      { "a/", "a/", "a...", 200, 124 },   // a local path has 256 components at most
       { "\xc3\xa9", "\xc3\xa9", "...", 126, 124 },
       { "\x01", "\\x01", "...", 100, 62 },
       { "\"", "\\\"", "...", 200, 124 },

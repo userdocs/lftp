@@ -614,6 +614,7 @@ ApiStatus ApiContext::GetSystemInfo(lftp_api_system_info_t *out_info) const
    out_info->active_sm_tasks = SMTask::TaskCount();
    out_info->active_jobs = Job::NumberOfJobs();
    out_info->debug_level = debug_level;
+   out_info->allowed_local_dir_count = policy.AllowedLocalDirCount();
    return ApiStatus::Ok();
 }
 

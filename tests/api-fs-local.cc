@@ -1286,11 +1286,25 @@ static void test_local_home_expansion()
       }
 
       // HOME is a symlink to a directory inside the root: the session reports the real path.
+      // The link was not added, so it lies outside and "~/x" does too ...
       {
          HomeGuard guard(home_link);
          be.GetLocation(&cwd, &home);
          assert(!strcmp(home, root));
-         assert(be.Resolve("~/x", true, &resolved).ok());
+         assert(be.Resolve("~/x", true, &resolved).code == LFTP_API_ERR_POLICY_DENIED);
+
+         // ... and works when the folder was added by that name.
+         ApiPolicy by_home;
+         assert(by_home.AddAllowedLocalDir(home_link).ok() == false);   // it is the home
+         HomeGuard none("/nonexistent-home");
+         assert(by_home.AddAllowedLocalDir(home_link).ok());
+         by_home.Seal();
+         HomeGuard again(home_link);
+         LocalFsBackend be_home(by_home, root);
+         assert(be_home.Resolve("~/x", true, &resolved).ok());
+         xstring want;
+         join_path(want, root, "x");
+         assert(!strcmp(resolved, want));
       }
 
       // HOME outside every allowed root: the confinement refuses it.
@@ -1966,16 +1980,26 @@ static void test_list_operation()
    remove_all(base);
 }
 
-// A root of the policy has no parent: its entry is named "/" and is still an operand.
+// A root of the policy has no parent inside the roots: listed itself by its
+// absolute path, its entry is still an operand. ("/" cannot be a root.)
 static void test_list_itself_of_root()
 {
-   FsFixture f("/");
-   xstring id;
-   ApiFsOperation done = run_list(f, list_params("/", true), id);
-   assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
-   const ApiFsEntry *e = fetch_entries(f, id)[0];
-   assert(!strcmp(S(e->name), "/") && e->operable && !strcmp(S(e->path), "/"));
-   assert(e->type == LFTP_API_FS_TYPE_DIRECTORY && e->has_mode);
+   xstring base, root;
+   make_base(base);
+   join_path(root, base, "root");
+   make_dir(root);
+   ApiPolicy whole;
+   assert(whole.AddAllowedLocalDir("/").code == LFTP_API_ERR_INVALID_ARGUMENT);
+   {
+      FsFixture f(root);
+      xstring id;
+      ApiFsOperation done = run_list(f, list_params(root, true), id);
+      assert(done.state == LFTP_API_FS_DONE && done.entry_count == 1);
+      const ApiFsEntry *e = fetch_entries(f, id)[0];
+      assert(!strcmp(S(e->name), "root") && e->operable && !strcmp(S(e->path), root));
+      assert(e->type == LFTP_API_FS_TYPE_DIRECTORY && e->has_mode);
+   }
+   remove_all(base);
 }
 
 struct SeenEntry {
@@ -5178,8 +5202,9 @@ static void test_refused_targets()
    join_path(dotdot_home, root, "sub/../home");
    join_path(sub_dotdot, root, "sub/..");
    {
-      HomeGuard hg(home);
+      // the folder is added first: one above the home is refused
       FsFixture f(root);
+      HomeGuard hg(home);
       // a second session whose directory is `sub`
       xstring sub_sid;
       f.OpenFileSession(sub, sub_sid);
@@ -5259,8 +5284,9 @@ static void test_symlinked_home()
    join_path(link, root, "homelink");
    make_link("realhome", link);
    {
-      HomeGuard hg(link);
+      // the folder is added first: one above the home is refused
       FsFixture f(root);
+      HomeGuard hg(link);
       // as typed (the link itself) and canonical (the directory), absolute and relative
       const char *names[] = { link.get(), real.get(), "homelink", "realhome", "./homelink", "./realhome", "~", "~/" };
       for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
@@ -5283,6 +5309,70 @@ static void test_symlinked_home()
       join_path(p, root, "plain");
       write_text(p, "p");
       expect_done(run_rm(f.fs, f.sid, "plain"), 1);
+   }
+   remove_all(base);
+}
+
+// A folder given through a link works under both names: the folder itself and what
+// is below it; the folder itself cannot be changed by either.
+static void test_root_through_link()
+{
+   xstring base, root, home, link, other, p;
+   make_base(base);
+   join_path(root, base, "data");
+   make_dir(root);
+   join_path(home, base, "home");
+   make_dir(home);
+   join_path(link, home, "data");
+   make_link(root, link);
+   join_path(other, home, "other");
+   make_link(root, other);
+   join_path(p, root, "sub");
+   make_dir(p);
+   join_path(p, root, "f");
+   write_text(p, "f");
+   join_path(p, root, "g");
+   write_text(p, "g");
+   {
+      const char *roots[] = { link.get() };
+      RootsFixture f(roots, 1, link);
+      // first: it asks that no operation is held
+      check_refused(f.fs, f.sid, link, "a folder by its given name");
+      check_refused(f.fs, f.sid, root, "a folder by its real name");
+      assert(path_is_link(link) && path_is_dir(root));
+      const char *names[] = { link.get(), root.get() };
+      for(int i = 0; i < 2; i++) {
+         xstring op_id;
+         ApiFsOperation started;
+         ApiStatus st = f.fs.StartList(f.sid, list_params(names[i]), &started);
+         if(!st.ok())
+            (void)fprintf(stderr, "list %s: %s\n", names[i], S(st.message));
+         assert(st.ok());
+         ApiFsOperation op = wait_op(f.fs, S(started.op_id));
+         assert(op.state == LFTP_API_FS_DONE);
+         xarray_p<ApiFsEntry> &listed = entry_scratch();
+         assert(f.fs.GetEntries(S(started.op_id), 0, 0, listed).ok());
+         assert(find_entry(listed, "f") != 0);
+         st = f.fs.StartList(f.sid, list_params(names[i], true), &started);
+         assert(st.ok());
+         op = wait_op(f.fs, S(started.op_id));
+         assert(op.state == LFTP_API_FS_DONE);
+         assert(f.fs.GetEntries(S(started.op_id), 0, 0, listed).ok());
+         assert(listed.count() == 1);
+      }
+      // entries directly below it, by either name
+      expect_done(run_rm(f.fs, f.sid, under(link, "f")), 1);
+      assert(!path_exists(under(root, "f")));
+      expect_done(run_mv(f.fs, f.sid, under(link, "g"), under(root, "sub/g")), 1);
+      assert(path_exists(under(root, "sub/g")));
+      expect_done(run_mkdir(f.fs, f.sid, under(link, "made")), 1);
+      assert(path_is_dir(under(root, "made")));
+      // a link to the folder which nobody added is outside
+      ApiFsOperation out;
+      assert(f.fs.StartList(f.sid, list_params(other), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      assert(f.fs.StartList(f.sid, list_params(other, true), &out).code == LFTP_API_ERR_POLICY_DENIED);
+      const char *paths[1] = { other.get() };
+      assert(f.fs.StartRm(f.sid, rm_params(paths, 1), &out).code == LFTP_API_ERR_POLICY_DENIED);
    }
    remove_all(base);
 }
@@ -6918,9 +7008,9 @@ static void test_quoted_tilde()
    const char *old = getenv("HOME");
    xstring_c saved;
    saved.set(old);
-   assert(setenv("HOME", home, 1) == 0);
    {
       FsFixture f(root);
+      assert(setenv("HOME", home, 1) == 0);   // after: a folder above the home is refused
       static const char *const globs[] = { "\\~/x*", "\\~/x1" };
       for(int i = 0; i < 2; i++) {
          xstring paths;
@@ -8156,6 +8246,7 @@ int main(int argc, char **argv)
    RUN(test_refused_targets);
    RUN(test_refused_roots);
    RUN(test_symlinked_home);
+   RUN(test_root_through_link);
    RUN(test_mv_and_ln_targets);
    RUN(test_chmod_modes);
    RUN(test_chmod_special_bits_swap);

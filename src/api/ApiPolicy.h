@@ -31,11 +31,18 @@ class ApiPolicy {
    bool sealed;
    bool allow_tls_trust_mutation;
    bool allow_host_exec;
-   StringSet allowed_local_dirs;
+   StringSet allowed_local_dirs;   // real paths
+   // The other texts a folder was added by (dir_names[i] is one of the folder
+   // dir_name_targets[i]).
+   StringSet dir_names;
+   StringSet dir_name_targets;
    StringSet allowed_protocols;
 
    ApiPolicy(const ApiPolicy &);
    ApiPolicy &operator=(const ApiPolicy &);
+
+   void RewriteDirName(const char *abs_path, xstring &out) const;
+   ApiStatus WalkLocalPath(const char *path, xstring &canonical) const;
 
 public:
    ApiPolicy();
@@ -49,6 +56,11 @@ public:
    ApiStatus AddAllowedLocalDir(const char *dir_path);
    ApiStatus ClearAllowedLocalDirs();
    const char *FirstAllowedLocalDir() const;
+   // Whether the absolute path is the allowed directory `canonical` itself, by its
+   // real path or by a text it was added by.
+   bool IsAllowedDirName(const char *abs_path, const char *canonical) const;
+   // What every local path answers while there is no allowed directory.
+   static ApiStatus NoLocalDirError(const char *field);
    // The allowed directories, canonical, in the order they were added.
    int AllowedLocalDirCount() const;
    const char *AllowedLocalDirAt(int index) const;
@@ -60,6 +72,13 @@ public:
    ApiStatus CheckProtocol(const char *proto) const;
    bool AllowsTlsTrustMutation() const { return allow_tls_trust_mutation; }
    bool AllowsHostExec() const { return allow_host_exec; }
+
+   // The places AddAllowedLocalDir() refuses, made absolute, as the environment
+   // and the password database name them now (nothing is created or remembered):
+   // `homes` and what is above them; `trees`, what they hold and what holds them.
+   static void ForbiddenLocalDirs(StringSet &homes, StringSet &trees);
+   // System calls made by the walk of ValidateLocalPath(). Tests read it.
+   static unsigned long walk_syscalls;
 
    static lftp_api_tier_t ClassifySetting(const char *canonical_name);
    static bool IsSecretSetting(const char *canonical_name);

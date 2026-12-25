@@ -19,13 +19,17 @@
 
 #include <config.h>
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <pwd.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
+#include "configmake.h"
 #include "lftp/api.h"
 #include "api/ApiStatus.h"
 #include "api/ApiPolicy.h"
@@ -37,6 +41,7 @@
 #include "StringSet.h"
 #include "alias.h"
 #include "bookmark.h"
+#include "misc.h"
 #include "url.h"
 
 char *program_name;
@@ -170,6 +175,7 @@ static void test_local_path_confinement() {
    xstring base_dangling;   base_dangling.setf("%s/dangling_in_base", base);
    xstring dangling_dst;    dangling_dst.setf("%s/outside/no-such-target", base);
    xstring sym_inside;      sym_inside.setf("%s/root/in_link", base);
+   xstring sym_dang_in;     sym_dang_in.setf("%s/root/dangling_inside", base);
 
    assert(mkdir(allowed_dir, 0700) == 0);
    assert(mkdir(real_sub, 0700) == 0);
@@ -190,6 +196,7 @@ static void test_local_path_confinement() {
    assert(symlink(dangling_dst, sib_dangling) == 0);
    assert(symlink(dangling_dst, base_dangling) == 0);
    assert(symlink(real_sub, sym_inside) == 0);
+   assert(symlink("real_sub/no-such-target", sym_dang_in) == 0);
 
    ApiPolicy p;
    errno = EACCES; // a stale errno must not be reported for a non-directory
@@ -240,12 +247,18 @@ static void test_local_path_confinement() {
    xstring via_sym; via_sym.setf("%s/escape/pwn.txt", allowed_dir.get());
    assert(p.ValidateLocalPath(via_sym).code == LFTP_API_ERR_POLICY_DENIED);
 
+   // A link whose target is outside answers as any path outside does, whether the target is there or not
+   ApiStatus st_out_dang = p.ValidateLocalPath(sym_dangling);
+   assert(st_out_dang.code == LFTP_API_ERR_POLICY_DENIED);
+   assert(st_out_dang.sys_errno == 0);
+   assert(!strcmp(st_out_dang.message, "local path is outside allowed directories"));
+
    // Dangling symlink (leaf or intermediate) inside allowed_dir must FAIL with dangling-symlink error
-   ApiStatus st_in_dang = p.ValidateLocalPath(sym_dangling);
+   ApiStatus st_in_dang = p.ValidateLocalPath(sym_dang_in);
    assert(st_in_dang.code == LFTP_API_ERR_POLICY_DENIED);
    assert(st_in_dang.sys_errno == ENOENT);
    assert(strstr(st_in_dang.message, "dangling") != 0);
-   xstring via_dangling; via_dangling.setf("%s/dangling/pwn.txt", allowed_dir.get());
+   xstring via_dangling; via_dangling.setf("%s/dangling_inside/pwn.txt", allowed_dir.get());
    ApiStatus st_via_dang = p.ValidateLocalPath(via_dangling);
    assert(st_via_dang.code == LFTP_API_ERR_POLICY_DENIED);
    assert(st_via_dang.sys_errno == ENOENT);
@@ -337,6 +350,7 @@ static void test_local_path_confinement() {
       assert(p.CheckSettingWrite("xfer:destination-directory", 0, dd).ok());
    }
 
+   assert(unlink(sym_dang_in) == 0);
    assert(unlink(sym_inside) == 0);
    assert(unlink(base_dangling) == 0);
    assert(unlink(sib_dangling) == 0);
@@ -351,6 +365,711 @@ static void test_local_path_confinement() {
    assert(rmdir(sibling_dir) == 0);
    assert(rmdir(allowed_dir) == 0);
    assert(rmdir(base) == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Local folders: none by default, refused places, names through a link, cost
+// ---------------------------------------------------------------------------
+
+static void join_to(xstring &out, const xstring &dir, const char *name)
+{
+   out.setf("%s/%s", dir.get(), name);
+}
+
+static const char *in(const xstring &dir, const char *name)
+{
+   xstring &buf = xstring::get_tmp(dir.get());
+   return buf.append('/').append(name).get();
+}
+
+static void add_dir(const xstring &dir, const char *name)
+{
+   assert(mkdir(in(dir, name), 0700) == 0);
+}
+
+static void add_file(const xstring &dir, const char *name)
+{
+   int fd = open(in(dir, name), O_CREAT | O_EXCL | O_WRONLY, 0600);
+   assert(fd >= 0);
+   assert(close(fd) == 0);
+}
+
+static void add_link(const char *target, const xstring &dir, const char *name)
+{
+   assert(symlink(target, in(dir, name)) == 0);
+}
+
+// Removes a tree without ever following a symlink. Test clean-up only.
+static void remove_tree(const char *path)
+{
+   struct stat st;
+   if(lstat(path, &st) != 0)
+      return;
+   if(!S_ISDIR(st.st_mode)) {
+      (void)unlink(path);
+      return;
+   }
+   DIR *d = opendir(path);
+   if(d) {
+      while(struct dirent *e = readdir(d)) {
+         if(!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+            continue;
+         xstring child;
+         child.setf("%s/%s", path, e->d_name);
+         remove_tree(child);
+      }
+      closedir(d);
+   }
+   (void)rmdir(path);
+}
+
+// A directory of its own, by its real path.
+static void new_base(xstring &base)
+{
+   char tmpl[] = "/tmp/lftp-api-lf-XXXXXX";
+   assert(mkdtemp(tmpl) != 0);
+   char *real = realpath(tmpl, 0);
+   assert(real != 0);
+   base.set(real);
+   free(real);
+}
+
+// Keeps the variables that name lftp's directories and puts them back.
+class EnvGuard {
+   enum { COUNT = 5 };
+   char *saved[COUNT];
+   static const char *Name(int i)
+   {
+      static const char *const names[COUNT] = { "HOME", "LFTP_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                                                "XDG_CACHE_HOME" };
+      return names[i];
+   }
+   EnvGuard(const EnvGuard &);
+   EnvGuard &operator=(const EnvGuard &);
+public:
+   static void Set(const char *name, const char *value)
+   {
+      if(value)
+         assert(setenv(name, value, 1) == 0);
+      else
+         assert(unsetenv(name) == 0);
+   }
+   // Only HOME stays, with the value given (0: none).
+   static void Only(const char *home)
+   {
+      for(int i = 1; i < COUNT; i++)
+         Set(Name(i), 0);
+      Set("HOME", home);
+   }
+   EnvGuard()
+   {
+      for(int i = 0; i < COUNT; i++) {
+         const char *v = getenv(Name(i));
+         saved[i] = v ? strdup(v) : 0;
+      }
+   }
+   ~EnvGuard()
+   {
+      for(int i = 0; i < COUNT; i++) {
+         Set(Name(i), saved[i]);
+         free(saved[i]);
+      }
+   }
+};
+
+static bool names_the_call(const lftp_api::ApiStatus &st)
+{
+   return st.code == LFTP_API_ERR_POLICY_DENIED && st.message.get()
+      && strstr(st.message, "lftp_api_policy_add_allowed_local_dir") != 0;
+}
+
+static void test_no_default_root() {
+   using namespace lftp_api;
+   ApiPolicy p;
+   assert(p.AllowedLocalDirCount() == 0);
+   assert(p.FirstAllowedLocalDir() == 0);
+   char *cwd = getcwd(0, 0);
+   assert(cwd != 0);
+   assert(p.ContainingRoot(cwd) == 0);
+   assert(names_the_call(p.ValidateLocalPath(cwd)));
+   free(cwd);
+   assert(names_the_call(p.ValidateLocalPath("some/relative")));
+   assert(names_the_call(p.ValidateLocalPath("/etc/passwd")));
+   assert(names_the_call(p.CheckSettingWrite("xfer:destination-directory", 0, "/tmp")));
+   assert(p.ValidateLocalPath("").code == LFTP_API_ERR_INVALID_ARGUMENT);
+}
+
+static const char *password_home()
+{
+   struct passwd *pw = getpwuid(getuid());
+   return pw && pw->pw_dir && pw->pw_dir[0] == '/' ? pw->pw_dir : 0;
+}
+
+static bool listed(const StringSet &set, const char *want)
+{
+   for(int i = 0; i < set.Count(); i++)
+      if(!strcmp(set[i], want))
+         return true;
+   return false;
+}
+
+static void expect_refused(const char *dir, const char *secret_part)
+{
+   using namespace lftp_api;
+   ApiPolicy p;
+   assert(p.SetAllowHostExec(true).ok());   // no switch turns the refusal off
+   assert(p.SetAllowTlsTrustMutation(true).ok());
+   const ApiStatus st = p.AddAllowedLocalDir(dir);
+   if(st.code != LFTP_API_ERR_INVALID_ARGUMENT) {
+      (void)fprintf(stderr, "not refused: %s (code %d)\n", dir, static_cast<int>(st.code));
+      abort();
+   }
+   assert(p.AllowedLocalDirCount() == 0);
+   assert(strstr(st.message, secret_part) == 0);   // the text names no path
+}
+
+static void expect_accepted(const char *dir)
+{
+   using namespace lftp_api;
+   ApiPolicy p;
+   const ApiStatus st = p.AddAllowedLocalDir(dir);
+   if(!st.ok()) {
+      (void)fprintf(stderr, "refused: %s (%s)\n", dir, st.message.get());
+      abort();
+   }
+   assert(p.AllowedLocalDirCount() == 1);
+}
+
+// The body of `api-policy --lftp-dirs`, in a process of its own since lftp
+// remembers its answers: what lftp itself uses for its three directories is in
+// the list that was made just before.
+static const char *self_path;   // never freed: the children start it
+
+static int lftp_dirs_child(const char *what)
+{
+   using namespace lftp_api;
+   char *work = getcwd(0, 0);
+   assert(work != 0);
+   const char *home = getenv("HOME");
+   StringSet homes, trees;
+   ApiPolicy::ForbiddenLocalDirs(homes, trees);
+   int missing = 0;
+   const char *const fixed[] = { "/proc", "/sys", "/dev", SYSCONFDIR };
+   for(size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++)
+      if(!listed(trees, fixed[i])) {
+         (void)fprintf(stderr, "%s: %s is not listed\n", what, fixed[i]);
+         missing++;
+      }
+   const char *pw_home = password_home();
+   if(pw_home) {
+      static const char *const below[] = { ".ssh", ".lftp", ".config/lftp", ".local/share/lftp", ".cache/lftp" };
+      if(!listed(homes, pw_home)) {
+         (void)fprintf(stderr, "%s: the password database's home is not listed\n", what);
+         missing++;
+      }
+      for(size_t i = 0; i < sizeof(below) / sizeof(below[0]); i++) {
+         xstring want;
+         want.setf("%s/%s", pw_home, below[i]);
+         if(!listed(trees, want)) {
+            (void)fprintf(stderr, "%s: %s is not listed\n", what, want.get());
+            missing++;
+         }
+      }
+   }
+   // a HOME that is not absolute is no home
+   if(home && home[0] != '/' && listed(homes, home))
+      missing++;
+   const char *const used[3] = { get_lftp_config_dir(), get_lftp_data_dir(), get_lftp_cache_dir() };
+   for(int i = 0; i < 3; i++) {
+      if(!used[i])
+         continue;
+      xstring abs;
+      if(used[i][0] == '/')
+         abs.set(used[i]);
+      else
+         abs.setf("%s/%s", work, used[i]);
+      if(!listed(trees, abs)) {
+         (void)fprintf(stderr, "%s: lftp uses %s, which is not listed\n", what, abs.get());
+         missing++;
+      }
+   }
+   free(work);
+   return missing ? 1 : 0;
+}
+
+static void check_lftp_dirs_listed(const char *what, const char *work, const char *home,
+                                   const char *const *vars)
+{
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if(pid == 0) {
+      EnvGuard::Only(home);
+      for(int i = 0; vars && vars[i]; i += 2)
+         EnvGuard::Set(vars[i], vars[i + 1]);
+      if(chdir(work) != 0)
+         _exit(3);
+      execl(self_path, self_path, "--lftp-dirs", what, static_cast<char *>(0));
+      _exit(4);
+   }
+   int status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void test_refused_roots_list() {
+   xstring base, work, h, lh, x, p, q, r;
+   new_base(base);
+   join_to(work, base, "work");
+   assert(mkdir(work, 0700) == 0);
+   join_to(h, base, "h");
+   assert(mkdir(h, 0700) == 0);
+   join_to(lh, base, "lh");
+   assert(mkdir(lh, 0700) == 0);
+   add_dir(work, "rel-lh");
+   join_to(x, base, "x");
+   assert(mkdir(x, 0700) == 0);
+   join_to(p, x, "c");
+   join_to(q, x, "d");
+   join_to(r, x, "k");
+   // lftp asks for its directories as it starts. As root it would make some below
+   // "/" for an empty value, so those children are for other users.
+   const bool unprivileged = geteuid() != 0;
+
+   check_lftp_dirs_listed("plain home", work, h, 0);
+   const char *const xdg[] = { "XDG_CONFIG_HOME", p, "XDG_DATA_HOME", q, "XDG_CACHE_HOME", r, 0 };
+   check_lftp_dirs_listed("XDG", work, h, xdg);
+   const char *const xdg_rel[] = { "XDG_CONFIG_HOME", "rc", "XDG_DATA_HOME", "rd", "XDG_CACHE_HOME", "rk", 0 };
+   check_lftp_dirs_listed("relative XDG", work, h, xdg_rel);
+   const char *const xdg_empty[] = { "XDG_CONFIG_HOME", "", "XDG_DATA_HOME", "", "XDG_CACHE_HOME", "", 0 };
+   if(unprivileged)
+      check_lftp_dirs_listed("empty XDG", work, h, xdg_empty);
+   const char *const set_lh[] = { "LFTP_HOME", lh, "XDG_CONFIG_HOME", p, 0 };
+   check_lftp_dirs_listed("LFTP_HOME", work, h, set_lh);
+   const char *const rel_lh[] = { "LFTP_HOME", "rel-lh", 0 };
+   check_lftp_dirs_listed("relative LFTP_HOME", work, h, rel_lh);
+   const char *const no_lh[] = { "LFTP_HOME", "/nonexistent-lftp-home", 0 };
+   check_lftp_dirs_listed("LFTP_HOME that is not there", work, h, no_lh);
+   check_lftp_dirs_listed("relative HOME", work, "relhome", 0);
+   if(unprivileged)
+      check_lftp_dirs_listed("empty HOME", work, "", 0);
+   check_lftp_dirs_listed("no HOME", work, 0, xdg);
+   assert(mkdir(in(h, ".lftp"), 0700) == 0);
+   check_lftp_dirs_listed("~/.lftp is there", work, h, 0);
+   // An empty LFTP_HOME has no child: lftp then passes no name to stat(), which
+   // the sanitizers stop at. It goes on as without the variable.
+   {
+      EnvGuard env;
+      EnvGuard::Only(h);
+      EnvGuard::Set("LFTP_HOME", "");
+      StringSet homes, trees;
+      lftp_api::ApiPolicy::ForbiddenLocalDirs(homes, trees);
+      assert(listed(trees, in(h, ".config/lftp")));
+      assert(listed(trees, in(h, ".local/share/lftp")));
+      assert(listed(trees, in(h, ".cache/lftp")));
+   }
+   remove_tree(base);
+}
+
+static void test_refused_roots() {
+   using namespace lftp_api;
+   test_refused_roots_list();
+
+   xstring base, home, p;
+   new_base(base);
+   join_to(home, base, "home");
+   assert(mkdir(home, 0700) == 0);
+   add_dir(home, ".ssh");
+   add_dir(home, ".ssh/keys");
+   add_dir(home, "docs");
+   add_dir(home, ".config");
+   add_dir(home, ".config/other");
+   add_dir(home, ".local");
+   add_dir(home, ".local/share");
+   add_dir(home, ".local/share/other");
+   add_dir(home, ".local/bin");
+   add_dir(home, ".cache");
+   add_dir(base, "elsewhere");
+   add_link(in(base, "elsewhere"), home, ".ssh/out");
+
+   EnvGuard env;
+   EnvGuard::Only(home);
+
+   // the root of the file system, a home and everything above it
+   expect_refused("/", base);
+   expect_refused(base, base);
+   expect_refused(home, base);
+   expect_refused(in(base, "home/docs/.."), base);
+   expect_accepted(in(home, "docs"));
+
+   // ~/.ssh and lftp's directories: the place, what it holds, what holds it.
+   // None of lftp's directories is there yet.
+   expect_refused(in(home, ".ssh"), base);
+   expect_refused(in(home, ".ssh/keys"), base);
+   expect_refused(in(home, ".config"), base);
+   expect_refused(in(home, ".local"), base);
+   expect_refused(in(home, ".local/share"), base);
+   expect_refused(in(home, ".cache"), base);
+   expect_accepted(in(home, ".config/other"));
+   expect_accepted(in(home, ".local/share/other"));
+   expect_accepted(in(home, ".local/bin"));
+   // by its text inside ~/.ssh, though it leads elsewhere
+   expect_refused(in(home, ".ssh/out"), base);
+   expect_accepted(in(base, "elsewhere"));
+   // a relative name is read from the process's directory
+   {
+      char *cwd = getcwd(0, 0);
+      assert(cwd != 0 && chdir(home) == 0);
+      expect_refused(".ssh", base);
+      expect_accepted("docs");
+      assert(chdir(cwd) == 0);
+      free(cwd);
+   }
+
+   // the fixed places
+   static const char *const fixed[] = { "/proc", "/sys", "/dev", SYSCONFDIR };
+   for(size_t i = 0; i < sizeof(fixed) / sizeof(fixed[0]); i++) {
+      struct stat st;
+      if(stat(fixed[i], &st) == 0)
+         expect_refused(fixed[i], fixed[i]);
+   }
+
+   // the home of the password database counts besides $HOME
+   const char *pw_home = password_home();
+   struct stat st;
+   if(pw_home && stat(pw_home, &st) == 0 && S_ISDIR(st.st_mode)) {
+      expect_refused(pw_home, pw_home);
+      xstring above(pw_home);
+      char *slash = strrchr(above.get_non_const(), '/');
+      xstring parent;
+      parent.nset(above.get(), slash == above.get() ? 1 : static_cast<int>(slash - above.get()));
+      expect_refused(parent, pw_home);
+   }
+
+   // a link on the way to a forbidden place: its real path is refused too
+   add_dir(base, "data");
+   add_dir(base, "data/cfg");
+   add_dir(base, "data/keys");
+   add_dir(base, "home2");
+   add_link(in(base, "data/cfg"), base, "home2/.config");
+   add_link(in(base, "data/keys"), base, "home2/.ssh");
+   EnvGuard::Only(in(base, "home2"));
+   expect_refused(in(base, "data"), base);
+   expect_refused(in(base, "data/cfg"), base);
+   expect_refused(in(base, "data/keys"), base);
+   expect_refused(in(base, "home2/.ssh"), base);
+
+   // a home reached through a link, and a folder given through a link to one
+   add_link(in(base, "home"), base, "homelink");
+   EnvGuard::Only(in(base, "homelink"));
+   expect_refused(home, base);
+   expect_refused(in(home, ".ssh"), base);
+   EnvGuard::Only(home);
+   expect_refused(in(base, "homelink"), base);
+
+   // XDG_* and LFTP_HOME, each read as lftp reads it
+   add_dir(base, "xdg");
+   add_dir(base, "xdg/lftp");
+   add_dir(base, "xdg/other");
+   add_dir(base, "lh");
+   add_dir(base, "lh/sub");
+   static const char *const xdg_names[] = { "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME" };
+   for(size_t i = 0; i < sizeof(xdg_names) / sizeof(xdg_names[0]); i++) {
+      EnvGuard::Only(home);
+      EnvGuard::Set(xdg_names[i], in(base, "xdg"));
+      expect_refused(in(base, "xdg"), base);
+      expect_refused(in(base, "xdg/lftp"), base);
+      expect_accepted(in(base, "xdg/other"));
+      expect_refused(in(home, ".config"), base);   // the default stays a possible place
+   }
+   EnvGuard::Only(home);
+   EnvGuard::Set("LFTP_HOME", in(base, "lh"));
+   expect_refused(in(base, "lh"), base);
+   expect_refused(in(base, "lh/sub"), base);
+   expect_refused(in(home, ".config"), base);
+
+   // a HOME that is unset, empty or not absolute counts as unset
+   static const char *const no_home[] = { 0, "", "relative/home" };
+   for(size_t i = 0; i < sizeof(no_home) / sizeof(no_home[0]); i++) {
+      EnvGuard::Only(no_home[i]);
+      expect_accepted(in(home, "docs"));
+      if(pw_home && stat(pw_home, &st) == 0 && S_ISDIR(st.st_mode))
+         expect_refused(pw_home, pw_home);
+   }
+   remove_tree(base);
+}
+
+static const char *real_of(const lftp_api::ApiPolicy &p, const char *path, xstring_c &canon)
+{
+   canon.set(0);
+   const lftp_api::ApiStatus st = p.ValidateLocalPath(path, &canon);
+   if(!st.ok())
+      return "";
+   return canon.get();
+}
+
+static bool is_outside(const lftp_api::ApiStatus &st)
+{
+   return st.code == LFTP_API_ERR_POLICY_DENIED && st.sys_errno == 0
+      && !strcmp(st.message, "local path is outside allowed directories");
+}
+
+static void test_root_through_link() {
+   using namespace lftp_api;
+   xstring base, data, b;
+   new_base(base);
+   add_dir(base, "big");
+   add_dir(base, "big/data");
+   add_dir(base, "big/other");
+   add_file(base, "big/data/f");
+   add_dir(base, "home");
+   add_dir(base, "home/private");
+   join_to(data, base, "big/data");
+   add_link(data, base, "home/data");
+   add_link(data, base, "home/second");
+   add_link("data", base, "big/unadded");
+
+   xstring_c canon;
+   xstring want_f;
+   want_f.setf("%s/f", data.get());
+   {
+      ApiPolicy p;
+      b.set(in(base, "home//./data/"));   // the text is normalised
+      assert(p.AddAllowedLocalDir(b).ok());
+      assert(p.AllowedLocalDirCount() == 1 && !strcmp(p.AllowedLocalDirAt(0), data));
+      assert(!strcmp(real_of(p, in(base, "home/data"), canon), data));
+      assert(!strcmp(real_of(p, in(base, "home/data/f"), canon), want_f));
+      assert(!strcmp(real_of(p, in(base, "home/./data//f"), canon), want_f));
+      assert(!strcmp(real_of(p, in(base, "big/data/f"), canon), want_f));
+      // nothing else beside it, and only at a component border
+      assert(is_outside(p.ValidateLocalPath(in(base, "home"))));
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/private"))));
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/datax"))));
+      // links nobody added lie outside
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/second"))));
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/second/f"))));
+      assert(is_outside(p.ValidateLocalPath(in(base, "big/unadded/f"))));
+      // the same folder under a second name keeps both
+      assert(p.AddAllowedLocalDir(in(base, "home/second")).ok());
+      assert(p.AllowedLocalDirCount() == 1);
+      assert(!strcmp(real_of(p, in(base, "home/second/f"), canon), want_f));
+      assert(!strcmp(real_of(p, in(base, "home/data/f"), canon), want_f));
+      // the real path is the one from the time of adding
+      assert(unlink(in(base, "home/data")) == 0);
+      add_link(in(base, "home/private"), base, "home/data");
+      assert(!strcmp(real_of(p, in(base, "home/data/f"), canon), want_f));
+      assert(unlink(in(base, "home/data")) == 0);
+      add_link(data, base, "home/data");
+      // cleared with the folders
+      assert(p.ClearAllowedLocalDirs().ok());
+      assert(p.AddAllowedLocalDir(data).ok());
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/data/f"))));
+   }
+   // a relative text, or one with "..", is not kept
+   {
+      ApiPolicy p;
+      char *cwd = getcwd(0, 0);
+      assert(cwd != 0 && chdir(in(base, "home")) == 0);
+      assert(p.AddAllowedLocalDir("data").ok());
+      assert(chdir(cwd) == 0);
+      free(cwd);
+      assert(p.AddAllowedLocalDir(in(base, "home/private/../data")).ok());
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/data/f"))));
+      assert(!strcmp(real_of(p, in(base, "big/data/f"), canon), want_f));
+   }
+   // of two texts that match, the longest wins
+   {
+      add_dir(base, "r1");
+      add_dir(base, "r2");
+      add_link(in(base, "r2"), base, "r1/inner");
+      add_link(in(base, "r1"), base, "name");
+      ApiPolicy p;
+      assert(p.AddAllowedLocalDir(in(base, "name")).ok());
+      assert(p.AddAllowedLocalDir(in(base, "name/inner")).ok());
+      assert(unlink(in(base, "r1/inner")) == 0);
+      add_dir(base, "r1/inner");
+      xstring want;
+      want.setf("%s/r2/x", base.get());
+      assert(!strcmp(real_of(p, in(base, "name/inner/x"), canon), want));
+      want.setf("%s/r1/innerx", base.get());
+      assert(!strcmp(real_of(p, in(base, "name/innerx"), canon), want));
+   }
+   // an absolute link target may use a folder's given name too
+   {
+      add_link(in(base, "home/data/f"), base, "big/data/by-name");
+      add_link(in(base, "home/second/f"), base, "big/data/by-other-name");
+      ApiPolicy p;
+      assert(p.AddAllowedLocalDir(in(base, "home/data")).ok());
+      assert(!strcmp(real_of(p, in(base, "home/data/by-name"), canon), want_f));
+      assert(is_outside(p.ValidateLocalPath(in(base, "home/data/by-other-name"))));
+   }
+   remove_tree(base);
+}
+
+static unsigned long walk_cost(const lftp_api::ApiPolicy &p, const char *path, lftp_api::ApiStatus *st = 0)
+{
+   const unsigned long before = lftp_api::ApiPolicy::walk_syscalls;
+   const lftp_api::ApiStatus got = p.ValidateLocalPath(path);
+   if(st)
+      *st = got;
+   return lftp_api::ApiPolicy::walk_syscalls - before;
+}
+
+static unsigned long components(const char *path)
+{
+   unsigned long n = 0;
+   for(const char *p = path; *p; p++)
+      if(*p == '/' && p[1] && p[1] != '/')
+         n++;
+   return n;
+}
+
+static int lowest_free_fd()
+{
+   const int fd = open("/dev/null", O_RDONLY);
+   assert(fd >= 0);
+   assert(close(fd) == 0);
+   return fd;
+}
+
+static bool is_dangling(const lftp_api::ApiStatus &st, int err)
+{
+   return st.code == LFTP_API_ERR_POLICY_DENIED && st.sys_errno == err
+      && !strcmp(st.message, "dangling or unresolvable symlink in local path");
+}
+
+static void test_path_cost() {
+   using namespace lftp_api;
+   xstring base, root, path, t;
+   new_base(base);
+   add_dir(base, "root");
+   add_dir(base, "outside");
+   add_dir(base, "outside/a");
+   add_dir(base, "outside/a/b");
+   add_dir(base, "outside/a/b/c");
+   add_file(base, "outside/a/b/c/f");
+   join_to(root, base, "root");
+   add_dir(root, "d1");
+   add_dir(root, "d1/d2");
+   add_dir(root, "d1/d2/d3");
+   add_file(root, "d1/d2/d3/f");
+   ApiPolicy p;
+   assert(p.AddAllowedLocalDir(root).ok());
+
+   const int free_fd = lowest_free_fd();
+   ApiStatus st;
+
+   // 256 components at most; "." and empty ones are not counted
+   path.set(root);
+   for(unsigned long i = components(root); i < 256; i++)
+      path.append("/x");
+   assert(p.ValidateLocalPath(path).ok());
+   t.set(path);
+   t.append("//./.");
+   assert(p.ValidateLocalPath(t).ok());
+   path.append("/x");
+   assert(p.ValidateLocalPath(path).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // every existing component once, at most 4 system calls for each
+   path.set(in(root, "d1/d2/d3/f"));
+   const unsigned long n = components(path);
+   const unsigned long calls = walk_cost(p, path, &st);
+   assert(st.ok());
+   if(calls < n || calls > 4 * n) {
+      (void)fprintf(stderr, "walk: %lu system calls for %lu components\n", calls, n);
+      abort();
+   }
+   // missing components cost nothing more
+   path.set(in(root, "d1/d2/d3/no/such/deep/tail"));
+   assert(walk_cost(p, path, &st) <= 4 * n && st.ok());
+
+   // nothing below a directory that neither is in a folder nor above one is looked at
+   assert(walk_cost(p, "/no-such-top/a/b", &st) <= 2 && is_outside(st));
+   const unsigned long missing = walk_cost(p, in(base, "nothing"), &st);
+   assert(is_outside(st));
+   static const char *const out[] = { "outside", "outside/a", "outside/a/b/c", "outside/a/b/c/f",
+                                      "outside/a/b/c/f/x", "outside/a/none", "nothing/a/b" };
+   for(size_t i = 0; i < sizeof(out) / sizeof(out[0]); i++) {
+      assert(walk_cost(p, in(base, out[i]), &st) == missing);
+      assert(is_outside(st));
+   }
+
+   // the same for a link target
+   add_link(in(base, "outside"), root, "out-short");
+   add_link(in(base, "outside/a/b/c/f"), root, "out-there");
+   add_link(in(base, "outside/a/b/no/f"), root, "out-gone");
+   const unsigned long short_cost = walk_cost(p, in(root, "out-short"), &st);
+   assert(is_outside(st));
+   assert(walk_cost(p, in(root, "out-there"), &st) == short_cost && is_outside(st));
+   assert(walk_cost(p, in(root, "out-gone"), &st) == short_cost && is_outside(st));
+   assert(is_outside(p.ValidateLocalPath(in(root, "out-short/a/b"))));
+
+   // links inside the folders that stay inside work
+   xstring_c canon;
+   xstring want;
+   want.setf("%s/d1/d2/d3/f", root.get());
+   add_link("d1/d2", root, "rel");
+   add_link(in(root, "d1"), root, "abs");
+   add_link("../d1/d2", root, "d1/up");
+   add_link("../../root/d1", root, "d1/out-and-back");
+   assert(!strcmp(real_of(p, in(root, "rel/d3/f"), canon), want));
+   assert(!strcmp(real_of(p, in(root, "abs/d2/d3/f"), canon), want));
+   assert(!strcmp(real_of(p, in(root, "d1/up/d3/f"), canon), want));
+   assert(!strcmp(real_of(p, in(root, "d1/out-and-back/d2/d3/f"), canon), want));
+
+   // the codes and texts of what is inside
+   add_link("d1/none", root, "dang");
+   add_link("d1/d2/d3/f/", root, "slash");
+   add_link("d1/d2/d3/f/x", root, "through-file");
+   add_link("d1/d2/d3/f", root, "to-file");
+   assert(is_dangling(p.ValidateLocalPath(in(root, "dang")), ENOENT));
+   assert(is_dangling(p.ValidateLocalPath(in(root, "dang/x")), ENOENT));
+   assert(is_dangling(p.ValidateLocalPath(in(root, "slash")), ENOTDIR));
+   assert(is_dangling(p.ValidateLocalPath(in(root, "through-file")), ENOTDIR));
+   assert(p.ValidateLocalPath(in(root, "to-file")).ok());
+   st = p.ValidateLocalPath(in(root, "to-file/x"));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && st.sys_errno == ENOTDIR);
+   st = p.ValidateLocalPath(in(root, "d1/d2/d3/f/x"));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && st.sys_errno == ENOTDIR);
+   xstring long_name(root.get());
+   long_name.append('/');
+   for(int i = 0; i < 300; i++)
+      long_name.append('n');
+   st = p.ValidateLocalPath(long_name);
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && st.sys_errno == ENAMETOOLONG);
+
+   // a fifo is never opened for data
+   assert(mkfifo(in(root, "pipe"), 0600) == 0);
+   assert(p.ValidateLocalPath(in(root, "pipe")).ok());
+   st = p.ValidateLocalPath(in(root, "pipe/x"));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT && st.sys_errno == ENOTDIR);
+
+   // at most 40 links
+   add_link("d1", root, "l1");
+   for(int i = 2; i <= 41; i++) {
+      xstring name, target;
+      name.setf("l%d", i);
+      target.setf("l%d", i - 1);
+      add_link(target, root, name);
+   }
+   assert(p.ValidateLocalPath(in(root, "l40/d2")).ok());
+   assert(is_dangling(p.ValidateLocalPath(in(root, "l41/d2")), ELOOP));
+   add_link("self", root, "self");
+   assert(is_dangling(p.ValidateLocalPath(in(root, "self")), ELOOP));
+   assert(is_dangling(p.ValidateLocalPath(in(root, "self/x")), ELOOP));
+
+   // the limit of 256 holds for what is walked, link targets included
+   xstring loops;
+   for(int i = 0; i < 100; i++)
+      loops.append("d1/../");
+   loops.append("d1");
+   add_link(loops, root, "long");
+   assert(p.ValidateLocalPath(in(root, "long/d2")).ok());
+   add_link("long/../long", root, "longer");
+   assert(p.ValidateLocalPath(in(root, "longer")).code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // every directory that was opened is closed
+   assert(lowest_free_fd() == free_fd);
+   remove_tree(base);
 }
 
 static void test_redaction() {
@@ -586,13 +1305,17 @@ static void test_protocol_allowlist_and_dlopen_traversal_guard() {
    assert(!strcmp(add_sealed.field, "allowed_protocols"));
 
    ApiPolicy dir_pol;
-   char *cwd = realpath(".", 0);
-   assert(cwd != 0);
-   assert(dir_pol.FirstAllowedLocalDir() != 0);
-   assert(!strcmp(dir_pol.FirstAllowedLocalDir(), cwd));
-   free(cwd);
+   assert(dir_pol.FirstAllowedLocalDir() == 0);   // there is no default folder
+   char dir_tmpl[] = "/tmp/lftp-api-first-XXXXXX";
+   assert(mkdtemp(dir_tmpl) != 0);
+   char *real_dir = realpath(dir_tmpl, 0);
+   assert(real_dir != 0);
+   assert(dir_pol.AddAllowedLocalDir(real_dir).ok());
+   assert(!strcmp(dir_pol.FirstAllowedLocalDir(), real_dir));
+   free(real_dir);
    assert(dir_pol.ClearAllowedLocalDirs().ok());
    assert(dir_pol.FirstAllowedLocalDir() == 0);
+   assert(rmdir(dir_tmpl) == 0);
 }
 
 static void test_redact_embedded_urls() {
@@ -1073,6 +1796,14 @@ static void test_control_characters_in_setting_writes() {
 int main(int argc, char **argv) {
    static char fallback_prog[] = "api-policy";
    program_name = argc > 0 ? argv[0] : fallback_prog;
+   if(argc == 3 && !strcmp(argv[1], "--lftp-dirs"))
+      return lftp_dirs_child(argv[2]);
+   self_path = realpath(program_name, 0);
+   assert(self_path != 0);
+   test_no_default_root();
+   test_refused_roots();
+   test_root_through_link();
+   test_path_cost();
    test_error_mapping();
    test_tier_classification_and_seal();
    test_local_path_confinement();

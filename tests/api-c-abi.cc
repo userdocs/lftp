@@ -117,8 +117,13 @@ static void test_null_guards_and_free_helpers()
    lftp_api_ctx_destroy(ctx);
 }
 
+static void make_sandbox(char *root_out, size_t size);
+
 static void test_policy_system_and_crud()
 {
+   // a folder of its own: /tmp itself may be above the home directory
+   char local_dir[PATH_MAX];
+   make_sandbox(local_dir, sizeof(local_dir));
    lftp_api_ctx_t *ctx = lftp_api_ctx_create();
    assert(ctx != 0);
 
@@ -126,7 +131,7 @@ static void test_policy_system_and_crud()
    assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_allow_host_exec(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
-   assert(lftp_api_policy_add_allowed_local_dir(ctx, "/tmp") == LFTP_API_OK);
+   assert(lftp_api_policy_add_allowed_local_dir(ctx, local_dir) == LFTP_API_OK);
 
    lftp_api_system_info_t pre_info;
    assert(lftp_api_system_get_info(ctx, &pre_info) == LFTP_API_OK);
@@ -240,7 +245,7 @@ static void test_policy_system_and_crud()
 
    // Policy denials &confined directory checks through C ABI
    assert(lftp_api_settings_set(ctx, "sftp:connect-program", 0, "/bin/sh") == LFTP_API_ERR_POLICY_DENIED);
-   assert(lftp_api_settings_set(ctx, "xfer:destination-directory", 0, "/tmp") == LFTP_API_OK);
+   assert(lftp_api_settings_set(ctx, "xfer:destination-directory", 0, local_dir) == LFTP_API_OK);
    assert(lftp_api_settings_set(ctx, "xfer:destination-directory", 0, "/etc") == LFTP_API_ERR_POLICY_DENIED);
    assert(lftp_api_settings_unset(ctx, "xfer:destination-directory", 0) == LFTP_API_OK);
 
@@ -293,6 +298,7 @@ static void test_policy_system_and_crud()
    assert(lftp_api_settings_apply_batch(ctx, clean_batch, 2) == LFTP_API_OK);
 
    lftp_api_ctx_destroy(ctx);
+   assert(rmdir(local_dir) == 0);
 }
 
 static void test_auto_seal_on_operational_calls()
@@ -1297,6 +1303,35 @@ static void set_local_root(lftp_api_ctx_t *ctx, const char *root)
 {
    assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
    assert(lftp_api_policy_add_allowed_local_dir(ctx, root) == LFTP_API_OK);
+}
+
+// A new context has no local folder; the system information counts them.
+static void test_no_local_folder_until_added()
+{
+   char root[PATH_MAX];
+   make_sandbox(root, sizeof(root));
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   lftp_api_system_info_t info;
+   assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+   assert(info.allowed_local_dir_count == 0);
+
+   lftp_api_session_open_params_t p;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "file:///tmp";
+   lftp_api_session_info_t *s = 0;
+   assert(lftp_api_session_open(ctx, &p, &s) == LFTP_API_ERR_POLICY_DENIED && s == 0);
+   assert(contains(lftp_api_last_error_message(ctx), "lftp_api_policy_add_allowed_local_dir"));
+   lftp_api_ctx_destroy(ctx);
+
+   ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_policy_add_allowed_local_dir(ctx, "/") == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_policy_add_allowed_local_dir(ctx, root) == LFTP_API_OK);
+   assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+   assert(info.allowed_local_dir_count == 1);
+   lftp_api_ctx_destroy(ctx);
+   assert(rmdir(root) == 0);
 }
 
 // Opens a session without verifying it: nothing is contacted until a step.
@@ -4429,6 +4464,7 @@ int main(int argc, char **argv)
    free(self);
 
    test_null_guards_and_free_helpers();
+   test_no_local_folder_until_added();
    test_policy_system_and_crud();
    test_auto_seal_on_operational_calls();
    test_m2_null_guards_and_free_helpers();

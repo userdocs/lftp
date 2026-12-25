@@ -95,6 +95,7 @@ typedef struct lftp_api_system_info {
    int active_jobs;               /* jobs of lftp's command line only; the API's
                                      own are in lftp_api_job_list() */
    int debug_level;
+   int allowed_local_dir_count;   /* 0: every local path is refused */
 } lftp_api_system_info_t;
 
 lftp_api_ctx_t *lftp_api_ctx_create(void);
@@ -106,6 +107,14 @@ const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx);
 /* Policy configuration (must be called before lftp_api_ctx_seal) */
 lftp_api_err_t lftp_api_policy_allow_tls_trust_mutation(lftp_api_ctx_t *ctx, int allow);
 lftp_api_err_t lftp_api_policy_allow_host_exec(lftp_api_ctx_t *ctx, int allow);
+/* The local folders. A context has none: every local path (also of a file:
+   session) is LFTP_API_ERR_POLICY_DENIED until one is added. Refused with
+   LFTP_API_ERR_INVALID_ARGUMENT, whatever else is allowed: "/", a home
+   directory and what is above it, and a folder which is, holds or lies in
+   ~/.ssh, lftp's configuration, data or cache directory, the system
+   configuration directory, /proc, /sys or /dev. The absolute path given, when
+   it has no "..", keeps working as a name of the folder although it leads
+   through a link; other links to the folder do not. */
 lftp_api_err_t lftp_api_policy_clear_allowed_local_dirs(lftp_api_ctx_t *ctx);
 lftp_api_err_t lftp_api_policy_add_allowed_local_dir(lftp_api_ctx_t *ctx, const char *dir_path);
 void lftp_api_ctx_seal(lftp_api_ctx_t *ctx);

@@ -19,17 +19,33 @@
 
 #include <config.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "api/ApiPolicy.h"
+#include "api/ConfinedDir.h"
 #include "api/FsPath.h"
+#include "configmake.h"
 #include "misc.h"
 #include "url.h"
 
+#ifndef O_CLOEXEC
+# define O_CLOEXEC 0
+#endif
+// gnulib defines a flag the system lacks as 0.
+#if defined(O_PATH) && O_PATH
+# define LFTP_API_WALK_BY_FD 1
+#endif
+
 namespace lftp_api {
+
+// The bounds of one local path check.
+static const int kMaxLocalComponents = 256;
+static const int kMaxLocalLinks = 40;
 
 static bool is_ascii_alnum_char(char c)
 {
@@ -45,16 +61,13 @@ static char ascii_to_lower(char c)
    return c;
 }
 
+unsigned long ApiPolicy::walk_syscalls = 0;
+
 ApiPolicy::ApiPolicy()
    : sealed(false),
      allow_tls_trust_mutation(false),
      allow_host_exec(false)
 {
-   char *cwd = realpath(".", 0);
-   if(cwd) {
-      allowed_local_dirs.Append(cwd);
-      free(cwd);
-   }
    static const char *const kDefaultProtocols[] = {
       "ftp", "ftps", "http", "https", "hftp", "sftp", "fish", "file"
    };
@@ -92,7 +105,227 @@ ApiStatus ApiPolicy::ClearAllowedLocalDirs()
    if(sealed)
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot modify sealed policy", "allowed_local_dirs");
    allowed_local_dirs.Empty();
+   dir_names.Empty();
+   dir_name_targets.Empty();
    return ApiStatus::Ok();
+}
+
+static bool path_is_within(const char *canonical, size_t clen, const char *dir)
+{
+   if(!dir || !*dir)
+      return false;
+   if(strcmp(dir, "/") == 0)
+      return canonical[0] == '/';
+   size_t dlen = strlen(dir);
+   return strcmp(canonical, dir) == 0
+       || (clen > dlen && strncmp(canonical, dir, dlen) == 0 && canonical[dlen] == '/');
+}
+
+static bool path_is_within(const char *canonical, const char *dir)
+{
+   return path_is_within(canonical, strlen(canonical), dir);
+}
+
+// Takes the next component off `p`; false when there is none.
+static bool take_component(const char *&p, xstring &name)
+{
+   while(*p == '/')
+      p++;
+   if(!*p)
+      return false;
+   const size_t len = strcspn(p, "/");
+   name.nset(p, static_cast<int>(len));
+   p += len;
+   return true;
+}
+
+static bool has_component(const char *p)
+{
+   while(*p == '/')
+      p++;
+   return *p != 0;
+}
+
+// As take_component(), "." not counted.
+static bool take_name(const char *&p, xstring &name)
+{
+   while(take_component(p, name))
+      if(strcmp(name, ".") != 0)
+         return true;
+   return false;
+}
+
+static int count_names(const char *p)
+{
+   int n = 0;
+   xstring name;
+   while(take_name(p, name))
+      n++;
+   return n;
+}
+
+// `abs_path` with ".", ".." and repeated '/' removed, as text only.
+static void normalize_path(const char *abs_path, xstring &out)
+{
+   out.set("");
+   xstring name;
+   while(take_name(abs_path, name)) {
+      if(!strcmp(name, "..")) {
+         const char *slash = strrchr(out, '/');
+         out.truncate(slash ? static_cast<size_t>(slash - out.get()) : 0);
+      } else {
+         out.append('/').append(name);
+      }
+   }
+   if(!out.length())
+      out.set("/");
+}
+
+// What follows the names of `prefix` (a normalised absolute path) at the start of
+// `path`, or 0 when `path` does not begin with them.
+static const char *path_after(const char *path, const char *prefix)
+{
+   xstring want, name;
+   while(take_name(prefix, want))
+      if(!take_name(path, name) || strcmp(name, want) != 0)
+         return 0;
+   return path;
+}
+
+// A relative path is read from the process's directory, as lftp reads it.
+static bool make_absolute(const char *path, xstring &out)
+{
+   if(path[0] == '/') {
+      out.set(path);
+      return true;
+   }
+   xstring_c cwd;
+   cwd.set_allocated(xgetcwd());
+   if(!cwd)
+      return false;
+   out.setf("%s/%s", cwd.get(), path);
+   return true;
+}
+
+// The real path of the deepest part of `abs_path` that has one, with the rest
+// appended as text.
+static void resolve_existing_part(const char *abs_path, xstring &out)
+{
+   xstring head(abs_path);
+   xstring tail("");
+   for(;;) {
+      char *real = realpath(head, 0);
+      if(real) {
+         xstring joined(real);
+         free(real);
+         joined.append(tail);
+         normalize_path(joined, out);
+         return;
+      }
+      const char *slash = strrchr(head, '/');
+      if(!slash || !strcmp(head, "/")) {
+         normalize_path(abs_path, out);
+         return;
+      }
+      xstring longer(slash);
+      longer.append(tail);
+      tail.set(longer);
+      head.truncate(slash == head.get() ? 1 : static_cast<size_t>(slash - head.get()));
+   }
+}
+
+static void add_place(const char *path, StringSet &places)
+{
+   xstring abs_path;
+   if(make_absolute(path, abs_path))
+      places.Append(abs_path);
+}
+
+// lftp's directories below a home, as get_lftp_home_nocreate() and
+// get_lftp_dir() name them.
+static void add_lftp_places(const char *home, StringSet &trees)
+{
+   static const char *const below[] = { ".lftp", ".config/lftp", ".local/share/lftp", ".cache/lftp" };
+   for(size_t i = 0; i < sizeof(below) / sizeof(below[0]); i++) {
+      xstring path;
+      path.setf("%s/%s", home, below[i]);
+      add_place(path, trees);
+   }
+}
+
+static void add_home(const char *home, StringSet &homes, StringSet &trees)
+{
+   homes.Append(home);
+   xstring ssh;
+   ssh.setf("%s/.ssh", home);
+   trees.Append(ssh);
+}
+
+void ApiPolicy::ForbiddenLocalDirs(StringSet &homes, StringSet &trees)
+{
+   // $HOME and the password database's home both count.
+   const char *env_home = getenv("HOME");
+   if(env_home) {
+      if(env_home[0] == '/')
+         add_home(env_home, homes, trees);
+      add_lftp_places(env_home, trees);   // lftp uses an empty or relative one too
+   }
+   const struct passwd *pw = getpwuid(getuid());
+   if(pw && pw->pw_dir && pw->pw_dir[0] == '/') {
+      const xstring pw_home(pw->pw_dir);
+      add_home(pw_home, homes, trees);
+      add_lftp_places(pw_home, trees);
+   }
+
+   const char *lftp_home = getenv("LFTP_HOME");
+   if(lftp_home && *lftp_home)
+      add_place(lftp_home, trees);
+   static const char *const xdg[] = { "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME" };
+   for(size_t i = 0; i < sizeof(xdg) / sizeof(xdg[0]); i++) {
+      const char *value = getenv(xdg[i]);
+      if(value) {
+         xstring path;
+         path.setf("%s/lftp", value);
+         add_place(path, trees);
+      }
+   }
+
+   trees.Append(SYSCONFDIR);
+   trees.Append("/proc");
+   trees.Append("/sys");
+   trees.Append("/dev");
+}
+
+// Whether a folder, given as `text` (absolute, normalised) with the real path
+// `real`, is a home or above one, or is, holds or lies in another refused place.
+// Each place counts by its text and by its real path.
+static bool is_refused_folder(const char *text, const char *real)
+{
+   const char *const folder[2] = { text, real };
+   StringSet homes, trees;
+   ApiPolicy::ForbiddenLocalDirs(homes, trees);
+   for(int pass = 0; pass < 2; pass++) {
+      const StringSet &places = pass ? trees : homes;
+      for(int i = 0; i < places.Count(); i++) {
+         xstring as_text, as_real;
+         normalize_path(places[i], as_text);
+         resolve_existing_part(places[i], as_real);
+         const char *const place[2] = { as_text, as_real };
+         for(int f = 0; f < 2; f++) {
+            for(int k = 0; k < 2; k++) {
+               if(path_is_within(place[k], folder[f]) || (pass && path_is_within(folder[f], place[k])))
+                  return true;
+            }
+         }
+      }
+   }
+   return !strcmp(text, "/") || !strcmp(real, "/");
+}
+
+ApiStatus ApiPolicy::NoLocalDirError(const char *field)
+{
+   return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED,
+      "no local directory is allowed; the program adds one with lftp_api_policy_add_allowed_local_dir", field);
 }
 
 ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
@@ -124,6 +357,33 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
          "allowed local path is not a directory",
          "dir_path",
          err);
+   }
+
+   xstring given, text;
+   if(!make_absolute(dir_path, given)) {
+      const int cwd_errno = errno;
+      free(canon);
+      return ApiStatus::Error(LFTP_API_ERR_INTERNAL, "failed to resolve current working directory", "dir_path",
+                              cwd_errno);
+   }
+   normalize_path(given, text);
+   if(is_refused_folder(text, canon)) {
+      free(canon);
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
+         "this directory cannot be allowed: it is or holds a home directory, or it is, holds or lies in a directory"
+         " of logins, lftp's own files or system files", "dir_path");
+   }
+
+   // The text given stays a name of the folder, unless it depends on the
+   // process's directory or on where a ".." leads.
+   if(dir_path[0] == '/' && !fs_has_dotdot_component(dir_path) && strcmp(text, canon) != 0) {
+      bool known = false;
+      for(int i = 0; i < dir_names.Count(); i++)
+         known = known || (!strcmp(dir_names[i], text) && !strcmp(dir_name_targets[i], canon));
+      if(!known) {
+         dir_names.Append(text);
+         dir_name_targets.Append(canon);
+      }
    }
 
    for(int i = 0; i < allowed_local_dirs.Count(); i++) {
@@ -397,17 +657,6 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
    return ApiStatus::Ok();
 }
 
-static bool path_is_within(const char *canonical, size_t clen, const char *dir)
-{
-   if(!dir || !*dir)
-      return false;
-   if(strcmp(dir, "/") == 0)
-      return canonical[0] == '/';
-   size_t dlen = strlen(dir);
-   return strcmp(canonical, dir) == 0
-       || (clen > dlen && strncmp(canonical, dir, dlen) == 0 && canonical[dlen] == '/');
-}
-
 static bool is_canonical_path_allowed(const char *canonical, const StringSet &allowed_dirs)
 {
    if(!canonical || !*canonical)
@@ -466,24 +715,289 @@ static ApiStatus outside_allowed_dirs_error()
    return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
 }
 
-static ApiStatus handle_non_dir_component(const char *prefix_path, const StringSet &allowed_dirs)
+static ApiStatus dangling_link_error(int err)
 {
-   char *comp_res = realpath(prefix_path, 0);
-   bool comp_allowed = comp_res && is_canonical_path_allowed(comp_res, allowed_dirs);
-   free(comp_res);
-   if(!comp_allowed)
+   return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "dangling or unresolvable symlink in local path", "path", err);
+}
+
+// A name that could not be looked at, in the path itself or behind a link.
+static ApiStatus lookup_error(bool behind_link, int err)
+{
+   if(behind_link)
+      return dangling_link_error(err);
+   const lftp_api_err_t code = (err == EACCES || err == ELOOP)
+      ? LFTP_API_ERR_POLICY_DENIED
+      : LFTP_API_ERR_INVALID_ARGUMENT;
+   return ApiStatus::Error(code, "cannot inspect local path", "path", err);
+}
+
+static ApiStatus too_many_components_error()
+{
+   return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path has too many components", "path",
+                           ENAMETOOLONG);
+}
+
+// Where the walk is. With O_PATH the directory is held open and every name is
+// looked up below it, as ConfinedDir does; without, by the path walked so far.
+// Every system call is counted.
+class WalkCursor {
+   xstring dir;   // the real path walked, "" for "/"
+#ifdef LFTP_API_WALK_BY_FD
+   int fd;
+
+   int Open()
+   {
+      if(fd >= 0)
+         return 0;
+      ApiPolicy::walk_syscalls++;
+      fd = open("/", O_DIRECTORY | O_CLOEXEC | O_PATH);
+      return fd < 0 ? errno : 0;
+   }
+   void Replace(int next)
+   {
+      if(fd >= 0) {
+         ApiPolicy::walk_syscalls++;
+         close(fd);
+      }
+      fd = next;
+   }
+#endif
+
+   WalkCursor(const WalkCursor &);
+   WalkCursor &operator=(const WalkCursor &);
+
+   void Pop()
+   {
+      const char *slash = strrchr(dir, '/');
+      dir.truncate(slash ? static_cast<size_t>(slash - dir.get()) : 0);
+   }
+
+public:
+#ifdef LFTP_API_WALK_BY_FD
+   WalkCursor() : dir(""), fd(-1) {}
+   ~WalkCursor() { Replace(-1); }
+#else
+   WalkCursor() : dir("") {}
+#endif
+
+   const char *Dir() const { return dir.get(); }
+   void ToRoot()
+   {
+      dir.truncate(0);
+#ifdef LFTP_API_WALK_BY_FD
+      Replace(-1);
+#endif
+   }
+
+   // Each returns 0 or an errno value. Stat() and ReadLink() follow no link.
+   int Stat(const char *name, struct stat *st)
+   {
+#ifdef LFTP_API_WALK_BY_FD
+      const int err = Open();
+      if(err)
+         return err;
+      ApiPolicy::walk_syscalls++;
+      return fstatat(fd, name, st, AT_SYMLINK_NOFOLLOW) == 0 ? 0 : errno;
+#else
+      xstring path;
+      path.setf("%s/%s", dir.get(), name);
+      ApiPolicy::walk_syscalls++;
+      return lstat(path, st) == 0 ? 0 : errno;
+#endif
+   }
+   int ReadLink(const char *name, char *buf, size_t size, ssize_t *len)
+   {
+      ApiPolicy::walk_syscalls++;
+#ifdef LFTP_API_WALK_BY_FD
+      *len = readlinkat(fd, name, buf, size);
+#else
+      xstring path;
+      path.setf("%s/%s", dir.get(), name);
+      *len = readlink(path, buf, size);
+#endif
+      return *len < 0 ? errno : 0;
+   }
+   // Into the directory `name`, which Stat() has seen.
+   int Enter(const char *name)
+   {
+#ifdef LFTP_API_WALK_BY_FD
+      int err = 0;
+      ApiPolicy::walk_syscalls++;
+      const int next = fs_open_dir_step(fd, name, O_PATH, &err);
+      if(next < 0) {
+         if(err != ENOENT)
+            ApiPolicy::walk_syscalls++;   // it looks at the name again
+         return err;
+      }
+      Replace(next);
+#endif
+      dir.append('/').append(name);
+      return 0;
+   }
+   // To the directory above, for a ".." in a link's target.
+   int Parent()
+   {
+      if(!dir.length())
+         return 0;
+#ifdef LFTP_API_WALK_BY_FD
+      if(fd < 0)   // only at "/", which was just answered
+         return 0;
+      ApiPolicy::walk_syscalls++;
+      const int next = openat(fd, "..", O_DIRECTORY | O_CLOEXEC | O_PATH);
+      if(next < 0)
+         return errno;
+      Replace(next);
+#endif
+      Pop();
+      return 0;
+   }
+};
+
+// The longest text that a folder was added by and that `abs_path` begins with is
+// replaced by the folder's real path.
+void ApiPolicy::RewriteDirName(const char *abs_path, xstring &out) const
+{
+   const char *rest = 0;
+   const char *target = 0;
+   size_t best_len = 0;
+   for(int i = 0; i < dir_names.Count(); i++) {
+      const size_t len = strlen(dir_names[i]);
+      const char *after = len >= best_len ? path_after(abs_path, dir_names[i]) : 0;
+      if(after) {
+         rest = after;
+         target = dir_name_targets[i];
+         best_len = len;
+      }
+   }
+   if(!target) {
+      out.set(abs_path);
+      return;
+   }
+   out.set(target);
+   out.append(rest);
+}
+
+bool ApiPolicy::IsAllowedDirName(const char *abs_path, const char *canonical) const
+{
+   xstring text, real;
+   normalize_path(abs_path, text);
+   RewriteDirName(text, real);
+   if(strcmp(real, canonical) != 0)
+      return false;
+   for(int i = 0; i < allowed_local_dirs.Count(); i++)
+      if(!strcmp(allowed_local_dirs[i], canonical))
+         return true;
+   return false;
+}
+
+// The real path of `path` (absolute, normalised, rewritten), looking only at
+// names which lie in an allowed directory or on the way to one: every other name
+// is outside, whatever is or is not there. A link counts only inside a folder.
+ApiStatus ApiPolicy::WalkLocalPath(const char *path, xstring &canonical) const
+{
+   int names = count_names(path);
+   if(names > kMaxLocalComponents)
+      return too_many_components_error();
+
+   // What is left of the link targets met comes before what is left of the path.
+   xstring link("");
+   const char *in_link = link.get();
+   const char *typed = path;
+   int links = 0;
+   WalkCursor at;
+   xstring name, child;
+   canonical.set("");
+   for(;;) {
+      const bool behind_link = has_component(in_link);
+      if(!take_component(behind_link ? in_link : typed, name))
+         break;
+      if(!strcmp(name, "."))
+         continue;
+      if(!strcmp(name, "..")) {   // only a link's target has one
+         const int err = at.Parent();
+         if(err)
+            return lookup_error(true, err);
+         continue;
+      }
+      child.setf("%s/%s", at.Dir(), name.get());
+      const bool inside = is_canonical_path_allowed(child, allowed_local_dirs);
+      if(!inside && !is_strict_ancestor_of_any(child, allowed_local_dirs))
+         return outside_allowed_dirs_error();
+
+      struct stat st;
+      int err = at.Stat(name, &st);
+      if(err == ENOENT && !behind_link) {   // the rest is not there yet
+         canonical.set(child);
+         canonical.append(typed);
+         break;
+      }
+      if(err)
+         return lookup_error(behind_link, err);
+
+      if(S_ISLNK(st.st_mode)) {
+         if(!inside)
+            return outside_allowed_dirs_error();
+         if(++links > kMaxLocalLinks)
+            return dangling_link_error(ELOOP);
+         char target[4096];
+         ssize_t len = 0;
+         err = at.ReadLink(name, target, sizeof(target), &len);
+         if(err)
+            return dangling_link_error(err);
+         if(len == 0)
+            return dangling_link_error(ENOENT);
+         if(len >= static_cast<ssize_t>(sizeof(target)))
+            return dangling_link_error(ENAMETOOLONG);
+         target[len] = 0;
+         xstring next;
+         if(target[0] == '/') {
+            RewriteDirName(target, next);
+            at.ToRoot();
+         } else {
+            next.set(target);
+         }
+         names += count_names(next);
+         if(names > kMaxLocalComponents)
+            return too_many_components_error();
+         if(target[len - 1] == '/')
+            next.append("/.");   // it names a directory
+         next.append('/').append(in_link);
+         link.set(next);
+         in_link = link.get();
+         continue;
+      }
+
+      const bool more = has_component(in_link) || has_component(typed);
+      if(!more) {
+         canonical.set(child);
+         break;
+      }
+      if(!S_ISDIR(st.st_mode)) {
+         if(!inside)
+            return outside_allowed_dirs_error();
+         if(has_component(in_link))
+            return dangling_link_error(ENOTDIR);
+         return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "non-directory component in local path", "path",
+                                 ENOTDIR);
+      }
+      err = at.Enter(name);
+      if(err)
+         return lookup_error(behind_link, err);
+   }
+
+   if(!canonical.length())
+      canonical.set(*at.Dir() ? at.Dir() : "/");
+   if(!is_canonical_path_allowed(canonical, allowed_local_dirs))
       return outside_allowed_dirs_error();
-   return ApiStatus::Error(
-      LFTP_API_ERR_INVALID_ARGUMENT,
-      "non-directory component in local path",
-      "path",
-      ENOTDIR);
+   return ApiStatus::Ok();
 }
 
 ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canonical_out) const
 {
    if(!input_path || !*input_path)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path is empty", "path");
+   if(allowed_local_dirs.Count() == 0)
+      return NoLocalDirError("path");
 
    if(fs_has_dotdot_component(input_path))
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
@@ -507,103 +1021,13 @@ ApiStatus ApiPolicy::ValidateLocalPath(const char *input_path, xstring_c *canoni
    if(abs_raw.length() > 65535)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "local path exceeds maximum length", "path", ENAMETOOLONG);
 
-   StringSet segs;
-   const char *p = abs_raw.get();
-   while(*p) {
-      while(*p == '/')
-         p++;
-      if(!*p)
-         break;
-      const char *seg_end = strchr(p, '/');
-      size_t len = seg_end ? static_cast<size_t>(seg_end - p) : strlen(p);
-      if(len == 2 && p[0] == '.' && p[1] == '.')
-         return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "parent directory traversal is not allowed", "path");
-      if(!(len == 1 && p[0] == '.')) {
-         xstring seg;
-         seg.nset(p, static_cast<int>(len));
-         segs.Append(seg.get());
-      }
-      p += len;
-   }
-
-   xstring prefix("/");
-   xstring last_existing_prefix("/");
-   int last_existing_idx = -1;
-
-   for(int i = 0; i < segs.Count(); i++) {
-      if(!prefix.ends_with("/"))
-         prefix.append('/');
-      prefix.append(segs[i]);
-
-      struct stat lst;
-      if(lstat(prefix.get(), &lst) == 0) {
-         if(S_ISLNK(lst.st_mode)) {
-            struct stat target_st;
-            if(stat(prefix.get(), &target_st) != 0) {
-               int saved_errno = errno;
-               char *parent_res = realpath(last_existing_prefix.get(), 0);
-               if(!parent_res)
-                  return outside_allowed_dirs_error();
-               xstring cand(parent_res);
-               free(parent_res);
-               if(!cand.ends_with("/"))
-                  cand.append('/');
-               cand.append(segs[i]);
-               if(!is_canonical_path_allowed(cand.get(), allowed_local_dirs))
-                  return outside_allowed_dirs_error();
-               return ApiStatus::Error(
-                  LFTP_API_ERR_POLICY_DENIED,
-                  "dangling or unresolvable symlink in local path",
-                  "path",
-                  saved_errno);
-            }
-            if(i + 1 < segs.Count() && !S_ISDIR(target_st.st_mode))
-               return handle_non_dir_component(prefix.get(), allowed_local_dirs);
-         } else if(i + 1 < segs.Count() && !S_ISDIR(lst.st_mode)) {
-            return handle_non_dir_component(prefix.get(), allowed_local_dirs);
-         }
-         last_existing_idx = i;
-         last_existing_prefix.set(prefix);
-      } else if(errno == ENOENT) {
-         break;
-      } else {
-         int saved_errno = errno;
-         char *parent_res = realpath(last_existing_prefix.get(), 0);
-         if(!parent_res)
-            return outside_allowed_dirs_error();
-         xstring cand(parent_res);
-         if(!cand.ends_with("/"))
-            cand.append('/');
-         cand.append(segs[i]);
-         bool reachable = is_canonical_path_allowed(parent_res, allowed_local_dirs)
-                       || is_canonical_path_allowed(cand.get(), allowed_local_dirs)
-                       || is_strict_ancestor_of_any(cand.get(), allowed_local_dirs);
-         free(parent_res);
-         if(!reachable)
-            return outside_allowed_dirs_error();
-         lftp_api_err_t err_code = (saved_errno == EACCES || saved_errno == ELOOP)
-            ? LFTP_API_ERR_POLICY_DENIED
-            : LFTP_API_ERR_INVALID_ARGUMENT;
-         return ApiStatus::Error(err_code, "cannot inspect local path", "path", saved_errno);
-      }
-   }
-
-   char *resolved = realpath(last_existing_prefix.get(), 0);
-   if(!resolved) {
-      return outside_allowed_dirs_error();
-   }
-
-   xstring canonical(resolved);
-   free(resolved);
-
-   for(int i = last_existing_idx + 1; i < segs.Count(); i++) {
-      if(!canonical.ends_with("/"))
-         canonical.append('/');
-      canonical.append(segs[i]);
-   }
-
-   if(!is_canonical_path_allowed(canonical.get(), allowed_local_dirs))
-      return outside_allowed_dirs_error();
+   xstring text, path;
+   normalize_path(abs_raw, text);
+   RewriteDirName(text, path);
+   xstring canonical;
+   const ApiStatus st = WalkLocalPath(path, canonical);
+   if(!st.ok())
+      return st;
 
    if(canonical_out)
       canonical_out->set(canonical.get());

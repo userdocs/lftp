@@ -335,6 +335,8 @@ ApiStatus SessionSlotService::ConfineLocalDir(const char *path, const char *base
       return api_bad_arg("local path is empty", "local_path");
    if(!api_text_is_safe(path, true))
       return api_unsafe_text("local_path");
+   if(policy.AllowedLocalDirCount() == 0)
+      return ApiPolicy::NoLocalDirError("local_path");
 
    xstring candidate;
    ApiStatus joined = api_join_local(base_dir, path, "local_path", candidate);
@@ -479,7 +481,7 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       const char *path = u.path.get();
       if(!path || !*path) {
          if(!initial_local_cwd || !*initial_local_cwd)
-            return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "no confined local directory is available", "url_or_host");
+            return ApiPolicy::NoLocalDirError("url_or_host");
          return ConfineLocalDir(initial_local_cwd, 0, &t.local_dir);
       }
       if(path[0] == '/' || (path[0] == '~' && (path[1] == 0 || path[1] == '/')))

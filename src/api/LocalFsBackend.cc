@@ -242,11 +242,12 @@ ApiStatus LocalFsBackend::ResolveOperand(const char *operand, bool follow_leaf, 
       return st;
 
    // An allowed root has no parent inside the roots. It is accepted when the
-   // whole path is that root and is not a symlink.
+   // whole path names that root itself, as a directory: by its real path or by a
+   // text it was added by, not by another link.
    ApiStatus whole = policy.ValidateLocalPath(joined, &canon);
    struct stat sb;
-   if(whole.ok() && policy.ContainingRoot(canon) && !strcmp(policy.ContainingRoot(canon), canon)
-   && lstat(joined, &sb) == 0 && S_ISDIR(sb.st_mode)) {
+   if(whole.ok() && policy.IsAllowedDirName(joined, canon)
+   && lstat(canon, &sb) == 0 && S_ISDIR(sb.st_mode)) {
       resolved->set(canon);
       return ApiStatus::Ok();
    }

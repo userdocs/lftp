@@ -340,6 +340,35 @@ static void test_file_session_and_lcd_confinement()
    free(cwd_before);
 }
 
+// Without a folder the program added, every local path is refused and the message
+// says which call adds one. Remote sessions work.
+static void test_no_folder_until_one_is_added()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   static const char *const local[] = { "file://", "file:///tmp", "file:///" };
+   for(size_t i = 0; i < sizeof(local) / sizeof(local[0]); i++) {
+      const ApiStatus st = open_url(svc, local[i], 0);
+      if(st.code != LFTP_API_ERR_POLICY_DENIED)
+         (void)fprintf(stderr, "%s: %d %s\n", local[i], static_cast<int>(st.code), S(st.message));
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(strstr(st.message, "lftp_api_policy_add_allowed_local_dir") != 0);
+   }
+   assert(session_count(svc) == 0);
+   ApiSessionInfo info;
+   assert(open_url(svc, "ftp://127.0.0.1", &info).ok());
+   assert(!strcmp(S(info.local_cwd), ""));
+   static const char *const dirs[] = { "sub", "/tmp", "~", "." };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      const ApiStatus st = svc.SetLocalDir(info.session_id, dirs[i], 0);
+      assert(st.code == LFTP_API_ERR_POLICY_DENIED);
+      assert(strstr(st.message, "lftp_api_policy_add_allowed_local_dir") != 0);
+   }
+   assert(svc.CloseSession(info.session_id, true).ok());
+}
+
 static void test_protocol_auth_netrc_bookmark_and_redaction_guards()
 {
    Sandbox sb;
@@ -2718,6 +2747,7 @@ int main(int argc, char **argv)
    // Never touch ~/.local/share/lftp/bookmarks from unit tests.
    assert(ResMgr::Set("bmk:auto-sync", 0, "no") == 0);
 
+   test_no_folder_until_one_is_added();
    test_file_session_and_lcd_confinement();
    test_protocol_auth_netrc_bookmark_and_redaction_guards();
    test_literal_credentials_and_login_arguments();
