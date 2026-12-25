@@ -617,12 +617,13 @@ struct LocalFacts {
    }
 };
 
-// The resolved path of a local target against the allowed directories: never one of
-// them, nor an ancestor of one (an inner root of two nested ones is safe too).
+// The resolved path of a local target against the allowed directories and the links
+// which are names of one: never one of them, nor an ancestor of one (an inner root
+// of two nested ones is safe too).
 ApiStatus check_not_a_root(const ApiPolicy &policy, const char *resolved, const char *field)
 {
-   for(int i = 0; i < policy.AllowedLocalDirCount(); i++) {
-      ApiStatus st = fs_check_mutation_target(resolved, policy.AllowedLocalDirAt(i), "", field);
+   for(int i = 0; i < policy.UnchangeableCount(); i++) {
+      ApiStatus st = fs_check_mutation_target(resolved, policy.UnchangeableAt(i), "", field);
       if(!st.ok()) {
          return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT,
                                  "an allowed directory and its parents cannot be the target", field);

@@ -107,6 +107,7 @@ ApiStatus ApiPolicy::ClearAllowedLocalDirs()
    allowed_local_dirs.Empty();
    dir_names.Empty();
    dir_name_targets.Empty();
+   name_places.Empty();
    return ApiStatus::Ok();
 }
 
@@ -208,11 +209,12 @@ static bool make_absolute(const char *path, xstring &out)
 }
 
 // The real path of the deepest part of `abs_path` that has one, with the rest
-// appended as text.
-static void resolve_existing_part(const char *abs_path, xstring &out)
+// appended as text. A link which leads to nothing that exists counts as its
+// target. False when such a link cannot be read, or after 40 of them.
+static bool resolve_existing_part(const char *abs_path, xstring &out)
 {
-   xstring head(abs_path);
-   xstring tail("");
+   xstring path(abs_path), head(abs_path), tail("");
+   int links = 0;
    for(;;) {
       char *real = realpath(head, 0);
       if(real) {
@@ -220,17 +222,39 @@ static void resolve_existing_part(const char *abs_path, xstring &out)
          free(real);
          joined.append(tail);
          normalize_path(joined, out);
-         return;
+         return true;
       }
       const char *slash = strrchr(head, '/');
       if(!slash || !strcmp(head, "/")) {
-         normalize_path(abs_path, out);
-         return;
+         normalize_path(path, out);
+         return true;
       }
-      xstring longer(slash);
-      longer.append(tail);
-      tail.set(longer);
-      head.truncate(slash == head.get() ? 1 : static_cast<size_t>(slash - head.get()));
+      const size_t above = slash == head.get() ? 1 : static_cast<size_t>(slash - head.get());
+      struct stat st;
+      if(lstat(head, &st) != 0 || !S_ISLNK(st.st_mode)) {
+         xstring longer(slash);
+         longer.append(tail);
+         tail.set(longer);
+         head.truncate(above);
+         continue;
+      }
+      char target[4096];
+      const ssize_t len = ++links > kMaxLocalLinks ? -1 : readlink(head, target, sizeof(target));
+      if(len <= 0 || len >= static_cast<ssize_t>(sizeof(target)))
+         return false;
+      target[len] = 0;
+      path.set("");
+      if(target[0] != '/') {   // read from the real directory of the link
+         head.truncate(above);
+         char *dir = realpath(head, 0);
+         if(!dir)
+            return false;
+         path.setf("%s/", dir);
+         free(dir);
+      }
+      path.append(target).append(tail);
+      head.set(path);
+      tail.set("");
    }
 }
 
@@ -271,10 +295,11 @@ void ApiPolicy::ForbiddenLocalDirs(StringSet &homes, StringSet &trees)
       add_lftp_places(env_home, trees);   // lftp uses an empty or relative one too
    }
    const struct passwd *pw = getpwuid(getuid());
-   if(pw && pw->pw_dir && pw->pw_dir[0] == '/') {
+   if(pw && pw->pw_dir) {
       const xstring pw_home(pw->pw_dir);
-      add_home(pw_home, homes, trees);
-      add_lftp_places(pw_home, trees);
+      if(pw_home.get()[0] == '/')
+         add_home(pw_home, homes, trees);
+      add_lftp_places(pw_home, trees);   // lftp uses an empty or relative one too
    }
 
    const char *lftp_home = getenv("LFTP_HOME");
@@ -309,7 +334,8 @@ static bool is_refused_folder(const char *text, const char *real)
       for(int i = 0; i < places.Count(); i++) {
          xstring as_text, as_real;
          normalize_path(places[i], as_text);
-         resolve_existing_part(places[i], as_real);
+         if(!resolve_existing_part(places[i], as_real))
+            return true;   // where the place leads is not known
          const char *const place[2] = { as_text, as_real };
          for(int f = 0; f < 2; f++) {
             for(int k = 0; k < 2; k++) {
@@ -376,15 +402,8 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
 
    // The text given stays a name of the folder, unless it depends on the
    // process's directory or on where a ".." leads.
-   if(dir_path[0] == '/' && !fs_has_dotdot_component(dir_path) && strcmp(text, canon) != 0) {
-      bool known = false;
-      for(int i = 0; i < dir_names.Count(); i++)
-         known = known || (!strcmp(dir_names[i], text) && !strcmp(dir_name_targets[i], canon));
-      if(!known) {
-         dir_names.Append(text);
-         dir_name_targets.Append(canon);
-      }
-   }
+   if(dir_path[0] == '/' && !fs_has_dotdot_component(dir_path) && strcmp(text, canon) != 0)
+      AddDirName(text, canon);
 
    for(int i = 0; i < allowed_local_dirs.Count(); i++) {
       if(strcmp(allowed_local_dirs[i], canon) == 0) {
@@ -396,6 +415,66 @@ ApiStatus ApiPolicy::AddAllowedLocalDir(const char *dir_path)
    allowed_local_dirs.Append(canon);
    free(canon);
    return ApiStatus::Ok();
+}
+
+// `name` is the absolute, normalised text a folder was added by. The real
+// directory which holds its last component, with that component, is a name too:
+// it is where the link is, however the directory above it was spelled.
+void ApiPolicy::AddDirName(const char *name, const char *canonical)
+{
+   xstring place;
+   const char *slash = strrchr(name, '/');
+   xstring above;
+   above.nset(name, slash == name ? 1 : static_cast<int>(slash - name));
+   char *real = realpath(above, 0);
+   if(real) {
+      xstring joined(real);
+      free(real);
+      joined.append(slash);
+      normalize_path(joined, place);
+   } else {
+      place.set(name);
+   }
+
+   const char *const names[2] = { name, place };
+   const int count = !strcmp(place, canonical) || !strcmp(place, name) ? 1 : 2;
+   for(int n = 0; n < count; n++) {
+      bool known = false;
+      for(int i = 0; i < dir_names.Count(); i++)
+         known = known || (!strcmp(dir_names[i], names[n]) && !strcmp(dir_name_targets[i], canonical));
+      if(!known) {
+         dir_names.Append(names[n]);
+         dir_name_targets.Append(canonical);
+      }
+   }
+   // A link at the place is not to be changed; a place which is the folder's
+   // own real path is covered as the folder.
+   if(strcmp(place, canonical) != 0)
+      name_places.Append(place);
+}
+
+const char *ApiPolicy::FolderOfName(const char *abs_path) const
+{
+   xstring text;
+   normalize_path(abs_path, text);
+   for(int i = dir_names.Count() - 1; i >= 0; i--)
+      if(!strcmp(dir_names[i], text))
+         return dir_name_targets[i];
+   return 0;
+}
+
+int ApiPolicy::UnchangeableCount() const
+{
+   return allowed_local_dirs.Count() + name_places.Count();
+}
+
+const char *ApiPolicy::UnchangeableAt(int index) const
+{
+   const int dirs = allowed_local_dirs.Count();
+   if(index < dirs)
+      return AllowedLocalDirAt(index);
+   index -= dirs;
+   return index < name_places.Count() ? name_places[index] : 0;
 }
 
 const char *ApiPolicy::FirstAllowedLocalDir() const

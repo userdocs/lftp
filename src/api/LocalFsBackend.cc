@@ -220,6 +220,19 @@ ApiStatus LocalFsBackend::ResolveOperand(const char *operand, bool follow_leaf, 
    xstring parent, leaf;
    fs_split(joined, parent, leaf);
    xstring_c canon;
+   // A name of a folder stands for the folder, also inside another one: the name
+   // by its text, or by the real directory above it and its last component.
+   const char *folder = policy.FolderOfName(joined);
+   if(!folder && policy.HasFolderNames() && leaf.length() && strcmp(leaf, ".") != 0
+   && policy.ValidateLocalPath(parent, &canon).ok()) {
+      xstring at;
+      fs_join(canon, leaf, at);
+      folder = policy.FolderOfName(at);
+   }
+   if(folder) {
+      joined.set(folder);
+      fs_split(joined, parent, leaf);
+   }
    if(follow_leaf || !leaf.length() || !strcmp(leaf, ".")) {
       st = policy.ValidateLocalPath(joined, &canon);
       if(!st.ok())
@@ -325,8 +338,8 @@ ApiStatus LocalFsBackend::OpenParent(const char *abs_path, ConfinedDir &parent_d
    const char *root = policy.ContainingRoot(abs_path);
    if(!root)
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "local path is outside allowed directories", "path");
-   for(int i = 0; i < policy.AllowedLocalDirCount(); i++) {
-      if(!strcmp(policy.AllowedLocalDirAt(i), abs_path))
+   for(int i = 0; i < policy.UnchangeableCount(); i++) {
+      if(!strcmp(policy.UnchangeableAt(i), abs_path))
          return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "an allowed directory itself cannot be changed", "path");
    }
    xstring parent;

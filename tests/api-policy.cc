@@ -499,6 +499,27 @@ static void test_no_default_root() {
    assert(p.ValidateLocalPath("").code == LFTP_API_ERR_INVALID_ARGUMENT);
 }
 
+// The home which the password database names, when a test asks for one; the
+// program's getpwuid() is this one, so that the library sees it too.
+static const char *fake_pw_dir;
+
+extern "C" struct passwd *getpwuid(uid_t uid)
+{
+   static struct passwd entry;
+   static char buf[16384];
+   struct passwd *found = 0;
+   const int err = getpwuid_r(uid, &entry, buf, sizeof(buf), &found);
+   if(fake_pw_dir) {
+      if(err || !found) {
+         memset(&entry, 0, sizeof(entry));
+         entry.pw_uid = uid;
+      }
+      entry.pw_dir = const_cast<char *>(fake_pw_dir);
+      return &entry;
+   }
+   return err ? 0 : found;
+}
+
 static const char *password_home()
 {
    struct passwd *pw = getpwuid(getuid());
@@ -670,9 +691,222 @@ static void test_refused_roots_list() {
    remove_tree(base);
 }
 
+// A link to `target` at `name` below the home; `target` is not there.
+static void dangling(const xstring &base, const char *name, const char *target)
+{
+   const xstring to(target[0] == '.' ? target : in(base, target));
+   add_link(to, base, name);
+}
+
+// Some forbidden place leads, through links, to vol/a/gone or below it, which is
+// not there yet: what is above it is refused, and what is inside once it is.
+static void check_leads_into_vol(const xstring &base)
+{
+   const xstring vol(in(base, "vol")), a(in(base, "vol/a")), side(in(base, "vol/side"));
+   const xstring other(in(base, "vol/a/other"));
+   expect_refused(vol, base);
+   expect_refused(a, base);
+   expect_accepted(side);
+   expect_accepted(other);
+   add_dir(base, "vol/a/gone");
+   add_dir(base, "vol/a/gone/lftp");
+   add_dir(base, "vol/a/gone/lftp/inner");
+   expect_refused(vol, base);
+   expect_refused(in(base, "vol/a/gone/lftp/inner"), base);
+   expect_accepted(other);
+}
+
+static void behind_config(const xstring &base)
+{
+   dangling(base, "h/.config", "vol/a/gone");
+   check_leads_into_vol(base);
+}
+
+static void behind_config_lftp(const xstring &base)
+{
+   add_dir(base, "h/.config");
+   dangling(base, "h/.config/lftp", "vol/a/gone");
+   check_leads_into_vol(base);
+}
+
+static void behind_ssh(const xstring &base)
+{
+   dangling(base, "h/.ssh", "vol/a/gone");
+   check_leads_into_vol(base);
+}
+
+static void behind_dot_lftp(const xstring &base)
+{
+   dangling(base, "h/.lftp", "vol/a/gone");
+   check_leads_into_vol(base);
+}
+
+static void behind_xdg(const xstring &base)
+{
+   dangling(base, "cfg", "vol/a/gone");
+   EnvGuard::Set("XDG_CONFIG_HOME", in(base, "cfg"));
+   check_leads_into_vol(base);
+}
+
+static void behind_lftp_home(const xstring &base)
+{
+   dangling(base, "lh", "vol/a/gone/");
+   EnvGuard::Set("LFTP_HOME", in(base, "lh"));
+   check_leads_into_vol(base);
+}
+
+static void behind_relative(const xstring &base)
+{
+   dangling(base, "h/.config", "../vol/a/gone");
+   check_leads_into_vol(base);
+}
+
+// A relative target is read from the real directory of the link.
+static void behind_relative_in_linked_dir(const xstring &base)
+{
+   add_dir(base, "deep");
+   add_dir(base, "deep/er");
+   add_dir(base, "deep/vol");
+   add_dir(base, "deep/vol/a");
+   add_link("deep/er", base, "via");
+   dangling(base, "deep/er/cfg", "../vol/a/gone");
+   EnvGuard::Set("XDG_CONFIG_HOME", in(base, "via/cfg"));
+   expect_refused(in(base, "deep/vol"), base);
+   expect_refused(in(base, "deep/vol/a"), base);
+   expect_accepted(in(base, "vol"));   // where the text would lead
+}
+
+static void behind_two_links(const xstring &base)
+{
+   add_link("two", base, "one");
+   dangling(base, "two", "vol/a/gone");
+   add_link(in(base, "one"), base, "h/.ssh");
+   check_leads_into_vol(base);
+}
+
+// `n` links, one after another, behind ~/.ssh.
+static void chain_to_vol(const xstring &base, int n)
+{
+   xstring name("h/.ssh");
+   for(int i = 1; i < n; i++) {
+      xstring next;
+      next.setf("c%d", i);
+      const xstring to(in(base, next));
+      add_link(to, base, name);
+      name.set(next);
+   }
+   dangling(base, name, "vol/a/gone");
+}
+
+static void behind_40_links(const xstring &base)
+{
+   chain_to_vol(base, 40);
+   check_leads_into_vol(base);
+}
+
+// What cannot be followed to its end refuses every folder.
+static void behind_41_links(const xstring &base)
+{
+   chain_to_vol(base, 41);
+   expect_refused(in(base, "vol/side"), base);
+}
+
+static void behind_loop(const xstring &base)
+{
+   add_link(".config", base, "h/.config");
+   expect_refused(in(base, "vol/side"), base);
+}
+
+static void behind_loop_of_two(const xstring &base)
+{
+   add_link("l2", base, "l1");
+   add_link("l1", base, "l2");
+   add_link(in(base, "l1"), base, "h/.ssh");
+   expect_refused(in(base, "vol/side"), base);
+}
+
+// Runs one environment in a child of its own, with HOME at base/h; 1 if it failed.
+static int in_child(const char *what, void (*check)(const xstring &))
+{
+   xstring base;
+   new_base(base);
+   add_dir(base, "h");
+   add_dir(base, "vol");
+   add_dir(base, "vol/a");
+   add_dir(base, "vol/a/other");
+   add_dir(base, "vol/side");
+   (void)fflush(0);
+   const pid_t pid = fork();
+   assert(pid >= 0);
+   if(pid == 0) {
+      EnvGuard::Only(in(base, "h"));
+      check(base);
+      _exit(0);
+   }
+   int status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   const bool ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+   if(!ok)
+      (void)fprintf(stderr, "failed: %s\n", what);
+   remove_tree(base);
+   return ok ? 0 : 1;
+}
+
+static void test_refused_behind_dangling_links()
+{
+   static const struct { const char *what; void (*check)(const xstring &); } cases[] = {
+      { "~/.config", behind_config },
+      { "~/.config/lftp", behind_config_lftp },
+      { "~/.ssh", behind_ssh },
+      { "~/.lftp", behind_dot_lftp },
+      { "XDG_CONFIG_HOME", behind_xdg },
+      { "LFTP_HOME", behind_lftp_home },
+      { "relative target", behind_relative },
+      { "relative target in a linked directory", behind_relative_in_linked_dir },
+      { "two links", behind_two_links },
+      { "40 links", behind_40_links },
+      { "41 links", behind_41_links },
+      { "loop", behind_loop },
+      { "loop of two", behind_loop_of_two },
+   };
+   int failed = 0;
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+      failed += in_child(cases[i].what, cases[i].check);
+   assert(failed == 0);
+}
+
+// An empty or relative home of the password database is no home, but lftp makes
+// its directories below it, so those are listed.
+static void odd_password_home(const xstring &base)
+{
+   static const char *const odd[] = { "", "rel/pw" };
+   static const char *const below[] = { ".lftp", ".config/lftp", ".local/share/lftp", ".cache/lftp" };
+   assert(chdir(base) == 0);
+   EnvGuard::Only(0);
+   for(size_t i = 0; i < sizeof(odd) / sizeof(odd[0]); i++) {
+      fake_pw_dir = odd[i];
+      StringSet homes, trees;
+      lftp_api::ApiPolicy::ForbiddenLocalDirs(homes, trees);
+      for(size_t k = 0; k < sizeof(below) / sizeof(below[0]); k++) {
+         xstring want;
+         if(*odd[i])
+            want.setf("%s/%s/%s", base.get(), odd[i], below[k]);
+         else
+            want.setf("/%s", below[k]);
+         if(!listed(trees, want)) {
+            (void)fprintf(stderr, "password home '%s': %s is not listed\n", odd[i], want.get());
+            _exit(1);
+         }
+      }
+      assert(homes.Count() == 0);
+   }
+}
+
 static void test_refused_roots() {
    using namespace lftp_api;
    test_refused_roots_list();
+   test_refused_behind_dangling_links();
+   assert(in_child("odd password home", odd_password_home) == 0);
 
    xstring base, home, p;
    new_base(base);
@@ -1069,6 +1303,39 @@ static void test_path_cost() {
 
    // every directory that was opened is closed
    assert(lowest_free_fd() == free_fd);
+   remove_tree(base);
+}
+
+// Below a directory without search permission: the code and text of a name which
+// cannot be looked at, also behind a link. Root may search it all the same.
+static void test_no_search_permission() {
+   using namespace lftp_api;
+   xstring base, root;
+   new_base(base);
+   add_dir(base, "root");
+   join_to(root, base, "root");
+   add_dir(root, "closed");
+   add_file(root, "closed/f");
+   add_link("closed/f", root, "peek");
+   ApiPolicy p;
+   assert(p.AddAllowedLocalDir(root).ok());
+   assert(chmod(in(root, "closed"), 0) == 0);
+   assert(p.ValidateLocalPath(in(root, "closed")).ok());
+   static const char *const inside[] = { "closed/f", "closed/none", "closed/f/x" };
+   for(size_t i = 0; i < sizeof(inside) / sizeof(inside[0]); i++) {
+      const ApiStatus st = p.ValidateLocalPath(in(root, inside[i]));
+      if(geteuid() == 0)
+         assert(st.ok() || st.code == LFTP_API_ERR_POLICY_DENIED || st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      else
+         assert(st.code == LFTP_API_ERR_POLICY_DENIED && st.sys_errno == EACCES
+                && !strcmp(st.message, "cannot inspect local path"));
+   }
+   const ApiStatus st = p.ValidateLocalPath(in(root, "peek"));
+   if(geteuid() == 0)
+      assert(st.ok());
+   else
+      assert(is_dangling(st, EACCES));
+   assert(chmod(in(root, "closed"), 0700) == 0);
    remove_tree(base);
 }
 
@@ -1804,6 +2071,7 @@ int main(int argc, char **argv) {
    test_refused_roots();
    test_root_through_link();
    test_path_cost();
+   test_no_search_permission();
    test_error_mapping();
    test_tier_classification_and_seal();
    test_local_path_confinement();

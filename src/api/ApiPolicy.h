@@ -36,11 +36,13 @@ class ApiPolicy {
    // dir_name_targets[i]).
    StringSet dir_names;
    StringSet dir_name_targets;
+   StringSet name_places;   // where the links of those names are
    StringSet allowed_protocols;
 
    ApiPolicy(const ApiPolicy &);
    ApiPolicy &operator=(const ApiPolicy &);
 
+   void AddDirName(const char *name, const char *canonical);
    void RewriteDirName(const char *abs_path, xstring &out) const;
    ApiStatus WalkLocalPath(const char *path, xstring &canonical) const;
 
@@ -59,6 +61,15 @@ public:
    // Whether the absolute path is the allowed directory `canonical` itself, by its
    // real path or by a text it was added by.
    bool IsAllowedDirName(const char *abs_path, const char *canonical) const;
+   // The folder which the absolute path is a name of, by a text it was added by
+   // or by the real directory and last component of that text; 0 when none.
+   // Owned by the policy.
+   const char *FolderOfName(const char *abs_path) const;
+   bool HasFolderNames() const { return dir_names.Count() > 0; }
+   // What no change may remove or replace, nor a directory which holds it: the
+   // allowed directories and the links which are names of one.
+   int UnchangeableCount() const;
+   const char *UnchangeableAt(int index) const;
    // What every local path answers while there is no allowed directory.
    static ApiStatus NoLocalDirError(const char *field);
    // The allowed directories, canonical, in the order they were added.

@@ -8175,6 +8175,246 @@ static void test_owned_operations()
 }
 
 static const char *g_only = 0;
+// ---- a name for a folder which lies inside another folder -----------------
+
+static const int change_count = 12;
+
+// One change of `path`, as what it answers: the refusal of the start, or the end
+// of the operation. The session's directory holds a file "x".
+static void change_outcome(FilesystemService &fs, const char *sid, int change, const char *path, xstring &out)
+{
+   const char *paths[1] = { path };
+   lftp_api_fs_rm_params_t rm = rm_params(paths, 1);
+   lftp_api_fs_chmod_params_t mode = chmod_params(paths, 1, "700");
+   ApiFsOperation started;
+   ApiStatus st;
+   switch(change) {
+   case 0: st = fs.StartRm(sid, rm, &started); break;
+   case 1: st = fs.StartRmdir(sid, paths_params(paths, 1), &started); break;
+   case 2: rm.recursive = 1; st = fs.StartRm(sid, rm, &started); break;
+   case 3: st = fs.StartChmod(sid, mode, &started); break;
+   case 4: mode.recursive = 1; st = fs.StartChmod(sid, mode, &started); break;
+   case 5: st = fs.StartMv(sid, mv_params(path, "moved-away"), &started); break;
+   case 6: st = fs.StartMv(sid, mv_params("x", path), &started); break;
+   case 7: st = fs.StartMv(sid, mv_params("x", path, true), &started); break;
+   case 8: st = fs.StartMkdir(sid, paths_params(paths, 1), &started); break;
+   case 9: st = fs.StartMkdir(sid, paths_params(paths, 1, true), &started); break;
+   case 10: st = fs.StartLn(sid, ln_params("x", path, true), &started); break;
+   default: st = fs.StartLn(sid, ln_params("x", path, false), &started); break;
+   }
+   if(!st.ok()) {
+      out.setf("start %d %s", static_cast<int>(st.code), S(st.message));
+      return;
+   }
+   const ApiFsOperation op = wait_op(fs, S(started.op_id));
+   out.setf("op %d %d %ld %ld %s", static_cast<int>(op.state), static_cast<int>(op.error_code), op.items_ok,
+            op.items_failed, S(op.error_message));
+   assert(fs.ReleaseOperation(S(started.op_id)).ok());
+}
+
+// The first `count` changes of `name` are refused as those of `real` are.
+static void check_as_folder(FilesystemService &fs, const char *sid, const char *name, const char *real,
+                            int count = change_count)
+{
+   const xstring spelled(name), folder(real);
+   for(int change = 0; change < count; change++) {
+      // a target with a trailing "/" is a directory to move into, not the name
+      if((change == 6 || change == 7) && spelled.ends_with("/"))
+         continue;
+      xstring got, want, done;
+      change_outcome(fs, sid, change, spelled, got);
+      change_outcome(fs, sid, change, folder, want);
+      done.setf("op %d ", static_cast<int>(LFTP_API_FS_DONE));
+      if(strcmp(got, want) != 0 || got.begins_with(done)) {
+         (void)fprintf(stderr, "change %d of '%s': %s (of '%s': %s)\n", change, spelled.get(), got.get(),
+                       folder.get(), want.get());
+         assert(!"a name of a folder is not handled as the folder");
+      }
+   }
+}
+
+// The listing of `path` holds `entry`, and `path` itself is a directory.
+static void check_shows(FilesystemService &fs, const char *sid, const char *path, const char *entry)
+{
+   for(int itself = 0; itself < 2; itself++) {
+      ApiFsOperation started;
+      ApiStatus st = fs.StartList(sid, list_params(path, itself != 0), &started);
+      if(!st.ok())
+         (void)fprintf(stderr, "list %s: %s\n", path, S(st.message));
+      assert(st.ok());
+      const ApiFsOperation op = wait_op(fs, S(started.op_id));
+      assert(op.state == LFTP_API_FS_DONE);
+      xarray_p<ApiFsEntry> &listed = entry_scratch();
+      assert(fs.GetEntries(S(started.op_id), 0, 0, listed).ok());
+      if(itself) {
+         if(listed.count() != 1 || listed[0]->type != LFTP_API_FS_TYPE_DIRECTORY)
+            (void)fprintf(stderr, "'%s' itself is not shown as a directory\n", path);
+         assert(listed.count() == 1 && listed[0]->type == LFTP_API_FS_TYPE_DIRECTORY);
+      } else {
+         assert(find_entry(listed, entry) != 0);
+      }
+      assert(fs.ReleaseOperation(S(started.op_id)).ok());
+   }
+}
+
+static bool link_leads_to(const char *path, const char *target)
+{
+   char buf[512];
+   const ssize_t n = readlink(path, buf, sizeof(buf) - 1);
+   if(n < 0)
+      return false;
+   buf[n] = 0;
+   return !strcmp(buf, target);
+}
+
+// A folder R and a second one, given as R/pub, which is a link to S: the name
+// stands for S however it is spelled, and the link is never acted on.
+static void test_name_inside_folder()
+{
+   xstring base, r, s, l, pub, p, spelled;
+   make_base(base);
+   join_path(r, base, "r");
+   make_dir(r);
+   join_path(s, base, "s");
+   make_dir(s);
+   join_path(p, s, "keep");
+   write_text(p, "k");
+   join_path(p, s, "sub");
+   make_dir(p);
+   join_path(p, r, "x");
+   write_text(p, "x");
+   join_path(pub, r, "pub");
+   make_link(s, pub);
+   join_path(p, r, "self");
+   make_link(".", p);
+   join_path(l, base, "l");
+   make_link(r, l);
+   {
+      const char *roots[] = { r.get(), pub.get(), l.get() };
+      RootsFixture f(roots, 3, r);
+      xstring doubled, through;
+      doubled.setf("%s//./pub", r.get());
+      through.setf("%s/pub", l.get());
+      const char *names[] = { pub.get(), "pub", "./pub", "pub/", doubled.get(), through.get(), "self/pub" };
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         check_shows(f.fs, f.sid, names[i], "keep");
+         check_as_folder(f.fs, f.sid, names[i], s);
+      }
+      assert(link_leads_to(pub, s));
+      assert(path_exists(under(s, "keep")) && path_is_dir(under(s, "sub")) && path_exists(under(r, "x")));
+
+      // entries below the name
+      expect_done(run_mkdir(f.fs, f.sid, under(pub, "made")), 1);
+      expect_done(run_mv(f.fs, f.sid, "x", "pub/"), 1);
+      assert(path_exists(under(s, "x")));
+      expect_done(run_mv(f.fs, f.sid, "pub/x", under(pub, "made/x")), 1);
+      expect_done(run_rm(f.fs, f.sid, under(pub, "made/x")), 1);
+      expect_done(run_rmdir(f.fs, f.sid, "pub/made"), 1);
+      assert(!path_exists(under(s, "made")) && link_leads_to(pub, s));
+
+      // whatever is put at the name from outside, the name still means the folder
+      assert(unlink(pub) == 0);
+      make_dir(pub);
+      join_path(p, pub, "other");
+      write_text(p, "o");
+      check_shows(f.fs, f.sid, pub, "keep");
+      join_path(p, r, "x");
+      write_text(p, "x");
+      check_as_folder(f.fs, f.sid, pub, s);
+      assert(path_exists(under(r, "pub/other")) && path_exists(under(s, "keep")));
+   }
+   remove_all(base);
+}
+
+// The name was given through a link of the directory above it, which is no
+// folder: the real directory and the last component are the name too.
+static void test_name_through_linked_parent()
+{
+   xstring base, r, s, l, p, name;
+   make_base(base);
+   join_path(r, base, "r");
+   make_dir(r);
+   join_path(s, base, "s");
+   make_dir(s);
+   join_path(p, s, "keep");
+   write_text(p, "k");
+   join_path(p, r, "x");
+   write_text(p, "x");
+   join_path(p, r, "pub");
+   make_link(s, p);
+   join_path(l, base, "l");
+   make_link(r, l);
+   name.setf("%s/pub", l.get());
+   {
+      const char *roots[] = { r.get(), name.get() };
+      RootsFixture f(roots, 2, r);
+      xstring direct;
+      direct.setf("%s/pub", r.get());
+      const char *names[] = { direct.get(), "pub", name.get() };
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         check_shows(f.fs, f.sid, names[i], "keep");
+         check_as_folder(f.fs, f.sid, names[i], s);
+      }
+      assert(link_leads_to(direct, s) && path_exists(under(s, "keep")));
+   }
+   remove_all(base);
+}
+
+// A directory which holds a name of a folder is changed no more than one which
+// holds a folder; a name found by a pattern, or made as the target of mmv, is
+// refused like the folder.
+static void test_directory_above_name()
+{
+   xstring base, r, s, pub, real, p;
+   make_base(base);
+   join_path(r, base, "r");
+   make_dir(r);
+   join_path(s, base, "s");
+   make_dir(s);
+   join_path(p, s, "keep");
+   write_text(p, "k");
+   join_path(p, r, "x");
+   write_text(p, "x");
+   // d/e/pub is a name, n/e/real is a folder of its own
+   static const char *const dirs[] = { "d", "d/e", "n", "n/e", "n/e/real", "real", "o", "o/pub" };
+   for(size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+      join_path(p, r, dirs[i]);
+      make_dir(p);
+   }
+   join_path(pub, r, "d/e/pub");
+   make_link(s, pub);
+   xstring deep, top;
+   join_path(deep, r, "n/e/real");
+   join_path(top, r, "real");
+   join_path(real, r, "pub");
+   make_link(s, real);
+   {
+      const char *roots[] = { r.get(), pub.get(), deep.get(), top.get(), real.get() };
+      RootsFixture f(roots, 5, r);
+      // rm, rmdir, rm -r, chmod, chmod -R and mv of the directory
+      check_as_folder(f.fs, f.sid, "d", "n", 6);
+      check_as_folder(f.fs, f.sid, "d/e", "n/e", 6);
+      assert(link_leads_to(pub, s) && path_exists(under(s, "keep")));
+
+      // found by a pattern: rm, and rm -r
+      for(int recursive = 0; recursive < 2; recursive++) {
+         const ApiFsOperation by_name = run_rm1(f.fs, f.sid, "pu*", true, recursive != 0);
+         const ApiFsOperation by_folder = run_rm1(f.fs, f.sid, "rea*", true, recursive != 0);
+         assert(by_folder.state == LFTP_API_FS_FAILED);
+         assert(by_name.state == by_folder.state && by_name.error_code == by_folder.error_code);
+         assert(by_name.items_ok == 0 && by_name.items_failed == by_folder.items_failed);
+      }
+      assert(link_leads_to(real, s) && path_is_dir(top));
+
+      // the target of mmv, also when the link has been removed from outside
+      assert(unlink(real) == 0);
+      const ApiFsOperation op = run_mmv1(f.fs, f.sid, "o/pu*", ".");
+      expect_failed(op, LFTP_API_ERR_POLICY_DENIED, 0, 1);
+      assert(path_is_dir(under(r, "o/pub")) && !path_exists(real));
+   }
+   remove_all(base);
+}
+
 #define RUN(t) \
    do { \
       if(!g_only || !strcmp(g_only, #t)) \
@@ -8247,6 +8487,9 @@ int main(int argc, char **argv)
    RUN(test_refused_roots);
    RUN(test_symlinked_home);
    RUN(test_root_through_link);
+   RUN(test_name_inside_folder);
+   RUN(test_name_through_linked_parent);
+   RUN(test_directory_above_name);
    RUN(test_mv_and_ln_targets);
    RUN(test_chmod_modes);
    RUN(test_chmod_special_bits_swap);
