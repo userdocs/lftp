@@ -53,9 +53,9 @@ for p in static modules; do
   cmake --build --preset "$p" -j "$jobs"
   check_musl "build/$p/src/lftp"
   if [ "$p" = static ]; then
-    run_tests "$p" 26 "$skips_common module1"
+    run_tests "$p" 27 "$skips_common module1"
   else
-    run_tests "$p" 26 "$skips_common"
+    run_tests "$p" 27 "$skips_common"
   fi
 done
 
