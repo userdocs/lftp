@@ -468,6 +468,7 @@ struct MockHttpClient {
    bool closing;
    bool held;        // a held answer waits for Release()
    xstring held_answer;
+   xstring late;     // sent ahead of the reply to the next request
    MockHttpClient() : fd(-1), ordinal(0), closing(false), held(false) {}
 };
 
@@ -514,6 +515,14 @@ class MockHttpServer {
    int lose_deletes;
    xstring_c delete_appears;    // a file that is there once a DELETE was not carried out
    xstring_c delete_user, delete_pass;
+   xstring head_late;           // of head_reply: what follows with the next reply
+   xstring delete_reply;        // if set: the whole answer to a DELETE, which is not carried out
+   int lose_done_deletes;
+   xstring_c lose_done_path;
+   xstring_c head_user, head_pass, head_auth_path;
+   xstring_c put_spoils;        // a file of the host, changed when a PUT has come
+   bool put_spoils_gone;
+   bool head_for_get;           // head_reply answers a GET of head_path too
 
    void Appear()
    {
@@ -533,6 +542,7 @@ class MockHttpServer {
       c.out.set("");
       c.held = false;
       c.held_answer.set("");
+      c.late.set("");
    }
    void Accept()
    {
@@ -709,6 +719,10 @@ class MockHttpServer {
       xstring entry;
       entry.setf("c%d %s\n", c.ordinal, raw.get());
       log.append(entry);
+      if(c.late.length() > 0) {
+         c.out.append(c.late);
+         c.late.set("");
+      }
 
       const char *line_end = strstr(raw.get(), "\r\n");
       xstring request_line;
@@ -750,8 +764,19 @@ class MockHttpServer {
       plain.set(path.get());
       while(plain.length() > 1 && plain.last_char() == '/')
          plain.truncate(plain.length() - 1);
-      if(head && head_reply.length() > 0 && !strcmp(path.get(), head_path.get())) {
+      if(head && head_user.get() && !strcmp(path.get(), head_auth_path.get())) {
+         xstring token, needle;
+         BasicToken(head_user.get(), head_pass.get(), token);
+         needle.setf("\r\nAuthorization: Basic %s\r\n", token.get());
+         if(!strstr(raw.get(), needle.get())) {
+            Answer(c, 401, "WWW-Authenticate: Basic realm=\"mock\"\r\n", "text/plain", "auth required", true);
+            return;
+         }
+      }
+      if((head || (head_for_get && !strcmp(method.get(), "GET"))) && head_reply.length() > 0
+         && !strcmp(path.get(), head_path.get())) {
          c.out.append(head_reply);
+         c.late.set(head_late);
          if(head_close)
             c.closing = true;
          return;
@@ -863,11 +888,20 @@ class MockHttpServer {
             Answer(c, 404, "", "text/plain", "", false);
             return;
          }
+         if(delete_reply.length() > 0) {
+            c.out.append(delete_reply);
+            return;
+         }
          // like a WebDAV server: a directory goes with everything below it
          if(n->IsDir())
             RemoveTree(plain);
          else
             tree.Remove(plain);
+         if(lose_done_deletes > 0 && !strcmp(plain.get(), lose_done_path.get())) {
+            lose_done_deletes--;
+            Drop(c);
+            return;
+         }
          Answer(c, 204, "", "text/plain", "", false);
          return;
       }
@@ -960,8 +994,24 @@ class MockHttpServer {
          return true;
       }
       c.in.set_substr(0, want, "");
+      SpoilLocalFile();
       Answer(c, 201, "", "text/plain", "", false);
       return true;
+   }
+   // The file which was uploaded from here is gone, or a directory with
+   // something in it has taken its place.
+   void SpoilLocalFile()
+   {
+      if(!put_spoils.get())
+         return;
+      (void)unlink(put_spoils.get());
+      if(put_spoils_gone || mkdir(put_spoils.get(), 0755) != 0)
+         return;
+      xstring inside;
+      inside.setf("%s/kept", put_spoils.get());
+      const int fd = open(inside.get(), O_WRONLY | O_CREAT, 0644);
+      if(fd >= 0)
+         close(fd);
    }
    void RemoveTree(const char *path)
    {
@@ -1074,7 +1124,9 @@ public:
    }
 
    MockHttpServer() : listen_fd(-1), port_number(0), next_ordinal(0), lose_move(0), propfind_on(false), propfind_garbage(false),
-                      propfind_reply_close(false), propfind0_close(false), head_close(false), lose_deletes(0), accepted(0)
+                      propfind_reply_close(false), propfind0_close(false), head_close(false), lose_deletes(0),
+                      lose_done_deletes(0), put_spoils_gone(false),
+                      head_for_get(false), accepted(0)
    {
       log.set("");
       g_mock_log = &log;
@@ -1119,6 +1171,31 @@ public:
    }
    // The next `count` DELETE requests are not carried out, their connections
    // close. `appears`: a file another client has made meanwhile.
+   // The head of a HEAD reply is followed by `body` only once the next request
+   // has come on that connection.
+   void SetLateHeadBody(const char *body) { head_late.set(body); }
+   void AnswerGetAsHead() { head_for_get = true; }
+   void SetDeleteReply(const char *reply) { delete_reply.set(reply); }
+   // The DELETE of `path` is carried out, and the connection is lost instead of
+   // the answer.
+   void LoseDoneDeletes(int count, const char *path)
+   {
+      lose_done_deletes = count;
+      lose_done_path.set(path);
+   }
+   void RequireAuthForHead(const char *path, const char *user, const char *pass)
+   {
+      head_auth_path.set(path);
+      head_user.set(user);
+      head_pass.set(pass);
+   }
+   // When a PUT has come: `local` is removed (gone), or a non-empty directory
+   // takes its place.
+   void SpoilOnPut(const char *local, bool gone)
+   {
+      put_spoils.set(local);
+      put_spoils_gone = gone;
+   }
    void LoseDeletes(int count, const char *appears = 0)
    {
       lose_deletes = count;

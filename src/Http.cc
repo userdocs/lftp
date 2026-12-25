@@ -887,6 +887,7 @@ void Http::SendRequest(const char *connection,const char *f)
 	 if(SMTask::now>=remove_answered
 	 && !remove_answered.Passed(REMOVE_ANSWER_SECONDS)) {
 	    if(step==ASK_HEAD) {
+	       remove_asked=SMTask::now;
 	       SendMethod("HEAD",efile);
 	       break;
 	    }
@@ -906,6 +907,7 @@ void Http::SendRequest(const char *connection,const char *f)
       pos=real_pos=0;
       entity_size=NO_SIZE;
       webdav_seen=false;
+      remove_asked=SMTask::now;
       SendPropfind(efile,mode==REMOVE_DIR?1:0);
       break;
 
@@ -1114,6 +1116,21 @@ void Http::RefuseRemove(const char *why)
 void Http::ProceedRemove(remove_step_t next)
 {
    content_encoding.set(0);  // it was of this reply only
+   // The answer tells how things were at some time after the question was sent.
+   // If that is long ago (the job or the whole program stood still, the machine
+   // slept, the server was very slow), it is not acted on. A resume would not
+   // tell all of this, and buffers suspend and resume a session by themselves.
+   // The connection for the new question counts as a try, so that a server which
+   // is always this slow is not asked for ever. (An answer from well before its
+   // question: the clock has been set back, and the age is not known.)
+   if(remove_asked.Passed(REMOVE_QUESTION_SECONDS)
+   || SMTask::now+TimeDiff(REMOVE_QUESTION_SECONDS,0)<remove_asked)
+   {
+      LogNote(2,"the answer is too old to act on, asking again");
+      Disconnect();
+      DontSleep();
+      return;
+   }
    // The login of the question was accepted: it does not count against the one
    // which the DELETE may need.
    for(int i=0; i<2; i++)
@@ -1175,8 +1192,7 @@ void Http::HandleQuestionStatus()
 	 ProceedRemove(ASK_HEAD);
 	 return;
       }
-      // (a reply without a status line is taken for 200 elsewhere)
-      if(!to_propfind && H_2XX(status_code) && proto_version!=0x09)
+      if(!to_propfind && H_2XX(status_code))
       {
 	 ProceedRemove(SEND_DELETE);
 	 return;
@@ -1983,6 +1999,16 @@ int Http::Do()
 		  proto_version=0x09;
 		  status_code=H_Ok;
 		  LogError(0,_("Could not parse HTTP status line"));
+		  // Not for a removal: this can be the body of the reply to
+		  // a question before it, and taken for 200 it would report
+		  // a refused DELETE as carried out.
+		  if(ModeIs(REMOVE) || ModeIs(REMOVE_DIR))
+		  {
+		     RefuseRemove(Asking() ? Untold()
+			: _("the server's reply has no status line"));
+		     Disconnect();
+		     return MOVED;
+		  }
 		  if(ModeIs(STORE))
 		  {
 		     state=DONE;
@@ -2013,7 +2039,9 @@ int Http::Do()
 		     {
 			if(mode!=ARRAY_INFO)
 			{
-			   SetError(NO_FILE,_("Object is not cached and http:cache-control has only-if-cached"));
+			   // (no NO_FILE for a removal: it says nothing about the name)
+			   SetError(ModeIs(REMOVE)?NO_ACCESS:NO_FILE,
+			      _("Object is not cached and http:cache-control has only-if-cached"));
 			   return MOVED;
 			}
 			status_code=H_Not_Acceptable; // so that no retry will be attempted

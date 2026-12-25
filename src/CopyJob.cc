@@ -50,7 +50,7 @@ int CopyJob::Do()
    if(c->Done())
    {
       if(c->SourceKept() && !quiet)
-	 eprintf(_("%s: %s: the source is not removed: %s\n"),op.get(),
+	 eprintf(_("%s: %s: could not remove the source: %s\n"),op.get(),
 	    GetDispName(),c->SourceKept());
       done=true;
       return MOVED;

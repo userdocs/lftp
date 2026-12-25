@@ -907,7 +907,9 @@ int FileCopyPeerFA::Do()
 	 removing=false;
 	 file_removed=true;
 	 remove_refused=(res<0);
-	 if(res<0)
+	 // Not there is removed: e.g. the reply to a DELETE was lost and the
+	 // next try finds nothing.
+	 if(res<0 && !(res==FA::NO_FILE && session->NoFileMeansAbsent()))
 	    remove_error.set(session->StrError(res));	// before Close()
 	 session->Close();
 	 Suspend();
@@ -2007,7 +2009,9 @@ void FileCopyPeerFDStream::WantSize()
 
 void FileCopyPeerFDStream::RemoveFile()
 {
-   stream->remove();
+   const int e=stream->remove();
+   if(e && e!=ENOENT)
+      remove_error.set(strerror(e));
    removing=false;   // it is instant.
    file_removed=true;
    Suspend();

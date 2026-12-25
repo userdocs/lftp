@@ -1118,7 +1118,7 @@ static void test_move_index_lies(const char *options, int dav, int close_each)
    Lftp lftp("-c", cmd, SEPARATE);
    CHECK(finish(srv, lftp));
    CHECK(srv.tree.Has("/pub/src/d/keep"));
-   CHECK(!lftp.Succeeded() && said("the source is not removed"));
+   CHECK(!lftp.Succeeded() && said("could not remove the source"));
    CHECK(!srv.tree.Has("/pub/src/a") && exists(in_work("tree/a")));   // mirror went on
    if(failures != before)
       show_failure(srv);
@@ -1158,7 +1158,7 @@ static void test_get_E(int dav, int close_each)
    rm_tree(srv, dav, close_each);
    const int before = failures;
    CHECK(!in_pub(srv, "get -E full -o listing") && said("is a directory"));
-   CHECK(said("the source is not removed"));
+   CHECK(said("could not remove the source"));
    CHECK(srv.tree.Has("/pub/full/f") && exists(in_work("listing")));
    CHECK(in_pub(srv, "get -E a") && exists(in_work("a")) && !srv.tree.Has("/pub/a"));
 
@@ -1169,7 +1169,7 @@ static void test_get_E(int dav, int close_each)
    srv.SetPropfind0Reply(reply, false, "/pub/b1");
    srv.tree.Find("/pub/b1")->content.set("new text");
    CHECK(!in_pub(srv, "get -E b1", "", "set xfer:clobber yes; set xfer:make-backup yes; set xfer:keep-backup no; "));
-   CHECK(said("the source is not removed") && said("403 Forbidden"));
+   CHECK(said("could not remove the source") && said("403 Forbidden"));
    CHECK(srv.tree.Has("/pub/b1"));
    xstring got;
    read_file(in_work("b1"), got);
@@ -1183,10 +1183,112 @@ static void test_get_E(int dav, int close_each)
       show_failure(srv);
 }
 
+// The DELETE is carried out and its reply is lost: the retry finds nothing. For
+// the source of a transfer that means that it is removed.
+static void test_get_E_lost_reply(int dav, int close_each)
+{
+   new_case(looped("get-E-lost", dav, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/b", "data");
+   if(dav)
+      srv.EnablePropfind();
+   srv.close_each = close_each;
+   const int before = failures;
+   srv.LoseDoneDeletes(1, "/pub/a");
+   CHECK(in_pub(srv, "get -E a", "", "set net:max-retries 3; "));
+   CHECK(exists(in_work("a")) && !srv.tree.Has("/pub/a") && sent(srv, "DELETE", "a") == 1);
+   CHECK(!said("remove") && !said("404"));
+   // a plain rm of what is gone says so, unless -f is given
+   srv.LoseDoneDeletes(1, "/pub/b");
+   CHECK(!in_pub(srv, "rm b", "", "set net:max-retries 3; ") && said("404 Not Found (b)"));
+   CHECK(!srv.tree.Has("/pub/b"));
+   srv.tree.AddFile("/pub/c", "data");
+   srv.LoseDoneDeletes(1, "/pub/c");
+   CHECK(in_pub(srv, "rm -f c", "", "set net:max-retries 3; ") && !srv.tree.Has("/pub/c"));
+   if(failures != before)
+      show_failure(srv);
+}
+
+static void test_move_lost_reply(int close_each)
+{
+   new_case(looped("move-lost", 1, close_each));
+   MockHttpServer srv;
+   move_tree(srv);
+   srv.close_each = close_each;
+   srv.LoseDoneDeletes(1, "/pub/src/a");
+   const int before = failures;
+   xstring cmd;
+   cmd.setf(RM_SETUP "set net:max-retries 3; mirror --Move http://127.0.0.1:%d/pub/src tree", srv.Port());
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(lftp.Succeeded() && !said("remove the source"));
+   CHECK(!srv.tree.Has("/pub/src") && exists(in_work("tree/a")) && exists(in_work("tree/dir/b")));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// A proxy which has no copy of the answer says 504: that is no "not found".
+static void test_get_E_only_if_cached(int close_each)
+{
+   new_case(looped("get-E-504", 1, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.EnablePropfind();
+   srv.close_each = close_each;
+   xstring reply;
+   reply.set("HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n");
+   srv.SetPropfind0Reply(reply, false, "/pub/a");
+   const int before = failures;
+   CHECK(!in_pub(srv, "get -E a", "", "set http:cache-control only-if-cached; "));
+   CHECK(said("could not remove the source") && said("only-if-cached"));
+   CHECK(srv.tree.Has("/pub/a") && !srv.Saw("DELETE ") && exists(in_work("a")));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// ---- the source of an upload is a local file --------------------------------
+
+// The file has arrived and the local source cannot be removed: here a directory
+// with something in it has taken its place. gone: it is not there any more, which
+// is no error.
+static void test_local_source(const char *name, bool mirror, bool gone)
+{
+   new_case(name);
+   make_dir(in_work("src"));
+   make_file(in_work("src/f"));
+   MockHttpServer srv;
+   srv.tree.AddDir("/pub/dst");
+   srv.EnablePropfind();
+   srv.allow_put = true;
+   srv.SpoilOnPut(in_work("src/f"), gone);
+   xstring cmd;
+   if(mirror)
+      cmd.vset(RM_SETUP "mirror -R --no-perms --Remove-source-files src/ ", server_url(srv, "/pub/dst"), NULL);
+   else
+      cmd.vset(RM_SETUP "open ", server_url(srv, "/pub/dst/"), "; put -E src/f", NULL);
+   const int before = failures;
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(srv.tree.Has("/pub/dst/f"));
+   if(gone) {
+      CHECK(lftp.Succeeded() && !said("remove the source"));
+   } else {
+      CHECK(!lftp.Succeeded() && said("could not remove the source: Directory not empty"));
+      CHECK(exists(in_work("src/f/kept")));
+   }
+   if(failures != before)
+      show_failure(srv);
+}
+
 // ---- answers to the question of rm ------------------------------------------
 
 #define FILE_SELF RESPONSE("/pub/f", A_FILE)
 #define OK_STATUS "<D:status>HTTP/1.1 200 OK</D:status>"
+// an answer for the file f with this in its resourcetype
+#define TYPED(content) \
+   DOCUMENT(RESPONSE("/pub/f", "<D:propstat><D:prop><D:resourcetype>" content "</D:resourcetype></D:prop>" \
+      OK_STATUS "</D:propstat>"))
 
 // "rm f" where the server answers the PROPFIND with this. why: what is said when
 // the file stays, 0: it is removed. The name is a file, so only the answer counts.
@@ -1234,6 +1336,19 @@ static void test_rm_refused_answers(bool close_each)
       { "r-type-no-propstat", DOCUMENT(RESPONSE("/pub/f", "<D:resourcetype/>" OK_STATUS)), NOT_TOLD },
       { "r-failed-response", DOCUMENT(RESPONSE("/pub/f", A_FILE "<D:status>HTTP/1.1 403 Forbidden</D:status>")),
         NOT_TOLD },
+      // a type which cannot be read may name a collection
+      { "r-type-no-namespace", TYPED("<collection/>"), NOT_TOLD },
+      { "r-type-other-case", TYPED("<D:Collection/>"), NOT_TOLD },
+      { "r-type-other-namespace", TYPED("<x:collection xmlns:x=\"urn:x\"/>"), NOT_TOLD },
+      { "r-type-unknown", TYPED(" <D:principal/> "), NOT_TOLD },
+      { "r-type-text", TYPED("collection"), NOT_TOLD },
+      { "r-type-cdata", TYPED("<![CDATA[collection]]>"), NOT_TOLD },
+      { "r-type-text-deep", TYPED("<D:a><D:b>collection</D:b></D:a>"), NOT_TOLD },
+      // whatever stands beside it, a collection is one
+      { "r-collection-and-more", TYPED("<D:collection/><C:calendar xmlns:C=\"urn:ietf:params:xml:ns:caldav\"/>"),
+        IS_DIR("f") },
+      { "r-collection-among", TYPED("text<x/><D:collection/>more"), IS_DIR("f") },
+      { "r-collection-deep", TYPED("<x><D:collection/></x>"), IS_DIR("f") },
       { "r-no-response", DOCUMENT(""), NOT_TOLD },
       { "r-no-href", DOCUMENT("<D:response>" A_FILE "</D:response>"), NOT_TOLD },
       { "r-no-multistatus", "<?xml version=\"1.0\"?>\n<D:prop xmlns:D=\"DAV:\">" FILE_SELF "</D:prop>", NOT_TOLD },
@@ -1304,6 +1419,12 @@ static void test_rm_accepted_answers(bool close_each)
       "<D:propstat>" OK_STATUS "<D:prop><D:resourcetype>\n </D:resourcetype></D:prop></D:propstat>"
       "<D:propstat><D:prop><D:quota/></D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")));
    rm_answered("a-status-first", reply, false, 0, close_each);
+   make_207(reply, TYPED(" \r\n\t <!-- none --> "));
+   rm_answered("a-blank-type", reply, false, 0, close_each);
+   // only the type is read so strictly
+   make_207(reply, DOCUMENT(RESPONSE("/pub/f", A_FILE "<D:propstat><D:prop><D:lockdiscovery><D:x>text</D:x>"
+      "</D:lockdiscovery><D:getcontenttype>text/plain</D:getcontenttype></D:prop>" OK_STATUS "</D:propstat>")));
+   rm_answered("a-other-properties", reply, false, 0, close_each);
    make_chunked(reply, good, 0);
    rm_answered("a-chunked", reply, false, 0, close_each);
    reply.setf("HTTP/1.1 207 Multi-Status\r\nContent-Type: text/xml\r\nConnection: close\r\n\r\n%s", good);
@@ -1364,6 +1485,109 @@ static void test_rm_head_answers(bool close_each)
    head_answered("h-garbage", "<html>200 OK</html>\r\n\r\n", true, NOT_TOLD, close_each);
    head_answered("h-cut", "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n", true, "max-retries exceeded", close_each);
    head_answered("h-503", EMPTY_REPLY("503 Service Unavailable", ""), false, "max-retries exceeded", close_each);
+}
+
+static int connection_of(const MockHttpServer &srv, const char *request);
+
+// The body of a HEAD reply can come late, and then stands where the reply to the
+// DELETE is expected: it is not taken for a success.
+static void test_rm_late_head_body(const char *name, const char *body)
+{
+   new_case(name);
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/f", "data");
+   xstring reply;
+   reply.set("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
+   srv.SetHeadReply("/pub/f", reply);
+   srv.SetLateHeadBody(body);
+   srv.SetDeleteReply(EMPTY_REPLY("403 Forbidden", ""));
+   const int before = failures;
+   CHECK(!in_pub(srv, "rm f"));
+   CHECK(said("no status line"));
+   CHECK(srv.tree.Has("/pub/f") && sent(srv, "DELETE", "f") == 1);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// A reply to a DELETE without a status line says nothing.
+static void test_delete_no_status_line(const char *name, const char *command)
+{
+   new_case(name);
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/f", "data");
+   srv.tree.AddDir("/pub/empty");
+   srv.EnablePropfind();
+   srv.SetDeleteReply("<html>refused</html>\r\n\r\n");
+   const int before = failures;
+   CHECK(!in_pub(srv, command));
+   CHECK(said("no status line"));
+   CHECK(srv.Count("DELETE ") == 1);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// The server asks for a login on the HEAD only.
+static void test_rm_head_auth(int close_each)
+{
+   new_case(looped("head-401", 0, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.tree.AddFile("/pub/b", "data");
+   srv.close_each = close_each;
+   srv.RequireAuthForHead("/pub/a", "u", "right");
+   const int before = failures;
+   CHECK(in_pub(srv, "rm a", "u:right@", "set net:max-retries 3; ") && !srv.tree.Has("/pub/a"));
+   CHECK(sent(srv, "PROPFIND", "a") == 2 && sent(srv, "HEAD", "a") == 2 && sent(srv, "DELETE", "a") == 1);
+   srv.RequireAuthForHead("/pub/b", "u", "right");
+   CHECK(!in_pub(srv, "rm b", "u:wrong@", "set net:max-retries 5; "));
+   CHECK(said("401") && srv.tree.Has("/pub/b") && sent(srv, "DELETE", "b") == 0);
+   if(failures != before)
+      show_failure(srv);
+}
+
+// The 405 is complete and the connection is lost after it.
+static void test_rm_405_lost(int close_each)
+{
+   new_case(looped("405-lost", 0, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.close_each = close_each;
+   xstring reply;
+   make_reply(reply, "405 Method Not Allowed", "no", 2);
+   srv.SetPropfind0Reply(reply, true);
+   const int before = failures;
+   CHECK(in_pub(srv, "rm a", "", "set net:max-retries 3; ") && !srv.tree.Has("/pub/a"));
+   CHECK(sent(srv, "HEAD", "a") >= 1 && sent(srv, "DELETE", "a") == 1);
+   const char *log = srv.log.get();
+   CHECK(strstr(log, "HEAD /pub/a ") < strstr(log, "DELETE /pub/a "));
+   if(failures != before)
+      show_failure(srv);
+}
+
+// hftp:use-head no (there is no such setting for http) makes a GET of the HEAD:
+// its body, which here never comes, is not read, and the connection is closed.
+static void test_rm_no_head(int close_each)
+{
+   new_case(looped("no-head", 0, close_each));
+   MockHttpServer srv;
+   srv.tree.AddFile("/pub/a", "data");
+   srv.close_each = close_each;
+   xstring reply;
+   reply.set("HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n");
+   srv.SetHeadReply("/pub/a", reply);
+   srv.AnswerGetAsHead();
+   const int before = failures;
+   xstring cmd;
+   cmd.setf(RM_SETUP "set hftp:use-head no; set hftp:proxy http://127.0.0.1:%d; open hftp://ftp.invalid/; rm pub/a",
+            srv.Port());
+   Lftp lftp("-c", cmd, SEPARATE);
+   CHECK(finish(srv, lftp));
+   CHECK(lftp.Succeeded() && !srv.tree.Has("/pub/a"));
+   const int got = connection_of(srv, "GET ftp://ftp.invalid/pub/a ");
+   CHECK(got != 0 && got != connection_of(srv, "DELETE ftp://ftp.invalid/pub/a "));
+   CHECK(!srv.Saw("HEAD ftp://ftp.invalid/pub/a "));
+   if(failures != before)
+      show_failure(srv);
 }
 
 // Names which are written otherwise in a request and in an answer.
@@ -1538,6 +1762,7 @@ static void test_rm()
          test_move_index_lies("--Move", dav, close_each);
          test_move_index_lies("--Remove-source-files", dav, close_each);
          test_get_E(dav, close_each);
+         test_get_E_lost_reply(dav, close_each);
          test_rm_names(dav, close_each);
          test_rm_lost_delete(dav, close_each);
          test_rm_delete_auth(dav, close_each);
@@ -1551,7 +1776,20 @@ static void test_rm()
       test_rm_refused_answers(close_each);
       test_rm_accepted_answers(close_each);
       test_rm_head_answers(close_each);
+      test_move_lost_reply(close_each);
+      test_get_E_only_if_cached(close_each);
+      test_rm_head_auth(close_each);
+      test_rm_405_lost(close_each);
+      test_rm_no_head(close_each);
    }
+   test_rm_late_head_body("late-head-body", "no\r\n");
+   test_rm_late_head_body("late-head-blank", "\r\n");
+   test_delete_no_status_line("delete-no-status", "rm f");
+   test_delete_no_status_line("rmdir-no-status", "rmdir empty");
+   test_local_source("put-E-local", false, false);
+   test_local_source("put-E-local-gone", false, true);
+   test_local_source("mirror-R-local", true, false);
+   test_local_source("mirror-R-local-gone", true, true);
    test_rm_hftp("rm-hftp", true);
    test_rm_hftp("rm-hftp-get", false);
 }

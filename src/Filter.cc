@@ -368,9 +368,9 @@ FileStream::FileStream(const char *fname,int new_mode)
 FileStream::~FileStream()
 {
 }
-void FileStream::remove()
+int FileStream::remove()
 {
-   ::remove(full_name);
+   return ::remove(full_name)==-1 ? errno : 0;
 }
 void FileStream::remove_if_empty()
 {

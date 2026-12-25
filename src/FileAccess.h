@@ -338,6 +338,10 @@ public:
    virtual int Do() = 0;
    virtual int Done() = 0;
 
+   // True if NO_FILE for a REMOVE can only mean that the name is not there.
+   // (An FTP 550 can also say "permission denied".)
+   virtual bool NoFileMeansAbsent() const { return false; }
+
    virtual bool SameLocationAs(const FileAccess *fa) const;
    virtual bool SameSiteAs(const FileAccess *fa) const;
    bool IsBetterThan(const FileAccess *fa) const;

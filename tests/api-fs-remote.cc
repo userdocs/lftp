@@ -6437,7 +6437,7 @@ template<typename F> static void step_until(MockHttpServer &srv, const char *wha
    fail_wait(what);
 }
 
-// Runs a removal to its end. Each of the first `old` answers lies for a minute
+// Runs a removal to its end. Each of the first `old` answers lies for 20 s
 // (of lftp's clock) before the connection for the DELETE is made; `appears` is
 // a file which another client makes in that minute. The server closes after
 // every answer, so the answer has been taken when the connection is gone.
@@ -6455,7 +6455,8 @@ static void remove_with_old_answers(MockHttpServer &srv, FileAccess *s, int old,
          if(appears && !srv.tree.Has(appears))
             srv.tree.AddFile(appears, "new");
          for(int i = 0; i < PUMP_LIMIT && s->IsConnected() != 2 && s->Done() == FileAccess::IN_PROGRESS; i++) {
-            SMTask::now += TimeDiff(60, 0);
+            SMTask::UpdateNow();
+            SMTask::now += TimeDiff(20, 0);
             SMTask::Roll(s);
             usleep(300);
          }
@@ -6638,8 +6639,126 @@ static void test_http_rm_question_errors()
    close_session(f, sid);
 }
 
+static void make_it_a_dir(MockHttpServer &srv)
+{
+   srv.tree.Remove("/pub/x");
+   srv.tree.AddFile("/pub/x/kept", "kept");
+}
+
+// The next question of s goes out with lftp's clock `shift` seconds off: to the
+// answer it then looks as if it was asked that long ago (shift<0), or as if the
+// clock has been set back since (shift>0). A new connection can be made here with
+// shift>0 only: with the clock before the time at which it was stopped, the timer
+// which delays a reconnection has not run out.
+static void ask_shifted(FileAccess *s, int shift)
+{
+   for(int i = 0; i < PUMP_LIMIT; i++) {
+      SMTask::UpdateNow();
+      SMTask::now += TimeDiff(shift, 0);
+      SMTask::Roll(s);
+      if(s->IsConnected() == 2 || s->Done() != FileAccess::IN_PROGRESS)
+         break;
+      usleep(300);
+   }
+   SMTask::UpdateNow();
+}
+
+// Opens a removal on a session which has reached the server before, so that the
+// first question can be sent without a turn of the other tasks.
+static void open_removal(MockHttpServer &srv, FileAccess *s, const char *name, FileAccess::open_mode mode)
+{
+   srv.tree.AddFile("/pub/first", "data");
+   s->Open("first", FileAccess::REMOVE);
+   step_until(srv, "the first removal", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+   CHECK(s->Done() == FileAccess::OK);
+   s->Close();
+   srv.log.set("");
+   s->Open(name, mode);
+}
+
+// An answer counts only if its question was sent a short while ago: a job which
+// was suspended meanwhile reads a waiting answer late. It is asked for again,
+// and here there is something else under the name by then.
+static void test_http_remove_late_answer()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   static const struct { bool dir; int shift; int questions; } cases[] = {
+      { false, -60, 2 },   // long ago
+      { false, 60, 2 },    // the clock was set back
+      { false, -20, 1 },   // a slow server: taken
+      { true, -60, 2 },    // the question of rmdir
+   };
+   for(size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      if(cases[i].dir)
+         srv.tree.AddDir("/pub/x");
+      else
+         srv.tree.AddFile("/pub/x", "data");
+      SMTaskRef<FileAccess> s(http_session(srv));
+      open_removal(srv, s.get_non_const(), "x", cases[i].dir ? FileAccess::REMOVE_DIR : FileAccess::REMOVE);
+      ask_shifted(s.get_non_const(), cases[i].shift);
+      for(int k = 0; k < 5; k++) {   // the request leaves lftp
+         SMTask::Schedule();
+         usleep(300);
+      }
+      for(int k = 0; k < 20; k++) {   // the server answers, lftp does not read yet
+         srv.Step();
+         usleep(1000);
+      }
+      CHECK(srv.Count("PROPFIND ") == 1);
+      const bool change = cases[i].questions > 1;
+      if(change) {
+         if(cases[i].dir)
+            srv.tree.AddFile("/pub/x/kept", "kept");
+         else
+            make_it_a_dir(srv);
+      }
+      step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+      CHECK(srv.Count("PROPFIND ") == cases[i].questions);
+      if(change) {
+         CHECK(s->Done() == FileAccess::NO_ACCESS && !srv.Saw("DELETE "));
+         CHECK(srv.tree.Has("/pub/x/kept"));
+      } else {
+         CHECK(s->Done() == FileAccess::OK && !srv.tree.Has("/pub/x"));
+      }
+      s->Close();
+   }
+}
+
+// A server whose every answer comes too late: each new question counts as a try.
+static void test_http_remove_late_always()
+{
+   assert(ResMgr::Set("net:max-retries", 0, "3") == 0);
+   MockHttpServer srv;
+   srv.EnablePropfind();
+   srv.tree.AddFile("/pub/x", "data");
+   srv.close_each = true;
+   SMTaskRef<FileAccess> s(http_session(srv));
+   open_removal(srv, s.get_non_const(), "x", FileAccess::REMOVE);
+   ask_shifted(s.get_non_const(), 60);
+   bool connected = true;
+   int again = 0;   // without an end of the tries the test ends all the same
+   step_until(srv, "the removal to end", [&] {
+      if(s->Done() != FileAccess::IN_PROGRESS)
+         return true;
+      if(s->IsConnected())
+         connected = true;
+      else if(connected && ++again <= 8) {
+         connected = false;
+         ask_shifted(s.get_non_const(), 60);
+      }
+      return false;
+   });
+   CHECK(s->Done() < 0 && strstr(s->StrError(s->Done()), "max-retries exceeded") != 0);
+   CHECK(srv.Count("PROPFIND ") >= 2 && srv.Count("PROPFIND ") <= 4);
+   CHECK(!srv.Saw("DELETE ") && srv.tree.Has("/pub/x"));
+   s->Close();
+   assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
+}
+
 // Runs a removal to its end. The answers whose bit is set in `old` (bit 0: the
-// first) lie for a minute before the next request is made; `change` is called
+// first) lie for 20 s before the next request is made; `change` is called
 // then. The server closes after every answer.
 static void remove_aging(MockHttpServer &srv, FileAccess *s, unsigned old, void (*change)(MockHttpServer &))
 {
@@ -6655,7 +6774,8 @@ static void remove_aging(MockHttpServer &srv, FileAccess *s, unsigned old, void 
             if(change)
                change(srv);
             for(int i = 0; i < PUMP_LIMIT && s->IsConnected() != 2 && s->Done() == FileAccess::IN_PROGRESS; i++) {
-               SMTask::now += TimeDiff(60, 0);
+               SMTask::UpdateNow();
+               SMTask::now += TimeDiff(20, 0);
                SMTask::Roll(s);
                usleep(300);
             }
@@ -6664,12 +6784,6 @@ static void remove_aging(MockHttpServer &srv, FileAccess *s, unsigned old, void 
       }
       return false;
    });
-}
-
-static void make_it_a_dir(MockHttpServer &srv)
-{
-   srv.tree.Remove("/pub/x");
-   srv.tree.AddFile("/pub/x/kept", "kept");
 }
 
 // An answer which has grown old lets no request go: the questions come again.
@@ -10828,6 +10942,8 @@ int main(int argc, char **argv)
    RUN(test_http_rmdir_taken_over);
    RUN(test_http_rm_question_errors);
    RUN(test_http_rm_old_answer);
+   RUN(test_http_remove_late_answer);
+   RUN(test_http_remove_late_always);
    RUN(test_http_remove_answer_from_the_future);
    RUN(test_http_remove_after_416_info);
    RUN(test_recursive_lifecycle);

@@ -65,7 +65,7 @@ public:
    virtual void setmtime(const FileTimestamp &) {}
    virtual bool can_setmtime() { return false; }
    virtual void remove_if_empty() {}
-   virtual void remove() {}
+   virtual int remove() { return 0; }	// 0, or the errno of the failure
    virtual bool Done();
    virtual bool usesfd(int n_fd) { return fd==n_fd; }
    virtual void Kill(int=SIGTERM) {}
@@ -152,7 +152,7 @@ public:
    void setmtime(const FileTimestamp &);
    bool can_setmtime() { return true; }
    void remove_if_empty();
-   void remove();
+   int remove();
    int getfd();
    bool can_seek();
    off_t get_size();

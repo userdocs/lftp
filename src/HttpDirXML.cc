@@ -73,6 +73,13 @@ struct xml_context
    void pop();
    void process_chardata();
 
+   bool inside(const char *tag) const {	// an element above the current one
+      for(int i=1; i<stack.count(); i++)
+	 if(top(i).eq(tag))
+	    return true;
+      return false;
+   }
+
    void set_base_dir(const char *d) {
       // the same form as process_chardata gives an href, so that the directory
       // itself is recognized ("" for the root, "~name" for "/~name")
@@ -144,6 +151,10 @@ void xml_context::push(const char *s)
       if(in("DAV:collection","DAV:resourcetype"))
 	 is_collection=true;
    }
+   // Of a resourcetype only DAV:collection is understood: anything else in it
+   // may be a collection written another way.
+   if(fi && !in("DAV:collection") && inside("DAV:resourcetype"))
+      type_doubted=true;
    chardata.truncate();
 }
 
@@ -194,7 +205,12 @@ void xml_context::pop()
 void xml_context::process_chardata()
 {
    log_data();
-   if(in("DAV:href","DAV:response"))
+   if(in("DAV:resourcetype"))
+   {
+      if(strspn(chardata," \t\r\n")<chardata.length())
+	 type_doubted=true;
+   }
+   else if(in("DAV:href","DAV:response"))
    {
       ParsedURL u(chardata,true,true,false);
       xstring& s=u.path;

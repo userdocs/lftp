@@ -193,11 +193,15 @@ class Http : public NetAccess
    // name is none. REMOVE asks with HEAD, too, where there is no PROPFIND.
    enum remove_step_t { ASK_PROPFIND, ASK_HEAD, SEND_DELETE };
    remove_step_t remove_step;  // the next request
-   Time remove_answered;       // when the answer which led to it came
+   Time remove_asked;	       // when the last question was sent
+   Time remove_answered;       // when the answer to it was taken
    bool webdav_seen;	       // a header which only a WebDAV server sends
-   // An older answer is asked for again: the session may have been suspended,
-   // or the connection for the next request slow to make.
-   enum { REMOVE_ANSWER_SECONDS=5 };
+   // Two ages bound what an answer lets go. It is taken only within
+   // REMOVE_QUESTION_SECONDS of its question: a suspended session reads a waiting
+   // answer late. And the next request is made only within REMOVE_ANSWER_SECONDS
+   // of that: the session may be suspended in between, or the connection slow to
+   // make. Otherwise the question is asked again.
+   enum { REMOVE_QUESTION_SECONDS=30, REMOVE_ANSWER_SECONDS=5 };
    // True while the reply awaited is one to a question before a DELETE.
    bool Asking() const {
       return (mode==REMOVE || mode==REMOVE_DIR) && last_method
@@ -232,6 +236,7 @@ public:
    ~Http();
 
    const char *GetProto() const { return "http"; }
+   bool NoFileMeansAbsent() const { return true; }   // 404 and 410 only
 
    FileAccess *Clone() const { return new Http(this); }
    static FileAccess *New();

@@ -689,6 +689,21 @@ static void test_rm_arrow_name()
    check_err("rm: Access failed: 550 cannot delete\n" "rm: t/a -> b" IN_DOUBT "rm: t" KEPT);
 }
 
+// get -E: the download stands, and a source which the server does not remove is
+// an error. A 550 may say "permission denied": the file counts as kept.
+static void test_get_E_refused()
+{
+   new_case("get-E-refused", "");
+   Server srv;
+   srv.ftp.tree.AddFile(HOME_DIR "/t/a", "data");
+   srv.ftp.deny_dele = true;
+   CHECK(!command(srv, "get -E t/a -o a"));
+   CHECK(srv.ftp.tree.Has(HOME_DIR "/t/a"));
+   xstring err;
+   read_file("err", err);
+   CHECK(strstr(err, "could not remove the source: Access failed: 550 cannot delete") != 0);
+}
+
 // A server's chmod follows a link, and a name with a leading space can lose it
 // on the way: a plain file with such a name is not changed by "chmod -R".
 static void test_chmod_leading_space()
@@ -2957,6 +2972,7 @@ int main(int argc, char **argv)
    test_chmod_forged(false);
    test_chmod_forged(true);
    test_rm_arrow_name();
+   test_get_E_refused();
    test_chmod_leading_space();
    test_honest_link();
    for(size_t i = 0; i < sizeof(some) / sizeof(some[0]); i++) {
