@@ -1171,6 +1171,10 @@ int Fish::HandleReplies()
    int m=STALL;
    if(recv_buf==0)
       return m;
+   // No more is read ahead than this: many short lines arrive faster than one
+   // per step is handled. A line which is accepted fits, and what a transfer
+   // collects (max_buf).
+   recv_buf->SetMaxBuffered((max_buf>0x100000?max_buf:0x100000)+MAX_LINE_LENGTH);
    if(state==FILE_RECV) {
       const char *err;
       int err_len;
@@ -1367,12 +1371,9 @@ int Fish::HandleReplies()
 	 }
 	 if(fi->defined&fi->SIZE)
 	    reply_size=fi->size;
-	 if(fi->defined&fi->DATE)
-	 {
-	    entity_date=fi->date;
-	    if(opt_date)
-	       *opt_date=entity_date;
-	 }
+	 entity_date=fi->date;	 // NO_DATE when the line gives none
+	 if(opt_date)
+	    *opt_date=entity_date;
       }
       // Before the size is passed on: FileCopy takes a file of which it has that
       // many bytes for complete, and asks for no more.

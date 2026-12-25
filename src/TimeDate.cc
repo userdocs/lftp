@@ -19,6 +19,7 @@
 
 #include <config.h>
 #include <limits.h>
+#include <string.h>
 #include "TimeDate.h"
 #include "misc.h"
 #include "SMTask.h"
@@ -78,15 +79,23 @@ void TimeDate::set_local_time()
    time_t t=UnixTime();
    if(local_time_unix==t)
       return;
-   local_time=*localtime(&t);
+   // there is no local time when the year does not fit an int
+   const struct tm *tm=localtime(&t);
+   local_time_valid=(tm!=0);
+   if(tm)
+      local_time=*tm;
+   else
+      memset(&local_time,0,sizeof(local_time));
    local_time_unix=t;
 }
 const char *TimeDate::IsoDateTime()
 {
    static char buf[21];
    set_local_time();
-   strftime(buf,sizeof(buf),"%Y-%m-%d %H:%M:%S",&local_time);
-   buf[sizeof(buf)-1]=0;
+   // a fixed text where there is no date of this form
+   if(!local_time_valid
+   || !strftime(buf,sizeof(buf),"%Y-%m-%d %H:%M:%S",&local_time))
+      strcpy(buf,"-");
    return buf;
 }
 int TimeDiff::MilliSeconds() const

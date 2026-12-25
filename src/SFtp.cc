@@ -1035,7 +1035,8 @@ void SFtp::HandleExpect(Expect *e)
 	    entity_size=a->size;
 	 if(a->flags&SSH_FILEXFER_ATTR_MODIFYTIME)
 	    entity_date=a->mtime;
-	 LogNote(9,"file info: size=%lld, date=%s",(long long)entity_size,ctime(&entity_date));
+	 LogNote(9,"file info: size=%lld, date=%s",(long long)entity_size,
+	    entity_date==NO_DATE?"-":TimeDate(entity_date).IsoDateTime());
       }
       if(opt_size)
 	 *opt_size=entity_size;
@@ -1107,6 +1108,10 @@ int SFtp::HandleReplies()
 
    if(!recv_buf)
       return MOVED;
+
+   // No more is read ahead than this: many small packets arrive faster than one
+   // per step is handled. Every packet which is accepted fits.
+   recv_buf->SetMaxBuffered(PacketLimit()+PACKET_OVERHEAD);
 
    if(file_buf) {
       off_t need_pos=pos+file_buf->Size();
@@ -1636,16 +1641,25 @@ SFtp::unpack_status_t SFtp::Reply_NAME::Unpack(const Buffer *b)
       return res;
    int *offset=&unpacked;
    int limit=length+4;
+   unsigned count;
    UNPACK32(count);
-   // each entry needs at least a name length and the attribute flags
-   if(count<0 || count>(limit-*offset)/8)
+   // The smallest entry: up to version 3 the lengths of the name and of the
+   // long name and the attribute flags, from version 4 the length of the name,
+   // the flags and the type.
+   const unsigned smallest=(protocol_version<=3?12:9);
+   if(count>unsigned(limit-*offset)/smallest)
       return UNPACK_WRONG_FORMAT;
-   names=new NameAttrs[count];
-   for(int i=0; i<count; i++)
+   // an entry is kept once it is read: a count alone takes no memory
+   for(unsigned i=0; i<count; i++)
    {
-      res=names[i].Unpack(b,offset,limit,protocol_version);
+      NameAttrs *entry=new NameAttrs;
+      res=entry->Unpack(b,offset,limit,protocol_version);
       if(res!=UNPACK_SUCCESS)
+      {
+	 delete entry;
 	 return res;
+      }
+      names.append(entry);
    }
    if(*offset<limit)
       UNPACK8(eof);
@@ -1733,6 +1747,7 @@ SFtp::unpack_status_t SFtp::FileAttrs::Unpack(const Buffer *b,int *offset,int li
    {
       UNPACK32_SIGNED(atime);
       UNPACK32_SIGNED(mtime);
+      mtime=server_date(mtime);
       flags|=SSH_FILEXFER_ATTR_MODIFYTIME;
    }
    if(protocol_version>=4 && (flags & SSH_FILEXFER_ATTR_ACCESSTIME))
@@ -1749,7 +1764,10 @@ SFtp::unpack_status_t SFtp::FileAttrs::Unpack(const Buffer *b,int *offset,int li
    }
    if(protocol_version>=4 && (flags & SSH_FILEXFER_ATTR_MODIFYTIME))
    {
-      UNPACK64_SIGNED(mtime);
+      // checked before it is put into a time_t, which can be shorter
+      long long modified;
+      UNPACK64_SIGNED(modified);
+      mtime=server_date(modified);
       if(flags & SSH_FILEXFER_ATTR_SUBSECOND_TIMES)
 	 UNPACK32(mtime_nseconds);
    }

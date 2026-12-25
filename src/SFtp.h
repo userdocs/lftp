@@ -485,19 +485,17 @@ private:
    class Reply_NAME : public Packet
    {
       int protocol_version;
-      int count;
-      NameAttrs *names;
+      RefArray<NameAttrs> names;   // the entries which have been read
       bool eof;
    public:
-      Reply_NAME(int pv) : Packet(SSH_FXP_NAME) { protocol_version=pv; count=0; names=0; eof=false; }
-      ~Reply_NAME() { delete[] names; }
+      Reply_NAME(int pv) : Packet(SSH_FXP_NAME) { protocol_version=pv; eof=false; }
       unpack_status_t Unpack(const Buffer *b);
-      int GetCount() { return count; }
+      int GetCount() { return names.count(); }
       const NameAttrs *GetNameAttrs(int index)
 	 {
-	    if(index<0 || index>=count)
+	    if(index<0 || index>=names.count())
 	       return 0;
-	    return &names[index];
+	    return names[index].get();
 	 }
       bool Eof() { return eof; }
    };
@@ -562,6 +560,14 @@ private:
    {
    public:
       Reply_HANDLE() : PacketSTRING(SSH_FXP_HANDLE) {}
+      unpack_status_t Unpack(const Buffer *b)
+	 {
+	    unpack_status_t res=PacketSTRING::Unpack(b);
+	    // the protocol's limit; a handle goes into every further request
+	    if(res==UNPACK_SUCCESS && string.length()>256)
+	       return UNPACK_WRONG_FORMAT;
+	    return res;
+	 }
       const xstring &GetHandle() { return string; }
    };
    class Request_CLOSE : public PacketSTRING

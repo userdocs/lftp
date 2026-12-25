@@ -81,6 +81,9 @@ class Ftp : public NetAccess
       sockaddr_u data_sa; // address for data accepting
       bool quit_sent;
       bool fixed_pasv;	  // had to fix PASV address.
+      // How much of what control_recv holds is known to end its lines with a
+      // bare LF: it is not searched for a CR LF again for every line.
+      int bare_lf_text;
       bool translation_activated;
       xstring_c send_charset;	 // what commands are converted to, once it is
       bool proxy_is_http; // true when connection was established via http proxy.

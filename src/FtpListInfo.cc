@@ -359,7 +359,8 @@ FileInfo *ParseFtpLongList_NT(char *line,int *err,const char *tz)
       fi->SetType(fi->NORMAL);
       if(sscanf(t,"%lld",&size)!=1)
 	 ERR;
-      fi->SetSize(size);
+      if(size>=0)
+	 fi->SetSize(size);
    }
 
    t=strtok(NULL,"");
@@ -460,7 +461,8 @@ FileInfo *ParseFtpLongList_AS400(char *line,int *err,const char *tz)
    }
    fi=new FileInfo(t);
    fi->SetType(type);
-   fi->SetSize(size);
+   if(size>=0)
+      fi->SetSize(size);
    fi->SetDate(mtime,0);
    fi->SetUser(user);
    return fi;
@@ -494,7 +496,7 @@ FileInfo *ParseFtpLongList_EPLF(char *line,int *err,const char *)
    int name_len=0;
    off_t size=NO_SIZE;
    time_t date=NO_DATE;
-   long date_l;
+   long long date_ll;
    long long size_ll;
    bool dir=false;
    bool type_known=false;
@@ -517,9 +519,10 @@ FileInfo *ParseFtpLongList_EPLF(char *line,int *err,const char *)
 	    size = size_ll;
 	    break;
 	 case 'm':
-	    if(1 != sscanf(scan+1,"%ld",&date_l))
+	    // checked before it is put into a time_t, which can be shorter
+	    if(1 != sscanf(scan+1,"%lld",&date_ll))
 	       break;
-	    date = date_l;
+	    date = server_date(date_ll);
 	    break;
 	 case '/':
 	    dir=true;
@@ -556,7 +559,7 @@ FileInfo *ParseFtpLongList_EPLF(char *line,int *err,const char *)
       ERR;
 
    fi=new FileInfo(xstring::get_tmp(name,name_len));
-   if(size!=NO_SIZE)
+   if(size>=0)
       fi->SetSize(size);
    if(date!=NO_DATE)
       fi->SetDate(date,0);
@@ -590,7 +593,8 @@ FileInfo *ParseFtpLongList_OS2(char *line,int *err,const char *tz)
    if(sscanf(t,"%lld",&size)!=1)
       ERR;
    fi=new FileInfo;
-   fi->SetSize(size);
+   if(size>=0)
+      fi->SetSize(size);
 
    t = NEXT_TOKEN;
    if(t==0)
@@ -693,7 +697,7 @@ FileInfo *ParseFtpLongList_MacWebStar(char *line,int *err,const char *tz)
       if(isdigit((unsigned char)*t))
       {
 	 long long size;
-	 if(sscanf(t,"%lld",&size)==1)
+	 if(sscanf(t,"%lld",&size)==1 && size>=0)
 	    fi->SetSize(size);
       }
       else
@@ -927,7 +931,7 @@ FileInfo *ParseFtpLongList_MLSD(char *line,int *err,const char *)
       fi->special=true;
    else
    {
-      if(size!=NO_SIZE)
+      if(size>=0)
 	 fi->SetSize(size);
       fi->SetType(type);
    }

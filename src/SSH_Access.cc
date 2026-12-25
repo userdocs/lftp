@@ -33,6 +33,9 @@ void SSH_Access::MakePtyBuffers()
    ssh->Kill(SIGCONT);
    send_buf=new IOBufferFDStream(new FDStream(ssh->getfd_pipe_out(),"pipe-out"),IOBuffer::PUT);
    recv_buf=new IOBufferFDStream(new FDStream(ssh->getfd_pipe_in(),"pipe-in"),IOBuffer::GET);
+   // Read no further ahead than this while connecting: room for any greeting
+   // line. The protocol sets its own limit with the replies.
+   recv_buf->SetMaxBuffered(2*MAX_LINE_LENGTH);
    pty_send_buf=new IOBufferFDStream(ssh.borrow(),IOBuffer::PUT);
    pty_recv_buf=new IOBufferFDStream(new FDStream(fd,"pseudo-tty"),IOBuffer::GET);
 }
@@ -40,9 +43,12 @@ void SSH_Access::MakePtyBuffers()
 // Final: a new connection would be sent the same line.
 void SSH_Access::RefuseLongLine()
 {
-   LogError(0,_("a line of the server is too long"));
+   const char *e=_("a line of the server is too long");
+   LogError(0,"%s",e);
    Disconnect();
-   Fatal(_("a line of the server is too long"));
+   // an idle connection has no operation to fail
+   if(mode!=CLOSED)
+      Fatal(e);
 }
 
 static bool ends_with(const char *b,const char *e,const char *suffix)

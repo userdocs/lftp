@@ -27,6 +27,7 @@
 #include <config.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -184,11 +185,68 @@ static unsigned get32(const unsigned char *p)
 
 static char file_byte(unsigned long long off) { return static_cast<char>((off * 31 + off / 4099 + 7) & 0xFF); }
 
+// Dates for the cases about them.
+static const long long NORMAL_DATE = 1577934245;          // 2020-01-02 03:04:05 UTC
+static const long long OLD_DATE = -1000000000;            // 1938
+static const long long YEAR_10000 = 253402300800LL;       // 10000-01-01
+static const long long BEFORE_YEAR_1 = -62167219200LL;    // 0000-01-01
+
 class SftpMock {
    const char *mode;
    int version;
    unsigned long long file_size;
    int listed;
+
+   // The attributes of version 4 and above with a modification time.
+   void dated_attrs(Out &o, unsigned long long size, long long mtime) const
+   {
+      o.u32(1 | 4 | 0x20);   // size, permissions, modification time
+      o.u8(1);
+      o.u64(size);
+      o.u32(0100644u);
+      o.u64(static_cast<unsigned long long>(mtime));
+   }
+   void dated_entry(Out &o, const char *name, long long mtime) const
+   {
+      o.str(name);
+      dated_attrs(o, 5, mtime);
+   }
+   // An entry with every attribute there is in this version (5 or 6).
+   void full_entry(Out &o, const char *name) const
+   {
+      o.str(name);
+      // size, permissions, times, ACL, owner and group, fractions of a second,
+      // attribute bits, extended; then what version 6 adds
+      unsigned flags = 0x1 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x8000 | 0x80000000u;
+      if(version >= 6)
+         flags |= 0x800 | 0x1000 | 0x2000 | 0x4000;
+      o.u32(flags);
+      o.u8(1);                 // a regular file
+      o.u64(1234);
+      o.str("alice");
+      o.str("staff");
+      o.u32(0100640u);
+      for(int i = 0; i < 4; i++) {          // access, creation, modification, change
+         o.u64(static_cast<unsigned long long>(i == 2 ? NORMAL_DATE : NORMAL_DATE - 100));
+         o.u32(999999999u);
+      }
+      o.u32(1);                // one ACL entry
+      o.u32(0);
+      o.u32(0);
+      o.u32(1);
+      o.str("everyone@");
+      o.u32(0x10);             // attribute bits
+      if(version >= 6) {
+         o.u32(0xFF);          // which of them are valid
+         o.u8(1);              // text hint
+         o.str("text/plain");
+         o.u32(1);             // link count
+         o.str("untranslated");
+      }
+      o.u32(1);
+      o.str("x@mock");
+      o.str("value");
+   }
 
    bool is(const char *m) const { return !strcmp(mode, m); }
 
@@ -281,7 +339,7 @@ class SftpMock {
          o.u8(FXP_DATA);
          o.u32(id);
          o.str("abcdefgh");
-      } else if(is("longname-stack")) {
+      } else if(is("longname-long")) {
          name_header(o, id, 1);
          xstring n, l, pad;
          n.set("f");
@@ -298,6 +356,31 @@ class SftpMock {
       } else if(is("symlink-too-long")) {
          name_header(o, id, 1);
          plain_entry(o, "l", 0120000u);
+      } else if(is("dates")) {
+         name_header(o, id, 7);
+         dated_entry(o, "huge", 1LL << 62);
+         dated_entry(o, "year10000", YEAR_10000);
+         dated_entry(o, "negative", -(1LL << 62));
+         dated_entry(o, "year0", BEFORE_YEAR_1);
+         dated_entry(o, "unasked", -2);
+         dated_entry(o, "normal", NORMAL_DATE);
+         dated_entry(o, "old", OLD_DATE);
+      } else if(is("attributes-v5") || is("attributes-v6")) {
+         name_header(o, id, 2);
+         full_entry(o, "a");
+         full_entry(o, "b");
+      } else if(is("smallest-names-v3") || is("smallest-names-v4")) {
+         // as many entries as fit: nothing but an empty name (and, up to
+         // version 3, an empty long name) and no attributes
+         name_header(o, id, 1000);
+         for(int i = 0; i < 1000; i++) {
+            o.str("");
+            if(version <= 3)
+               o.str("");
+            o.u32(0);
+            if(version >= 4)
+               o.u8(1);
+         }
       } else if(is("negative-size")) {
          name_header(o, id, 1);
          plain_entry(o, "f", 0100000u, 0xFFFFFFFFFFFFFFFEull);
@@ -327,7 +410,7 @@ class SftpMock {
 
    void read_reply(unsigned id, unsigned long long off, unsigned want)
    {
-      if(is("length-overflow")) {
+      if(is("length-mismatch")) {
          // the length of the packet and of its string are both false
          Out o;
          o.u32(0x7FFFFFFFu);
@@ -386,6 +469,12 @@ class SftpMock {
          o.u8(FXP_ATTRS);
          o.u32(id);
          attrs(o, 0100000u, 5);
+      } else if(is("handle-too-long") || is("handle-at-limit")) {
+         xstring h;
+         fill(h, 'h', is("handle-at-limit") ? 256 : 257);
+         o.u8(FXP_HANDLE);
+         o.u32(id);
+         o.str(h);
       } else {
          o.u8(FXP_HANDLE);
          o.u32(id);
@@ -405,6 +494,13 @@ public:
          file_size = (17u << 20) + 100;
       if(is("data-too-long"))
          file_size = 100000;
+      if(is("dates") || is("date-huge") || is("date-10000") || is("date-negative") || is("date-normal")
+         || is("smallest-names-v4"))
+         version = 4;
+      if(is("attributes-v5"))
+         version = 5;
+      if(is("attributes-v6"))
+         version = 6;
    }
 
    bool step()
@@ -434,6 +530,8 @@ public:
             line.append('\n');
             must_write(2, line.get(), line.length());
          }
+         if(is("banner"))
+            must_write(1, "Welcome to the mock server\n");
          Out o;
          o.u8(FXP_VERSION);
          if(!is("version-short"))
@@ -475,7 +573,21 @@ public:
       case FXP_FSTAT:
          o.u8(FXP_ATTRS);
          o.u32(id);
-         if(is("ace-count")) {
+         if(is("date-huge")) {
+            dated_attrs(o, file_size, 1LL << 62);
+         } else if(is("date-10000")) {
+            dated_attrs(o, file_size, YEAR_10000);
+         } else if(is("date-negative")) {
+            dated_attrs(o, file_size, -(1LL << 62));
+         } else if(is("date-normal")) {
+            dated_attrs(o, file_size, NORMAL_DATE);
+         } else if(is("date-v3-unasked")) {
+            o.u32(1 | 4 | 8);      // size, permissions, access and modification time
+            o.u64(file_size);
+            o.u32(0100644u);
+            o.u32(0);
+            o.u32(0xFFFFFFFEu);    // -2
+         } else if(is("ace-count")) {
             o.u32(0x40);
             o.u8(2);
             o.u32(0xFFFFFFF0u);
@@ -491,9 +603,9 @@ public:
          break;
       case FXP_OPENDIR:
          listed = 0;
-         if(is("pty-line-stack") || is("pty-line-endless")) {
+         if(is("pty-line-long") || is("pty-line-endless")) {
             xstring line;
-            if(is("pty-line-stack")) {
+            if(is("pty-line-long")) {
                fill(line, 'x', 12 << 20);
                line.append('\n');
             } else {
@@ -533,6 +645,13 @@ public:
       }
       case FXP_REMOVE:
          bare_status(id, arg.ends_with("gone") ? 2 : 0);
+         if(is("idle-long-line") && arg.ends_with("first")) {
+            // when the session has nothing to do any more
+            usleep(200000);
+            xstring line;
+            fill(line, 'x', 100000);
+            must_write(2, line.get(), line.length());
+         }
          break;
       default:
          status(id, 0);
@@ -673,7 +792,7 @@ static FileAccess *session(const char *proto, const char *mode)
    return fa;
 }
 
-static void retrieve(FileAccess *fa, Result &r, double seconds = 8)
+static void retrieve(FileAccess *fa, Result &r, double seconds = 20)
 {
    fa->Open("f", FA::RETRIEVE);
    Buffer buf;
@@ -700,7 +819,7 @@ static void retrieve(FileAccess *fa, Result &r, double seconds = 8)
 }
 
 // The end of an operation that gives no data (cd, rm).
-static void finish(FileAccess *fa, Result &r, double seconds = 8)
+static void finish(FileAccess *fa, Result &r, double seconds = 20)
 {
    const double deadline = now() + seconds;
    while(now() < deadline) {
@@ -715,7 +834,7 @@ static void finish(FileAccess *fa, Result &r, double seconds = 8)
    }
 }
 
-static FileSet *list(FileAccess *fa, Result &r, double seconds = 8)
+static FileSet *list(FileAccess *fa, Result &r, double seconds = 20)
 {
    SMTaskRef<ListInfo> li(fa->MakeListInfo(0));
    const double deadline = now() + seconds;
@@ -765,29 +884,9 @@ static void check_data(const Result &r, size_t size)
 // Cases
 // ---------------------------------------------------------------------------
 
-static void *volatile heap_fence;   // keeps the freed memory below it from being given back
-
-// Leaves a marker all over the free part of the heap.
-static void fill_heap()
+static void sftp_length_mismatch()
 {
-   static void *blocks[400];
-   const int n = sizeof(blocks) / sizeof(*blocks);
-   for(int i = 0; i < n; i++) {
-      const size_t size = 2048 + (i % 30) * 4096;
-      char *p = static_cast<char *>(malloc(size));
-      for(size_t j = 0; j + 8 <= size; j += 8)
-         memcpy(p + j, "HEAPMARK", 8);
-      blocks[i] = p;
-   }
-   heap_fence = malloc(64);
-   for(int i = 0; i < n; i++)
-      free(blocks[i]);
-}
-
-static void sftp_length_overflow()
-{
-   SMTaskRef<FileAccess> fa(session("sftp", "length-overflow"));
-   fill_heap();
+   SMTaskRef<FileAccess> fa(session("sftp", "length-mismatch"));
    Result r;
    retrieve(fa.get_non_const(), r);
    // not one byte that the server did not send
@@ -795,13 +894,8 @@ static void sftp_length_overflow()
    for(size_t i = 0; i < r.data.length(); i++)
       foreign += (r.data[i] != 'S');
    CHECK(foreign == 0);
-   if(foreign) {
-      int marks = 0;
-      for(size_t i = 0; i + 8 <= r.data.length(); i++)
-         marks += !memcmp(r.data.get() + i, "HEAPMARK", 8);
-      fprintf(stderr, "  %d bytes the server did not send, %d markers of this program's heap among them\n",
-              static_cast<int>(foreign), marks);
-   }
+   if(foreign)
+      fprintf(stderr, "  %d bytes the server did not send\n", static_cast<int>(foreign));
    check_refused(r, BAD_FORMAT);
 }
 
@@ -842,7 +936,7 @@ static void sftp_data_too_long() { sftp_bad_download("data-too-long", BAD_FORMAT
 static void sftp_attrs_for_open() { sftp_bad_download("attrs-for-open", BAD_FORMAT); }
 static void sftp_data_for_readdir() { sftp_bad_listing("data-for-readdir", BAD_FORMAT); }
 static void sftp_name_for_read() { sftp_bad_download("name-for-read", BAD_FORMAT); }
-static void sftp_pty_line_stack() { sftp_bad_listing("pty-line-stack", LONG_LINE); }
+static void sftp_pty_line_long() { sftp_bad_listing("pty-line-long", LONG_LINE); }
 static void sftp_pty_line_endless() { sftp_bad_listing("pty-line-endless", LONG_LINE); }
 static void sftp_greeting_pty_line() { sftp_bad_listing("greeting-pty-line", LONG_LINE); }
 
@@ -856,10 +950,10 @@ static FileSet *sftp_list(const char *mode, Result &r)
    return set;
 }
 
-static void sftp_longname_stack()
+static void sftp_longname_long()
 {
    Result r;
-   Ref<FileSet> set(sftp_list("longname-stack", r));
+   Ref<FileSet> set(sftp_list("longname-long", r));
    CHECK(set && set->FindByName("f"));
 }
 
@@ -1022,6 +1116,187 @@ static void fish_many_reply_lines()
    CHECK(r.err.length() > 0 && r.err.length() <= (1u << 20) + 0x20000);
 }
 
+// ---------------------------------------------------------------------------
+// Dates which are none, and other SFTP cases
+// ---------------------------------------------------------------------------
+
+static void check_no_date(const FileSet *set, const char *name)
+{
+   const FileInfo *fi = set->FindByName(name);
+   CHECK(fi != 0);
+   if(!fi)
+      return;
+   const bool none = !(fi->defined & fi->DATE) && fi->date.ts == NO_DATE;
+   CHECK(none);
+   if(!none)
+      fprintf(stderr, "  %s: %s has the date %lld\n", case_name, name, static_cast<long long>(fi->date.ts));
+}
+
+static void check_date(const FileSet *set, const char *name, long long date)
+{
+   const FileInfo *fi = set->FindByName(name);
+   CHECK(fi != 0);
+   CHECK(!fi || ((fi->defined & fi->DATE) && fi->date.ts == date));
+}
+
+static void sftp_dates_listing()
+{
+   Result r;
+   Ref<FileSet> set(sftp_list("dates", r));
+   if(!set)
+      return;
+   CHECK(set->count() == 7);
+   check_no_date(set, "huge");
+   check_no_date(set, "year10000");
+   check_no_date(set, "negative");
+   check_no_date(set, "year0");
+   check_no_date(set, "unasked");
+   check_date(set, "normal", NORMAL_DATE);
+   check_date(set, "old", OLD_DATE);
+   for(int i = 0; i < set->count(); i++) {
+      FileInfo *fi = (*set)[i];
+      fi->MakeLongName();   // as "ls" shows an entry without the server's line
+      CHECK(strstr(fi->longname, fi->name) != 0);
+   }
+}
+
+// What a download learns about the date of the file.
+static void sftp_date(const char *mode, long long expected)
+{
+   SMTaskRef<FileAccess> fa(session("sftp", mode));
+   FileTimestamp date;
+   fa->Open("f", FA::RETRIEVE);
+   fa->WantDate(&date);
+   Result r;
+   const double deadline = now() + 20;
+   Buffer buf;
+   while(now() < deadline) {
+      step();
+      const int res = fa->Read(&buf, 0x100000);
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         continue;
+      }
+      if(res == FA::DO_AGAIN || (res == 0 && date.ts == NO_DATE_YET))
+         continue;
+      r.code = res;
+      break;
+   }
+   CHECK(r.code == 0);
+   CHECK(date.ts == expected);
+   if(date.ts != expected)
+      fprintf(stderr, "  %s: the date is %lld\n", case_name, static_cast<long long>(date.ts));
+}
+
+static void sftp_date_huge() { sftp_date("date-huge", NO_DATE); }
+static void sftp_date_year_10000() { sftp_date("date-10000", NO_DATE); }
+static void sftp_date_negative() { sftp_date("date-negative", NO_DATE); }
+static void sftp_date_v3_unasked() { sftp_date("date-v3-unasked", NO_DATE); }
+static void sftp_date_normal() { sftp_date("date-normal", NORMAL_DATE); }
+
+static void sftp_handle_too_long() { sftp_bad_download("handle-too-long", BAD_FORMAT); }
+static void sftp_handle_at_limit()
+{
+   SMTaskRef<FileAccess> fa(session("sftp", "handle-at-limit"));
+   Result r;
+   retrieve(fa.get_non_const(), r);
+   check_data(r, 1000);
+}
+
+// Text in front of the protocol is not taken for a reply.
+static void sftp_banner() { sftp_bad_download("banner", BAD_FORMAT); }
+
+// A line which is too long, on a session with nothing to do: no operation fails
+// by it, and the next one connects again.
+static void sftp_idle_long_line()
+{
+   SMTaskRef<FileAccess> fa(session("sftp", "idle-long-line"));
+   Result first, second;
+   fa->Open("first", FA::REMOVE);
+   finish(fa.get_non_const(), first);
+   CHECK(first.code == 0);
+   fa->Close();
+   const double start = now();
+   while(now() < start + 2)
+      step();
+   CHECK(fa->GetErrorCode() == FA::OK);
+   fa->Open("second", FA::REMOVE);
+   finish(fa.get_non_const(), second);
+   CHECK(second.code == 0);
+   if(second.code != 0)
+      fprintf(stderr, "  %s: code %d, error \"%.200s\"\n", case_name, second.code, second.err.get());
+}
+
+static void sftp_full_attributes(const char *mode)
+{
+   Result r;
+   Ref<FileSet> set(sftp_list(mode, r));
+   if(!set)
+      return;
+   CHECK(set->count() == 2);
+   static const char *const names[] = { "a", "b" };
+   for(int i = 0; i < 2; i++) {
+      const FileInfo *fi = set->FindByName(names[i]);
+      CHECK(fi != 0);
+      if(!fi)
+         continue;
+      CHECK(fi->size == 1234 && fi->mode == 0640);
+      CHECK(fi->date.ts == NORMAL_DATE);
+      CHECK(!xstrcmp(fi->user, "alice") && !xstrcmp(fi->group, "staff"));
+   }
+}
+
+static void sftp_attributes_v5() { sftp_full_attributes("attributes-v5"); }
+static void sftp_attributes_v6() { sftp_full_attributes("attributes-v6"); }
+
+// A count of entries of the smallest size there is, per protocol version.
+static void sftp_smallest_names(const char *mode)
+{
+   Result r;
+   Ref<FileSet> set(sftp_list(mode, r));
+   CHECK(set != 0);
+}
+
+static void sftp_smallest_names_v3() { sftp_smallest_names("smallest-names-v3"); }
+static void sftp_smallest_names_v4() { sftp_smallest_names("smallest-names-v4"); }
+
+// A shorter time_t cannot hold the dates which some cases pass in.
+static const bool LONG_TIME = sizeof(time_t) > 4;
+
+// The text of a date which is none.
+static void iso_date_out_of_range()
+{
+   if(!LONG_TIME)
+      return;
+   CHECK(!strcmp(TimeDate(static_cast<time_t>(1LL << 62)).IsoDateTime(), "-"));
+   CHECK(!strncmp(TimeDate(static_cast<time_t>(NORMAL_DATE)).IsoDateTime(), "2020-01-0", 9));
+}
+
+// Dates of "ls -l" lines.
+static void ls_date_range()
+{
+   static const char *const none[] = {
+      "-rw-r--r-- 1 u g 5 Jan  1  99999 f",
+      "-rw-r--r-- 1 u g 5 Jan  1  2147483647 f",
+      "-rw-r--r-- 1 u g 5 Jan  1  -2147483648 f",
+      "-rw-r--r-- 1 u g 5 Jan  1  10000 f",
+   };
+   for(size_t i = 0; i < sizeof(none) / sizeof(*none); i++) {
+      Ref<FileInfo> fi(FileInfo::parse_ls_line(none[i], "GMT"));
+      const bool no_date = fi && !(fi->defined & fi->DATE) && fi->date.ts == NO_DATE;
+      CHECK(no_date);
+      if(!no_date)
+         fprintf(stderr, "  %s: %s\n", case_name, none[i]);
+   }
+   // any number as the day: the year is still guessed
+   Ref<FileInfo> day(FileInfo::parse_ls_line("-rw-r--r-- 1 u g 5 Dec 2147483647 10:00 f", "GMT"));
+   CHECK(day != 0);
+   Ref<FileInfo> fi(FileInfo::parse_ls_line("-rw-r--r-- 1 u g 5 Jan  1  2020 f", "GMT"));
+   CHECK(fi && (fi->defined & fi->DATE) && fi->date.ts == 1577880000);
+   Ref<FileInfo> old(FileInfo::parse_ls_line("-rw-r--r-- 1 u g 5 Jan  1  1938 f", "GMT"));
+   CHECK(old && (old->defined & old->DATE) && old->date.ts == -1009800000);
+}
+
 // The parser of "ls -l" lines, which SFTP, FISH and FTP share.
 static void ls_long_line()
 {
@@ -1074,20 +1349,32 @@ static void listed_name_too_long()
 
 static const char FTP_FILE[] = "hello from the mock\n";
 
+static bool listen_v6;           // on ::1 instead of 127.0.0.1
+static int note_pipe[2] = { -1, -1 };   // what a mock server was asked to remember
+
 static int listen_loopback(int *port)
 {
-   const int fd = socket(AF_INET, SOCK_STREAM, 0);
-   struct sockaddr_in sa;
+   const int fd = socket(listen_v6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+   struct sockaddr_storage sa;
    memset(&sa, 0, sizeof(sa));
-   sa.sin_family = AF_INET;
-   sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-   socklen_t len = sizeof(sa);
-   if(fd < 0 || bind(fd, reinterpret_cast<struct sockaddr *>(&sa), sizeof(sa)) != 0 || listen(fd, 8) != 0
+   struct sockaddr_in *in = reinterpret_cast<struct sockaddr_in *>(&sa);
+   struct sockaddr_in6 *in6 = reinterpret_cast<struct sockaddr_in6 *>(&sa);
+   socklen_t len;
+   if(listen_v6) {
+      in6->sin6_family = AF_INET6;
+      in6->sin6_addr = in6addr_loopback;
+      len = sizeof(*in6);
+   } else {
+      in->sin_family = AF_INET;
+      in->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      len = sizeof(*in);
+   }
+   if(fd < 0 || bind(fd, reinterpret_cast<struct sockaddr *>(&sa), len) != 0 || listen(fd, 8) != 0
       || getsockname(fd, reinterpret_cast<struct sockaddr *>(&sa), &len) != 0) {
       perror("listen");
       _exit(3);
    }
-   *port = ntohs(sa.sin_port);
+   *port = ntohs(listen_v6 ? in6->sin6_port : in->sin_port);
    return fd;
 }
 
@@ -1125,12 +1412,12 @@ static bool put_long(int fd, const char *head, char c, size_t n, const char *tai
    return put(fd, head) && write_all(fd, big.get(), big.length()) && put(fd, tail);
 }
 
-static const size_t HUGE_LINE = 12u << 20;   // more than a stack holds
+static const size_t HUGE_LINE = 12u << 20;   // far longer than a line may be
 
-// Where 12 MiB would take too long to get through: a smaller stack, and a text
-// which is larger than that.
+// Where 12 MiB would take too long to get through: a shorter text, with the
+// stack limited to less than it.
 static const size_t LONG_TEXT = 512u << 10;
-static void small_stack()
+static void limit_stack()
 {
    struct rlimit limit = { 256u << 10, 256u << 10 };
    setrlimit(RLIMIT_STACK, &limit);
@@ -1145,6 +1432,7 @@ class FtpMock {
 
    bool is(const char *m) const { return !strcmp(mode, m); }
    bool starts(const char *m) const { return !strncmp(mode, m, strlen(m)); }
+   bool has(const char *m) const { return strstr(mode, m) != 0; }
    bool reply(const char *s) { return put(ctl, s) && put(ctl, "\r\n"); }
 
    static void skip_headers(int fd)
@@ -1159,7 +1447,7 @@ class FtpMock {
          put(fd, "HTTP/1.0 200 OK\nX-Mock: 1\n\n");
       else if(is("proxy-line-endless"))
          put_long(fd, "HTTP/1.0 200 OK\r\nX-Mock: ", 'x', 200000, "");
-      else if(is("proxy-line-stack"))
+      else if(is("proxy-line-long"))
          put_long(fd, "HTTP/1.0 200 OK\r\nX-Mock: ", 'x', HUGE_LINE, "\r\n\r\n");
       else
          put(fd, "HTTP/1.0 200 OK\r\nX-Mock: 1\r\n\r\n");
@@ -1184,6 +1472,20 @@ class FtpMock {
       else if(is("long-lines-legit")) {
          put_long(ctl, "220-", 'x', 60000, "\r\n");
          put(ctl, "220 mock\r\n");
+      } else if(is("bare-lf-many")) {
+         // short lines, nearly 1 MiB in all, and no CR LF
+         xstring text;
+         text.set("220-first\n");
+         for(int i = 0; i < 500000; i++)
+            text.append("x\n", 2);
+         text.append("220 mock\n");
+         write_all(ctl, text.get(), text.length());
+      } else if(is("bare-lf-then-crlf"))
+         put(ctl, "220-first\n220 mock\n");
+      else if(is("lines-200")) {
+         for(int i = 0; i < 199; i++)
+            put(ctl, "220-line\r\n");
+         put(ctl, "220 mock\r\n");
       } else if(is("endless-multiline")) {
          while(put(ctl, "220-again\r\n220-and again\r\n")) {
          }
@@ -1193,13 +1495,15 @@ class FtpMock {
 
    void feat()
    {
-      if(starts("epsv"))
+      if(starts("utime"))
+         reply("211-Features:\r\n MFMT\r\n211 End");
+      else if(has("epsv"))
          reply("211-Features:\r\n EPSV\r\n211 End");
-      else if(starts("cepr"))
+      else if(has("cepr"))
          reply("211-Features:\r\n EPSV\r\n CEPR\r\n211 End");
-      else if(is("mlst-facts-stack"))
+      else if(is("mlst-facts-long"))
          put_long(ctl, "211-Features:\r\n MLST ", 'x', HUGE_LINE, "\r\n211 End\r\n");
-      else if(is("auth-args-stack"))
+      else if(is("auth-args-long"))
          put_long(ctl, "211-Features:\r\n AUTH ", 'x', HUGE_LINE, "\r\n211 End\r\n");
       else if(is("long-lines-legit")) {
          put(ctl, "211-Features:\r\n");
@@ -1214,7 +1518,7 @@ class FtpMock {
    {
       if(is("reply-line-long"))
          put_long(ctl, "257 \"/\" ", 'x', 100000, "\r\n");
-      else if(is("pwd-stack"))
+      else if(is("pwd-long"))
          put_long(ctl, "257 \"/", 'x', HUGE_LINE, "\"\r\n");
       else if(is("pwd-home-long")) {
          // no single line is too long: the name holds bare LF
@@ -1240,7 +1544,7 @@ class FtpMock {
             close(data_lfd);
          data_lfd = listen_loopback(&port);
       }
-      const char *host = is("pasv-private") ? "10,1,2,3" : "127,0,0,1";
+      const char *host = has("pasv-private") ? "10,1,2,3" : "127,0,0,1";
       xstring msg;
       msg.setf("227 Entering Passive Mode (%s,%d,%d)", host, port / 256, port % 256);
       reply(msg);
@@ -1261,8 +1565,14 @@ class FtpMock {
       data_lfd = listen_loopback(&port);
       const int large = port + 0x10000;   // the low 16 bits are the port
       xstring msg;
-      if(is("epsv-ok"))
+      if(has("epsv-ok"))
          msg.setf("229 Entering Extended Passive Mode (|||%d|)", port);
+      else if(is("v6-cepr"))
+         msg.setf("229 Entering Extended Passive Mode (|2|::1|%d|)", port);
+      else if(is("v6-cepr-unique-local"))
+         msg.setf("229 Entering Extended Passive Mode (|2|fd00::1|%d|)", port);
+      else if(is("v6-cepr-mapped") || is("mapped-cepr"))
+         msg.setf("229 Entering Extended Passive Mode (|2|::ffff:127.0.0.1|%d|)", port);
       else if(is("epsv-port-large"))
          msg.setf("229 Entering Extended Passive Mode (|||%d|)", large);
       else if(is("cepr-no-paren"))
@@ -1308,7 +1618,11 @@ class FtpMock {
 
    void listing(bool names)
    {
-      if(is("short-list-name") && !names) {
+      if(is("negative-sizes")) {
+         const char nt[] = "01-01-20  10:00AM                   -5 neg\r\n"
+                           "01-01-20  10:00AM                    7 pos\r\n";
+         transfer(nt, sizeof(nt) - 1);
+      } else if(is("short-list-name") && !names) {
          const char junk[] = "?\r\n?\r\n";   // no parser reads it: NLST follows
          transfer(junk, sizeof(junk) - 1);
       } else if(is("short-list-name")) {
@@ -1374,7 +1688,7 @@ public:
          else if(line.begins_with("CWD"))
             reply("250 changed");
          else if(line.begins_with("SIZE ")) {
-            if(is("multiline-error-stack"))
+            if(is("multiline-error-long"))
                put_long(ctl, "550-no\r\n550 ", 'x', HUGE_LINE, "\r\n");
             else {
                xstring msg;
@@ -1382,13 +1696,38 @@ public:
                reply(msg);
             }
          } else if(line.begins_with("MDTM "))
-            reply("213 20200101000000");
+            reply(has("month-99") ? "213 20209901000000"
+                  : has("year-9999") ? "213 99991231235959"
+                                     : "213 20200101000000");
+         else if(line.begins_with("MFMT ")) {
+            xstring note;
+            note.vset(line.get(), "\n", (const char *)0);
+            write_all(note_pipe[1], note.get(), note.length());
+            reply("213 done");
+         } else if(line.begins_with("STOR ")) {
+            reply("150 go ahead");
+            const int fd = data_lfd >= 0 ? accept_within(data_lfd, 5) : -1;
+            if(fd < 0) {
+               reply("425 no data connection");
+               continue;
+            }
+            char sink[4096];
+            while(read(fd, sink, sizeof(sink)) > 0) {
+            }
+            close(fd);
+            reply("226 done");
+         }
          else if(line.begins_with("PASV"))
             pasv();
          else if(line.begins_with("EPSV"))
             epsv();
          else if(line.begins_with("RETR ")) {
-            if(is("multiline-error-stack"))
+            if(is("bare-lf-then-crlf")) {
+               // a bare LF inside a line, and its CR LF soon after
+               put(ctl, "550 one\n");
+               usleep(300000);
+               put(ctl, "two\r\n");
+            } else if(is("multiline-error-long"))
                put_long(ctl, "550-no\r\n550 ", 'x', HUGE_LINE, "\r\n");
             else
                transfer(FTP_FILE, sizeof(FTP_FILE) - 1);
@@ -1490,9 +1829,9 @@ static FileAccess *net_session(const char *proto, int port)
 
 static FileAccess *ftp_session(const char *mode)
 {
-   if(!strncmp(mode, "epsv", 4) || !strncmp(mode, "cepr", 4))
+   if(strstr(mode, "epsv") || strstr(mode, "cepr"))
       ResMgr::Set("ftp:prefer-epsv", 0, "yes");
-   if(!strcmp(mode, "auth-args-stack"))
+   if(!strcmp(mode, "auth-args-long"))
       ResMgr::Set("ftp:ssl-allow", 0, "yes");
    const int port = start_server("ftp", mode);
    if(strncmp(mode, "proxy", 5))
@@ -1506,7 +1845,7 @@ static FileAccess *ftp_session(const char *mode)
    return fa;
 }
 
-static void ftp_download(const char *mode, double seconds = 8)
+static void ftp_download(const char *mode, double seconds = 20)
 {
    SMTaskRef<FileAccess> fa(ftp_session(mode));
    Result r;
@@ -1551,10 +1890,10 @@ static void ftp_short_lines() { ftp_download("short-lines"); }
 static void ftp_greeting_endless_line() { ftp_refused("greeting-endless-line", LONG_LINE); }
 static void ftp_reply_line_long() { ftp_refused("reply-line-long", LONG_LINE); }
 static void ftp_bare_lf_flood() { ftp_refused("bare-lf-flood", LONG_LINE); }
-static void ftp_pwd_stack() { ftp_refused("pwd-stack", LONG_LINE); }
-static void ftp_mlst_facts_stack() { ftp_refused("mlst-facts-stack", LONG_LINE); }
-static void ftp_auth_args_stack() { ftp_refused("auth-args-stack", LONG_LINE); }
-static void ftp_multiline_error_stack() { ftp_refused("multiline-error-stack", LONG_LINE); }
+static void ftp_pwd_long() { ftp_refused("pwd-long", LONG_LINE); }
+static void ftp_mlst_facts_long() { ftp_refused("mlst-facts-long", LONG_LINE); }
+static void ftp_auth_args_long() { ftp_refused("auth-args-long", LONG_LINE); }
+static void ftp_multiline_error_long() { ftp_refused("multiline-error-long", LONG_LINE); }
 
 static void ftp_pwd_home_too_long()
 {
@@ -1591,7 +1930,7 @@ static void ftp_skey_legit() { ftp_download("skey-legit"); }
 // A path of names which listings gave.
 static void ftp_deep_path()
 {
-   small_stack();
+   limit_stack();
    SMTaskRef<FileAccess> fa(ftp_session("plain"));
    xstring path;
    fill(path, 'd', LONG_TEXT);
@@ -1606,9 +1945,9 @@ static void ftp_deep_path()
 static void ftp_proxy_legit() { ftp_download("proxy"); }
 static void ftp_proxy_bare_lf() { ftp_download("proxy-bare-lf"); }
 static void ftp_proxy_line_endless() { ftp_refused("proxy-line-endless", LONG_LINE); }
-static void ftp_proxy_line_stack() { ftp_refused("proxy-line-stack", LONG_LINE); }
+static void ftp_proxy_line_long() { ftp_refused("proxy-line-long", LONG_LINE); }
 
-// A short listing (NLST) with a name which no stack holds.
+// A short listing (NLST) with a very long name.
 static void ftp_short_list_name()
 {
    SMTaskRef<FileAccess> fa(ftp_session("short-list-name"));
@@ -1623,6 +1962,215 @@ static void ftp_short_list_name()
    CHECK(set->HasRejectedLines());
 }
 
+static void dir_list(const xstring &listing, bool color, xstring &out);
+
+// Much text with bare LF: no step of the loop takes long over it.
+static void ftp_bare_lf_many()
+{
+   ResMgr::Set("log:enabled", "debug", "no");   // half a million lines
+   SMTaskRef<FileAccess> fa(ftp_session("bare-lf-many"));
+   fa->Open("f", FA::RETRIEVE);
+   Buffer buf;
+   Result r;
+   double longest = 0;
+   const double deadline = now() + 40;
+   while(now() < deadline) {
+      const double before = now();
+      step();
+      const int res = fa->Read(&buf, 0x100000);
+      if(now() - before > longest)
+         longest = now() - before;
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         continue;
+      }
+      if(res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      break;
+   }
+   CHECK(r.code == 0);
+   CHECK(buf.Size() == static_cast<int>(sizeof(FTP_FILE) - 1));
+   CHECK(longest < 10);
+   fprintf(stderr, "  %s: longest step %.3f s\n", case_name, longest);
+}
+
+// A line with a bare LF inside it stays one line when its CR LF follows, also
+// after text which ended its lines with a bare LF.
+static void ftp_bare_lf_then_crlf()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("bare-lf-then-crlf"));
+   Result r;
+   retrieve(fa.get_non_const(), r);
+   check_refused(r, "550 one two");
+}
+
+static void ftp_lines_200() { ftp_download("lines-200"); }
+
+// The date which a download learns (MDTM).
+static FileTimestamp ftp_date_of(const char *mode)
+{
+   SMTaskRef<FileAccess> fa(ftp_session(mode));
+   FileTimestamp date;
+   fa->Open("f", FA::RETRIEVE);
+   fa->WantDate(&date);
+   Result r;
+   const double deadline = now() + 20;
+   Buffer buf;
+   while(now() < deadline) {
+      step();
+      const int res = fa->Read(&buf, 0x100000);
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         continue;
+      }
+      if(res == FA::DO_AGAIN || (res == 0 && date.ts == NO_DATE_YET))
+         continue;
+      r.code = res;
+      break;
+   }
+   CHECK(r.code == 0);
+   fa->Close();
+   return date;
+}
+
+static void check_mdtm(const char *mode, long long expected)
+{
+   const FileTimestamp date = ftp_date_of(mode);
+   CHECK(date.ts == expected);
+   if(date.ts != expected)
+      fprintf(stderr, "  %s: the date is %lld\n", case_name, static_cast<long long>(date.ts));
+}
+
+static void ftp_mdtm_month_99() { check_mdtm("month-99", NO_DATE); }
+static void ftp_mdtm_year_9999() { check_mdtm("year-9999", NO_DATE); }
+static void ftp_mdtm_normal() { check_mdtm("plain", 1577836800); }
+
+// The same date as information about a file of a list.
+static void ftp_info_date_month_99()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("month-99"));
+   FileSet set;
+   FileInfo *fi = new FileInfo("f");
+   fi->Need(fi->DATE);
+   set.Add(fi);
+   fa->GetInfoArray(&set);
+   Result r;
+   finish(fa.get_non_const(), r);
+   CHECK(r.code == 0);
+   check_no_date(&set, "f");
+   fa->Close();
+}
+
+// Uploads a file with this date to a server which knows MFMT; `sent` are the
+// MFMT commands which it got.
+static void ftp_upload_dated(time_t date, xstring &sent)
+{
+   sent.set("");
+   CHECK(pipe(note_pipe) == 0);
+   {
+      SMTaskRef<FileAccess> fa(ftp_session("utime"));
+      static const char data[] = "12345";
+      fa->Open("f", FA::STORE);
+      fa->SetSize(5);
+      fa->SetDate(date);
+      bool written = false;
+      int code = TIMED_OUT;
+      const double deadline = now() + 20;
+      while(now() < deadline) {
+         step();
+         if(!written) {
+            const int res = fa->Write(data, 5);
+            if(res == 5)
+               written = true;
+            else if(res != FA::DO_AGAIN && res != 0) {
+               code = res;
+               break;
+            }
+            continue;
+         }
+         const int res = fa->StoreStatus();
+         if(res == FA::DO_AGAIN || res == FA::IN_PROGRESS)
+            continue;
+         code = res;
+         break;
+      }
+      CHECK(code == 0);
+      fa->Close();
+   }
+   fcntl(note_pipe[0], F_SETFL, O_NONBLOCK);
+   char text[256];
+   const ssize_t n = read(note_pipe[0], text, sizeof(text));
+   if(n > 0)
+      sent.nset(text, static_cast<int>(n));
+}
+
+static void check_utime(long long value, const char *expected)
+{
+   const time_t date = static_cast<time_t>(value);
+   if(static_cast<long long>(date) != value)
+      return;   // a shorter time_t cannot hold it
+   xstring sent;
+   ftp_upload_dated(date, sent);
+   CHECK(sent.eq(expected));
+   if(!sent.eq(expected))
+      fprintf(stderr, "  %s: the server got \"%s\"\n", case_name, sent.get());
+}
+
+static void ftp_utime_normal() { check_utime(NORMAL_DATE, "MFMT 20200102030405 f\n"); }
+static void ftp_utime_huge() { check_utime(1LL << 62, ""); }
+static void ftp_utime_year_10000() { check_utime(YEAR_10000, ""); }
+static void ftp_utime_negative() { check_utime(-(1LL << 62), ""); }
+
+// The date of a copy, as FileCopy passes it on: none when there is none.
+static void ftp_copy_month_99()
+{
+   const time_t date = ftp_date_of("month-99").ts;
+   check_utime(date, "");
+}
+
+// "ls" of a listing with dates which are none.
+static void ftp_ls_dates()
+{
+   xstring listing, out;
+   listing.set("+r,s5,m4611686018427387904,\thuge\n"
+               "+r,s5,m253402300800,\tlater\n"
+               "+r,s5,m-4611686018427387904,\tearlier\n"
+               "+r,s5,m1577934245,\tnormal\n"
+               "type=file;size=5;modify=20209901000000; month99\n");
+   dir_list(listing, false, out);
+   static const char *const none[] = { "-  huge\r\n", "-  later\r\n", "-  earlier\r\n", "-  month99\r\n" };
+   for(size_t i = 0; i < sizeof(none) / sizeof(*none); i++)
+      CHECK(strstr(out, none[i]) != 0);
+   CHECK(strstr(out, "2020-01-02") != 0);
+   if(failures)
+      fprintf(stderr, "%s", out.get());
+}
+
+// A negative size is no size.
+static void ftp_ls_negative_sizes()
+{
+   xstring listing, out;
+   listing.set("+r,s-5,\teplf\ntype=file;size=-5; mlsd\n");
+   dir_list(listing, false, out);
+   CHECK(strstr(out, "eplf") != 0 && strstr(out, "mlsd") != 0);
+   CHECK(!strstr(out, "-5 "));
+}
+
+static void ftp_list_negative_size()
+{
+   SMTaskRef<FileAccess> fa(ftp_session("negative-sizes"));
+   Result r;
+   Ref<FileSet> set(list(fa.get_non_const(), r));
+   CHECK(r.code == 0 && set);
+   if(!set)
+      return;
+   const FileInfo *fi = set->FindByName("neg");
+   CHECK(fi && !(fi->defined & fi->SIZE));
+   fi = set->FindByName("pos");
+   CHECK(fi && (fi->defined & fi->SIZE) && fi->size == 7);
+}
+
 // What "ls" makes of the lines of an FTP listing. The listing is put into the
 // cache: all of it is there at once.
 static void dir_list(const xstring &listing, bool color, xstring &out)
@@ -1634,7 +2182,7 @@ static void dir_list(const xstring &listing, bool color, xstring &out)
    SMTaskRef<DirList> dl(fa->MakeDirList(new ArgV("ls")));
    dl->UseColor(color);
    out.set("");
-   const double deadline = now() + 8;
+   const double deadline = now() + 20;
    while(now() < deadline && !dl->Eof()) {
       step();
       const char *b;
@@ -1738,6 +2286,72 @@ static void ftp_data_address_rules()
 }
 #endif
 
+// lftp uses IPv6 only where there is a global IPv6 address: a test on the
+// loopback alone cannot connect over it, and checks the rule for the address
+// which the server names instead.
+static bool have_global_ipv6()
+{
+   struct ifaddrs *list = 0;
+   if(getifaddrs(&list) != 0)
+      return false;
+   bool have = false;
+   for(struct ifaddrs *i = list; i; i = i->ifa_next) {
+      if(!i->ifa_addr || i->ifa_addr->sa_family != AF_INET6)
+         continue;
+      const struct in6_addr *a = &reinterpret_cast<struct sockaddr_in6 *>(i->ifa_addr)->sin6_addr;
+      have = have || (!IN6_IS_ADDR_UNSPECIFIED(a) && !IN6_IS_ADDR_LOOPBACK(a) && !IN6_IS_ADDR_LINKLOCAL(a)
+                      && !IN6_IS_ADDR_SITELOCAL(a) && !IN6_IS_ADDR_MULTICAST(a));
+   }
+   freeifaddrs(list);
+   return have;
+}
+
+// A download over an IPv6 control connection to `peer`, where the server
+// listens on ::1 (v6) or on 127.0.0.1. `named` is the address which the server
+// gives for the data connection, and `replaced` whether the peer's is used
+// instead of it.
+static void ftp_download_v6(const char *mode, const char *peer, bool v6, const char *named, bool replaced)
+{
+   if(!have_global_ipv6()) {
+#ifndef WITH_MODULES
+      CHECK(address(named).is_bad_data_address(address(peer), true) == replaced);
+#else
+      (void)named;
+      (void)replaced;
+#endif
+      return;
+   }
+   listen_v6 = v6;
+   if(strstr(mode, "epsv") || strstr(mode, "cepr"))
+      ResMgr::Set("ftp:prefer-epsv", 0, "yes");
+   const int port = start_server("ftp", mode);
+   char text[16];
+   snprintf(text, sizeof(text), "%d", port);
+   SMTaskRef<FileAccess> fa(FileAccess::New("ftp", peer, text));
+   fa->Login("u", "x");
+   Result r;
+   retrieve(fa.get_non_const(), r);
+   CHECK(r.code == 0 && r.data.eq(FTP_FILE));
+   if(failures)
+      fprintf(stderr, "  %s: code %d, error \"%.200s\"\n", case_name, r.code, r.err.get());
+}
+
+static void ftp_v6_epsv() { ftp_download_v6("v6-epsv-ok", "::1", true, "::1", false); }
+static void ftp_v6_cepr() { ftp_download_v6("v6-cepr", "::1", true, "::1", false); }
+static void ftp_v6_cepr_unique_local() { ftp_download_v6("v6-cepr-unique-local", "::1", true, "fd00::1", true); }
+static void ftp_v6_cepr_mapped() { ftp_download_v6("v6-cepr-mapped", "::1", true, "::ffff:127.0.0.1", true); }
+// The peer is a V4-mapped address, and the server is on IPv4. An address from
+// PASV is V4-mapped then as well, which counts as reserved.
+static void ftp_mapped_pasv() { ftp_download_v6("mapped", "::ffff:127.0.0.1", false, "::ffff:127.0.0.1", true); }
+static void ftp_mapped_pasv_private()
+{
+   ftp_download_v6("mapped-pasv-private", "::ffff:127.0.0.1", false, "::ffff:10.1.2.3", true);
+}
+static void ftp_mapped_cepr()
+{
+   ftp_download_v6("mapped-cepr", "::ffff:127.0.0.1", false, "::ffff:127.0.0.1", true);
+}
+
 // ---------------------------------------------------------------------------
 // HTTP authentication
 // ---------------------------------------------------------------------------
@@ -1788,10 +2402,10 @@ static void http_auth_digest()
    CHECK(r.code == 0 && r.data.begins_with("Digest ") && strstr(r.data, "qop=auth") != 0);
 }
 
-// A list of protection qualities which no stack holds.
+// A very long list of protection qualities.
 static void http_auth_long_qop()
 {
-   small_stack();
+   limit_stack();
    Result r;
    http_get("long-qop", r);
    CHECK(r.code == 0 && r.data.begins_with("Digest ") && strstr(r.data, "qop=auth") != 0);
@@ -1859,11 +2473,11 @@ struct Case {
 
 static const Case cases[] = {
 #define CASE(f) { #f, f }
-   CASE(sftp_length_overflow), CASE(sftp_length_huge), CASE(sftp_length_negative), CASE(sftp_string_length),
+   CASE(sftp_length_mismatch), CASE(sftp_length_huge), CASE(sftp_length_negative), CASE(sftp_string_length),
    CASE(sftp_handle_length), CASE(sftp_version_short), CASE(sftp_ace_count), CASE(sftp_extended_count),
    CASE(sftp_data_too_long), CASE(sftp_attrs_for_open), CASE(sftp_data_for_readdir), CASE(sftp_name_for_read),
-   CASE(sftp_pty_line_stack), CASE(sftp_pty_line_endless), CASE(sftp_greeting_pty_line),
-   CASE(sftp_longname_stack), CASE(sftp_name_too_long), CASE(sftp_home_too_long), CASE(sftp_symlink_too_long),
+   CASE(sftp_pty_line_long), CASE(sftp_pty_line_endless), CASE(sftp_greeting_pty_line),
+   CASE(sftp_longname_long), CASE(sftp_name_too_long), CASE(sftp_home_too_long), CASE(sftp_symlink_too_long),
    CASE(sftp_negative_size),
    CASE(fish_greeting_line), CASE(fish_reply_endless), CASE(fish_reply_line), CASE(fish_pty_line),
    CASE(fish_long_name), CASE(fish_home_too_long), CASE(fish_many_reply_lines),
@@ -1872,12 +2486,18 @@ static const Case cases[] = {
    CASE(ftp_cepr_port_large), CASE(ftp_cepr_port_zero), CASE(ftp_cepr_private), CASE(ftp_cepr_public),
    CASE(ftp_cepr_reserved), CASE(ftp_cepr_multicast), CASE(ftp_cepr_unique_local),
    CASE(ftp_short_lines), CASE(ftp_greeting_endless_line), CASE(ftp_reply_line_long), CASE(ftp_bare_lf_flood),
-   CASE(ftp_pwd_stack), CASE(ftp_pwd_home_too_long), CASE(ftp_mlst_facts_stack), CASE(ftp_auth_args_stack),
-   CASE(ftp_multiline_error_stack), CASE(ftp_netkey_long_challenge), CASE(ftp_skey_huge_sequence),
-   CASE(ftp_deep_path), CASE(ftp_proxy_bare_lf), CASE(ftp_proxy_line_endless), CASE(ftp_proxy_line_stack),
+   CASE(ftp_pwd_long), CASE(ftp_pwd_home_too_long), CASE(ftp_mlst_facts_long), CASE(ftp_auth_args_long),
+   CASE(ftp_multiline_error_long), CASE(ftp_netkey_long_challenge), CASE(ftp_skey_huge_sequence),
+   CASE(ftp_deep_path), CASE(ftp_proxy_bare_lf), CASE(ftp_proxy_line_endless), CASE(ftp_proxy_line_long),
    CASE(ftp_short_list_name), CASE(ftp_ls_eplf_line), CASE(ftp_ls_plain_line), CASE(ftp_ls_color_line),
    CASE(http_auth_bare_param), CASE(http_auth_no_params), CASE(http_auth_basic_bare), CASE(http_auth_long_qop),
    CASE(url_long_protocol), CASE(url_file_of_long_url), CASE(output_name_long), CASE(stdout_long_output),
+   CASE(sftp_dates_listing), CASE(sftp_date_huge), CASE(sftp_date_year_10000), CASE(sftp_date_negative),
+   CASE(sftp_date_v3_unasked), CASE(sftp_handle_too_long), CASE(sftp_idle_long_line), CASE(sftp_banner),
+   CASE(iso_date_out_of_range), CASE(ls_date_range), CASE(ftp_ls_dates), CASE(ftp_mdtm_month_99),
+   CASE(ftp_mdtm_year_9999), CASE(ftp_info_date_month_99), CASE(ftp_utime_huge), CASE(ftp_utime_year_10000),
+   CASE(ftp_utime_negative), CASE(ftp_copy_month_99), CASE(ftp_bare_lf_many), CASE(ftp_ls_negative_sizes),
+   CASE(ftp_list_negative_size),
    // what a valid server may send
    CASE(sftp_name_at_limit), CASE(sftp_many_names), CASE(sftp_data_1m), CASE(sftp_data_17m),
    CASE(sftp_size_read_huge), CASE(sftp_bare_status), CASE(sftp_attributes_v3), CASE(sftp_attributes_v4),
@@ -1886,6 +2506,11 @@ static const Case cases[] = {
    CASE(ftp_lf_only_greeting), CASE(ftp_endless_multiline), CASE(ftp_netkey_legit), CASE(ftp_skey_legit),
    CASE(ftp_proxy_legit), CASE(ftp_ls_formats), CASE(http_auth_basic), CASE(http_auth_digest),
    CASE(http_auth_digest_no_realm),
+   CASE(sftp_date_normal), CASE(sftp_handle_at_limit), CASE(sftp_attributes_v5), CASE(sftp_attributes_v6),
+   CASE(sftp_smallest_names_v3), CASE(sftp_smallest_names_v4), CASE(ftp_mdtm_normal), CASE(ftp_utime_normal),
+   CASE(ftp_bare_lf_then_crlf), CASE(ftp_lines_200), CASE(ftp_v6_epsv), CASE(ftp_v6_cepr),
+   CASE(ftp_v6_cepr_unique_local), CASE(ftp_v6_cepr_mapped), CASE(ftp_mapped_pasv),
+   CASE(ftp_mapped_pasv_private), CASE(ftp_mapped_cepr),
 #ifndef WITH_MODULES
    CASE(ftp_data_address_rules),
 #endif

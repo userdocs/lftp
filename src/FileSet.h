@@ -33,6 +33,21 @@ class Range;
 #define NO_DATE	     ((time_t)-1L)
 #define NO_DATE_YET  ((time_t)-2L)
 
+// A date which a server gave is used only when it lies in the years 1 to 9999,
+// with two days to spare so that it stays there in every time zone: the date
+// functions of the C library are not made for others. Anything else, a value
+// which does not fit time_t, and the one which stands for "not asked yet", is
+// no date.
+static inline time_t server_date(long long date)
+{
+   const long long first=-62135596800LL+2*86400;   // 0001-01-03
+   const long long last=253402300799LL-2*86400;	   // 9999-12-29
+   if(date<first || date>last || date==-2
+   || static_cast<long long>(static_cast<time_t>(date))!=date)
+      return NO_DATE;
+   return static_cast<time_t>(date);
+}
+
 struct FileTimestamp
 {
    time_t ts;
@@ -119,7 +134,19 @@ public:
    static FileInfo *parse_ls_special(const char *line,int line_len,const char *tz);
 
    void SetMode(mode_t m) { mode=m; def(MODE); }
-   void SetDate(time_t t,int prec) { date.set(t,prec); def(DATE); }
+   // Where there is no date (see server_date), the entry has none.
+   void SetDate(time_t t,int prec)
+      {
+	 t=server_date(t);
+	 if(t==NO_DATE) {
+	    date.set(NO_DATE,0);
+	    defined&=~DATE;
+	    need&=~DATE;
+	    return;
+	 }
+	 date.set(t,prec);
+	 def(DATE);
+      }
    void SetType(type t) { filetype=t; def(TYPE); }
    void SetSymlink(const char *s) { symlink.set(s); filetype=SYMLINK; def(TYPE|SYMLINK_DEF); }
    void SetRedirect(const char *s) { symlink.set(s); filetype=REDIRECT; def(TYPE|SYMLINK_DEF); }

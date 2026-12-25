@@ -1190,6 +1190,7 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
    date.tm_hour=date.tm_min=0;
    date.tm_sec=30;
    int prec=30;
+   bool has_date=true;
 
    if(sscanf(t,"%2d:%2d",&date.tm_hour,&date.tm_min)==2)
       date.tm_year=guess_year(date.tm_mon,date.tm_mday,date.tm_hour,date.tm_min) - 1900;
@@ -1197,7 +1198,9 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
    {
       if(day_of_month+strlen(day_of_month)+1 == t)
 	 year_anomaly=true;
-      date.tm_year=atoi(t)-1900;
+      const long year=strtol(t,0,10);
+      has_date=(year>=1 && year<=9999);
+      date.tm_year=has_date?year-1900:0;
       /* We don't know the hour.  Set it to something other than 0, or
        * DST -1 will end up changing the date. */
       date.tm_hour = 12;
@@ -1206,7 +1209,8 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
       prec=12*HOUR;
    }
 
-   fi->SetDate(mktime_from_tz(&date,tz),prec);
+   if(has_date)
+      fi->SetDate(mktime_from_tz(&date,tz),prec);
 
    char *name=strtok_r(NULL,"",&next);
    if(!name)

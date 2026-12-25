@@ -76,6 +76,7 @@ class TimeDate : public Time
 {
    time_t local_time_unix;
    struct tm local_time;
+   bool local_time_valid;
 
    void set_local_time();
 

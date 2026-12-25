@@ -1096,6 +1096,7 @@ Ftp::Connection::Connection(const char *c)
 
    quit_sent=false;
    fixed_pasv=false;
+   bare_lf_text=0;
    translation_activated=false;
    sync_wait=1;	// expect server greetings
    multiline_code=0;
@@ -2887,10 +2888,12 @@ void Ftp::SendUTimeRequest()
    if(entity_date==NO_DATE || !file)
       return;
 
+   // nothing is sent for a date which the 14 digits cannot say
    char d[15];
    time_t n=entity_date;
-   strftime(d,sizeof(d),"%Y%m%d%H%M%S",gmtime(&n));
-   d[sizeof(d)-1]=0;
+   const struct tm *utc=gmtime(&n);
+   if(!utc || strftime(d,sizeof(d),"%Y%m%d%H%M%S",utc)!=sizeof(d)-1)
+      return;
 
    const char *file_to_append=path_to_send();
    if(conn->mfmt_supported)
@@ -3073,7 +3076,19 @@ int Ftp::ReceiveOneLine()
    // find <CR><NL> pair
    const char *nl=find_char(resp,resp_size,'\n');
    const char *start=resp;	 // of the line which `nl' ends
-   for(;;)
+   if(conn->bare_lf_text>resp_size)
+      conn->bare_lf_text=0;
+   const bool bare=(conn->bare_lf_text>0 && nl);
+   if(bare)
+   {
+      // seen before: no CR LF in here, the line ends at its LF
+      line_len=nl-resp;
+      skip_len=line_len+1;
+      conn->bare_lf_text-=skip_len;
+      if(conn->bare_lf_text<0)
+	 conn->bare_lf_text=0;
+   }
+   while(!bare)
    {
       if((nl?nl-start:resp+resp_size-start)>MAX_LINE_LENGTH
       || (nl?nl-resp:resp_size)>MAX_TEXT_LENGTH)
@@ -3102,6 +3117,7 @@ int Ftp::ReceiveOneLine()
 	 nl=find_char(resp,resp_size,'\n');
 	 line_len=nl-resp;
 	 skip_len=nl-resp+1;
+	 conn->bare_lf_text=resp_size-skip_len;
 	 break;
       }
       start=nl+1;
@@ -4173,6 +4189,7 @@ void  Ftp::MoveConnectionHere(Ftp *o)
    assert(o->conn->data_iobuf==0);
 
    conn=o->conn.borrow();
+   conn->bare_lf_text=0;
    conn->ResumeInternal();
    o->state=INITIAL_STATE;
 
@@ -4933,7 +4950,9 @@ time_t	 Ftp::ConvertFtpDate(const char *s)
 
    n=sscanf(s+skip,"%2d%2d%2d%2d%2d",&month,&day,&hour,&minute,&second);
 
-   if(n!=5)
+   // fields which are no date would be counted over into another one
+   if(n!=5 || month<1 || month>12 || day<1 || day>31
+   || hour<0 || hour>23 || minute<0 || minute>59 || second<0 || second>60)
       return NO_DATE;
 
    tm.tm_year=year-1900;
@@ -4943,7 +4962,7 @@ time_t	 Ftp::ConvertFtpDate(const char *s)
    tm.tm_min=minute;
    tm.tm_sec=second;
 
-   return mktime_from_utc(&tm);
+   return server_date(mktime_from_utc(&tm));
 }
 
 void  Ftp::SetFlag(int flag,bool val)
@@ -5332,6 +5351,7 @@ void Ftp::Connection::MakeSSLBuffers(const char *hostname)
 
    control_send=send_ssl;
    control_recv=recv_ssl;
+   bare_lf_text=0;
    telnet_layer_send=0;
 }
 #endif
@@ -5423,6 +5443,7 @@ void Ftp::Connection::SetControlConnectionTranslation(const char *cs)
    {
       // cannot do two conversions in one DirectedBuffer, stack it.
       control_recv=new IOBufferStacked(control_recv.borrow());
+      bare_lf_text=0;
    }
    send_cmd_buffer.SetTranslation(cs,false);
    send_charset.set(cs);
