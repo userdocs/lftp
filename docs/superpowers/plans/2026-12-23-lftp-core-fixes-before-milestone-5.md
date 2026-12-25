@@ -107,3 +107,7 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 ### Task 16: A directory over HTTP (WebDAV)
 
 - [x] It is deleted only when the server has just said that it is empty; `rmdir`, `rm -r` and `mirror --Move` keep one that still has something in it, with an error.
+
+### Task 17: A plain `rm` over HTTP
+
+- [x] It deletes no directory, also not where an index lists one as a file (`rm -r`, `mirror -e`, `--Move`); a source that could not be removed is reported.
