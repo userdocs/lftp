@@ -303,8 +303,9 @@ void  Job::ListDoneJobs()
          && scan->Done())
       {
 	 fprintf(f,_("[%d] Done (%s)"),scan->jobno,scan->GetCmdLine().get());
-	 const char *this_url=this->GetConnectURL();
-	 this_url=alloca_strdup(this_url); // save it from overwriting.
+	 // a copy, the next call overwrites it; on the heap, with its directory
+	 // it can be long
+	 xstring_c this_url(this->GetConnectURL());
 	 const char *that_url=scan->GetConnectURL();
 	 if(this_url && that_url && strcmp(this_url,that_url))
 	    fprintf(f," (wd: %s)",that_url);

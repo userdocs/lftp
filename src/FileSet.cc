@@ -784,11 +784,11 @@ FileInfo *FileSet::FindByName(const char *name) const
 static bool do_exclude_match(const char *prefix,const FileInfo *fi,const PatternSet *x)
 {
    const char *name=dir_file(prefix,fi->name);
+   xstring name1;	 // on the heap: there is no limit on the depth of prefix
    if(fi->defined&fi->TYPE && fi->filetype==fi->DIRECTORY)
    {
-      char *name1=alloca_strdup2(name,1);
-      strcat(name1,"/");
-      name=name1;
+      name1.set(name);
+      name=name1.append('/');
    }
    return x->MatchExclude(name);
 }

@@ -310,9 +310,10 @@ void FinderJob::Push(FileSet *fset)
       fset->ExcludeDots(); /* don't need . and .. (except for stack[0]) */
    }
 
-   const char *new_path="";
+   // on the heap: the path grows with the depth, without a limit
+   xstring_c new_path("");
    if(old_path) // the first path will be empty
-      new_path=alloca_strdup(dir_file(old_path,dir));
+      new_path.set(dir_file(old_path,dir));
 
    /* matching exclusions don't include the path, so they operate
     * on the filename portion only */

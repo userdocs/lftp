@@ -433,19 +433,24 @@ void  MirrorJob::HandleFile(FileInfo *file)
    // TODO: get rid of local hacks.
 
    const char *dst_name=file->name;
+   xstring_c flat_name;
    if(FlagSet(TARGET_FLAT))
-      dst_name=alloca_strdup(listing_name(basename_ptr(dst_name)));
+   {
+      flat_name.set(listing_name(basename_ptr(dst_name)));
+      dst_name=flat_name;
+   }
 
-   // dir_name returns pointer to static data - need to dup it.
-   const char *source_name=dir_file(source_dir,file->name);
-   source_name=alloca_strdup(source_name);
-   const char *target_name=dir_file(target_dir,dst_name);
-   target_name=alloca_strdup(target_name);
+   // dir_name returns pointer to static data - need to dup it. On the heap:
+   // there is no limit on the depth of a directory.
+   const xstring_c source_name_buf(dir_file(source_dir,file->name));
+   const char *const source_name=source_name_buf;
+   const xstring_c target_name_buf(dir_file(target_dir,dst_name));
+   const char *target_name=target_name_buf;
 
-   const char *source_name_rel=dir_file(source_relative_dir,file->name);
-   source_name_rel=alloca_strdup(source_name_rel);
-   const char *target_name_rel=dir_file(target_relative_dir,dst_name);
-   target_name_rel=alloca_strdup(target_name_rel);
+   const xstring_c source_name_rel_buf(dir_file(source_relative_dir,file->name));
+   const char *const source_name_rel=source_name_rel_buf;
+   const xstring_c target_name_rel_buf(dir_file(target_relative_dir,dst_name));
+   const char *const target_name_rel=target_name_rel_buf;
 
    FileInfo::type filetype=FileInfo::NORMAL;
    if(file->Has(file->TYPE))
@@ -1830,7 +1835,7 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
 	       goto cd_err_normal;
 	    eprintf(_("%s: received redirection to `%s'\n"),"mirror",loc_c);
 
-	    char *loc=alloca_strdup(loc_c);
+	    xstring_c loc(loc_c);
 	    ParsedURL u(loc,true,true,false);
 
 	    bool is_file=(last_char(loc)!='/');
@@ -1860,7 +1865,7 @@ void MirrorJob::HandleChdir(FileAccessRef& session, int &redirections)
       }
       if(session==target_session && (script_only || FlagSet(SCAN_ALL_FIRST)))
       {
-	 char *dir=alloca_strdup(session->GetFile());
+	 xstring_c dir(session->GetFile());
 	 session->Close();
 	 session->Chdir(dir,false);
 	 no_target_dir=true;
@@ -3234,6 +3239,8 @@ CMD(mirror)
 
    const char *source_dir=NULL;
    const char *target_dir=NULL;
+   // what the two point at when it is made here; on the heap, paths can be long
+   xstring_c source_dir_buf,target_dir_buf;
 
    args->rewind();
    while((opt=args->getopt_long("esi:x:I:X:nrpcRvN:LP:af:F:O:",mirror_opts,0))!=EOF)
@@ -3333,7 +3340,10 @@ CMD(mirror)
 	    goto no_job;
 	 }
 	 if(!source_dir)
-	    source_dir=alloca_strdup(dir); // save the temp string
+	 {
+	    source_dir_buf.set(dir); // save the temp string
+	    source_dir=source_dir_buf;
+	 }
 	 break;
       }
       case('O'):
@@ -3484,7 +3494,8 @@ CMD(mirror)
 	    eprintf("%s: %s\n",args->a0(),DummyNoProto::Message(source_url.proto));
 	    goto no_job;
 	 }
-	 source_dir=alloca_strdup(source_url.path);
+	 source_dir_buf.set(source_url.path);
+	 source_dir=source_dir_buf;
       }
       arg=args->getnext();
       if(arg)
@@ -3505,15 +3516,16 @@ CMD(mirror)
 	       eprintf("%s: %s\n",args->a0(),DummyNoProto::Message(target_url.proto));
 	       goto no_job;
 	    }
-	    target_dir=alloca_strdup(target_url.path);
+	    target_dir_buf.set(target_url.path);
+	    target_dir=target_dir_buf;
 	 }
 	 if(last_char(arg)=='/' && basename_ptr(arg)[0]!='/' && last_char(source_dir)!='/')
 	 {
 	    // user wants source dir name appended.
 	    const char *base=basename_ptr(source_dir);
 	    if(base[0]!='/' && strcmp(base,basename_ptr(arg))) {
-	       target_dir=xstring::cat(target_dir,base,NULL);
-	       target_dir=alloca_strdup(target_dir); // save the buffer
+	       target_dir_buf.set(xstring::cat(target_dir,base,NULL));
+	       target_dir=target_dir_buf;
 	    }
 	 }
       }
@@ -3523,8 +3535,8 @@ CMD(mirror)
 	 if(target_dir[0]=='/')
 	    target_dir=".";
 	 else if(target_dir[0]=='~') {
-	    target_dir=dir_file(".",target_dir);
-	    target_dir=alloca_strdup(target_dir); // save the buffer
+	    target_dir_buf.set(dir_file(".",target_dir));
+	    target_dir=target_dir_buf;
 	 }
       }
    }

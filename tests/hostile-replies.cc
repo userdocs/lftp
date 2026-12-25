@@ -44,6 +44,7 @@
 #include "ArgV.h"
 #include "FileAccess.h"
 #include "FileSet.h"
+#include "PatternSet.h"
 #include "Job.h"
 #include "LsCache.h"
 #include "ResMgr.h"
@@ -3378,6 +3379,24 @@ static void http_html_odd_links()
    CHECK(link && link->Has(link->SYMLINK_DEF) && !xstrcmp(link->symlink, "t"));
 }
 
+// Directory names add up: each is limited, how many there are is not.
+static void long_dir_exclude()
+{
+   struct rlimit limit = { 256u << 10, 256u << 10 };
+   setrlimit(RLIMIT_STACK, &limit);
+   xstring prefix;
+   fill(prefix, 'd', 512u << 10);
+   FileSet set;
+   FileInfo *fi = new FileInfo("sub");
+   fi->SetType(fi->DIRECTORY);
+   set.Add(fi);
+   set.Add(new FileInfo("kept"));
+   PatternSet exclude;
+   exclude.Add(PatternSet::EXCLUDE, new PatternSet::Glob("sub/"));
+   set.Exclude(prefix, &exclude);
+   CHECK(set.count() == 1 && set.FindByName("kept"));
+}
+
 // ---------------------------------------------------------------------------
 // The PROPFIND parser and the dates, called directly
 // ---------------------------------------------------------------------------
@@ -3539,7 +3558,7 @@ static const Case cases[] = {
    CASE(http_rmdir_nameless), CASE(http_rmdir_wrapped), CASE(http_rmdir_after), CASE(http_rmdir_nested),
    CASE(http_list_nameless), CASE(http_list_wrapped), CASE(http_list_after), CASE(http_list_nested),
    CASE(http_list_no_path), CASE(http_html_anchor_at_end), CASE(http_html_odd_links),
-   CASE(date_far_upload),
+   CASE(long_dir_exclude), CASE(date_far_upload),
 #ifndef WITH_MODULES
    CASE(propfind_nameless_first), CASE(propfind_wrapped_response), CASE(propfind_properties_outside),
    CASE(propfind_nested_response), CASE(propfind_href_without_path), CASE(propfind_status_with_element),

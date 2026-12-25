@@ -671,14 +671,13 @@ void FileCopy::LogTransfer()
    const char *log_ctx="xfer";
    if(!ResMgr::QueryBool("log:enabled",log_ctx))
       return;
-   const char *src=get->GetURL();
+   // copies, on the heap: the paths can be long
+   const xstring_c src(get->GetURL());
    if(!src)
       return;
-   src=alloca_strdup(src);
-   const char *dst=put->GetURL();
+   const xstring_c dst(put->GetURL());
    if(!dst)
       return;
-   dst=alloca_strdup(dst);
    if(!transfer_log)
       transfer_log=new Log(log_ctx);
    long long range_limit=GetRangeLimit();
