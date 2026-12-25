@@ -145,6 +145,13 @@ void FileSet::merge_specials(const FileSet *set)
 
 void FileSet::AddListed(FileInfo *fi)
 {
+   if(xstrlen(fi->name)>FileInfo::MAX_NAME_LENGTH
+   || xstrlen(fi->symlink)>FileInfo::MAX_NAME_LENGTH)
+   {
+      SetRejectedLines();
+      delete fi;
+      return;
+   }
    if(fi->special)
    {
       AddSpecial(fi);
@@ -1055,9 +1062,10 @@ NOTE: group may be missing.
 */
 static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool special)
 {
-   char *line=string_alloca(line_len+1);
-   memcpy(line,line_c,line_len);
-   line[line_len]=0;
+   // a line is as long as the server makes it: not on the stack
+   xstring line_copy;
+   line_copy.nset(line_c,line_len);
+   char *line=line_copy.get_non_const();
    char *next=0;
    FileInfo *fi=0; /* don't instantiate until we at least have something */
 #define FIRST_TOKEN strtok_r(line," \t",&next)
@@ -1145,7 +1153,7 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
 	 if(t[strlen(t)-1]==',' && !NEXT_TOKEN)
 	    ERR;
       }
-      else if(sscanf(t,"%lld%n",&size,&n)==1 && t[n]==0)
+      else if(sscanf(t,"%lld%n",&size,&n)==1 && t[n]==0 && size>=0)
 	 fi->SetSize(size);
       t = NEXT_TOKEN;
       if(!t)
@@ -1156,7 +1164,7 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
       // it was month, so the previous was size:
       long long size;
       int n;
-      if(!special && sscanf(group_or_size,"%lld%n",&size,&n)==1 && group_or_size[n]==0)
+      if(!special && sscanf(group_or_size,"%lld%n",&size,&n)==1 && group_or_size[n]==0 && size>=0)
 	 fi->SetSize(size);
    }
 
@@ -1223,7 +1231,7 @@ static FileInfo *parse_ls(const char *line_c,int line_len,const char *tz,bool sp
       }
    }
    fi->SetName(name);
-   fi->SetLongName(line_c);
+   fi->longname.nset(line_c,line_len);   // the line, not what follows it
 
    return fi;
 }

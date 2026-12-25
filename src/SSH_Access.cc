@@ -37,6 +37,14 @@ void SSH_Access::MakePtyBuffers()
    pty_recv_buf=new IOBufferFDStream(new FDStream(fd,"pseudo-tty"),IOBuffer::GET);
 }
 
+// Final: a new connection would be sent the same line.
+void SSH_Access::RefuseLongLine()
+{
+   LogError(0,_("a line of the server is too long"));
+   Disconnect();
+   Fatal(_("a line of the server is too long"));
+}
+
 static bool ends_with(const char *b,const char *e,const char *suffix)
 {
    int len=strlen(suffix);
@@ -86,6 +94,11 @@ int SSH_Access::HandleSSHMessage()
    int s;
    pty_recv_buf->Get(&b,&s);
    const char *eol=find_char(b,s,'\n');
+   if(LineTooLong(b,s,eol))
+   {
+      RefuseLongLine();
+      return MOVED;
+   }
    if(!eol)
    {
       if(s>0 && b[s-1]==' ')
@@ -119,6 +132,11 @@ int SSH_Access::HandleSSHMessage()
       {
 	 recv_buf->Get(&b,&s);
 	 eol=find_char(b,s,'\n');
+	 if(LineTooLong(b,s,eol))
+	 {
+	    RefuseLongLine();
+	    return MOVED;
+	 }
 	 if(eol)
 	 {
 	    xstring &line=xstring::get_tmp(b,eol-b);

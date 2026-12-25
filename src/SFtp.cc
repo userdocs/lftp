@@ -392,8 +392,8 @@ SFtp::unpack_status_t SFtp::Packet::UnpackString(const Buffer *b,int *offset,int
       return UNPACK_WRONG_FORMAT;
    }
 
-   int len=b->UnpackUINT32BE(*offset);
-   if(len>limit-*offset-4)
+   const unsigned len=b->UnpackUINT32BE(*offset);
+   if(len>unsigned(limit-*offset-4))
    {
       LogError(2,"bad string in reply (invalid length field)");
       return UNPACK_WRONG_FORMAT;
@@ -416,10 +416,15 @@ SFtp::unpack_status_t SFtp::Packet::Unpack(const Buffer *b)
    unpacked=0;
    if(b->Size()<4)
       return b->Eof()?UNPACK_PREMATURE_EOF:UNPACK_NO_DATA_YET;
-   length=b->UnpackUINT32BE(0);
+   const unsigned announced=b->UnpackUINT32BE(0);
    unpacked+=4;
-   if(length<1)
+   // refused before anything is computed from it or waited for
+   if(announced<1 || announced>unsigned(MAX_PACKET_LENGTH))
+   {
+      length=0;
       return UNPACK_WRONG_FORMAT;
+   }
+   length=announced;
    if(b->Size()<length+4)
       return b->Eof()?UNPACK_PREMATURE_EOF:UNPACK_NO_DATA_YET;
    int t=b->UnpackUINT8(4);
@@ -441,10 +446,23 @@ SFtp::unpack_status_t SFtp::Packet::Unpack(const Buffer *b)
    return UNPACK_SUCCESS;
 }
 
+unsigned SFtp::PacketLimit() const
+{
+   // size_read is at most MAX_SIZE_SETTING
+   const unsigned asked=unsigned(size_read)+PACKET_OVERHEAD;
+   return asked>MIN_PACKET_LIMIT ? asked : unsigned(MIN_PACKET_LIMIT);
+}
+
 SFtp::unpack_status_t SFtp::UnpackPacket(Buffer *b,SFtp::Packet **p)
 {
    Packet *&pp=*p;
    pp=0;
+
+   if(b->Size()>=4 && b->UnpackUINT32BE(0)>PacketLimit())
+   {
+      LogError(0,"packet of %u bytes is too long",b->UnpackUINT32BE(0));
+      return UNPACK_WRONG_FORMAT;
+   }
 
    Packet probe;
    unpack_status_t res=probe.Unpack(b);
@@ -740,6 +758,11 @@ int SFtp::HandlePty()
    int s;
    pty_recv_buf->Get(&b,&s);
    const char *eol=(const char*)memchr(b,'\n',s);
+   if(LineTooLong(b,s,eol))
+   {
+      RefuseLongLine();
+      return MOVED;
+   }
    if(!eol)
    {
       if(pty_recv_buf->Eof())
@@ -755,9 +778,7 @@ int SFtp::HandlePty()
    }
    m=MOVED;
    s=eol-b+1;
-   char *line=string_alloca(s);
-   memcpy(line,b,s-1);
-   line[s-1]=0;
+   xstring &line=xstring::get_tmp(b,s-1);
    pty_recv_buf->Skip(s);
 
    LogRecv(4,line);
@@ -808,7 +829,13 @@ void SFtp::HandleExpect(Expect *e)
 	 const NameAttrs *a=r->GetNameAttrs(0);
 	 if(a && !home_auto)
 	 {
-	    home_auto.set(utf8_to_lc(a->name));
+	    const char *path=utf8_to_lc(a->name);
+	    if(strlen(path)>FileInfo::MAX_NAME_LENGTH)
+	    {
+	       LogError(0,"the home directory of the server is too long, it is not used");
+	       break;
+	    }
+	    home_auto.set(path);
 	    LogNote(9,"home set to %s",home_auto.get());
 	    PropagateHomeAuto();
 	    if(!home)
@@ -871,14 +898,23 @@ void SFtp::HandleExpect(Expect *e)
    case Expect::DATA:
       if(max_packets_in_flight_slow_start<max_packets_in_flight)
 	 max_packets_in_flight_slow_start++;
-      if(reply->TypeIs(SSH_FXP_DATA))
+      // DATA answers only READ and NAME only READDIR
+      if(reply->TypeIs(SSH_FXP_DATA) && e->request->TypeIs(SSH_FXP_READ))
       {
 	 const Request_READ *r=e->request.Cast<Request_READ>();
 	 Reply_DATA *d=(Reply_DATA*)reply;
+	 const char *b; int s;
+	 d->GetData(&b,&s);
+	 if(unsigned(s)>r->len)
+	 {
+	    // more than asked for would not fit where the next data goes
+	    LogError(0,"%d bytes of data where %u were asked for",s,r->len);
+	    Disconnect();
+	    SetError(FATAL,_("invalid server response format"));
+	    break;
+	 }
 	 if(r->pos==pos+file_buf->Size())
 	 {
-	    const char *b; int s;
-	    d->GetData(&b,&s);
 	    LogNote(9,"data packet: pos=%lld, size=%d",(long long)r->pos,s);
 	    file_buf->Put(b,s);
 	    if(d->Eof() || eof)
@@ -907,13 +943,22 @@ void SFtp::HandleExpect(Expect *e)
 	    return;
 	 }
       }
-      else if(reply->TypeIs(SSH_FXP_NAME))
+      else if(reply->TypeIs(SSH_FXP_NAME) && e->request->TypeIs(SSH_FXP_READDIR))
       {
 	 Reply_NAME *r=(Reply_NAME*)reply;
 	 LogNote(9,"file name count=%d",r->GetCount());
 	 for(int i=0; i<r->GetCount(); i++)
 	 {
 	    const NameAttrs *a=r->GetNameAttrs(i);
+	    if(strlen(utf8_to_lc(a->name))>FileInfo::MAX_NAME_LENGTH)
+	    {
+	       // later code copies names onto the stack
+	       LogError(0,"a name of the listing is too long, it is left out");
+	       if(!file_set)
+		  file_set=new FileSet;
+	       file_set->SetRejectedLines();
+	       continue;
+	    }
 	    FileInfo *info=MakeFileInfo(a);
 	    if(mode==LIST)
 	    {
@@ -1001,7 +1046,7 @@ void SFtp::HandleExpect(Expect *e)
       if(reply->TypeIs(SSH_FXP_NAME)) {
 	 Reply_NAME *r=(Reply_NAME*)reply;
 	 const NameAttrs *a=r->GetNameAttrs(0);
-	 if(!a)
+	 if(!a || a->name.length()>FileInfo::MAX_NAME_LENGTH)
 	    break;
 	 LogNote(9,"file info: symlink=%s",a->name.get());
 	 if(mode==ARRAY_INFO)
@@ -1282,7 +1327,7 @@ int SFtp::Buffered()
 {
    if(file_buf==0)
       return 0;
-   off_t b=file_buf->Size()+send_buf->Size()*size_write/(size_write+20);
+   off_t b=file_buf->Size()+off_t(send_buf->Size())*size_write/(size_write+20);
    if(b<0)
       b=0;
    else if(b>real_pos)
@@ -1405,6 +1450,10 @@ void SFtp::Reconfig(const char *name)
       size_read=16;
    if(size_write<16)
       size_write=16;
+   if(size_read>MAX_SIZE_SETTING)
+      size_read=MAX_SIZE_SETTING;
+   if(size_write>MAX_SIZE_SETTING)
+      size_write=MAX_SIZE_SETTING;
    use_full_path=QueryBool("use-full-path",c);
    skip_fsetstat=QueryBool("skip-fsetstat",c);
    if(!xstrcmp(name,"sftp:charset") && protocol_version && protocol_version<4)
@@ -1528,7 +1577,8 @@ void SFtp::SetError(int code,const Packet *reply)
 {
    if(!reply->TypeIs(SSH_FXP_STATUS))
    {
-      SetError(code);
+      // FileAccess::SetError() needs a text for NO_FILE
+      SetError(code,_("invalid server response format"));
       return;
    }
    Reply_STATUS *status=(Reply_STATUS*)reply;
@@ -1640,7 +1690,14 @@ SFtp::unpack_status_t SFtp::FileAttrs::Unpack(const Buffer *b,int *offset,int li
    if(protocol_version>=4)
       UNPACK8(type);
    if(flags & SSH_FILEXFER_ATTR_SIZE)
+   {
       UNPACK64(size);
+      if(size<0)   // no size: the negative values mean something else here
+      {
+	 size=NO_SIZE;
+	 flags&=~SSH_FILEXFER_ATTR_SIZE;
+      }
+   }
    if(protocol_version<=3 && (flags & SSH_FILEXFER_ATTR_UIDGID))
    {
       UNPACK32(uid);
@@ -1707,6 +1764,12 @@ SFtp::unpack_status_t SFtp::FileAttrs::Unpack(const Buffer *b,int *offset,int li
    if(protocol_version>=4 && (flags & SSH_FILEXFER_ATTR_ACL))
    {
       UNPACK32(ace_count);
+      // the smallest entry: three numbers and the length of an empty string
+      if(ace_count>unsigned(limit-*offset)/16)
+      {
+	 ace_count=0;
+	 return UNPACK_WRONG_FORMAT;
+      }
       ace=new FileACE[ace_count];
       for(unsigned i=0; i<ace_count; i++)
       {
@@ -1740,6 +1803,12 @@ SFtp::unpack_status_t SFtp::FileAttrs::Unpack(const Buffer *b,int *offset,int li
    if(flags & SSH_FILEXFER_ATTR_EXTENDED)
    {
       UNPACK32(extended_count);
+      // the smallest entry: two empty strings
+      if(extended_count>unsigned(limit-*offset)/8)
+      {
+	 extended_count=0;
+	 return UNPACK_WRONG_FORMAT;
+      }
       extended_attrs=new ExtFileAttr[extended_count];
       for(unsigned i=0; i<extended_count; i++)
       {

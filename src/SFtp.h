@@ -243,6 +243,15 @@ private:
    const char *SkipHome(const char *path);
    const char *WirePath(const char *path);
 
+   // The longest packet taken from a server. The protocol sets no limit;
+   // OpenSSH sends at most 256 KiB, a data packet holds what size-read asked
+   // for, and no setting reaches MAX_PACKET_LENGTH.
+   enum {
+      MIN_PACKET_LIMIT=0x1000000,     // 16 MiB
+      MAX_PACKET_LENGTH=0x40000000,   // 1 GiB
+      PACKET_OVERHEAD=0x10000,        // beside the data asked for
+      MAX_SIZE_SETTING=MAX_PACKET_LENGTH-PACKET_OVERHEAD
+   };
 public:
    enum unpack_status_t
    {
@@ -296,6 +305,7 @@ public:
       static void PackString(Buffer *b,const char *str,int len=-1);
    };
 private:
+   unsigned PacketLimit() const;
    unpack_status_t UnpackPacket(Buffer *,Packet **);
    class PacketUINT32 : public Packet
    {
@@ -309,6 +319,8 @@ private:
 	    res=Packet::Unpack(b);
 	    if(res!=UNPACK_SUCCESS)
 	       return res;
+	    if(length+4-unpacked<4)   // the number is not in this packet
+	       return UNPACK_WRONG_FORMAT;
 	    data=b->UnpackUINT32BE(unpacked);
 	    unpacked+=4;
 	    return UNPACK_SUCCESS;

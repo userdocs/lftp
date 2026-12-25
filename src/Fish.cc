@@ -1172,9 +1172,15 @@ int Fish::HandleReplies()
    if(recv_buf==0)
       return m;
    if(state==FILE_RECV) {
-      const char *err=pty_recv_buf->Get();
-      if(err && err[0]) {
-	 const char *eol=strchr(err,'\n');
+      const char *err;
+      int err_len;
+      pty_recv_buf->Get(&err,&err_len);
+      if(err && err_len>0) {
+	 const char *eol=(const char*)memchr(err,'\n',err_len);
+	 if(LineTooLong(err,err_len,eol)) {
+	    RefuseLongLine();
+	    return MOVED;
+	 }
 	 if(eol) {
 	    xstring &e=xstring::get_tmp(err,eol-err);
 	    LogError(0,"%s",e.get());
@@ -1212,6 +1218,11 @@ int Fish::HandleReplies()
    {
       recv_buf->Get(&b,&s);
       eol=(const char*)memchr(b,'\n',s);
+      if(LineTooLong(b,s,eol))
+      {
+	 RefuseLongLine();
+	 return MOVED;
+      }
    }
    // What ssh says goes with the reply too. It is local text, not in fish:charset.
    bool from_ssh=false;
@@ -1219,7 +1230,14 @@ int Fish::HandleReplies()
    {
       pty_recv_buf->Get(&b,&s);
       if(b && s>0)
+      {
 	 eol=(const char*)memchr(b,'\n',s);
+	 if(LineTooLong(b,s,eol))
+	 {
+	    RefuseLongLine();
+	    return MOVED;
+	 }
+      }
       from_ssh=(eol!=0);
    }
    if(!eol)

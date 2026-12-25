@@ -3,7 +3,7 @@
 # test runs in this directory of the build tree, because the scripts start
 # ../src/lftp. Each program is built from <name>.cc.
 set(lftp_test_programs ftp-mlsd ftp-list http-get ftp-cls-l proto-line-breaks mirror-http
-  ftp-mirror-links ftp-list-marks url-round-trip upload-resume)
+  ftp-mirror-links ftp-list-marks url-round-trip upload-resume hostile-replies)
 set(lftp_test_api_programs api-policy api-settings api-bookmarks-cache api-sessions api-c-abi api-fs-local api-fs-remote api-jobs)
 set(lftp_test_scripts module1 lftp-https-get lftp-queue-kill lftp-url-names lftp-line-breaks
   lftp-mirror-script lftp-mirror-links lftp-listing-guards)
@@ -24,6 +24,10 @@ foreach(test IN LISTS lftp_test_programs_built)
   add_executable(${test} ${test}.cc)
   target_link_libraries(${test} PRIVATE lftp_config lftp_syslibs
     ${lftp_test_libs})
+  if(test STREQUAL "hostile-replies")
+    target_compile_options(${test} PRIVATE
+      -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow)
+  endif()
   if(test MATCHES "^api-")
     target_compile_options(${test} PRIVATE
       -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow)

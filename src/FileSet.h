@@ -96,6 +96,10 @@ public:
    // of an empty file): the name exists. Only the API looks at it.
    bool answered;
 
+   // The longest name (or link target) that a server's listing may give: later
+   // code copies names onto the stack.
+   static const size_t MAX_NAME_LENGTH=0x10000;
+
    void Init();
    FileInfo() { Init(); }
    FileInfo(const FileInfo &fi);
@@ -203,7 +207,8 @@ public:
 
    void	 Add(FileInfo *);
    // Add() for a line of a listing, see FileInfo::ambiguous. A special entry
-   // goes to AddSpecial().
+   // goes to AddSpecial(). One with a name over FileInfo::MAX_NAME_LENGTH is not
+   // added, and the set says that it has rejected lines.
    void	 AddListed(FileInfo *);
    void	 AddSpecial(FileInfo *);
    // Null when there is none. Copies, merges, PrependPath, ExcludeCompound and

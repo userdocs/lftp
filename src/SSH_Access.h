@@ -39,6 +39,15 @@ protected:
    xstring last_ssh_message;
    time_t last_ssh_message_time;
 
+   // The most that one line of the server or of ssh may hold. A longer one is
+   // not waited for: it would be buffered without end.
+   enum { MAX_LINE_LENGTH=0x10000 };
+   // Looks at what has arrived of a line: `eol` is its end, null when there is
+   // none yet.
+   static bool LineTooLong(const char *b,int size,const char *eol)
+      { return (eol ? eol-b : size) > MAX_LINE_LENGTH; }
+   void RefuseLongLine();
+
    void MoveConnectionHere(SSH_Access *o);
    void DisconnectLL();
 
