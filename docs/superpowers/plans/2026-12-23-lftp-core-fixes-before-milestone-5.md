@@ -103,3 +103,7 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 ### Task 15: `mirror --flat`
 
 - [x] `-R --flat` does not write through a target link; `--only-missing --Remove-source-files` never removes a file which the target does not hold.
+
+### Task 16: A directory over HTTP (WebDAV)
+
+- [x] It is deleted only when the server has just said that it is empty; `rmdir`, `rm -r` and `mirror --Move` keep one that still has something in it, with an error.
