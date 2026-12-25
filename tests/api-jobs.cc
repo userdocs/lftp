@@ -1454,8 +1454,11 @@ static void test_param_bytes_and_cap()
    xstring dir;
    dir.set("/");
    dir.append_padding(static_cast<int>(cap) - 3000, 'a');   // one allocation
-   ApiSessionInfo info;
-   CHECK(f.sessions.ChangeRemoteDir(sid, dir, false, &info).ok());
+   // No session call takes a path that long. The directory is set on the object,
+   // as if a server had named it.
+   FileAccess *fa = 0;
+   CHECK(f.sessions.BorrowSessionFileAccess(sid, &fa).ok());
+   fa->SetCwd(FileAccess::Path(dir));
    xstring operand;
    append_times(operand, "b", 500);   // long enough for a label of the full length
    const char *one[] = { operand.get() };

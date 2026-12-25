@@ -36,6 +36,47 @@ namespace lftp_api {
 
 namespace {
 
+// The first work done on a string that a client passes to a session or slot call.
+ApiStatus check_length(const char *text, const char *field)
+{
+   if(text && strlen(text) > SessionSlotService::kMaxTextBytes)
+      return api_bad_arg("text is longer than 4096 bytes", field);
+   return ApiStatus::Ok();
+}
+
+// sftp and fish put the user name on the command line of ssh, and "%r" in an
+// ssh_config can carry it into a shell command. So only names that neither reads
+// as anything else are taken. user is NULL when there is none.
+ApiStatus check_user_name(const char *proto, const char *user)
+{
+   if(!user || (strcmp(proto, "sftp") != 0 && strcmp(proto, "fish") != 0))
+      return ApiStatus::Ok();
+   bool ok = *user && *user != '-';
+   for(const char *p = user; ok && *p; p++) {
+      ok = static_cast<unsigned char>(*p) >= 0x80 || api_is_alpha_char(*p) || api_is_digit_char(*p)
+           || strchr("._@+-", *p);
+   }
+   if(ok)
+      return ApiStatus::Ok();
+   return api_bad_arg("a user name for sftp or fish may hold only letters, digits, '.', '_', '@', '+', '-' "
+                      "and non-ASCII characters, and may not start with '-'", "user");
+}
+
+// The port that a URL of this protocol stands for when it names none: the
+// *_DEFAULT_PORT of ftpclass.cc and Http.cc (hftp asks its proxy for an ftp://
+// URL). NULL for sftp and fish, where the configuration of ssh decides.
+const char *default_port(const char *scheme)
+{
+   static const struct { const char *scheme, *port; } ports[] = {
+      {"ftp", "21"}, {"hftp", "21"}, {"ftps", "990"}, {"http", "80"}, {"https", "443"},
+   };
+   for(size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+      if(!strcmp(scheme, ports[i].scheme))
+         return ports[i].port;
+   }
+   return 0;
+}
+
 bool all_digits(const char *s)
 {
    if(!*s)
@@ -285,6 +326,11 @@ SessionSlotService::~SessionSlotService()
 SessionSlotService::SessionEntry *SessionSlotService::FindEntry(const char *session_id, int *index_out,
                                                                 ApiStatus *error_out) const
 {
+   ApiStatus length = check_length(session_id, "session_id");
+   if(!length.ok()) {
+      *error_out = length;
+      return 0;
+   }
    if(!session_id || !*session_id) {
       *error_out = api_bad_arg("session id is required", "session_id");
       return 0;
@@ -369,6 +415,17 @@ ApiStatus SessionSlotService::ConfineLocalDir(const char *path, const char *base
 ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const char *initial_local_cwd,
                                             OpenTarget &t) const
 {
+   // 0. the length of every text input
+   const struct { const char *text, *field; } inputs[] = {
+      {p.url_or_host.get(), "url_or_host"}, {p.proto.get(), "proto"},       {p.port.get(), "port"},
+      {p.user.get(), "user"},               {p.password.get(), "password"}, {p.slot_name.get(), "slot_name"},
+   };
+   for(size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+      ApiStatus length = check_length(inputs[i].text, inputs[i].field);
+      if(!length.ok())
+         return length;
+   }
+
    // 1. control characters, raw and percent-encoded, in every text input
    if(!api_text_is_safe(p.url_or_host.get(), true))
       return api_unsafe_text("url_or_host");
@@ -505,6 +562,7 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
    const char *url_user = api_has(u.user) ? u.user.get() : 0;
    const char *user = api_has(p.user) ? p.user.get() : url_user;
    bool has_pass = false;
+   bool saved_pass = false;   // the password is the one a bookmark holds
    const char *pass = 0;
    if(p.has_password) {
       has_pass = true;
@@ -512,6 +570,7 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
    } else if(u.pass.get() && (!api_has(p.user) || (url_user && !strcmp(p.user.get(), url_user)))) {
       has_pass = true;
       pass = u.pass.get();
+      saved_pass = (bookmark_url.get() != 0);
    }
 
    if(p.anonymous) {
@@ -524,8 +583,17 @@ ApiStatus SessionSlotService::ResolveTarget(const ApiSessionOpenParams &p, const
       if(!user && has_pass)
          return api_bad_arg("a password requires a user name", "user");
    }
-   if(user && user[0] == '-' && (!strcmp(scheme.get(), "sftp") || !strcmp(scheme.get(), "fish")))
-      return api_bad_arg("user name must not start with '-'", "user");
+   st = check_user_name(scheme.get(), user);
+   if(!st.ok())
+      return st;
+   // A saved login stays with the port it was saved for. The error names neither
+   // that port nor the password.
+   if(saved_pass && api_has(p.port)) {
+      const char *own = api_has(u.port) ? u.port.get() : default_port(scheme.get());
+      xstring_c own_port;
+      if(!own || !normalize_port(own, own_port).ok() || strcmp(own_port.get(), t.port.get()) != 0)
+         return api_bad_arg("a bookmark's login can only be used with its own port", "port");
+   }
 
    if(user)
       t.user.set(user);
@@ -584,8 +652,18 @@ ApiStatus SessionSlotService::BuildAccess(const OpenTarget &t, FileAccess **out_
    return ApiStatus::Ok();
 }
 
+ApiStatus SessionSlotService::CheckSessionLimit() const
+{
+   if(sessions.count() >= kMaxSessions)
+      return ApiStatus::Error(LFTP_API_ERR_RATE_LIMITED, "too many sessions: close one first");
+   return ApiStatus::Ok();
+}
+
 ApiStatus SessionSlotService::OpenSession(const ApiSessionOpenParams &params, ApiSessionInfo *out)
 {
+   ApiStatus room = CheckSessionLimit();
+   if(!room.ok())
+      return room;
    xstring_c initial;
    InitialLocalCwd(initial);
 
@@ -654,6 +732,9 @@ ApiStatus SessionSlotService::SetLocalDir(const char *session_id, const char *lo
    SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
+   ApiStatus length = check_length(local_path, "local_path");
+   if(!length.ok())
+      return length;
    xstring_c canonical;
    ApiStatus st = ConfineLocalDir(local_path, e->local_cwd.get(), &canonical);
    if(!st.ok())
@@ -797,6 +878,11 @@ ApiStatus SessionSlotService::LoginSession(const char *session_id, const char *u
    SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
+   ApiStatus length = check_length(user, "user");
+   if(length.ok())
+      length = check_length(password, "password");
+   if(!length.ok())
+      return length;
    if(!api_has(user))
       return api_bad_arg("user name is required; use the anonymous login for none", "user");
    if(!password)
@@ -810,8 +896,9 @@ ApiStatus SessionSlotService::LoginSession(const char *session_id, const char *u
    // Login() and Connect() reset the cwd to "~", which would leave the confined directory
    if(is_local_access(fa))
       return api_bad_arg("file sessions have no login", "session_id");
-   if(user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
-      return api_bad_arg("user name must not start with '-'", "user");
+   ApiStatus name = check_user_name(fa->GetProto(), user);
+   if(!name.ok())
+      return name;
    ApiStatus busy = CheckIdle(e);
    if(!busy.ok())
       return busy;
@@ -849,6 +936,9 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
    SessionEntry *e = FindEntry(session_id, 0, &err);
    if(!e)
       return err;
+   ApiStatus length = check_length(remote_path, "remote_path");
+   if(!length.ok())
+      return length;
    if(!api_has(remote_path))
       return api_bad_arg("remote path is empty", "remote_path");
    if(!api_text_is_safe(remote_path, true))
@@ -897,6 +987,9 @@ ApiStatus SessionSlotService::ChangeRemoteDir(const char *session_id, const char
 
 ApiStatus SessionSlotService::DisconnectIdleSession(const char *session_id, bool all_sessions)
 {
+   ApiStatus length = check_length(session_id, "session_id");   // also where it is not used
+   if(!length.ok())
+      return length;
    if(all_sessions) {
       for(int i = 0; i < sessions.count(); i++) {
          SessionEntry *e = sessions[i].get_non_const();
@@ -1142,8 +1235,9 @@ ApiStatus SessionSlotService::CheckForeignAccess(const FileAccess *fa, xstring_c
    const char *user = fa->GetUser();
    if(!api_text_is_safe(user, false))
       return api_unsafe_text("user");
-   if(api_has(user) && user[0] == '-' && (!strcmp(fa->GetProto(), "sftp") || !strcmp(fa->GetProto(), "fish")))
-      return api_bad_arg("user name must not start with '-'", "user");
+   st = check_user_name(fa->GetProto(), user);
+   if(!st.ok())
+      return st;
    if(!api_text_is_safe(fa->GetPassword(), false))
       return api_unsafe_text("password");
    if(api_has(fa->GetPort())) {
@@ -1255,6 +1349,9 @@ ApiStatus SessionSlotService::SetSlotUrl(const char *slot_name, const char *url,
    ApiStatus st = check_slot_name(slot_name);
    if(!st.ok())
       return st;
+   st = check_length(url, "url");
+   if(!st.ok())
+      return st;
    ApiSessionOpenParams params;
    params.url_or_host.set(api_nz(url));
    OpenTarget target;
@@ -1280,6 +1377,9 @@ ApiStatus SessionSlotService::SetSlotUrl(const char *slot_name, const char *url,
 ApiStatus SessionSlotService::OpenSessionFromSlot(const char *slot_name, ApiSessionInfo *out)
 {
    ApiStatus st = check_slot_name(slot_name);
+   if(!st.ok())
+      return st;
+   st = CheckSessionLimit();
    if(!st.ok())
       return st;
    const FileAccess *stored = ConnectionSlot::FindSession(slot_name);
@@ -1334,6 +1434,9 @@ ApiStatus SessionSlotService::AdoptCachedSession(int pool_index, ApiSessionInfo 
 {
    if(pool_index < 0 || pool_index >= SessionPool::PoolCapacity())
       return api_bad_arg("pool index is out of range", "pool_index");
+   ApiStatus room = CheckSessionLimit();
+   if(!room.ok())
+      return room;
    const FileAccess *pooled = SessionPool::PeekSession(pool_index);
    if(!pooled)
       return ApiStatus::Error(LFTP_API_ERR_NOT_FOUND, "no cached session at this index", "pool_index");

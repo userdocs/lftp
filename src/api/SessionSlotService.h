@@ -92,6 +92,12 @@ struct ApiCachedSessionEntry {
 
 class SessionSlotService {
 public:
+   // Sessions of one service (that is: of one context), those in state ERROR
+   // included. An operation's copy of a session is not one.
+   static const int kMaxSessions = 64;
+   // The longest string that a session or slot call takes from a client.
+   static const size_t kMaxTextBytes = 4096;
+
    // Told before a session's user or password changes by a login, while
    // RedactForSession() still looks for the old password: what holds text of the
    // session and masks it later has to do that now.
@@ -134,6 +140,9 @@ private:
    SessionEntry *FindEntry(const char *session_id, int *index_out, ApiStatus *error_out) const;
    void FillInfo(const SessionEntry *e, ApiSessionInfo *out) const;
    void InitialLocalCwd(xstring_c &out) const;
+   // RATE_LIMITED when there is no room for another session. Asked before
+   // anything is built, connected or taken out of the connection cache.
+   ApiStatus CheckSessionLimit() const;
 
    // Validated open pipeline shared by every way of creating a FileAccess
    // (OpenSession today; bookmark URLs and slot URLs reuse it). Every policy

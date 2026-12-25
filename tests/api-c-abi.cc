@@ -4452,6 +4452,50 @@ static void test_m4_event_failed_job()
    assert(rmdir(made) == 0 && rmdir(root) == 0);
 }
 
+// What a C caller sees of the session rules: a bookmark's login and its port, the
+// length of strings and the limit on sessions.
+static void test_session_limits_c_abi()
+{
+   lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+   assert(ctx != 0);
+   assert(lftp_api_settings_set(ctx, "bmk:auto-sync", 0, "no") == LFTP_API_OK);
+   assert(lftp_api_bookmark_set(ctx, "c-abi-port", "ftp://alice:s3cr3t@127.0.0.1:2121/", 1) == LFTP_API_OK);
+
+   lftp_api_session_open_params_t p;
+   lftp_api_session_info_t *info = 0;
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "c-abi-port";
+   p.port = "2122";
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+   assert(!strcmp(lftp_api_last_error_message(ctx), "a bookmark's login can only be used with its own port"));
+   assert(lftp_api_bookmark_delete(ctx, "c-abi-port") == LFTP_API_OK);
+
+   char longer[4098];
+   memset(longer, 'a', 4097);
+   longer[4097] = 0;
+   assert(lftp_api_session_get(ctx, longer, &info) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(info == 0);
+   assert(lftp_api_session_close(ctx, longer, 1) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_slot_delete(ctx, longer) == LFTP_API_ERR_INVALID_ARGUMENT);
+   lftp_api_slot_entry_t *entry = 0;
+   assert(lftp_api_slot_set_url(ctx, "c-abi-long", longer, &entry) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(entry == 0);
+
+   memset(&p, 0, sizeof(p));
+   p.url_or_host = "127.0.0.1";
+   p.proto = "ftp";
+   for(int i = 0; i < 64; i++) {
+      assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_OK);
+      lftp_api_session_info_free(info);
+      info = 0;
+   }
+   assert(lftp_api_session_open(ctx, &p, &info) == LFTP_API_ERR_RATE_LIMITED);
+   assert(info == 0);
+   assert(strlen(lftp_api_last_error_message(ctx)) > 0);
+   lftp_api_ctx_destroy(ctx);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-c-abi";
@@ -4513,5 +4557,6 @@ int main(int argc, char **argv)
    test_m4_event_refusals();
    test_m4_event_life();
    test_m4_event_failed_job();
+   test_session_limits_c_abi();
    return 0;
 }

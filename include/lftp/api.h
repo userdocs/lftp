@@ -197,6 +197,19 @@ lftp_api_err_t lftp_api_settings_apply_batch(
  * A NULL password means "not supplied" (a user without a password is
  * refused: ~/.netrc and other sessions' passwords are never consulted);
  * "" is an explicit blank password.
+ *
+ * Limits: a context holds at most 64 sessions, those in state ERROR included
+ * (the copy an operation works on is not one). With 64,
+ * lftp_api_session_open(), lftp_api_slot_open_session() and
+ * lftp_api_scache_adopt() return LFTP_API_ERR_RATE_LIMITED and change nothing;
+ * lftp_api_session_close() makes room. A string given to a session or slot call
+ * may have at most 4096 bytes (a slot name at most 64), else
+ * LFTP_API_ERR_INVALID_ARGUMENT. A path that becomes longer only by joining it
+ * to the session's directory is not refused for that.
+ *
+ * The user name of an sftp or fish session may hold only ASCII letters and
+ * digits, ".", "_", "@", "+", "-" and bytes above 0x7f, and does not start
+ * with "-".
  */
 
 /* Protocol allowlist. Startup configuration only: LFTP_API_ERR_POLICY_DENIED
@@ -257,6 +270,20 @@ typedef struct lftp_api_scache_entry {
    int is_connected;
 } lftp_api_scache_entry_t;
 
+/* WARNING: sftp and fish sessions run ssh with the keys, the agent and the
+ * configuration of the user who runs the program. A client that may open such
+ * sessions can reach whatever those keys open, without knowing a password. A
+ * program whose clients must not do that switches the two protocols off before
+ * the policy is sealed: lftp_api_policy_clear_allowed_protocols(), then
+ * lftp_api_policy_add_allowed_protocol() for each protocol that it wants.
+ *
+ * url_or_host may be the name of a bookmark (it is not looked up when proto or
+ * no_bookmark is given). A password that the bookmark holds is used with the
+ * bookmark's own port only: a port that names another one is
+ * LFTP_API_ERR_INVALID_ARGUMENT, unless the call brings its own password. A
+ * bookmark without a port stands for the protocol's default (ftp and hftp 21,
+ * ftps 990, http 80, https 443). For sftp and fish the configuration of ssh
+ * decides that port, so none may be given then. */
 lftp_api_err_t lftp_api_session_open(
    lftp_api_ctx_t *ctx, const lftp_api_session_open_params_t *params,
    lftp_api_session_info_t **out_info);

@@ -2739,6 +2739,504 @@ static void test_redact_for_session()
    assert(bad == 0);
 }
 
+// ---------------------------------------------------------------------------
+// A bookmark's login and its port, the limit on sessions, ssh user names and
+// the length of strings
+// ---------------------------------------------------------------------------
+
+static void live_ftp_settings()
+{
+   (void)ResMgr::Set("net:max-retries", 0, "1");
+   (void)ResMgr::Set("net:timeout", 0, "20");
+   (void)ResMgr::Set("ftp:ssl-allow", 0, "no");
+   (void)ResMgr::Set("ftp:use-feat", 0, "no");
+}
+
+// Opens the bookmark (or host) `name`; a NULL port, user or password is not given.
+static ApiStatus open_saved(SessionSlotService &svc, const char *name, const char *port, const char *user = 0,
+                            const char *pass = 0, bool verify = false, ApiSessionInfo *out = 0)
+{
+   ApiSessionOpenParams p;
+   p.url_or_host.set(name);
+   p.port.set(port);
+   p.user.set(user);
+   if(pass) {
+      p.password.set(pass);
+      p.has_password = true;
+   }
+   p.verify = verify;
+   return svc.OpenSession(p, out);
+}
+
+static void expect_port_refusal(const ApiStatus &st)
+{
+   if(st.code != LFTP_API_ERR_INVALID_ARGUMENT)
+      (void)fprintf(stderr, "expected a refused port, got %d \"%s\"\n", static_cast<int>(st.code), S(st.message));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK_EQ(S(st.field), "port");
+   CHECK_EQ(S(st.message), "a bookmark's login can only be used with its own port");
+}
+
+static const char *slot_password(const char *slot)
+{
+   const FileAccess *fa = ConnectionSlot::FindSession(slot);
+   assert(fa != 0);
+   return fa->GetPassword() ? fa->GetPassword() : "";
+}
+
+static void test_saved_password_stays()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+   live_ftp_settings();
+
+   MockFtpServer home;    // the port of the bookmark
+   MockFtpServer other;   // another port of the same host
+   xstring url, home_port, other_port;
+   home_port.setf("%d", home.Port());
+   other_port.setf("%d", other.Port());
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d", home.Port());
+   assert(bm.SetBookmark("saved-login", url, true).ok());
+
+   // another port: refused before anything is connected, whether or not the
+   // call repeats the bookmark's user
+   ApiSessionInfo info;
+   ApiStatus st = open_saved(svc, "saved-login", other_port, 0, 0, true, &info);
+   pump_n(other, svc, 200);
+   expect_port_refusal(st);
+   assert(!status_contains(st, "goodpass") && !status_contains(st, "alice") && !status_contains(st, home_port));
+   expect_port_refusal(open_saved(svc, "saved-login", other_port, "alice", 0, true));
+   pump_n(other, svc, 200);
+   assert(other.accepted == 0);
+   assert(info.session_id.get() == 0);
+   assert(session_count(svc) == 0);
+
+   // the port of the bookmark written out is the same port
+   assert(open_saved(svc, "saved-login", home_port, 0, 0, true, &info).ok());
+   wait_state(home, svc, info.session_id, LFTP_API_SESSION_READY, &info);
+   assert(info.has_password);
+   assert(home.Saw("PASS goodpass"));
+   assert(svc.CloseSession(info.session_id, true).ok());
+
+   // the call's own password may go to any port, with its user or the bookmark's
+   assert(open_saved(svc, "saved-login", other_port, "bob", "bobpass", true, &info).ok());
+   wait_state(other, svc, info.session_id, LFTP_API_SESSION_READY, &info);
+   assert(other.Saw("PASS bobpass"));
+   // and a later login brings its own as well
+   assert(login_user(svc, info.session_id, "carol", "p%0aw", false, &info).ok());
+   assert(svc.AnonymousLoginSession(info.session_id, false, &info).ok());
+   assert(!info.has_password);
+   assert(svc.CloseSession(info.session_id, true).ok());
+   assert(open_saved(svc, "saved-login", other_port, 0, "typed-here", false, &info).ok());
+   CHECK_EQ(S(info.user), "alice");
+   assert(svc.CloseSession(info.session_id, true).ok());
+
+   // anonymous does not take a bookmark that has a user
+   {
+      ApiSessionOpenParams p;
+      p.url_or_host.set("saved-login");
+      p.port.set(other_port);
+      p.anonymous = true;
+      st = svc.OpenSession(p, 0);
+      assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+      CHECK_EQ(S(st.field), "anonymous");
+   }
+
+   // with proto or no_bookmark the text is a host name: no password is taken
+   for(int k = 0; k < 2; k++) {
+      ApiSessionOpenParams p;
+      p.url_or_host.set("saved-login");
+      p.port.set(other_port);
+      if(k == 0)
+         p.proto.set("ftp");
+      else
+         p.no_bookmark = true;
+      assert(svc.OpenSession(p, &info).ok());
+      CHECK_EQ(S(info.host), "saved-login");
+      CHECK_EQ(S(info.user), "");
+      assert(!info.has_password);
+      assert(svc.CloseSession(info.session_id, true).ok());
+   }
+   pump_n(other, svc, 50);
+   assert(!other.Saw("goodpass"));
+
+   // a slot takes no address: it keeps the port that the password was saved for
+   {
+      ApiSessionOpenParams p;
+      p.url_or_host.set("saved-login");
+      p.slot_name.set("saved-slot");
+      assert(svc.OpenSession(p, &info).ok());
+      assert(svc.CloseSession(info.session_id, true).ok());
+      assert(svc.OpenSessionFromSlot("saved-slot", &info).ok());
+      CHECK_EQ(S(info.port), home_port);
+      assert(info.has_password);
+      assert(svc.CloseSession(info.session_id, true).ok());
+
+      // a new location for the slot does not inherit the password
+      xstring new_url;
+      new_url.setf("ftp://127.0.0.1:%d/pub", other.Port());
+      ApiSlotEntry slot;
+      assert(svc.SetSlotUrl("saved-slot", new_url, &slot).ok());
+      CHECK_EQ(S(slot.port), other_port);
+      assert(!slot.has_password);
+      CHECK_EQ(slot_password("saved-slot"), "");
+      assert(svc.SetSlotUrl("saved-slot", "saved-login", &slot).ok());
+      CHECK_EQ(S(slot.port), home_port);
+      new_url.setf("ftp://alice@127.0.0.1:%d/pub", other.Port());
+      assert(svc.SetSlotUrl("saved-slot", new_url, 0).code == LFTP_API_ERR_INVALID_ARGUMENT);
+      assert(svc.GetSlot("saved-slot", &slot).ok());
+      CHECK_EQ(S(slot.port), home_port);
+   }
+
+   // a bookmark that names no port stands for the protocol's default port
+   static const struct { const char *proto, *port, *padded, *wrong; } defaults[] = {
+      {"ftp", "21", "021", "990"},     {"ftps", "990", "0990", "21"}, {"http", "80", "080", "443"},
+      {"https", "443", "0443", "80"},  {"hftp", "21", "021", "80"},
+   };
+   for(size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+      url.setf("%s://alice:goodpass@127.0.0.1/", defaults[i].proto);
+      assert(bm.SetBookmark("default-port", url, true).ok());
+      expect_port_refusal(open_saved(svc, "default-port", defaults[i].wrong));
+      expect_port_refusal(open_saved(svc, "default-port", "2121"));
+      const char *const same[] = { 0, defaults[i].port, defaults[i].padded };
+      for(int k = 0; k < 3; k++) {
+         st = open_saved(svc, "default-port", same[k], 0, 0, false, &info);
+         if(st.ok())
+            assert(svc.CloseSession(info.session_id, true).ok());
+         else
+            CHECK_EQ(S(st.field), "proto");   // https in a build without TLS
+      }
+   }
+   // a port written with a leading zero; a service name is no bookmark port here
+   assert(bm.SetBookmark("padded-port", "ftp://alice:goodpass@127.0.0.1:021/", true).ok());
+   assert(open_saved(svc, "padded-port", "21", 0, 0, false, &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+   expect_port_refusal(open_saved(svc, "padded-port", "990"));
+   lftp_bookmarks.Add("service-port", "ftp://alice:goodpass@127.0.0.1:ftp/");
+   assert(open_saved(svc, "service-port", "21").code == LFTP_API_ERR_INVALID_ARGUMENT);
+
+   // sftp and fish: ssh's configuration decides the port that a URL does not name
+   static const char *const ssh[] = {"sftp", "fish"};
+   for(size_t i = 0; i < 2; i++) {
+      url.setf("%s://alice:goodpass@127.0.0.1/", ssh[i]);
+      assert(bm.SetBookmark("ssh-port", url, true).ok());
+      expect_port_refusal(open_saved(svc, "ssh-port", "22"));
+      url.setf("%s://alice:goodpass@127.0.0.1:2222/", ssh[i]);
+      assert(bm.SetBookmark("ssh-port", url, true).ok());
+      expect_port_refusal(open_saved(svc, "ssh-port", "22"));
+      st = open_saved(svc, "ssh-port", "2222", 0, 0, false, &info);
+      if(st.ok())
+         assert(svc.CloseSession(info.session_id, true).ok());
+      else
+         CHECK_EQ(S(st.field), "proto");
+   }
+
+   // without a saved password there is nothing to keep
+   assert(bm.SetBookmark("no-login", "ftp://127.0.0.1/").ok());
+   assert(open_saved(svc, "no-login", "2121", 0, 0, false, &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+
+   static const char *const names[] = {"saved-login", "default-port", "padded-port", "ssh-port", "no-login"};
+   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+      assert(bm.DeleteBookmark(names[i]).ok());
+   lftp_bookmarks.Remove("service-port");
+   assert(session_count(svc) == 0);
+   ConnectionSlot::Cleanup();
+   SessionPool::CloseAllNonBlocking();
+}
+
+static void expect_too_many(const ApiStatus &st)
+{
+   if(st.code != LFTP_API_ERR_RATE_LIMITED)
+      (void)fprintf(stderr, "expected RATE_LIMITED, got %d \"%s\"\n", static_cast<int>(st.code), S(st.message));
+   assert(st.code == LFTP_API_ERR_RATE_LIMITED);
+}
+
+static void test_session_limit()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+   live_ftp_settings();
+   MockFtpServer srv;
+   xstring url;
+
+   // a session in state ERROR counts too
+   url.setf("ftp://alice:wrongpass@127.0.0.1:%d/", srv.Port());
+   ApiSessionInfo info;
+   open_verified(svc, url, &info);
+   xstring failed(info.session_id.get());
+   wait_state(srv, svc, failed, LFTP_API_SESSION_ERROR, 0);
+   assert(open_slot(svc, "ftp://127.0.0.1:2121", "limit-slot", &info).ok());
+   xstring second(info.session_id.get());
+   FileAccess *pooled = cli_access("ftp", "127.0.0.1", 0, 0);
+   const int idx = cli_pool(pooled);
+   assert(idx >= 0);
+   for(int i = 2; i < 64; i++)
+      assert(open_url(svc, "ftp://127.0.0.1:2121").ok());
+   assert(session_count(svc) == 64);
+
+   const int connections = srv.accepted;
+   url.setf("ftp://alice:goodpass@127.0.0.1:%d/", srv.Port());
+   ApiSessionInfo untouched;
+   ApiSessionOpenParams p;
+   p.url_or_host.set(url);
+   p.verify = true;
+   p.slot_name.set("limit-new");
+   expect_too_many(svc.OpenSession(p, &untouched));
+   expect_too_many(svc.OpenSessionFromSlot("limit-slot", &untouched));
+   expect_too_many(svc.AdoptCachedSession(idx, &untouched));
+   assert(untouched.session_id.get() == 0);
+   pump_n(srv, svc, 100);
+   assert(srv.accepted == connections);                  // nothing was connected
+   assert(ConnectionSlot::FindSession("limit-new") == 0);
+   assert(SessionPool::PeekSession(idx) == pooled);      // nor taken out of the pool
+   assert(session_count(svc) == 64);                     // nor was a failed one dropped
+   assert(svc.GetSession(failed, &info).ok() && info.state == LFTP_API_SESSION_ERROR);
+   // a clone for an operation is no session
+   {
+      FileAccess *clone = 0;
+      assert(svc.CloneForOperation(second, &clone).ok());
+      SMTaskRef<FileAccess> drop;
+      drop = clone;
+   }
+
+   // each way works again once a session is closed
+   assert(svc.CloseSession(failed, true).ok());
+   assert(open_url(svc, "ftp://127.0.0.1:2121", &info).ok());
+   expect_too_many(open_url(svc, "ftp://127.0.0.1:2121"));
+   assert(svc.CloseSession(info.session_id, true).ok());
+   assert(svc.OpenSessionFromSlot("limit-slot", &info).ok());
+   expect_too_many(svc.OpenSessionFromSlot("limit-slot", 0));
+   assert(svc.CloseSession(info.session_id, true).ok());
+   assert(svc.AdoptCachedSession(idx, &info).ok());
+   expect_too_many(svc.AdoptCachedSession(idx, 0));
+   assert(SessionPool::PeekSession(idx) == 0);
+   assert(session_count(svc) == 64);
+
+   ConnectionSlot::Cleanup();
+   SessionPool::CloseAllNonBlocking();
+}
+
+// Not allowed in the user name of an sftp or fish session.
+static const char *const bad_ssh_users[] = {
+   "-oProxyCommand=x", "a b",  "a;b",  "a$(b)", "a`b`", "a|b",  "a&b", "a'b",  "a\"b", "a\\b", "a%b",
+   "a:b",              "a/b",  "a!b",  "a(b",   "a<b",  "a>b",  "a=b", "a,b",  "~a",   "a#b",  "a*b",
+   "a?b",              "a{b}", "a[b]", "a^b",
+};
+
+static void expect_bad_user(const ApiStatus &st, const char *user)
+{
+   if(st.code != LFTP_API_ERR_INVALID_ARGUMENT)
+      (void)fprintf(stderr, "user \"%s\" was not refused: %d\n", user, static_cast<int>(st.code));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK_EQ(S(st.field), "user");
+}
+
+static void test_ssh_user_names_at_open()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   ConnectionSlot::Cleanup();
+
+   static const char *const good[] = {"bob", "Bob.Smith_1", "bob@example.com", "a+b-c", "j\xc3\xbcrgen", "9"};
+   static const char *const ssh[] = {"sftp://127.0.0.1", "fish://127.0.0.1"};
+   for(size_t k = 0; k < 2; k++) {
+      for(size_t i = 0; i < sizeof(bad_ssh_users) / sizeof(bad_ssh_users[0]); i++)
+         expect_bad_user(open_user(svc, ssh[k], bad_ssh_users[i], "pw"), bad_ssh_users[i]);
+      assert(session_count(svc) == 0);
+      for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+         ApiSessionInfo info;
+         const ApiStatus st = open_user(svc, ssh[k], good[i], "pw", &info);
+         if(st.ok()) {
+            CHECK_EQ(S(info.user), good[i]);
+            assert(svc.CloseSession(info.session_id, true).ok());
+         } else {
+            CHECK_EQ(S(st.field), "proto");
+         }
+      }
+   }
+   // from a URL, from a bookmark and for a slot: the decoded name counts
+   expect_bad_user(open_url(svc, "sftp://a%20b:pw@127.0.0.1/"), "a%20b in a url");
+   expect_bad_user(open_url(svc, "fish://a%3Bb:pw@127.0.0.1/"), "a%3Bb in a url");
+   lftp_bookmarks.Add("ssh-user", "sftp://a%20b:pw@127.0.0.1/");
+   expect_bad_user(open_saved(svc, "ssh-user", 0), "a%20b in a bookmark");
+   expect_bad_user(svc.SetSlotUrl("ssh-slot", "sftp://a%20b:pw@127.0.0.1/", 0), "a%20b for a slot");
+   expect_bad_user(svc.SetSlotUrl("ssh-slot", "ssh-user", 0), "a bookmark for a slot");
+   assert(ConnectionSlot::FindSession("ssh-slot") == 0);
+   lftp_bookmarks.Remove("ssh-user");
+   assert(session_count(svc) == 0);
+
+   // ftp gives the name to the server only
+   ApiSessionInfo info;
+   assert(open_user(svc, "ftp://127.0.0.1", "a b;$(c)", "pw", &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+}
+
+static void test_ssh_user_names_at_login()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   static const char *const ssh[] = {"sftp://127.0.0.1", "fish://127.0.0.1"};
+   for(size_t k = 0; k < 2; k++) {
+      ApiSessionInfo info;
+      if(!open_user(svc, ssh[k], "bob", "pw", &info).ok())
+         continue;   // this build has no such protocol
+      for(size_t i = 0; i < sizeof(bad_ssh_users) / sizeof(bad_ssh_users[0]); i++)
+         expect_bad_user(login_user(svc, info.session_id, bad_ssh_users[i], "pw"), bad_ssh_users[i]);
+      assert(svc.GetSession(info.session_id, &info).ok());
+      CHECK_EQ(S(info.user), "bob");
+      assert(login_user(svc, info.session_id, "j\xc3\xbcrgen@host+1", "pw").ok());
+      assert(svc.CloseSession(info.session_id, true).ok());
+   }
+}
+
+// A slot or cached connection that the command line made is held to the same names.
+static void test_ssh_user_names_of_foreign_entries()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   SessionPool::CloseAllNonBlocking();
+   ConnectionSlot::Cleanup();
+   static const char *const schemes[] = {"sftp", "fish"};
+   static const char *const users[] = {"a b", "a;b", "a$(b)", ""};
+   for(size_t k = 0; k < 2; k++) {
+      FileAccess *probe = FileAccess::New(schemes[k], "127.0.0.1", 0);
+      if(!probe)
+         continue;   // this build has no such protocol
+      SMTask::Delete(probe);
+      for(size_t i = 0; i < sizeof(users) / sizeof(users[0]); i++) {
+         cli_set_slot("cli-ssh-user", cli_access(schemes[k], "127.0.0.1", users[i], "pw"));
+         FileAccess *pooled = cli_access(schemes[k], "127.0.0.1", users[i], "poolpw");
+         const int idx = cli_pool(pooled);
+         assert(idx >= 0);
+         expect_bad_user(svc.OpenSessionFromSlot("cli-ssh-user", 0), users[i]);
+         expect_bad_user(svc.AdoptCachedSession(idx, 0), users[i]);
+         assert(SessionPool::PeekSession(idx) == pooled);
+         assert(session_count(svc) == 0);
+         SessionPool::CloseAllNonBlocking();
+         ConnectionSlot::Cleanup();
+      }
+   }
+}
+
+// `len` bytes: `start`, then 'a's.
+static const char *text_of(xstring &s, const char *start, size_t len)
+{
+   s.set(start);
+   while(s.length() < len)
+      s.append('a');
+   return s.get();
+}
+
+static void expect_too_long(const ApiStatus &st, const char *field)
+{
+   if(st.code != LFTP_API_ERR_INVALID_ARGUMENT || strcmp(S(st.field), field) != 0)
+      (void)fprintf(stderr, "a long %s was not refused: %d \"%s\"\n", field, static_cast<int>(st.code), S(st.message));
+   assert(st.code == LFTP_API_ERR_INVALID_ARGUMENT);
+   CHECK_EQ(S(st.field), field);
+}
+
+static void test_long_open_strings()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   ConnectionSlot::Cleanup();
+   xstring longer;
+   static const char *const fields[] = {"url_or_host", "proto", "port", "user", "password", "slot_name"};
+   for(size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+      const char *value = text_of(longer, "", 4097);
+      ApiSessionOpenParams p;
+      p.url_or_host.set(i == 0 ? value : "127.0.0.1");
+      p.proto.set(i == 1 ? value : "ftp");
+      p.port.set(i == 2 ? value : 0);
+      p.user.set(i == 3 ? value : "u");
+      p.password.set(i == 4 ? value : "pw");
+      p.has_password = true;
+      p.slot_name.set(i == 5 ? value : 0);
+      expect_too_long(svc.OpenSession(p, 0), fields[i]);
+   }
+   assert(session_count(svc) == 0);
+   // 4096 bytes are not too many
+   ApiSessionInfo info;
+   assert(open_user(svc, "ftp://127.0.0.1", text_of(longer, "u", 4096), "pw", &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+   assert(open_user(svc, "ftp://127.0.0.1", "u", text_of(longer, "p", 4096), &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+   assert(open_url(svc, text_of(longer, "ftp://127.0.0.1/", 4096), &info).ok());
+   assert(svc.CloseSession(info.session_id, true).ok());
+}
+
+static void test_long_session_strings()
+{
+   Sandbox sb;
+   ApiPolicy policy;
+   assert(policy.AddAllowedLocalDir(sb.root).ok());
+   policy.Seal();
+   BookmarkAliasCacheService bm(policy);
+   SessionSlotService svc(policy, bm);
+   ConnectionSlot::Cleanup();
+   ApiSessionInfo info;
+   assert(open_user(svc, "ftp://127.0.0.1", "u", "pw", &info).ok());
+   xstring id(info.session_id.get());
+   xstring longer;
+   text_of(longer, "s", 4097);
+
+   expect_too_long(svc.GetSession(longer, 0), "session_id");
+   expect_too_long(login_user(svc, longer, "v", "pw"), "session_id");
+   expect_too_long(svc.AnonymousLoginSession(longer, false, 0), "session_id");
+   expect_too_long(svc.ChangeRemoteDir(longer, "x", false, 0), "session_id");
+   expect_too_long(svc.SetLocalDir(longer, ".", 0), "session_id");
+   expect_too_long(svc.DisconnectIdleSession(longer, false), "session_id");
+   expect_too_long(svc.DisconnectIdleSession(longer, true), "session_id");
+   expect_too_long(svc.CloseSession(longer, true), "session_id");
+   expect_too_long(svc.AssignSlotFromSession("long-slot", longer, 0), "session_id");
+
+   expect_too_long(login_user(svc, id, longer, "pw"), "user");
+   expect_too_long(login_user(svc, id, "v", longer), "password");
+   expect_too_long(svc.ChangeRemoteDir(id, longer, false, 0), "remote_path");
+   expect_too_long(svc.SetLocalDir(id, longer, 0), "local_path");
+   assert(svc.GetSession(id, &info).ok());
+   CHECK_EQ(S(info.user), "u");
+   CHECK_EQ(S(info.remote_cwd), "~");
+   assert(session_count(svc) == 1);
+
+   expect_too_long(svc.GetSlot(longer, 0), "slot_name");
+   expect_too_long(svc.AssignSlotFromSession(longer, id, 0), "slot_name");
+   expect_too_long(svc.OpenSessionFromSlot(longer, 0), "slot_name");
+   expect_too_long(svc.DeleteSlot(longer), "slot_name");
+   expect_too_long(svc.SetSlotUrl(longer, "ftp://127.0.0.1/", 0), "slot_name");
+   assert(svc.SetSlotUrl("long-slot", "ftp://127.0.0.1:2121/kept", 0).ok());
+   expect_too_long(svc.SetSlotUrl("long-slot", text_of(longer, "ftp://127.0.0.1/", 4097), 0), "url");
+   ApiSlotEntry slot;
+   assert(svc.GetSlot("long-slot", &slot).ok());
+   CHECK_EQ(S(slot.port), "2121");
+   assert(svc.SetSlotUrl("long-slot", text_of(longer, "ftp://127.0.0.1/", 4096), 0).ok());
+
+   // a path that is longer only by joining is not refused
+   assert(svc.ChangeRemoteDir(id, text_of(longer, "d", 4096), false, &info).ok());
+   assert(svc.ChangeRemoteDir(id, "more", false, &info).ok());
+   assert(strlen(S(info.remote_cwd)) > 4096);
+
+   assert(svc.CloseSession(id, true).ok());
+   ConnectionSlot::Cleanup();
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-sessions";
@@ -2770,6 +3268,13 @@ int main(int argc, char **argv)
    test_foreign_entries_with_option_like_user();
    test_cached_listing_error_keeps_its_code();
    test_redact_for_session();
+   test_saved_password_stays();
+   test_session_limit();
+   test_ssh_user_names_at_open();
+   test_ssh_user_names_at_login();
+   test_ssh_user_names_of_foreign_entries();
+   test_long_open_strings();
+   test_long_session_strings();
    ConnectionSlot::Cleanup();
    SessionPool::CloseAllNonBlocking();
 
