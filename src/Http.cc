@@ -248,6 +248,8 @@ void Http::Init()
    whole_file=false;
    range_first=range_last=range_total=-1;
    range_asked=-1;
+   cut_at=-1;
+   cut_streams=0;
    length_told=-1;
    entity_date_set=false;
    sending_proppatch=false;
@@ -421,6 +423,8 @@ void Http::Close()
    delete_sent=false;
    found_absent=false;
    whole_file=false;
+   cut_at=-1;
+   cut_streams=0;
    super::Close();
 }
 
@@ -1409,12 +1413,11 @@ void Http::HandleHeaderLine(const char *name,const char *value)
       }
       // the unit has no case
       const char *unit=value+strspn(value," \t");
-      if(!strncasecmp(unit,"bytes",5) && (unit[5]==' ' || unit[5]=='\t'))
-      {
-	 range_first=first;
-	 range_last=(last==-1 && !size_unknown ? fsize-1 : last);
-	 range_total=fsize;
-      }
+      if(strncasecmp(unit,"bytes",5) || (unit[5]!=' ' && unit[5]!='\t'))
+	 return;	 // counts something else than the bytes of the body
+      range_first=first;
+      range_last=(last==-1 && !size_unknown ? fsize-1 : last);
+      range_total=fsize;
       real_pos=first;
       if(size_unknown)
       {
@@ -2314,36 +2317,29 @@ int Http::Do()
 
       // Only what is read has a range. For a change this is a refusal.
       if(H_REQUESTED_RANGE_NOT_SATISFIABLE(status_code) && !Asking()
-      && (mode==RETRIEVE || mode==LONG_LIST || mode==ARRAY_INFO))
+      && (mode==RETRIEVE || mode==LONG_LIST))
       {
-	 if(mode==RETRIEVE || mode==LONG_LIST)
+	 if(range_asked<0)
 	 {
-	    if(range_asked<0)
-	    {
-	       SetError(FATAL,_("the server refused a range which was not asked for"));
-	       Disconnect();
-	       return MOVED;
-	    }
-	    // The file ends where the range was to begin only if that is its
-	    // size. Otherwise the place may be one in decoded data: the whole
-	    // file is asked for, and what is there already is skipped.
-	    if(range_total!=range_asked)
-	    {
-	       whole_file=true;
-	       retries--;
-	       Disconnect();
-	       DontSleep();
-	       return MOVED;
-	    }
+	    SetError(FATAL,_("the server refused a range which was not asked for"));
+	    Disconnect();
+	    return MOVED;
+	 }
+	 // The file ends where the range was to begin only if that is its
+	 // size. Otherwise the place may be one in decoded data: the whole
+	 // file is asked for, and what is there already is skipped.
+	 if(range_total!=range_asked)
+	 {
+	    whole_file=true;
+	    retries--;
+	    Disconnect();
+	    DontSleep();
+	    return MOVED;
 	 }
 	 // file is smaller than requested
 	 if(opt_size && range_total>=0)
 	    *opt_size=range_total;
 	 state=DONE;
-	 // More replies to requests sent ahead can be on the way: they must not
-	 // be read as the replies to the next requests.
-	 if(mode==ARRAY_INFO && array_send>fileset_for_info->curr_index()+1)
-	    keep_alive=false;
 	 return MOVED;
       }
 
@@ -2750,8 +2746,14 @@ get_again:
       {
 	 if(!StreamCutShort())
 	    return 0;
-	 if(body_size<0)   // only the end of the connection ends this body
+	 // Only the end of the connection ends this body: it may be complete
+	 // the next time, but not if it ends at the same place again. Data
+	 // resets the count of tries, so these are counted here.
+	 const int max_retries=GetMaxRetries();
+	 if(body_size<0 && bytes_received!=cut_at
+	 && (max_retries<=0 || ++cut_streams<max_retries))
 	 {
+	    cut_at=bytes_received;
 	    LogError(0,_("Received not enough data, retrying"));
 	    Disconnect();
 	    return DO_AGAIN;

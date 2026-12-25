@@ -185,6 +185,9 @@ class Http : public NetAccess
    bool DecodesBody() const;
    bool StreamCutShort() const;
    void RefuseCutStream();
+   // Compressed bodies of this file which ended too early with the connection.
+   off_t cut_at;	   // where the last one ended; <0: none did
+   int cut_streams;
    bool entity_date_set;
    bool sending_proppatch;
 

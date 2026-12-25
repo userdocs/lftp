@@ -2699,6 +2699,14 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
    xstring text, big;
 
 #define IS(m) (!strcmp(mode, m))
+   // a question about "f" is refused, the one about "g" is answered
+   if(IS("416-info")) {
+      if(connection == 1)
+         return reply_text(fd, "416 Requested Range Not Satisfiable", "", "");
+      return reply_text(fd, "207 Multi-Status", "Content-Type: text/xml\r\n",
+                        XML_HEAD "<response><href>/g</href>" XML_FILE("7") "</response>" XML_TAIL);
+   }
+
    // a change which is answered as if it had a range
    if(IS("416-change") && !propfind)
       return reply_text(fd, "416 Requested Range Not Satisfiable", "Content-Range: bytes */0\r\n", "");
@@ -3040,6 +3048,14 @@ static bool part_reply(int fd, const char *mode, long long from, int connection,
                         "Content-Type: multipart/byteranges; boundary=x\r\nContent-Range: bytes 10-19/20\r\n", tail);
    if(IS("range-first-five"))
       return reply_text(fd, PART, "Content-Range: bytes 0-4/20\r\n", "abcde");
+   // a size in another unit; the body comes in two parts
+   if(IS("range-items")) {
+      if(reply_head(fd, "200 OK", "Content-Range: items 0-4/5\r\n", 20) && write_all(fd, LETTERS, 10)) {
+         usleep(300000);
+         return write_all(fd, LETTERS + 10, 10);
+      }
+      return false;
+   }
    if(IS("range-other-unit"))
       return reply_text(fd, PART, "Content-Range: items 10-19/20\r\n", tail);
    if(IS("range-last-unset")) {
@@ -3505,6 +3521,7 @@ static void http_range_missing() { http_refused("range-missing", "without saying
 static void http_range_multipart() { http_refused("range-multipart", "without saying which part", 10); }
 static void http_range_unasked_part() { http_refused("range-first-five", "another part"); }
 static void http_range_short() { http_refused("range-first-five", "another part", 10); }
+static void http_range_items() { http_gives("range-items", LETTERS); }
 static void http_range_other_unit() { http_refused("range-other-unit", "without saying which part", 10); }
 static void http_range_last_unset() { http_gives("range-last-unset", "klmnopqrst", 10); }
 static void http_range_nothing() { http_gives("range-nothing", "", 20); }
@@ -3571,6 +3588,28 @@ static void http_416(const char *mode, off_t pos, const char *requests)
 
 static void http_416_complete() { http_416("416-complete", 20, "GET\n"); }
 static void http_416_without_size() { http_416("416-silent", 20, "GET\nGET\n"); }
+// The files after a refused question are still asked about.
+static void http_416_info()
+{
+   ResMgr::Set("http:use-propfind", 0, "yes");
+   const HttpServer server = reply_server("416-info");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   FileSet set;
+   static const char *const names[] = { "f", "g" };
+   for(int i = 0; i < 2; i++) {
+      FileInfo *fi = new FileInfo(names[i]);
+      fi->Need(fi->SIZE);
+      set.Add(fi);
+   }
+   fa->GetInfoArray(&set);
+   Result r;
+   finish(fa.get_non_const(), r);
+   CHECK(r.code == 0);
+   const FileInfo *g = set.FindByName("g");
+   CHECK(g && g->Has(g->SIZE) && g->size == 7);
+   fa->Close();
+}
+
 static void http_416_unasked() { http_refused("416-unasked", "range which was not asked for"); }
 
 // No change has a range: with such a reply it was not done.
@@ -3658,6 +3697,39 @@ static void http_gzip_resume_416() { gzip_file("gzip-resume-416", 30000); }
 static void http_gzip_lost_refused() { gzip_fails("gzip-lost-refused", "range which was not asked for"); }
 static void http_gzip_range_part() { gzip_fails("gzip-range-part", "part of the compressed file", 100); }
 static void http_gzip_short_close() { gzip_fails("gzip-short-close"); }
+
+// As a file copy reads: what comes again from the start is taken from there.
+static void http_gzip_short_close_reread()
+{
+   ResMgr::Set("net:max-retries", 0, "3");
+   const HttpServer server = reply_server("gzip-short-close");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->RereadManual();
+   fa->Open("f", FA::RETRIEVE);
+   Buffer buf;
+   int code = TIMED_OUT;
+   const double deadline = now() + 10;
+   while(now() < deadline) {
+      step();
+      if(fa->GetRealPos() == 0 && fa->GetPos() > 0)
+         fa->SeekReal();
+      const int res = fa->Read(&buf, 0x10000);
+      if(res >= 0 || res == FA::DO_AGAIN) {
+         if(res == 0) {
+            code = 0;
+            break;
+         }
+         continue;
+      }
+      code = res;
+      CHECK(strstr(fa->StrError(res), CUT_GZIP));
+      break;
+   }
+   CHECK(code < 0 && code != TIMED_OUT);
+   if(failures)
+      fprintf(stderr, "  code %d\n", code);
+}
+
 static void http_gzip_short_close_once() { gzip_file("gzip-short-close-once"); }
 static void http_gzip_short_chunked() { gzip_fails("gzip-short-chunked", CUT_GZIP); }
 static void http_gzip_short_length() { gzip_fails("gzip-short-length", CUT_GZIP); }
@@ -4068,13 +4140,13 @@ static const Case cases[] = {
    // parts, compressed bodies and header fields
    CASE(http_auth_many_params),
    CASE(http_range_unknown_size), CASE(http_range_missing), CASE(http_range_multipart),
-   CASE(http_range_unasked_part), CASE(http_range_short), CASE(http_range_other_unit), CASE(http_range_last_unset),
+   CASE(http_range_unasked_part), CASE(http_range_short), CASE(http_range_other_unit), CASE(http_range_items), CASE(http_range_last_unset),
    CASE(http_range_nothing), CASE(http_range_nothing_chunked), CASE(http_range_end_one_high),
    CASE(http_range_end_beyond), CASE(http_range_end_beyond_length), CASE(http_range_limit),
-   CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change),
+   CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change), CASE(http_416_info),
    CASE(http_gzip_resume), CASE(http_gzip_lost), CASE(http_gzip_lost_416), CASE(http_gzip_resume_416),
    CASE(http_gzip_lost_refused), CASE(http_gzip_range_part), CASE(http_gzip_short_close),
-   CASE(http_gzip_short_close_once), CASE(http_gzip_short_chunked), CASE(http_gzip_short_length),
+   CASE(http_gzip_short_close_once), CASE(http_gzip_short_close_reread), CASE(http_gzip_short_chunked), CASE(http_gzip_short_length),
    CASE(http_gzip_short_trailer), CASE(http_gzip_nothing_close), CASE(http_gzip_nothing_length),
    CASE(http_gzip_nothing_chunked), CASE(http_gzip_bad_end), CASE(http_gzip_members), CASE(http_gzip_zeros),
    CASE(http_encoding_continue), CASE(http_length_differ), CASE(http_length_twice), CASE(http_length_continue),
