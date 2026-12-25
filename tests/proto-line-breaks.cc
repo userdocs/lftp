@@ -457,6 +457,22 @@ static void test_ftp_home(home_case_t c)
    fa->Close();
 }
 
+// Sets `setting` to CP922. A C library may lack it (musl does): lftp has to say
+// so then, and the case is left out. glibc has it.
+static bool set_cp922(const char *setting, const char *closure)
+{
+   const char *error = ResMgr::Set(setting, closure, "CP922");
+   if(!error)
+      return true;
+#ifdef __GLIBC__
+   CHECK(!error);
+#else
+   CHECK(strstr(error, "this encoding is not supported") != 0);
+   fprintf(stderr, "left out, no charset CP922 here: %s\n", case_name);
+#endif
+   return false;
+}
+
 // Under some charsets other characters are sent as CR or LF bytes: CP922 keeps
 // ASCII, and sends U+25D9 as a LF and U+266A as a CR.
 static void test_ftp_charset(const char *title, const char *bad)
@@ -464,7 +480,8 @@ static void test_ftp_charset(const char *title, const char *bad)
    case_name = title;
    MockFtpServer srv;
    ftp_tree(srv);
-   ResMgr::Set("ftp:charset", "127.0.0.1", "CP922");
+   if(!set_cp922("ftp:charset", "127.0.0.1"))
+      return;
    SMTaskRef<FileAccess> fa(ftp_session(srv, "alice", "goodpass"));
    fa->Remove(bad);
    check_refused(fa.get_non_const(), drive(fa.get_non_const(), &srv));
@@ -647,7 +664,8 @@ static void test_fish_charset(const char *title, const char *bad)
 {
    case_name = title;
    fish_fresh();
-   ResMgr::Set("fish:charset", "localhost", "CP922");
+   if(!set_cp922("fish:charset", "localhost"))
+      return;
    SMTaskRef<FileAccess> fa(FileAccess::New("fish", "localhost"));
    fa->Login(title, "x");
    fa->Remove(bad);

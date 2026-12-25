@@ -6832,13 +6832,15 @@ static void test_ssh_level()
    xstring silent, shell, refusing, mortal, pid_file, body;
    join_path(silent, dir, "silent.sh");
    join_path(shell, dir, "shell.sh");
-   write_text(silent, "#!/bin/sh\nexec cat >/dev/null\n");
+   // (fd 3 keeps the output of the two silent ones open, as ssh does: a shell may
+   // replace itself with "cat", and lftp would read the end of the connection)
+   write_text(silent, "#!/bin/sh\nexec cat 3>&1 >/dev/null\n");
    body.setf("#!/bin/sh\necho FISH:\ncd '%s' || exit 1\nexec /bin/sh\n", dir);
    write_text(shell, body);
    // asks twice, as ssh does after a wrong password
    join_path(refusing, dir, "refusing.sh");
    write_text(refusing, "#!/bin/sh\nprintf 'Password: ' >&2\nread x </dev/tty\nprintf 'Password: ' >&2\n"
-                        "exec cat >/dev/null\n");
+                        "exec cat 3>&1 >/dev/null\n");
    // leaves its process id behind and becomes the server
    join_path(pid_file, dir, "pid");
    join_path(mortal, dir, "mortal.sh");

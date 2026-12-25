@@ -227,11 +227,23 @@ esac
 # "### 200". Such a listing is never taken for a whole one and never cached; the
 # error names the setting that helps there. "helper" passes on each command
 # with the token taken from the marker line; "sent" records what lftp sent.
+# "untoken" passes on each line as soon as it comes, with the token of a marker
+# line replaced with its argument. (A loop of the shell: BusyBox sed has no -u.)
+cat > "$dir/untoken" <<'END'
+#!/bin/sh
+while IFS= read -r line; do
+   case $line in
+   *"; echo '### 200 "*"'") line=${line%"; echo '### 200 "*}$1 ;;
+   esac
+   printf '%s\n' "$line"
+done
+[ -z "$line" ] || printf %s "$line"
+END
 cat > "$dir/helper" <<END
 #!/bin/sh
 echo FISH:
 cd "$dir/root" || exit 1
-tee -a "$dir/sent" | sed -u "s/; echo '### 200 [0-9a-f]*'\\\$/; echo '### 200'/" | /bin/sh
+tee -a "$dir/sent" | "$dir/untoken" "; echo '### 200'" | /bin/sh
 END
 # The same, but ssh says something after the listing and no end line follows. It
 # speaks when lftp has printed the listing, not after a time: what ssh says
@@ -255,9 +267,9 @@ echo FISH:
 cd "$dir/root" || exit 1
 PATH="$dir/dropbin:\$PATH"
 exec 7>&2
-sed -u "s/; echo '### 200 [0-9a-f]*'\\\$/; wait-listed; echo 'ssh: gone' >\\&7/" | /bin/sh
+"$dir/untoken" "; wait-listed; echo 'ssh: gone' >&7" | /bin/sh
 END
-chmod 700 "$dir/helper" "$dir/dropper" "$dir/dropbin/wait-listed"
+chmod 700 "$dir/untoken" "$dir/helper" "$dir/dropper" "$dir/dropbin/wait-listed"
 
 # run_with <connect program> <lftp commands>
 run_with() {
@@ -828,7 +840,11 @@ dl_run "get d -o $got"
 limit=20
 errs
 says "could not read the whole file"
-says "Is a directory"
+# the words of the server's "head": GNU's, or BusyBox's
+case $out in
+*"head: "*"Is a directory"* | *"head: d: I/O error"*) ;;
+*) fail "not what the tool of the server says" ;;
+esac
 [ ! -s "$got" ] || fail "something was written"
 
 # A lost connection is made again, and the download goes on: the offset counts
@@ -1096,6 +1112,23 @@ run_cs() {
    run "$2"
    pre=
 }
+# usable <charset> <what needs it>: lftp has the charset. A C library may lack it
+# (musl has no BIG5, GBK, JOHAB, CP1361 or ISO646-GB): lftp has to say so, and
+# the cases for it are left out, with a line that says which. glibc has them all.
+usable() {
+   out=$($lftp -c "set fish:charset $1" 2>&1) && return 0
+   case_name="charset $1"
+   case $out in
+   *"this encoding is not supported"*) ;;
+   *) fail "not said that the charset is not supported" ;;
+   esac
+   if getconf GNU_LIBC_VERSION > /dev/null 2>&1; then
+      fail "glibc has this charset"
+   else
+      echo "left out, no charset $1 here: $2"
+   fi
+   return 1
+}
 not_run() {
    [ ! -e "$dir/pwned" ] || fail "a command ran on the server"
 }
@@ -1112,6 +1145,25 @@ says_unheld() {
    *"fish:charset cannot hold"*) ;;
    *) fail "not refused for the charset" ;;
    esac
+}
+# reads_back <charset> <text>: the text as iconv reads the bytes it writes for it
+reads_back() {
+   printf '%s' "$2" | iconv -f UTF-8 -t "$1" | iconv -f "$1" -t UTF-8
+}
+# glibc_reads <charset> <text> <as which other text> <what needs that>: glibc
+# reads some names back otherwise than they were written, and some cases are
+# about that. musl reads them back as written: those cases are left out there,
+# with a line that says which.
+glibc_reads() {
+   read_as=$(reads_back "$1" "$2")
+   [ "$read_as" != "$3" ] || return 0
+   case_name="charset $1"
+   if getconf GNU_LIBC_VERSION > /dev/null 2>&1 || [ "$read_as" != "$2" ]; then
+      fail "$2 is read back as $read_as, not as $3"
+   else
+      echo "left out, $1 here reads $2 back as written: $4"
+   fi
+   return 1
 }
 
 # <charset> and characters whose second byte there is "|", "\", "`" and "["
@@ -1225,10 +1277,10 @@ honest() {
    [ ! -e "$dir/root/d$3" ] || fail "not removed"
 }
 
-charset_cases CP932 ポ ソ ～ ゼ
+charset_cases CP932 ポ ソ チ ゼ
 charset_cases SHIFT_JIS ポ ソ 〜 ゼ
-charset_cases BIG5 弋 么 亡 久
-charset_cases GBK 亅 乗 乣 乕
+usable BIG5 "quoting of BIG5 names" && charset_cases BIG5 弋 么 亡 久
+usable GBK "quoting of GBK names" && charset_cases GBK 亅 乗 乣 乕
 
 # as before: without a charset, and with the local one
 utf8="ポ ソ'é-[x]"
@@ -1238,14 +1290,18 @@ honest UTF8 "$utf8" "$utf8"
 honest CP932 "it's a [name]" "it's a [name]"
 # glibc's SHIFT_JIS reads the bytes of "\" and "~" as the yen sign and the
 # overline: a name with "~" is listed so, and that name goes back as "~".
-honest SHIFT_JIS "a~b" "a~b" "a‾b"
-case_name=shift-jis-listed
-fresh
-echo x > "$dir/root/a~b"
-run_cs SHIFT_JIS "rm \"a‾b\""
-worked
-[ ! -e "$dir/root/a~b" ] || fail "not removed"
+tilde=$(reads_back SHIFT_JIS '~')
+honest SHIFT_JIS "a~b" "a~b" "a${tilde}b"
+if glibc_reads SHIFT_JIS '~' '‾' "\"rm\" of a name with the overline"; then
+   case_name=shift-jis-listed
+   fresh
+   echo x > "$dir/root/a~b"
+   run_cs SHIFT_JIS "rm \"a‾b\""
+   worked
+   [ ! -e "$dir/root/a~b" ] || fail "not removed"
+fi
 
+if glibc_reads CP932 "〜" "～" "names which CP932 lists with other characters"; then
 # glibc's CP932 writes these, and reads the bytes back as other characters of
 # the same kind: the name is sent, and listed with those.
 for pair in "〜 ～" "− －" "‖ ∥" "¢ ￠" "£ ￡" "¬ ￢" "— ―"; do
@@ -1264,6 +1320,7 @@ for pair in "〜 ～" "− －" "‖ ∥" "¢ ￠" "£ ￡" "¬ ￢" "— ―"; 
 done
 all="w〜−‖¢£¬—"
 honest CP932 "$all" "$(sent CP932 "$all")" "w～－∥￠￡￢―"
+fi
 
 # Its bytes for the yen sign and the overline are "\" and "~", and read back so.
 for bad in "kee¥" "kee‾"; do
@@ -1284,7 +1341,7 @@ mkdir "$dir/root/tree"
 echo one > "$dir/root/tree/~\$x.doc"
 run_cs SHIFT_JIS "mirror tree $dir/local/tree; rm -r tree"
 worked
-[ "$(cat "$dir/local/tree/‾\$x.doc" 2>&1)" = one ] || fail "not copied"
+[ "$(cat "$dir/local/tree/$tilde\$x.doc" 2>&1)" = one ] || fail "not copied"
 [ ! -e "$dir/root/tree" ] || fail "the tree is still there"
 
 # A character that the charset lacks, or that iconv drops without a word (a
@@ -1293,6 +1350,7 @@ smile=$(printf '\360\237\230\200')
 tag=$(printf '\363\240\200\201')
 for bad in "kee$smile" "keep$tag"; do
    for cs in CP932 BIG5 GBK; do
+      usable $cs "a name with $bad" || continue
       for cmd in "rm \"$bad\"" "cat \"$bad\"" "cd \"$bad\"" "mv keep \"$bad\"" \
 	    "ls \"$bad\"" "put $dir/local/file -o \"$bad\""; do
 	 case_name="$cs unheld $cmd"
@@ -1340,6 +1398,8 @@ run_pair() {
 n='a;pwn-now'
 for pair in "SHIFT_JIS utf-8" "utf-8 JOHAB" "utf-8 CP1361" "utf-8 SHIFT_JIS"; do
    set -- $pair
+   # utf-8 and SHIFT_JIS are everywhere
+   usable $2 "file:charset $1, fish:charset $2" || continue
 
    case_name="$1-$2 put"
    fresh
@@ -1432,10 +1492,12 @@ put_data() {
    cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
 }
 
+if usable GB18030 "file data which would grow or end in a lead byte"; then
 case_name=data-growing
 fresh
 printf '¥¥¥¥¥¥¥¥\npwn-now\n' > "$dir/local/data"
 put_data GB18030 "ls"
+fi
 
 # many buffers full, each shorter after translation
 case_name=data-shrinking
@@ -1447,6 +1509,7 @@ while [ $i -lt 4000 ]; do
 done > "$dir/local/data"
 put_data CP932 "cls -1"
 
+if usable GB18030 "a lead byte at the end of the file data"; then
 # A lead byte at the end stayed in the translator, ahead of the next command: the
 # "#" of its comment line was none any more. (The character before it makes up
 # the length.)
@@ -1461,6 +1524,7 @@ run "cd \"x;pwn-now\"; cls -1; cd ..; put $dir/local/data -o up; cd \"x;pwn-now\
 pre=
 worked
 cmp -s "$dir/local/data" "$dir/root/up" || fail "the file is not what was sent"
+fi
 
 # Nor is the data of a download translated: its size on the server counts the
 # server's own bytes, and replies are looked for in what the server sends.
@@ -1483,8 +1547,9 @@ lines() {
    done
 }
 # longer in utf-8 than in CP932, shorter than in GB18030
-for pair in "growing CP932 ポソ～ゼ" "shrinking GB18030 ¥¥¥¥¥¥¥¥"; do
+for pair in "growing CP932 ポソチゼ" "shrinking GB18030 ¥¥¥¥¥¥¥¥"; do
    set -- $pair
+   usable $2 "a download which would be $1 in translation" || continue
    case_name="download, $1 in translation"
    fresh
    lines "$3" | iconv -f UTF-8 -t $2 > "$dir/root/data"
@@ -1504,7 +1569,7 @@ get_data SHIFT_JIS
 # where they hold lines like replies.
 case_name="quote decoded"
 fresh
-printf 'ポソ\n### 200\n～ゼ' > "$dir/local/wanted"
+printf 'ポソ\n### 200\nチゼ' > "$dir/local/wanted"
 iconv -f UTF-8 -t CP932 "$dir/local/wanted" > "$dir/root/data"
 run_cs CP932 "quote cat data > $dir/local/got"
 worked
@@ -1559,6 +1624,7 @@ esac
 
 # A name with "'" holds where "\" does not survive: JOHAB and CP1361 have none.
 for cs in JOHAB CP1361; do
+   usable $cs "a name with a quote" || continue
    honest $cs "it's a;pwn-now" "it's a;pwn-now"
 done
 
@@ -1567,16 +1633,26 @@ done
 # written the same way, that name reaches the file too.
 joined_name=$(printf '\303\252\314\201')
 joined_listed=$(printf '\341\272\277')
-honest CP1258 "$joined_name" "$(sent CP1258 "$joined_name")" "$joined_listed"
-case_name="CP1258 listed name"
-fresh
-echo one > "$dir/root/$(sent CP1258 "$joined_name")"
-run_cs CP1258 "rm \"$joined_listed\""
-worked
-[ ! -e "$dir/root/$(sent CP1258 "$joined_name")" ] || fail "not removed"
+honest CP1258 "$joined_name" "$(sent CP1258 "$joined_name")" "$(reads_back CP1258 "$joined_name")"
+joins=
+if glibc_reads CP1258 "$joined_name" "$joined_listed" "names with a letter which the decoder joins"; then
+   joins=yes
+   case_name="CP1258 listed name"
+   fresh
+   echo one > "$dir/root/$(sent CP1258 "$joined_name")"
+   run_cs CP1258 "rm \"$joined_listed\""
+   worked
+   [ ! -e "$dir/root/$(sent CP1258 "$joined_name")" ] || fail "not removed"
+fi
 # e with an accent is listed as the letter which has a byte of its own: that name
 # is another file. And nothing may be dropped.
-for n in "$(printf 'e\314\201x')" "$joined_name$tag" "$(printf 'e\314\201')$tag"; do
+decomposed=$(printf 'e\314\201x')
+for n in "$decomposed" "$joined_name$tag" "$(printf 'e\314\201')$tag"; do
+   # without joining, the name is read back as it is, and is held
+   if [ -z "$joins" ] && [ "$n" = "$decomposed" ]; then
+      echo "left out, CP1258 here reads it back as written: refusing \"e\" with an accent"
+      continue
+   fi
    case_name="CP1258 unheld $n"
    fresh
    run_cs CP1258 "put $dir/local/file -o \"$n\""
@@ -1764,6 +1840,9 @@ for opt in "" --flat; do
 done
 
 # A directory under the listed name of a file is not removed with its contents.
+# (Where the name is read back as written, that directory has the name of the file
+# itself and is replaced by it, as below.)
+if glibc_reads CP932 "〜" "～" "a directory under the listed name of a file"; then
 for opt in "" --delete-first --scan-all-first; do
    case_name="mapped directory in the way $opt"
    fresh
@@ -1793,6 +1872,7 @@ run_cs CP932 "set xfer:use-temp-file yes; mirror -v -R -e $dir/local/tree up"
 not_run
 mode_is "$there" drwxr-xr-x
 chmod 755 "$there"
+fi
 
 # A file which does replace a directory gets the mode of its source.
 for opt in "" --delete-first --scan-all-first --depth-first --flat; do
@@ -1834,6 +1914,7 @@ grep -q '^chmod .*600 .*a\.txt' "$dir/local/script" || fail "no chmod in the scr
 run "mirror -v -e tree $dir/local/tree"
 worked
 mode_is "$dir/local/tree/a.txt" -rw-------
+if glibc_reads CP932 "〜" "～" "the script for such a directory"; then
 case_name="mapped directory in the way --script"
 fresh
 mkdir "$dir/local/tree" "$dir/root/up" "$dir/root/up/$(sent CP932 "1〜2.txt")"
@@ -1841,6 +1922,7 @@ echo one > "$dir/local/tree/1〜2.txt"
 run_cs CP932 "mirror -R -e --script=$dir/local/script $dir/local/tree up"
 grep -q '^get ' "$dir/local/script" || fail "no get in the script"
 ! grep '^chmod ' "$dir/local/script" || fail "a chmod for the directory in the script"
+fi
 # A directory which could not be removed keeps its mode too.
 case_name="directory not removed"
 fresh
@@ -1866,6 +1948,7 @@ for opt in "" -e; do
    on_server CP932 "1〜2.txt" longer-than-plain
 done
 
+if glibc_reads CP932 "〜" "～" "two source names which are listed as one (the twin cases)"; then
 # Two entries of the source that the server lists under one name would replace
 # each other, or remove each other's files with -e: one of them is skipped, and
 # with --Remove-source-files stays where it is.
@@ -1979,12 +2062,14 @@ run_cs CP932 "mirror -v -R -e --flat -x '^1～' $dir/local/tree up"
 not_run
 says_twin
 on_server CP932 "1～2.txt" the-third-one
+fi
 
 # "#" does not survive every charset: ISO646-GB has a pound sign at its place,
 # and what follows is run then, unless it is quoted. A session can get that
 # charset while it runs. "cd" to a directory that has been listed sends nothing,
 # so the next command starts with a "#CWD" line. No reply can be read after the
 # change: the command fails, but it has been sent.
+if usable ISO646-GB "\"#\" in a command line"; then
 case_name="ISO646-GB working directory"
 fresh
 mkdir "$dir/root/x;pwn-now"
@@ -2002,5 +2087,6 @@ pre="set file:charset utf-8; set net:timeout 3;"
 run "cls -1; set fish:charset ISO646-GB; reput $dir/local/file -o \"x;pwn-now\""
 pre=
 not_run
+fi
 
 exit $failed

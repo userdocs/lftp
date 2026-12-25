@@ -38,6 +38,9 @@ run_tests() {
   ctest --preset "$name" -j "$jobs" > "ctest-$name.txt" 2>&1 \
     || { cat "ctest-$name.txt"; die "$name: ctest failed"; }
   cat "ctest-$name.txt"
+  # What a test leaves out because musl lacks a charset (never on glibc).
+  [ -f "build/$name/Testing/Temporary/LastTest.log" ] || die "$name: ctest left no log"
+  grep '^left out' "build/$name/Testing/Temporary/LastTest.log" || true
   grep -q "tests passed, 0 tests failed out of $want_total\$" "ctest-$name.txt" \
     || die "$name: ctest did not report 0 failed tests out of $want_total"
   skips=$(sed -n 's/^[[:space:]]*[0-9][0-9]* - \(.*\) (Skipped)$/\1/p' "ctest-$name.txt" | sort | tr '\n' ' ')

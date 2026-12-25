@@ -4835,6 +4835,17 @@ static void make_fish_script_piped(const Dirs &d, const char *dir_arg, const cha
    assert(chmod(script, 0700) == 0);
 }
 
+// The pipeline of a piped fish script in which the command line that matches `pattern` (of
+// a "case") is replaced with `instead`, which holds no "'". A loop of the shell passes on
+// each line as soon as it comes: BusyBox sed has no "-u".
+static void replace_line(xstring &pipeline, const char *pattern, const char *instead)
+{
+   pipeline.setf("exec 7>&2\nwhile IFS= read -r line; do\n"
+                 "   case $line in %s) line='%s' ;; esac\n"
+                 "   printf '%%s\\n' \"$line\"\n"
+                 "done | /bin/sh", pattern, instead);
+}
+
 // --split-marker: copies stdin to stdout, and stops inside every "### 200" line, so
 // that the client reads it in pieces.
 static int split_marker_main()
@@ -5089,9 +5100,10 @@ static void test_fish_dropped_cd()
       write_file(d.sub("fish-root/sub/nested/g.tmp"), "x");
       assert(chmod(d.sub("fish-root/sub/f.tmp"), 0600) == 0);
       assert(chmod(d.sub("fish-root/sub/nested/g.tmp"), 0600) == 0);
-      xstring script, pipeline;
-      pipeline.setf("exec 7>&2\nsed -u '/^cd .*%s; echo/s/.*/echo \"%s\" >\\&7; sleep 0.2; kill -9 $PPID; exit/' | /bin/sh",
-                    nested ? "nested" : "sub", terminal_says);
+      xstring script, pipeline, pattern_line, instead;
+      pattern_line.setf("'cd '*'%s; echo'*", nested ? "nested" : "sub");
+      instead.setf("echo \"%s\" >&7; sleep 0.2; kill -9 $PPID; exit", terminal_says);
+      replace_line(pipeline, pattern_line, instead);
       make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
       set_fish_program(script);
       RemoteFixture f;
@@ -5153,10 +5165,10 @@ static void test_fish_dropped_cd_of_one_path()
       assert(mkdir(d.sub("fish-root/sub/empty"), 0700) == 0);
       write_file(d.sub("fish-root/sub/f"), "x");
       assert(chmod(d.sub("fish-root/sub/f"), 0600) == 0);
-      xstring mark, script, pipeline;
+      xstring mark, script, pipeline, instead;
       mark.set(d.sub("dropped"));
-      pipeline.setf("exec 7>&2\nsed -u '/^cd .*sub; echo/s|.*|: >\"%s\"; echo \"%s\" >\\&7; sleep 0.2; "
-                    "kill -9 $PPID; exit|' | /bin/sh", mark.get(), terminal_says);
+      instead.setf(": >\"%s\"; echo \"%s\" >&7; sleep 0.2; kill -9 $PPID; exit", mark.get(), terminal_says);
+      replace_line(pipeline, "'cd '*'sub; echo'*", instead);
       make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
       set_fish_program(script);
       RemoteFixture f;
@@ -5249,10 +5261,10 @@ static void test_fish_dropped_listing_error_codes()
          Dirs d;
          assert(mkdir(d.sub("fish-root"), 0700) == 0);
          assert(mkdir(d.sub("fish-root/sub"), 0700) == 0);
-         xstring script;
+         xstring script, pipeline;
          if(at_cd) {
-            make_fish_script_piped(d, d.sub("fish-root"),
-                                   "sed -u '/^cd .*sub; echo/s/.*/echo gone; kill -9 $PPID; exit/' | /bin/sh", script);
+            replace_line(pipeline, "'cd '*'sub; echo'*", "echo gone; kill -9 $PPID; exit");
+            make_fish_script_piped(d, d.sub("fish-root"), pipeline, script);
          } else {
             make_fish_script_with_ls(d, d.sub("fish-root"), "#!/bin/sh\nkill -9 $PPID\n", script);
             quiet_fish_script(d, terminal_says, script);
@@ -10465,7 +10477,8 @@ static void test_events_http_session()
 static void test_events_sftp_session()
 {
    Dirs d;
-   write_file(d.sub("silent.sh"), "#!/bin/sh\nexec cat >/dev/null\n");
+   // (fd 3 keeps its output open: a shell may replace itself with "cat")
+   write_file(d.sub("silent.sh"), "#!/bin/sh\nexec cat 3>&1 >/dev/null\n");
    CHECK(chmod(d.sub("silent.sh"), 0700) == 0);
    CHECK(ResMgr::Set("sftp:connect-program", 0, d.sub("silent.sh")) == 0);
    Watch w;
