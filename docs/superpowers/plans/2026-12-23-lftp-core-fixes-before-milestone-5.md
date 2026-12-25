@@ -111,3 +111,8 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 ### Task 17: A plain `rm` over HTTP
 
 - [x] It deletes no directory, also not where an index lists one as a file (`rm -r`, `mirror -e`, `--Move`); a source that could not be removed is reported.
+
+### Task 18: Replies of servers are checked before use
+
+- [x] 18A: SFTP, ssh, FISH, FTP, HTTP proxies for FTP, authentication challenges: lengths, counts, addresses and line sizes.
+- [ ] 18B: HTTP replies: chunk sizes, content lengths, PROPFIND documents, header sizes.
