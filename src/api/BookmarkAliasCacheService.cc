@@ -263,6 +263,18 @@ bool is_plain_word(const char *s)
    return *s && s[strspn(s, plain_chars)] == 0;
 }
 
+// Nothing, or a path of plain characters.
+bool is_plain_path(const char *s)
+{
+   if(*s != '/')
+      return *s == 0;
+   while(*s == '/' || *s == '~') {
+      s++;
+      s += strspn(s, plain_chars);
+   }
+   return *s == 0;
+}
+
 // [user@]host[:port][/path] in plain characters, or [IPv6 address][:port]. Not a
 // URL: the end of a password can hold "://" as well.
 bool is_plain_site(const char *s)
@@ -283,13 +295,7 @@ bool is_plain_site(const char *s)
          return false;
       s += n + 1;
    }
-   if(*s != '/')
-      return *s == 0;
-   while(*s == '/' || *s == '~') {
-      s++;
-      s += strspn(s, plain_chars);
-   }
-   return *s == 0;
+   return is_plain_path(s);
 }
 
 // Whether a site in plain form, without a login, is clearly one and not what is
@@ -331,8 +337,9 @@ bool is_clear_site(const char *s)
 
 // Whether a URL which follows a password is clearly one: a known protocol, a
 // host which is_clear_site accepts and no '@' in the path. Its own login is
-// masked as in any URL.
-bool is_clear_url(const char *s)
+// masked. `shown`, if given, gets what may be shown of such a URL: its login is
+// "***", and so is a path which is not in plain characters (with a query, say).
+bool is_clear_url(const char *s, xstring *shown = 0)
 {
    static const char *const kSchemes[] = { "ftp", "ftps", "sftp", "fish", "http", "https", "hftp" };
    const char *sep = strstr(s, "://");
@@ -354,17 +361,24 @@ bool is_clear_url(const char *s)
    }
    xstring site;
    site.nset(host, static_cast<int>(end - host));
-   return is_plain_site(site.get()) && is_clear_site(site.get());
+   if(!is_plain_site(site.get()) || !is_clear_site(site.get()))
+      return false;
+   if(shown) {
+      shown->nset(s, static_cast<int>(authority - s));
+      if(host != authority)
+         shown->append("***@");
+      shown->append(site);
+      shown->append(is_plain_path(end) ? end : "/***");
+   }
+   return true;
 }
 
 // What a word which follows a password shows: a clear site or URL, of a word
 // with '@' only what follows it if that is a clear site, and else nothing.
 void redact_after_password(const char *s, xstring &out, bool &fail)
 {
-   if(is_clear_url(s)) {
-      redact_alias_token(s, out, fail);
+   if(is_clear_url(s, &out))
       return;
-   }
    const char *at = strrchr(s, '@');
    const bool clear = is_clear_site(at ? at + 1 : s);
    if(clear && !at) {
@@ -374,6 +388,13 @@ void redact_after_password(const char *s, xstring &out, bool &fail)
    out.set("***");
    if(clear)
       out.append(at);
+}
+
+// A `-u` value with a separator and nothing behind it.
+bool has_empty_password(const char *spec)
+{
+   const char *sep = strpbrk(spec, ",:");
+   return sep && !sep[1];
 }
 
 // `-u` / `--user` argument: mask everything after the first ',' or ':'.
@@ -415,11 +436,13 @@ void redact_open_args(TokList &t, bool &fail)
    // it must have the plain form of a site (after a password it may be a clear
    // URL), and the value of a later option that of a plain word (a number for a
    // port). After a password it is masked unless it clearly is a site: "pa ss" is
-   // not told from a password and a host of one word.
+   // not told from a password and a host of one word. After an empty password the
+   // next word is the password, whatever it looks like.
    bool secret = false;
    bool have_user = false;
    bool have_password = false;
    bool after_password = false;
+   bool empty_password = false;
    int positional = 0;
    for(int i = 1; i < n && !fail; i++) {
       const char *s = t[i]->text.get();
@@ -429,10 +452,13 @@ void redact_open_args(TokList &t, bool &fail)
             fail = true;
             return;
          }
-         if(after_password)
+         if(empty_password)
+            t[i]->out.set("***");
+         else if(after_password)
             redact_after_password(s, t[i]->out, fail);
          else
             redact_alias_token(s, t[i]->out, fail);
+         empty_password = false;
          continue;
       }
       const bool user_option = s[1] == 'u' || !strncmp(s, "--user", 6);
@@ -454,6 +480,7 @@ void redact_open_args(TokList &t, bool &fail)
             return;
          }
          after_password = after_password || strpbrk(t[i + 1]->text.get(), ",:") != 0;
+         empty_password = has_empty_password(t[i + 1]->text.get());
          mask_user_spec(t[i + 1]->text.get(), t[i + 1]->out);
          i++;
       } else if(s[1] == 'u' && s[2]) {
@@ -462,6 +489,7 @@ void redact_open_args(TokList &t, bool &fail)
             return;
          }
          after_password = after_password || strpbrk(s + 2, ",:") != 0;
+         empty_password = has_empty_password(s + 2);
          xstring m;
          mask_user_spec(s + 2, m);
          t[i]->out.set("-u");
@@ -472,6 +500,7 @@ void redact_open_args(TokList &t, bool &fail)
             return;
          }
          after_password = after_password || strpbrk(s + 7, ",:") != 0;
+         empty_password = has_empty_password(s + 7);
          xstring m;
          mask_user_spec(s + 7, m);
          t[i]->out.set("--user=");
@@ -485,6 +514,7 @@ void redact_open_args(TokList &t, bool &fail)
          t[i + 1]->out.set("***");
          i++;
       } else if(!strncmp(s, "--password=", 11)) {
+         empty_password = !s[11];
          after_password = true;
          t[i]->out.set("--password=***");
       } else if(!strcmp(s, "-p") || !strcmp(s, "--port") || !strcmp(s, "-s") || !strcmp(s, "--slot")) {
@@ -841,19 +871,21 @@ ApiStatus text_too_long(const char *field)
    return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "string is too long", field);
 }
 
-// The result of Bookmark::Sync, Add or Remove; never holds the path. `damaged`:
-// the rewrite failed after the file was touched.
-ApiStatus bookmark_file_status(int err, const char *what, bool damaged = false)
+// The result of Bookmark::Sync, Add or Remove; never holds the path. `note`:
+// see Bookmark::FailureNote.
+ApiStatus bookmark_file_status(int err, const char *what, const char *note = 0)
 {
    if(!err)
       return ApiStatus::Ok();
-   if(err == EAGAIN && !damaged)
+   if(err == EAGAIN && !note)
       return ApiStatus::Error(LFTP_API_ERR_CONFLICT, "the bookmark file is in use");
    xstring msg(what);
    msg.append(": ");
    msg.append(strerror(err));
-   if(damaged)
-      msg.append("; the bookmark file may be damaged, a full copy is in bookmarks.new beside it");
+   if(note) {
+      msg.append("; ");
+      msg.append(note);
+   }
    const bool denied = err == EACCES || err == EPERM || err == EROFS;
    return ApiStatus::Error(denied ? LFTP_API_ERR_POLICY_DENIED : LFTP_API_ERR_INTERNAL, msg, 0, err);
 }
@@ -867,7 +899,7 @@ ApiStatus sync_bookmarks()
 // The result of Bookmark::Add or Remove.
 ApiStatus bookmark_change_status(int err)
 {
-   return bookmark_file_status(err, "cannot write the bookmark file", lftp_bookmarks.Damaged());
+   return bookmark_file_status(err, "cannot write the bookmark file", lftp_bookmarks.FailureNote());
 }
 
 ApiStatus bad_name(const char *field)

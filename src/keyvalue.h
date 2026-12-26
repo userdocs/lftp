@@ -74,9 +74,16 @@ protected:
    // EAGAIN) and nothing is written to stderr.
    int Lock(int fd,int type,bool wait=true);
 
+   // What Format() gives and after it the lines which were read and have a name
+   // but no value, as they were: the text of the file which holds all this.
+   void FormatFile(xstring &out);
+
    Pair *chain;
 
    Pair *current;
+
+private:
+   xstring rest;   // those lines, each with its '\n'
 
 public:
    void Add(const char *id,const char *value);
@@ -86,13 +93,15 @@ public:
       {
 	 while(chain)
 	    Purge(&chain);
+	 rest.truncate();
       }
    int Write(int fd);
    int Read(int fd);	// closes fd
    // Adds the pairs found in fd from its position on, in place of the present
    // ones with `replace`. fd stays open: closing any descriptor of a file drops
    // the process's locks on it. -1 and errno if the read fails, and then
-   // nothing is changed.
+   // nothing is changed. A line with a name and no value adds no pair: see
+   // FormatFile().
    int ReadFrom(int fd,bool replace);
    int Count() const;
    void Sort();

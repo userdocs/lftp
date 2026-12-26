@@ -377,7 +377,23 @@ static void test_alias_redaction()
    { "cls; open -u alice,pw ftp.example.com", "***", "pw", 0, 0 },
    // a URL with such a host stays readable, its own login masked as usual
    { "open -u alice,pw ftp://ftp.example.com/pub", "open -u alice,*** ftp://ftp.example.com/pub", "pw", 0, 0 },
-   { "open --password pw sftp://bob:other@[::1]:22/", "open --password *** sftp://bob:***@[::1]:22/", "other", 0, 0 },
+   { "open --password pw sftp://bob:other@[::1]:22/", "open --password *** sftp://***@[::1]:22/", "other", 0, 0 },
+   // a user name after a password is not shown, nor a path or query which is not
+   // in plain characters
+   { "open -u alice,pa ftp://qq@wd.example/", "open -u alice,*** ftp://***@wd.example/", "qq", 0, 0 },
+   { "open -u alice,pa http://qq:zz@wd.example:8/~a/x-1", "open -u alice,*** http://***@wd.example:8/~a/x-1", "qq", 0, 0 },
+   { "open -u alice,pw http://h.example/x?key=qq", "open -u alice,*** http://h.example/***", "qq", 0, 0 },
+   { "open -u alice,pw http://h.example/a=qq", "open -u alice,*** http://h.example/***", "qq", 0, 0 },
+   { "open -u alice,pw sftp://qq@[::1]:22/x%qq", "open -u alice,*** sftp://***@[::1]:22/***", "qq", 0, 0 },
+   { "open -u alice,pw ftp://h.example", "open -u alice,*** ftp://h.example", "pw", 0, 0 },
+   // after an empty password the next word is the password, however it reads
+   { "open -u alice, S3.cret", "open -u alice,*** ***", "S3", 0, 0 },
+   { "open -ualice, S3.cret", "open -ualice,*** ***", "S3", 0, 0 },
+   { "open --user=alice: S3.cret", "open --user=alice:*** ***", "S3", 0, 0 },
+   { "open --user alice: S3.cret", "open --user alice:*** ***", "S3", 0, 0 },
+   { "open --password= S3.cret", "open --password=*** ***", "S3", 0, 0 },
+   { "open -u alice, -B S3.cret", "open -u alice,*** -B ***", "S3", 0, 0 },
+   { "open --password= ftp://S3.cret/", "open --password=*** ***", "S3", 0, 0 },
    { "open -u alice,pa qq://wd.example/", "***", "qq", 0, 0 },
    { "open -u alice,pa ftp://qq", "***", "qq", 0, 0 },
    { "open -u alice,pa qq@ftp://wd.example/", "***", "qq", 0, 0 },
@@ -999,7 +1015,7 @@ static void expect_write_error(const ApiStatus &st)
       (void)fprintf(stderr, "a failed write gave code %d\n", st.code);
       abort();
    }
-   assert(!strstr(st.message, "bookmarks.new") && !strchr(st.message, '/'));
+   assert(!strchr(st.message, '/'));   // no path
 }
 
 static void test_a_failed_write_keeps_file_and_memory()
@@ -1018,6 +1034,7 @@ static void test_a_failed_write_keeps_file_and_memory()
    expect_write_error(svc.SetBookmark("added", "ftp://h.invalid/y"));
    expect_write_error(svc.SetBookmark("kept", "ftp://h.invalid/z"));
    expect_write_error(svc.DeleteBookmark("kept"));
+   assert(strstr(svc.DeleteBookmark("kept").message, "bookmarks.new beside the bookmark file is in the way"));
    expect_file(bm_path, old);
    assert(svc.GetBookmark("kept", &e).ok() && !strcmp(e.url, "ftp://h.invalid/x"));
    assert(svc.GetBookmark("added", &e).code == LFTP_API_ERR_NOT_FOUND);
@@ -1247,8 +1264,11 @@ static void test_no_lock_stays_after_a_read()
    assert(unlink(bm_path) == 0);
 }
 
-static int probe_reads, probe_writes;
+static int probe_reads, probe_writes, probe_copies;
 static int sync_error;   // 0: the rewritten file reaches the disk
+static int copy_error;   // 0: the copy beside it does
+static int sync_interrupts, copy_interrupts;   // so often EINTR comes first
+static const char *untouched;   // if set, the file when the copy is put on disk
 
 static void expect_write_lock()
 {
@@ -1264,19 +1284,49 @@ static void probe_read()
    expect_write_lock();
 }
 
-static int probe_sync(int)
+static bool is_bookmark_file(int fd)
 {
-   probe_writes++;
+   struct stat a, b;
+   return fstat(fd, &a) == 0 && stat(bm_path, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// In a child, as any close() of the file here would give the lock up.
+static void expect_file_under_lock(const char *path, const char *text)
+{
+   pid_t pid = fork();
+   assert(pid >= 0);
+   if(pid == 0) {
+      expect_file(path, text);
+      _exit(0);
+   }
+   wait_ok(pid);
+}
+
+static int probe_sync(int fd)
+{
+   const bool file = is_bookmark_file(fd);
+   (file ? probe_writes : probe_copies)++;
    expect_write_lock();
-   if(!sync_error)
+   if(!file && untouched)
+      expect_file_under_lock(bm_path, untouched);
+   int &interrupts = file ? sync_interrupts : copy_interrupts;
+   if(interrupts > 0) {
+      interrupts--;
+      errno = EINTR;
+      return -1;
+   }
+   const int error = file ? sync_error : copy_error;
+   if(!error)
       return 0;
-   errno = sync_error;
+   errno = error;
    return -1;
 }
 
 static void set_probes(bool on)
 {
-   probe_reads = probe_writes = sync_error = 0;
+   probe_reads = probe_writes = probe_copies = 0;
+   sync_error = copy_error = sync_interrupts = copy_interrupts = 0;
+   untouched = 0;
    Bookmark::read_for_change = on ? probe_read : 0;
    Bookmark::sync_file = on ? probe_sync : fsync;
 }
@@ -1301,7 +1351,7 @@ static void test_the_write_lock_is_held_during_a_change()
    mark_changed(bm_path);
    assert(lftp_bookmarks.Remove("typed") == 0);
    assert(lftp_bookmarks.UserSave() == 0);   // writes the memory, reads nothing
-   assert(probe_reads == 4 && probe_writes == 5);
+   assert(probe_reads == 4 && probe_writes == 5 && probe_copies == 5);
    assert(lock_is_free(bm_path, F_WRLCK));
    set_probes(false);
    assert(unlink(bm_path) == 0);
@@ -1397,6 +1447,7 @@ static void test_a_rewrite_which_is_not_on_the_disk()
    capture_end(to, saved, printed);
    assert(added == EIO);
    expect_damage_told(printed);
+   assert(unlink(bm_saved_path) == 0);   // else the next change is refused
    capture_begin(&to, &saved);
    const int written = lftp_bookmarks.UserSave();
    capture_end(to, saved, printed);
@@ -1419,6 +1470,58 @@ static void test_a_rewrite_which_is_not_on_the_disk()
    (void)unlink(bm_saved_path);
 }
 
+// The text of a refusal because both copies are there.
+static void expect_both_told(const char *text)
+{
+   if(!strstr(text, "bookmarks.new") || !strstr(text, "bookmarks.saved") || !strstr(text, "remove or restore")) {
+      (void)fprintf(stderr, "both copies are not named: %s\n", text);
+      abort();
+   }
+}
+
+// Every kind of change is refused, and the file, both copies and the memory
+// stay as they are. Reading goes on.
+static void expect_changes_refused(BookmarkAliasCacheService &svc)
+{
+   xstring file, copy, saved;
+   get_file(bm_path, file);
+   get_file(bm_new_path, copy);
+   get_file(bm_saved_path, saved);
+   ApiBookmarkEntry e;
+   assert(svc.GetBookmark("kept", &e).ok());
+
+   const ApiStatus set = svc.SetBookmark("refused", "ftp://h.invalid/r");
+   if(set.ok()) {
+      (void)fprintf(stderr, "a change went through with both copies there\n");
+      abort();
+   }
+   expect_write_error(set);
+   expect_both_told(set.message);
+   const ApiStatus del = svc.DeleteBookmark("kept");
+   expect_write_error(del);
+   expect_both_told(del.message);
+
+   FILE *to = 0;
+   int saved_err = -1;
+   xstring printed;
+   capture_begin(&to, &saved_err);
+   const int added = lftp_bookmarks.Add("refused", "ftp://h.invalid/r");
+   capture_end(to, saved_err, printed);
+   assert(added != 0);
+   expect_both_told(printed);
+   capture_begin(&to, &saved_err);
+   const int written = lftp_bookmarks.UserSave();
+   capture_end(to, saved_err, printed);
+   assert(written != 0);
+   expect_both_told(printed);
+
+   assert(lftp_bookmarks.KeyValueDB::Lookup("refused") == 0);
+   assert(svc.GetBookmark("kept", &e).ok());
+   expect_file(bm_path, file);
+   expect_file(bm_new_path, copy);
+   expect_file(bm_saved_path, saved);
+}
+
 // A copy which an earlier change left behind may be the only good one.
 static void test_a_leftover_copy_is_kept()
 {
@@ -1433,10 +1536,8 @@ static void test_a_leftover_copy_is_kept()
    assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
    assert(!exists(bm_new_path));
    expect_file(bm_saved_path, "the good copy\n");
-   // over an older one
-   put_file(bm_new_path, "a later copy\n");
    assert(svc.DeleteBookmark("added").ok());
-   expect_file(bm_saved_path, "a later copy\n");
+   expect_file(bm_saved_path, "the good copy\n");
    expect_file(bm_path, old);
 
    // what is no regular file of ours under that name stops the change
@@ -1444,12 +1545,17 @@ static void test_a_leftover_copy_is_kept()
    other.setf("%s.other", bm_path.get());
    put_file(other, "other\n");
    assert(symlink(other, bm_new_path) == 0);
-   expect_write_error(svc.SetBookmark("added", "ftp://h.invalid/y"));
+   const ApiStatus st_link = svc.SetBookmark("added", "ftp://h.invalid/y");
+   expect_write_error(st_link);
+   if(!strstr(st_link.message, "bookmarks.new") || !strstr(st_link.message, "in the way")) {
+      (void)fprintf(stderr, "what is in the way is not named: %s\n", st_link.message.get());
+      abort();
+   }
    struct stat st;
    assert(lstat(bm_new_path, &st) == 0 && S_ISLNK(st.st_mode));
    expect_file(other, "other\n");
    expect_file(bm_path, old);
-   expect_file(bm_saved_path, "a later copy\n");
+   expect_file(bm_saved_path, "the good copy\n");
    assert(unlink(bm_new_path) == 0 && unlink(other) == 0);
 
    // if it cannot be moved, it stays and nothing is changed
@@ -1459,6 +1565,163 @@ static void test_a_leftover_copy_is_kept()
    expect_file(bm_new_path, "the good copy\n");
    expect_file(bm_path, old);
    assert(rmdir(bm_saved_path) == 0 && unlink(bm_new_path) == 0 && unlink(bm_path) == 0);
+}
+
+// A leftover never takes the place of "bookmarks.saved": the second copy of two
+// failed rewrites may be made from a damaged file.
+static void test_two_failed_rewrites_keep_both_copies()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   put_file(bm_path, "kept\tftp://h.invalid/x\n");
+   mark_changed(bm_path);
+   set_probes(true);
+   sync_error = EIO;
+   const ApiStatus first_st = svc.SetBookmark("one", "ftp://h.invalid/1");
+   expect_damaged(first_st, LFTP_API_ERR_INTERNAL);
+   if(!strstr(first_st.message, "bookmarks.saved after the next change")) {
+      (void)fprintf(stderr, "that the copy moves is not told: %s\n", first_st.message.get());
+      abort();
+   }
+   xstring first, second;
+   get_file(bm_new_path, first);
+
+   put_file(bm_path, "kept\tftp://h.invalid/mixed\n");   // as a damaged file
+   mark_changed(bm_path);
+   const ApiStatus second_st = svc.SetBookmark("two", "ftp://h.invalid/2");
+   expect_damaged(second_st, LFTP_API_ERR_INTERNAL);
+   expect_file(bm_saved_path, first);
+   // this time the copy stays where it is
+   assert(!strstr(second_st.message, "after the next change") && strstr(second_st.message, "refused"));
+   get_file(bm_new_path, second);
+
+   sync_error = 0;
+   expect_changes_refused(svc);
+   expect_file(bm_saved_path, first);
+   expect_file(bm_new_path, second);
+
+   // the user removes one of the two, and changes work again
+   assert(unlink(bm_saved_path) == 0);
+   assert(svc.SetBookmark("third", "ftp://h.invalid/3").ok());
+   assert(!exists(bm_new_path));
+   expect_file(bm_saved_path, second);
+
+   set_probes(false);
+   assert(unlink(bm_saved_path) == 0 && unlink(bm_path) == 0);
+}
+
+// As a process leaves it which is killed while it writes the copy.
+static void test_a_partial_copy_does_not_replace_a_good_one()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   put_file(bm_path, "kept\tftp://h.invalid/x\n");
+   mark_changed(bm_path);
+   put_file(bm_saved_path, "the good copy\n");
+   put_file(bm_new_path, "kept\tftp://h.inv");
+   expect_changes_refused(svc);
+   expect_file(bm_saved_path, "the good copy\n");
+
+   assert(unlink(bm_new_path) == 0);
+   assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
+   expect_file(bm_saved_path, "the good copy\n");
+   assert(!exists(bm_new_path));
+   assert(unlink(bm_saved_path) == 0 && unlink(bm_path) == 0);
+}
+
+static int no_hard_links(const char *, const char *)
+{
+   errno = EPERM;
+   return -1;
+}
+
+// Some file systems have no hard links.
+static void test_a_leftover_copy_without_hard_links()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   put_file(bm_path, "kept\tftp://h.invalid/x\n");
+   mark_changed(bm_path);
+   put_file(bm_new_path, "the good copy\n");
+   Bookmark::link_file = no_hard_links;
+   assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
+   assert(!exists(bm_new_path));
+   expect_file(bm_saved_path, "the good copy\n");
+
+   put_file(bm_new_path, "a later copy\n");
+   expect_changes_refused(svc);
+   expect_file(bm_saved_path, "the good copy\n");
+   Bookmark::link_file = link;
+   assert(unlink(bm_new_path) == 0 && unlink(bm_saved_path) == 0 && unlink(bm_path) == 0);
+}
+
+// The copy is on the disk before the file is touched, and an interrupted call
+// is repeated.
+static void test_the_copy_is_on_the_disk_first()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   ApiBookmarkEntry e;
+
+   const char *const old = "kept\tftp://h.invalid/x\n";
+   put_file(bm_path, old);
+   mark_changed(bm_path);
+   assert(svc.GetBookmark("kept", &e).ok());
+   set_probes(true);
+
+   untouched = old;
+   copy_error = EIO;
+   const ApiStatus st = svc.SetBookmark("added", "ftp://h.invalid/y");
+   if(st.code != LFTP_API_ERR_INTERNAL) {
+      (void)fprintf(stderr, "a copy which is not on the disk gave code %d\n", st.code);
+      abort();
+   }
+   assert(!strstr(st.message, "damaged"));
+   assert(probe_copies == 1 && probe_writes == 0);
+   expect_file(bm_path, old);
+   assert(!exists(bm_new_path));
+   assert(lftp_bookmarks.KeyValueDB::Lookup("added") == 0);
+
+   FILE *to = 0;
+   int saved = -1;
+   xstring printed;
+   capture_begin(&to, &saved);
+   const int added = lftp_bookmarks.Add("typed", "ftp://h.invalid/t");
+   capture_end(to, saved, printed);
+   assert(added == EIO && strstr(printed, "writing failed") != 0 && !strstr(printed, "damaged"));
+   expect_file(bm_path, old);
+   assert(!exists(bm_new_path));
+
+   // a file system which has no such thing is no failure
+   static const int none[] = { EINVAL, ENOTSUP };
+   for(size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+      untouched = old;
+      copy_error = none[i];
+      assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
+      untouched = 0;
+      assert(svc.DeleteBookmark("added").ok());
+      expect_file(bm_path, old);
+   }
+
+   copy_error = 0;
+   copy_interrupts = sync_interrupts = 2;
+   const ApiStatus again = svc.SetBookmark("added", "ftp://h.invalid/y");
+   if(!again.ok()) {
+      (void)fprintf(stderr, "an interrupted call gave code %d\n", again.code);
+      abort();
+   }
+   assert(copy_interrupts == 0 && sync_interrupts == 0);
+   assert(!exists(bm_new_path));
+
+   set_probes(false);
+   assert(unlink(bm_path) == 0);
 }
 
 // The new text is shorter and written over the old one, but the file cannot be
@@ -1486,6 +1749,93 @@ static void test_a_rewrite_which_stops_half_way()
    close(fd);
    assert(unlink(bm_path) == 0 && unlink(bm_new_path) == 0);
 #endif
+}
+
+static void put_bytes(const char *path, const char *text, size_t len)
+{
+   FILE *f = fopen(path, "w");
+   assert(f != 0);
+   assert(fwrite(text, 1, len, f) == len);
+   assert(fclose(f) == 0);
+}
+
+// A line which gives a name and no value ends nothing: what follows is read,
+// and the line itself is written back, after the bookmarks.
+static void test_a_line_without_a_value_is_kept()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   ApiBookmarkEntry e;
+
+#define A "a\tftp://h.invalid/a\n"
+#define C "c\tftp://h.invalid/c\n"
+#define D "d\tftp://h.invalid/d\n"
+#define Z "z\tftp://h.invalid/z\n"
+   put_file(bm_path, A "b\n" C D);
+   mark_changed(bm_path);
+   assert(svc.SetBookmark("z", "ftp://h.invalid/z").ok());
+   expect_file(bm_path, A C D Z "b\n");
+   mark_changed(bm_path);
+   assert(svc.DeleteBookmark("z").ok());
+   expect_file(bm_path, A C D "b\n");
+   mark_changed(bm_path);
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+   assert(svc.ListBookmarks(list).ok() && list.count() == 3);
+   assert(svc.GetBookmark("b", &e).code == LFTP_API_ERR_NOT_FOUND);
+
+   // the command line, and its list shows the bookmarks alone
+   put_file(bm_path, A "b\n" C D);
+   mark_changed(bm_path);
+   assert(lftp_bookmarks.Add("z", "ftp://h.invalid/z") == 0);
+   expect_file(bm_path, A C D Z "b\n");
+   mark_changed(bm_path);
+   assert(lftp_bookmarks.Remove("z") == 0);
+   assert(lftp_bookmarks.UserSave() == 0);
+   expect_file(bm_path, A C D "b\n");
+   assert(lftp_bookmarks.UserLoad() == 0 && lftp_bookmarks.Count() == 3);
+   xstring_ca shown(lftp_bookmarks.Format());
+   assert(!strcmp(shown, A C D));
+
+   // blanks behind the name, the last line with no end, and a file of one line
+   static const char *const files[][2] = {
+      { A "  b \t \n" C, A C Z "  b \t \n" },
+      { A "b", A Z "b\n" },
+      { "b\n", Z "b\n" },
+      { "b", Z "b\n" },
+      { A "b\n\ne\t\nb\n" C, A C Z "b\ne\t\nb\n" },
+   };
+   for(size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+      put_file(bm_path, files[i][0]);
+      mark_changed(bm_path);
+      assert(svc.SetBookmark("z", "ftp://h.invalid/z").ok());
+      expect_file(bm_path, files[i][1]);
+   }
+
+   // bytes of zero, as a damaged file has them, cut nothing off
+   static const char zeros[] = A "\0\0\nb\n" C;
+   put_bytes(bm_path, zeros, sizeof(zeros) - 1);
+   mark_changed(bm_path);
+   assert(svc.SetBookmark("z", "ftp://h.invalid/z").ok());
+   static const char kept[] = A C Z "\0\0\nb\n";
+   xstring got;
+   get_file(bm_path, got);
+   assert(got.length() == sizeof(kept) - 1 && !memcmp(got.get(), kept, sizeof(kept) - 1));
+
+   // a file without such a line is written as before
+   put_file(bm_path, A C);
+   mark_changed(bm_path);
+   assert(svc.SetBookmark("z", "ftp://h.invalid/z").ok());
+   expect_file(bm_path, A C Z);
+   mark_changed(bm_path);
+   assert(svc.DeleteBookmark("z").ok());
+   expect_file(bm_path, A C);
+#undef A
+#undef C
+#undef D
+#undef Z
+   assert(unlink(bm_path) == 0);
+   (void)unlink(bm_saved_path);
 }
 
 static void test_bookmark_and_alias_limits()
@@ -1627,7 +1977,12 @@ int main(int argc, char **argv)
    test_the_write_lock_is_held_during_a_change();
    test_a_rewrite_which_is_not_on_the_disk();
    test_a_leftover_copy_is_kept();
+   test_two_failed_rewrites_keep_both_copies();
+   test_a_partial_copy_does_not_replace_a_good_one();
+   test_a_leftover_copy_without_hard_links();
+   test_the_copy_is_on_the_disk_first();
    test_a_rewrite_which_stops_half_way();
+   test_a_line_without_a_value_is_kept();
 
    SMTask::CollectGarbage();
    return 0;

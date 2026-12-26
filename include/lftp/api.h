@@ -360,7 +360,9 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
  * alias, after a password only a single word which reads as a site is shown: a
  * dotted host name, "localhost", an IP address, or a URL with such a host (of
  * another word with '@' only what follows it, if that is such a site). Other
- * words there are "***".
+ * words there are "***", as are the login of such a URL, its path unless that
+ * is in plain characters (a query is not), and the word after an empty password
+ * whatever it is.
  *
  * Bookmark file: no bookmark function, and no session open by bookmark name,
  * waits for the lock of another process; they fail with LFTP_API_ERR_CONFLICT.
@@ -374,7 +376,17 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
  * with one exception: if the rewrite of the file fails after the file was
  * touched, the file may be damaged and a full copy of the new text is in
  * "bookmarks.new" beside it; the error message says so. The next change renames
- * that copy to "bookmarks.saved" (over an older one) and does not delete it.
+ * that copy to "bookmarks.saved" and does not delete it. It is never put over a
+ * "bookmarks.saved" which is there: while both exist, every change is refused
+ * (LFTP_API_ERR_INTERNAL, the message names both) and nothing is touched until
+ * the user has removed or restored them; reading goes on. Anything else than a
+ * regular file of the user under "bookmarks.new" refuses changes too.
+ * "bookmarks.saved" stays until the user removes it and may hold logins which
+ * were deleted since.
+ *
+ * A line of the bookmark file which has a name and no URL is not listed and
+ * not counted against the limits; a change writes it back as it is, after the
+ * bookmarks.
  *
  * Limits: 1000 bookmarks and 1000 aliases (those of the command line count),
  * names, urls and values of up to 4096 bytes (LFTP_API_ERR_INVALID_ARGUMENT).

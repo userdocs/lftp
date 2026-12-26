@@ -34,6 +34,7 @@
 Bookmark lftp_bookmarks;
 void (*Bookmark::read_for_change)();
 int (*Bookmark::sync_file)(int)=fsync;
+int (*Bookmark::link_file)(const char *,const char *)=link;
 
 ResDecl res_auto_sync("bmk:auto-sync","yes",ResMgr::BoolValidate,ResMgr::NoClosure);
 
@@ -45,6 +46,7 @@ Bookmark::Bookmark()
    bm_fd=-1;
    stamp=(time_t)-1;
    damaged=false;
+   note=0;
 }
 
 Bookmark::~Bookmark()
@@ -159,17 +161,56 @@ static int write_all(int fd,const char *data,size_t len)
    return 0;
 }
 
+// Puts what was written on the disk. EINVAL and ENOTSUP: there is no such call
+// here.
+static int put_on_disk(int fd)
+{
+   while(Bookmark::sync_file(fd)==-1)
+   {
+      if(errno!=EINTR)
+	 return (errno==EINVAL || errno==ENOTSUP) ? 0 : errno;
+   }
+   return 0;
+}
+
 // A copy which an earlier change left behind may be the only good one, so it is
-// moved out of the way, over an older one, and not deleted. What is no regular
-// file of ours is left alone.
-static int keep_leftover(const char *copy,const char *saved)
+// not deleted but moved to "bookmarks.saved", and never over what is there
+// under that name: then nothing is changed, as it is not known which of the two
+// is good. link() cannot put one file over another, with or without the lock
+// (which some file systems do not have). What is no regular file of ours is
+// left alone.
+int Bookmark::KeepLeftover(const char *copy,const char *saved)
 {
    struct stat st;
    if(lstat(copy,&st)==-1)
       return errno==ENOENT ? 0 : errno;
    if(!S_ISREG(st.st_mode) || st.st_uid!=geteuid())
+   {
+      note="bookmarks.new beside the bookmark file is in the way, look at it and remove it";
       return EEXIST;
-   return rename(copy,saved)==-1 ? errno : 0;
+   }
+   if(link_file(copy,saved)==0)
+      return unlink(copy)==-1 ? errno : 0;
+   if(errno!=EEXIST && lstat(saved,&st)==-1)
+   {
+      // there are no hard links here: looking first is as good as the lock
+      if(errno!=ENOENT)
+	 return errno;
+      return rename(copy,saved)==-1 ? errno : 0;
+   }
+   note="bookmarks.new and bookmarks.saved are both there beside the bookmark file, look at them and remove or restore them";
+   return EEXIST;
+}
+
+// The rewrite failed after the file was touched: the copy stays, and the note
+// says where it is.
+void Bookmark::SetDamaged(const char *saved)
+{
+   struct stat st;
+   damaged=true;
+   note=lstat(saved,&st)==0
+      ? "the bookmark file may be damaged, a full copy is in bookmarks.new beside it; bookmarks.saved is there too, and changes are refused until one of the two is removed"
+      : "the bookmark file may be damaged, a full copy is in bookmarks.new beside it (bookmarks.saved after the next change)";
 }
 
 // Writes the memory into the locked file. The file cannot be replaced by a new
@@ -178,8 +219,9 @@ static int keep_leftover(const char *copy,const char *saved)
 // stays there if the file itself may have been damaged.
 int Bookmark::Store()
 {
-   xstring_ca text(KeyValueDB::Format());
-   const size_t len=strlen(text.get());
+   xstring text;
+   FormatFile(text);
+   const size_t len=text.length();
    struct stat st;
    if(fstat(bm_fd,&st)==-1)
       return errno;
@@ -188,13 +230,16 @@ int Bookmark::Store()
 
    const xstring_c copy(xstring::cat(bm_file.get(),".new",NULL));
    const xstring_c saved(xstring::cat(bm_file.get(),".saved",NULL));
-   int err=keep_leftover(copy,saved);   // only done while the lock is held
+   int err=KeepLeftover(copy,saved);   // only done while the lock is held
    if(err)
       return err;
    int fd=open(copy,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
    if(fd==-1)
       return errno;
    err=write_all(fd,text.get(),len);
+   // on the disk before the file is touched
+   if(!err)
+      err=put_on_disk(fd);
    if(close(fd)==-1 && !err)
       err=errno;
    if(err)
@@ -216,7 +261,7 @@ int Bookmark::Store()
 	 if(ftruncate(bm_fd,old_len)==0)
 	    (void)unlink(copy);
 	 else
-	    damaged=true;
+	    SetDamaged(saved);
 	 return err;
       }
    }
@@ -228,13 +273,12 @@ int Bookmark::Store()
    if(!err && ftruncate(bm_fd,len)==-1)
       err=errno;
    // The copy goes only when the new text is on the disk, as some file systems
-   // report a full disk or a lost server late. EINVAL and ENOTSUP: there is no
-   // such call here.
-   if(!err && sync_file(bm_fd)==-1 && errno!=EINVAL && errno!=ENOTSUP)
-      err=errno;
+   // report a full disk or a lost server late.
+   if(!err)
+      err=put_on_disk(bm_fd);
    if(err)
    {
-      damaged=true;
+      SetDamaged(saved);
       return err;
    }
    (void)unlink(copy);
@@ -243,11 +287,9 @@ int Bookmark::Store()
 
 void Bookmark::ReportWriteFailure(int err) const
 {
-   if(damaged)
-      fprintf(stderr,"%s: writing failed: %s; the bookmark file may be damaged, a full copy is in bookmarks.new beside it\n",
-	 basename_ptr(bm_file.get()),strerror(err));
-   else
-      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
+   fprintf(stderr,"%s: writing failed: %s%s%s\n",
+      damaged ? basename_ptr(bm_file.get()) : bm_file.get(),strerror(err),
+      note ? "; " : "",note ? note : "");
 }
 
 int Bookmark::PostModify()
@@ -266,6 +308,7 @@ int Bookmark::Change(const char *id,const char *value,bool command_line)
    const xstring_c new_value(value);
    const bool sync=bm_file && ResMgr::QueryBool("bmk:auto-sync",0);
    damaged=false;
+   note=0;
 
    int err=sync ? PreModify(command_line) : 0;
    if(!err)
@@ -288,7 +331,7 @@ int Bookmark::Change(const char *id,const char *value,bool command_line)
       }
    }
    // EAGAIN of a file left untouched has been reported by PreModify
-   if(err && (damaged || err!=EAGAIN) && command_line)
+   if(err && (note || err!=EAGAIN) && command_line)
       ReportWriteFailure(err);
    return err;
 }
@@ -304,6 +347,7 @@ int Bookmark::UserSave()
       return 0;
    Close();
    damaged=false;
+   note=0;
    int err=0;
    bm_fd=open(bm_file,O_RDWR|O_CREAT,0600);
    if(bm_fd==-1)

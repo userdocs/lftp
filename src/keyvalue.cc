@@ -56,6 +56,7 @@ int KeyValueDB::ReadFrom(int fd,bool replace)
 
    for(;;)
    {
+      const char *const line=p;
       c=NEXT();
 
       // skip leading space
@@ -78,15 +79,19 @@ int KeyValueDB::ReadFrom(int fd,bool replace)
 	    break;
       }
 
-      if(c==EOF || c=='\n' || key.length()==0)
-	 break;	// invalid line
-
       // skip space in mid
       while(c!=EOF && (c==' ' || c=='\t'))
 	 c=NEXT();
 
       if(c==EOF || c=='\n')
-	 break;
+      {
+	 // a name without a value: the line is kept as it is
+	 rest.append(line,p-line-(c=='\n'));
+	 rest.append('\n');
+	 if(c==EOF)
+	    break;
+	 continue;
+      }
 
       value.truncate(0);
       for(;;)
@@ -174,6 +179,13 @@ char *KeyValueDB::Format(StringMangler value_mangle)
    for(p=chain; p; p=p->next)
       buf.appendf("%-*s\t%s\n",max_key_len,p->key.get(),value_mangle(p->value));
    return buf.borrow();
+}
+
+void KeyValueDB::FormatFile(xstring &out)
+{
+   xstring_ca pairs(Format());
+   out.set(pairs);
+   out.append(rest);
 }
 
 int KeyValueDB::Write(int fd)
