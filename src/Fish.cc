@@ -852,7 +852,7 @@ void Fish::SendMethod()
       {
 	 Send("#STOR %lld %s\n"
 	      "rest=%lld;file=%s;:>$file;echo '### 001';"
-	      "if echo 1|head -c 1 -q ->/dev/null 2>&1;then "
+	      "if { echo 1|head -c 1 -q -;} >/dev/null 2>&1;then "
 		  "head -c $rest -q -|(cat>$file;cat>/dev/null);"
 	      "else while [ $rest -gt 0 ];do "
 		  "bs=4096;cnt=`expr $rest / $bs`;"
@@ -956,7 +956,7 @@ void Fish::SendContinuedStore(const char *e)
 	"rest=%lld;file=%s;"
 	"if [ -f \"$file\" ] && [ $(wc -c <\"$file\") -eq %lld ] 2>/dev/null && true >>\"$file\";"
 	"then echo '### 001';"
-	"if echo 1|head -c 1 -q ->/dev/null 2>&1;then "
+	"if { echo 1|head -c 1 -q -;} >/dev/null 2>&1;then "
 	    "head -c $rest -q -|(cat>>\"$file\";cat>/dev/null);"
 	"else while [ $rest -gt 0 ];do "
 	    "bs=4096;cnt=`expr $rest / $bs`;"

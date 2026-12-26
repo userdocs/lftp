@@ -1041,6 +1041,28 @@ static void test_fish_dd_whole()
    CHECK(access(in_work("root/b"), F_OK) != 0);
 }
 
+// The same, and the server's shell writes the "1" of the question about
+// "head -c" only after "head" has gone: what the shell says about that is no
+// part of the upload. (The function makes the order certain.)
+static const char SLOW_QUESTION[] =
+   "{ echo 'echo() { [ \"$1\" = 1 ] && sleep 0.2; command echo \"$@\"; }'; exec cat; } | /bin/sh";
+
+static void test_fish_dd_slow_question(bool resume)
+{
+   new_case(resume ? "fish put -c, the question about head -c is answered late"
+                   : "fish put, the question about head -c is answered late");
+   make_fish_server(SLOW_QUESTION);
+   make_tool("head", "[ \"$1\" = -c ] && exit 1\nexec /usr/bin/head \"$@\"");
+   xstring old, want;
+   fish_files(old, OLD, SIZE);
+   CHECK_OK(run_fish(resume ? "put -c f" : "put f"));
+   if(resume)
+      resumed_data(want, OLD, SIZE);
+   else
+      local_data(want, SIZE);
+   CHECK_ROOT("f", want);
+}
+
 // Every connection is lost in the middle of the upload, and an upload from 0
 // is all that can be done.
 static void test_fish_every_upload_lost()
@@ -1214,6 +1236,8 @@ int main(int argc, char **argv)
    test_fish_short_write();
    test_fish_dd();
    test_fish_dd_whole();
+   test_fish_dd_slow_question(false);
+   test_fish_dd_slow_question(true);
    test_fish_every_upload_lost();
 
    const pid_t rm = fork();
