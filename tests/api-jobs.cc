@@ -5805,6 +5805,7 @@ static void test_context_runs_a_repeat_for_a_blocking_caller()
 #include "pgetJob.h"
 #include "rmJob.h"
 #include "modconfig.h"
+#include "private-home.h"
 // In a modular build these classes are in modules, which a test cannot link.
 #ifndef MODULE_CMD_MIRROR
 #include "MirrorJob.h"
@@ -7000,6 +7001,7 @@ static void test_context_setting_events()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    static char fallback_prog[] = "api-jobs";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))

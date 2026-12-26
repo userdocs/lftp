@@ -30,6 +30,7 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include "api-mock-ftp.h"
+#include "private-home.h"
 
 static int failures;
 static xstring case_name;
@@ -2906,6 +2907,7 @@ static void test_loop_local(const char *flags)
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
       return mock_sftp_main(argv[2]);
    if(argc < 1 || !realpath(argv[0], self_path)) {

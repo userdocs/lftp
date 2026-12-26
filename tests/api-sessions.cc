@@ -42,6 +42,7 @@
 #include "url.h"
 #include "bookmark.h"
 #include "api-mock-ftp.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -146,6 +147,7 @@ struct Sandbox {
       assert(mkdir(sub("dir_b"), 0700) == 0);
       write_file(sub("plain.txt"), "x\n");
    }
+   ~Sandbox() { private_home_remove_tree(root); }
    const char *sub(const char *rel) const
    {
       return xstring::get_tmp(root.get()).append('/').append(rel).get();
@@ -3239,6 +3241,7 @@ static void test_long_session_strings()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    static char fallback_prog[] = "api-sessions";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    FileAccess::ClassInit();

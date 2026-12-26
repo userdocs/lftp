@@ -17,6 +17,11 @@ upload_resume_SOURCES = upload-resume.cc
 hostile_replies_SOURCES = hostile-replies.cc
 hostile_replies_CXXFLAGS = $(AM_CXXFLAGS) -Wall -Wextra -Werror=format-security -Werror=implicit-fallthrough -Wshadow
 
+# lftp fixes the place of its files before main(), so a test program makes
+# lftp's directories before private-home.h gives it its own: this keeps them
+# out of the home of whoever runs the tests.
+AM_TESTS_ENVIRONMENT = LFTP_HOME='$(abs_builddir)'; export LFTP_HOME;
+
 AM_CPPFLAGS = -I$(top_srcdir)/include -I$(top_srcdir)/lib -I$(top_srcdir)/trio -I$(top_srcdir)/src
 
 if WITH_MODULES
@@ -86,4 +91,4 @@ module1_la_SOURCES = module1.cc
 module1_la_LDFLAGS  = -module -avoid-version -rpath $(abs_builddir)/.libs
 
 TESTS = $(check_PROGRAMS) $(check_SCRIPTS)
-EXTRA_DIST = $(check_SCRIPTS) api-mock-ftp.h api-mock-fs.h
+EXTRA_DIST = $(check_SCRIPTS) api-mock-ftp.h api-mock-fs.h private-home.h

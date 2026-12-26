@@ -53,6 +53,7 @@
 #include "xarray.h"
 #include "xstring.h"
 #include "api-mock-ftp.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -10913,6 +10914,7 @@ static void test_events_sftp_session()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp"))
       return mock_sftp_main(argv[2]);
    if(argc >= 2 && !strcmp(argv[1], "--split-marker"))

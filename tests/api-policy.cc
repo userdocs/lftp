@@ -43,6 +43,7 @@
 #include "bookmark.h"
 #include "misc.h"
 #include "url.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -2188,6 +2189,7 @@ static void test_control_characters_in_setting_writes() {
 }
 
 int main(int argc, char **argv) {
+   private_home(argv);
    static char fallback_prog[] = "api-policy";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    if(argc == 3 && !strcmp(argv[1], "--lftp-dirs"))

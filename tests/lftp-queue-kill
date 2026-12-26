@@ -2,12 +2,20 @@
 
 # "kill all" should terminate queued commands too.
 
-out=$(../src/lftp <<EOF
+# lftp's files of this test are its own, not those of whoever runs it
+dir=$(mktemp -d "${TMPDIR:-/tmp}/lftp-test.XXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+HOME=$dir
+LFTP_HOME=$dir
+export HOME LFTP_HOME
+
+out=$(../src/lftp <<EOT
 queue sleep 1000
 queue sleep 2000
 kill all
 jobs
-EOF
+EOT
 )
 test "$out" && exit 1
 exit 0

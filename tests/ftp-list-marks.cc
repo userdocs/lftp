@@ -29,6 +29,7 @@
 #include <string.h>
 #include "FileAccess.h"
 #include "FileSet.h"
+#include "private-home.h"
 
 char *program_name;
 static int failures;
@@ -157,8 +158,9 @@ static bool check_listing(const FileAccess *ftp, const char *text, bool marked)
       } \
    } while(0)
 
-int main()
+int main(int, char **argv)
 {
+   private_home(argv);
    FileAccess *ftp = FileAccess::New("ftp");
    if(!ftp) {
       fprintf(stderr, "ftp=NULL\n");

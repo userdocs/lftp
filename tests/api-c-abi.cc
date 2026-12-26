@@ -32,6 +32,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "lftp/api.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -4596,6 +4597,7 @@ static void test_session_limits_c_abi()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    static char fallback_prog[] = "api-c-abi";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    if(argc == 3 && !strcmp(argv[1], "--unreadable"))

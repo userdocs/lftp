@@ -27,6 +27,7 @@
 #include "url.h"
 #include "misc.h"
 #include "xstring.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -128,6 +129,7 @@ static void spelled(const char *proto,const char *path,const char *want)
 
 int main(int,char **argv)
 {
+   private_home(argv);
    program_name=argv[0];
 
    static const char *const protos[]={"ftp","ftps","hftp","fish","sftp","http","https",0};

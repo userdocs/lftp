@@ -55,6 +55,7 @@
 #include "misc.h"
 #include "network.h"
 #include "url.h"
+#include "private-home.h"
 #if !defined(WITH_MODULES)
 # include "HttpDir.h"
 #endif
@@ -4201,6 +4202,7 @@ static const Case cases[] = {
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    signal(SIGPIPE, SIG_IGN);
    if(argc >= 3 && !strcmp(argv[1], "--mock-sftp")) {
       SftpMock server(argv[2]);

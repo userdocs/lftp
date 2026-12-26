@@ -2,6 +2,14 @@
 
 test -f .libs/module1.so || { echo No modules support; exit 77; }
 
+# lftp's files of this test are its own, not those of whoever runs it
+dir=$(mktemp -d "${TMPDIR:-/tmp}/lftp-test.XXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+HOME=$dir
+LFTP_HOME=$dir
+export HOME LFTP_HOME
+
 ../src/lftp <<EOF
 module module1
 test1

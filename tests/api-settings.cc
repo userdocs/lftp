@@ -31,6 +31,7 @@
 #include "api/ApiPolicy.h"
 #include "api/BookmarkAliasCacheService.h"
 #include "api/SettingsService.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -1131,6 +1132,7 @@ static void test_acct_takes_user_at_host()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    static char fallback_prog[] = "api-settings";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    // first: it loads the modules, so that later tests see every setting

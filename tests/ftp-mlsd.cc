@@ -2,6 +2,7 @@
 #include <FtpListInfo.h>
 #include <ftpclass.h>
 #include <stdio.h>
+#include "private-home.h"
 
 const int COUNT=81;
 char data[]=
@@ -89,8 +90,9 @@ char data[]=
 "modify=20160506140233;perm=adfr;type=OS.unix=slink;unique=2; other-link\r\n"
 ;
 
-int main()
+int main(int, char **argv)
 {
+   private_home(argv);
    FA *ftp=FileAccess::New("ftp");
    if(!ftp) {
       fprintf(stderr,"ftp=NULL\n");

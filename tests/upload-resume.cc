@@ -36,6 +36,7 @@
 #include "ResMgr.h"
 #include "SMTask.h"
 #include "log.h"
+#include "private-home.h"
 
 static int failures;
 static xstring case_name;
@@ -1102,6 +1103,7 @@ static void absolute_module_path()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    if(argc >= 3 && !strcmp(argv[1], "--limit"))
       return pass_on(atoll(argv[2]));
    if(argc < 1 || !realpath(argv[0], self_path)) {

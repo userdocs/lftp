@@ -12,6 +12,7 @@ lftp=../src/lftp
 pre=	# settings that a case needs before "open"
 dir=$(mktemp -d) || exit 1
 trap 'rm -rf "$dir"' EXIT
+unset LFTP_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
 HOME=$dir/home
 export HOME
 mkdir "$HOME" "$dir/bin" || exit 1

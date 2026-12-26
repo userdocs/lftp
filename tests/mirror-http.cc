@@ -33,6 +33,7 @@
 #include <sys/wait.h>
 #include <termios.h>
 #include "api-mock-fs.h"
+#include "private-home.h"
 
 static int failures;
 static const char *case_name = "";
@@ -1932,8 +1933,9 @@ static void absolute_module_path()
    setenv("LFTP_MODULE_PATH", result, 1);
 }
 
-int main()
+int main(int, char **argv)
 {
+   private_home(argv);
    if(!realpath("../src/lftp", lftp_path)) {
       fprintf(stderr, "no lftp binary: ../src/lftp\n");
       return 1;

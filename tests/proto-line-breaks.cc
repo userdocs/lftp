@@ -35,6 +35,7 @@
 #include "SMTask.h"
 #include "buffer.h"
 #include "log.h"
+#include "private-home.h"
 
 static int failures;
 static const char *case_name = "";
@@ -680,8 +681,9 @@ static void test_fish_charset(const char *title, const char *bad)
    ResMgr::Set("fish:charset", "localhost", static_cast<const char *>(0));
 }
 
-int main()
+int main(int, char **argv)
 {
+   private_home(argv);
    signal(SIGPIPE, SIG_IGN);
    Log::global = new Log("debug");
    FileAccess::ClassInit();

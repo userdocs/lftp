@@ -8,11 +8,13 @@
 #include <unistd.h>
 #include "FileAccess.h"
 #include "log.h"
+#include "private-home.h"
 
 char *program_name;
 
 int main(int argc,char **argv)
 {
+   private_home(argv);
    const char *live = getenv("LFTP_RUN_LIVE_NET_TESTS");
    if(!live || strcmp(live, "1") != 0)
       return 77;

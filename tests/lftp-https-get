@@ -4,6 +4,14 @@ if [ "${LFTP_RUN_LIVE_NET_TESTS:-0}" != "1" ]; then
    exit 77
 fi
 
+# lftp's files of this test are its own, not those of whoever runs it
+dir=$(mktemp -d "${TMPDIR:-/tmp}/lftp-test.XXXXXX") || exit 1
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' HUP INT TERM
+HOME=$dir
+LFTP_HOME=$dir
+export HOME LFTP_HOME
+
 ../src/lftp <<EOF
 # test if https is available first
 open https://localhost & || exit 77

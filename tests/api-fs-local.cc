@@ -51,6 +51,7 @@
 #include "SMTask.h"
 #include "xarray.h"
 #include "xstring.h"
+#include "private-home.h"
 
 char *program_name;
 
@@ -8498,6 +8499,7 @@ static void test_name_by_another_spelling()
 
 int main(int argc, char **argv)
 {
+   private_home(argv);
    // `api-fs-local NAME` runs only the test NAME
    if(argc >= 2)
       g_only = argv[1];

@@ -42,9 +42,10 @@ foreach(test IN LISTS lftp_test_scripts)
            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 endforeach()
 
-# Exit status 77 means "skipped", as in Automake.
-set_tests_properties(${lftp_test_programs_built} ${lftp_test_scripts}
-                     PROPERTIES SKIP_RETURN_CODE 77)
+# lftp fixes the place of its files before main(), so a test program makes
+# lftp's directories before private-home.h gives it its own: LFTP_HOME keeps
+# them out of the home of whoever runs the tests (as in tests/Makefile.am).
+set(lftp_test_environment "LFTP_HOME=${CMAKE_CURRENT_BINARY_DIR}")
 
 # With modules the protocols are shared objects found through LFTP_MODULE_PATH
 # (as in tests/Makefile.am, whose libtool directory is .libs here too), and
@@ -54,7 +55,10 @@ if(LFTP_WITH_MODULES)
   set_target_properties(module1 PROPERTIES PREFIX ""
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/.libs")
   target_link_libraries(module1 PRIVATE lftp_config liblftp_jobs liblftp_tasks)
-  set_tests_properties(${lftp_test_programs_built} ${lftp_test_scripts}
-    PROPERTIES ENVIRONMENT
+  list(APPEND lftp_test_environment
     "LFTP_MODULE_PATH=${CMAKE_BINARY_DIR}/src:${CMAKE_CURRENT_BINARY_DIR}/.libs")
 endif()
+
+# Exit status 77 means "skipped", as in Automake.
+set_tests_properties(${lftp_test_programs_built} ${lftp_test_scripts}
+  PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "${lftp_test_environment}")
