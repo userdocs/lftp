@@ -6944,42 +6944,56 @@ static void test_http_remove_answer_from_the_future()
    assert(ResMgr::Set("net:max-retries", 0, "1") == 0);
 }
 
-// One of several pipelined requests for information is answered with 416: the
-// later answers are not the answers to the next question.
+// One of several pipelined requests for information is answered with 416 while
+// the one after it is unanswered: that connection is given up, and the file is
+// asked about again over a new one. closed: the session is closed before that
+// answer comes, which is then not taken for the one to the question of rmdir.
 static void test_http_remove_after_416_info()
 {
    assert(ResMgr::Set("http:use-propfind", 0, "yes") == 0);
-   MockHttpServer srv;
-   srv.EnablePropfind();
-   srv.tree.AddFile("/pub/a", "data");
-   srv.tree.AddFile("/pub/b", "data");
-   srv.tree.AddFile("/pub/x/kept", "kept");
-   xstring reply;
-   reply.set("HTTP/1.1 416 Requested Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
-   srv.SetPropfind0Reply(reply, false, "/pub/b");
-   SMTaskRef<FileAccess> s(http_session(srv));
-   FileSet set;
-   static const char *const names[] = { "a", "b", "x" };
-   for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
-      FileInfo *fi = new FileInfo(names[i]);
-      fi->Need(FileInfo::TYPE);
-      set.Add(fi);
+   for(int closed = 0; closed < 2; closed++) {
+      MockHttpServer srv;
+      srv.EnablePropfind();
+      srv.tree.AddFile("/pub/a", "data");
+      srv.tree.AddFile("/pub/b", "data");
+      srv.tree.AddFile("/pub/x/kept", "kept");
+      xstring reply;
+      reply.set("HTTP/1.1 416 Requested Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+      srv.SetPropfind0Reply(reply, false, "/pub/b");
+      SMTaskRef<FileAccess> s(http_session(srv));
+      FileSet set;
+      static const char *const names[] = { "a", "b", "x" };
+      for(size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+         FileInfo *fi = new FileInfo(names[i]);
+         fi->Need(FileInfo::TYPE);
+         set.Add(fi);
+      }
+      srv.HoldMethod("PROPFIND /pub/x");
+      s->GetInfoArray(&set);
+      step_until(srv, "the second question about x", [&] { return srv.Count("PROPFIND /pub/x ") == 2; });
+      CHECK(srv.Saw("c1 PROPFIND /pub/x ") && srv.Saw("c2 PROPFIND /pub/x "));
+      if(closed)
+         s->Close();
+      srv.Release();   // the answer to the second question
+      if(!closed) {
+         step_until(srv, "the information", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+         CHECK(s->Done() == FileAccess::OK);
+         const FileInfo *a = set.FindByName("a"), *x = set.FindByName("x");
+         CHECK(a && a->Has(FileInfo::TYPE) && a->filetype == FileInfo::NORMAL);
+         CHECK(x && x->Has(FileInfo::TYPE) && x->filetype == FileInfo::DIRECTORY);
+         s->Close();
+      }
+      for(int i = 0; i < 20; i++) {
+         srv.Step();
+         usleep(1000);
+      }
+      s->Open("x", FileAccess::REMOVE_DIR);
+      step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
+      CHECK(srv.tree.Has("/pub/x/kept"));
+      CHECK(!srv.Saw("DELETE "));
+      CHECK(s->Done() == FileAccess::NO_ACCESS && strstr(s->StrError(s->Done()), "directory not empty") != 0);
+      s->Close();
    }
-   srv.HoldMethod("PROPFIND /pub/x");
-   s->GetInfoArray(&set);
-   step_until(srv, "the 416", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
-   s->Close();
-   srv.Release();   // the reply for x comes late
-   for(int i = 0; i < 20; i++) {
-      srv.Step();
-      usleep(1000);
-   }
-   s->Open("x", FileAccess::REMOVE_DIR);
-   step_until(srv, "the removal to end", [&] { return s->Done() != FileAccess::IN_PROGRESS; });
-   CHECK(srv.tree.Has("/pub/x/kept"));
-   CHECK(!srv.Saw("DELETE "));
-   CHECK(s->Done() == FileAccess::NO_ACCESS && strstr(s->StrError(s->Done()), "directory not empty") != 0);
-   s->Close();
    assert(ResMgr::Set("http:use-propfind", 0, "no") == 0);
 }
 
