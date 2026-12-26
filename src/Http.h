@@ -186,7 +186,8 @@ class Http : public NetAccess
    // file does, the rest is asked for from the position which has been reached.
    off_t part_from;	   // `pos` when the file was asked for
    off_t part_total;	   // the size told by a part which ended early; <0: none did
-   int part_stalls;	   // parts which ended no further on than they were asked from
+   off_t part_reached;	   // the furthest end of a part of this file; <0: none
+   int part_stalls;	   // parts which ended no further on than asked from or reached
    bool PartEndsEarly() const;
    void AskForRest();
    int EndOfBody();

@@ -250,6 +250,7 @@ void Http::Init()
    range_asked=-1;
    part_from=0;
    part_total=-1;
+   part_reached=-1;
    part_stalls=0;
    cut_at=-1;
    cut_streams=0;
@@ -427,6 +428,7 @@ void Http::Close()
    found_absent=false;
    whole_file=false;
    part_total=-1;
+   part_reached=-1;
    part_stalls=0;
    cut_at=-1;
    cut_streams=0;
@@ -2704,12 +2706,12 @@ void Http::AskForRest()
 {
    if(range_total>=0)
       part_total=range_total;
-   // A try which has not ended further on than it began is a failed one, and
-   // the next one is waited for as after any other. It can have given data (to
-   // a reader which takes the part from its start), and data resets `retries`,
-   // so these tries are counted here. After every other one the position is
-   // further on than it was.
-   if(pos<=part_from)
+   // A try which ends no further on than it began, or no further on than a part
+   // of this file has ended before (the reader can have moved the position
+   // back), is a failed one, and the next one is waited for as after any other.
+   // It can have given data, and data resets `retries`, so these tries are
+   // counted here. Each try which is not counted raises `part_reached`.
+   if(pos<=part_from || pos<=part_reached)
    {
       real_pos=-1;   // nothing is cut off, also for a fragile session
       Disconnect();
@@ -2718,6 +2720,7 @@ void Http::AskForRest()
 	 Fatal(_("max-retries exceeded"));
       return;
    }
+   part_reached=pos;
    // (the body has been read to its end: the connection can be used again)
    const bool same_connection=keep_alive
       && (keep_alive_max>0 || keep_alive_max==-1)

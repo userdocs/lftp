@@ -1134,8 +1134,14 @@ static void test_cat_closed_output(const char *set)
    time_limit = 20;
    CHECK(run_lftp(cmd) != 1000);
    time_limit = limit;
+   // lftp need not wait for `head`: it may not have written all of it yet
    xstring got;
-   read_file("got", got);
+   for(int i = 0; i < 500; i++) {
+      read_file("got", got);
+      if(got.length() >= 5)
+         break;
+      usleep(10000);
+   }
    CHECK(got.length() == 5 && !memcmp(got.get(), big.get(), 5));
 }
 

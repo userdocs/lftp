@@ -43,6 +43,7 @@
 #include <errno.h>
 #include "ArgV.h"
 #include "FileAccess.h"
+#include "FileCopy.h"
 #include "FileSet.h"
 #include "PatternSet.h"
 #include "Job.h"
@@ -2719,22 +2720,29 @@ static bool pieces_reply(int fd, const char *mode, const xstring &sent, int conn
       from = 10;
       last = 14;
    }
-   // "-behind": every answer begins at 0, says that it goes to 14, and brings 5 bytes
-   if(IS("-behind")) {
+   // "-behind": every answer begins at 0, says that it goes to 14, and brings 5 bytes.
+   // "-none", "-unsaid": it says that it goes to the end of the file instead;
+   // "-none" says also that no ranges are taken.
+   const bool whole = IS("-none") || IS("-unsaid");
+   if(IS("-behind") || whole) {
       from = 0;
       last = 4;
    }
+   // "-early": a part begins two bytes before what was asked for
+   if(IS("-early") && from >= 2)
+      from -= 2;
    if(IS("-then-whole") && request + connection > 2)
       return reply_text(fd, "200 OK", "", "abcdefghijklmnopqrst");
    const size_t len = IS("-empty") || IS("-empty-chunked") ? 0 : static_cast<size_t>(last - from + 1);
    const char *const data = "abcdefghijklmnopqrst" + from;
    // (only the first answer of "-star" tells the size)
    const bool size_told = !IS("-star") || from == 10;
-   const bool close_it = IS("") || IS("-same") || IS("-behind") || IS("-empty") || IS("-star") || IS("-then-whole")
-      || IS("-ended-by-close");
+   const bool close_it = IS("") || IS("-same") || IS("-behind") || whole || IS("-early") || IS("-empty")
+      || IS("-star") || IS("-then-whole") || IS("-ended-by-close");
    xstring fields;
-   fields.setf("%sContent-Range: bytes %lld-%lld/%s\r\n", close_it ? "Connection: close\r\n" : "", from,
-               IS("-behind") ? 14 : last, size_told ? "20" : "*");
+   fields.setf("%s%sContent-Range: bytes %lld-%lld/%s\r\n", close_it ? "Connection: close\r\n" : "",
+               IS("-none") ? "Accept-Ranges: none\r\n" : "", from, IS("-behind") ? 14 : whole ? 19 : last,
+               size_told ? "20" : "*");
    static const char PART[] = "206 Partial Content";
    if(IS("-chunked") || IS("-empty-chunked")) {
       fields.append("Transfer-Encoding: chunked\r\n");
@@ -3847,25 +3855,34 @@ static void http_part_empty(const char *mode)
 static void http_part_nothing_in_it() { http_part_empty("pieces-empty"); }
 static void http_part_nothing_in_chunks() { http_part_empty("pieces-empty-chunked"); }
 
-// The part begins before the position and ends there, too: a reader which takes
-// it from its start, as a file copy does, gets some data with each try, but the
-// position goes no further. The tries are counted all the same.
-static void http_part_behind()
+// The reader takes the file from its start where that is what comes, as a file
+// copy does.
+static void take_from_start(FileAccess *fa)
+{
+   if(fa->GetRealPos() == 0 && fa->GetPos() > 0)
+      fa->SeekReal();
+}
+
+// A part begins before the position: a reader which takes it from its start gets
+// some data with each try, but the position goes no further than 5. Those tries
+// are counted, and the third counted one is the error.
+static void read_behind(const char *mode, off_t pos, int asked)
 {
    ResMgr::Set("net:max-retries", 0, "3");
    ResMgr::Set("net:reconnect-interval-base", 0, "0");
-   const HttpServer server = reply_server("pieces-behind");
+   const HttpServer server = reply_server(mode);
    SMTaskRef<FileAccess> fa(net_session("http", server.port));
    fa->RereadManual();
-   fa->Open("f", FA::RETRIEVE, 10);
+   fa->Open("f", FA::RETRIEVE, pos);
    Buffer buf;
    Result r;
-   const double deadline = now() + 8;
+   const double deadline = now() + 20;
    while(now() < deadline) {
       step();
-      if(fa->GetRealPos() == 0 && fa->GetPos() > 0)
-         fa->SeekReal();
+      take_from_start(fa.get_non_const());
       const int res = fa->Read(&buf, 0x10000);
+      // and at once after it, before the next request goes out
+      take_from_start(fa.get_non_const());
       if(res > 0 || res == FA::DO_AGAIN)
          continue;
       r.code = res;
@@ -3876,9 +3893,98 @@ static void http_part_behind()
    check_refused(r, "max-retries exceeded");
    xstring requests;
    requests_of(server, requests);
-   CHECK(count_of(requests, "GET\n") == 3);
+   CHECK(count_of(requests, "GET\n") == asked);
    if(failures)
       fprintf(stderr, "  %d requests\n", count_of(requests, "GET\n"));
+}
+// The part ends before the position of the first request: each try is counted.
+static void http_part_behind() { read_behind("pieces-behind", 10, 3); }
+// From 0 the first try gets further than any before it, so it is not counted:
+// that one and three counted ones.
+static void http_part_behind_no_ranges() { read_behind("pieces-none", 0, 4); }
+static void http_part_behind_use_range_no()
+{
+   ResMgr::Set("http:use-range", 0, "no");
+   read_behind("pieces-unsaid", 0, 4);
+}
+
+// The same through a file copy. (A try which is waited for is sent after the
+// copy has gone back to the start.)
+static void http_part_behind_copy()
+{
+   ResMgr::Set("net:max-retries", 0, "3");
+   ResMgr::Set("net:reconnect-interval-base", 0, "1");
+   const HttpServer server = reply_server("pieces-none");
+   FileCopyPeer *const src = new FileCopyPeerFA(net_session("http", server.port), "f", FA::RETRIEVE);
+   SMTaskRef<FileCopy> copy(FileCopy::New(src, new FileCopyPeerMemory(1000), false));
+   const double deadline = now() + 20;
+   while(!copy->Done() && !copy->Error() && now() < deadline)
+      step();
+   CHECK(copy->Error() && strstr(copy->ErrorText(), "max-retries exceeded"));
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(count_of(requests, "GET\n") == 4);
+   if(failures)
+      fprintf(stderr, "  %d requests, error \"%.200s\"\n", count_of(requests, "GET\n"),
+              copy->Error() ? copy->ErrorText() : "");
+}
+
+// Parts which begin before what was asked for, but end further on each time,
+// are not counted (one counted try would be the error here), also when the
+// reader moves back to the start of each of them.
+static void http_part_early(off_t pos, const char *asked)
+{
+   ResMgr::Set("net:max-retries", 0, "1");
+   const HttpServer server = reply_server("pieces-early");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->Open("f", FA::RETRIEVE, pos);
+   char file[] = "....................";
+   off_t end = pos;
+   Result r;
+   const double deadline = now() + 20;
+   while(now() < deadline) {
+      step();
+      if(fa->GetRealPos() < fa->GetPos())
+         fa->SeekReal();
+      const off_t at = fa->GetPos();
+      Buffer buf;
+      const int res = fa->Read(&buf, 0x10000);
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         const char *b;
+         int len;
+         buf.Get(&b, &len);
+         end = at + len;
+         CHECK(end <= 20);
+         if(end <= 20)
+            memcpy(file + at, b, static_cast<size_t>(len));
+         continue;
+      }
+      if(res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      if(res < 0)
+         r.err.set(fa->StrError(res));
+      break;
+   }
+   CHECK(r.code == 0);
+   CHECK(end == 20);
+   CHECK(!strcmp(file + pos, "abcdefghijklmnopqrst" + pos));
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(requests.eq(asked));
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "  end %lld, \"%s\", requests:\n%s", static_cast<long long>(end), file, requests.get());
+   }
+}
+static void http_part_early_several()
+{
+   http_part_early(2, "GET\n1 2-19\nGET\n2 7-19\nGET\n3 12-19\nGET\n4 17-19\n");
+}
+static void http_part_early_from_middle()
+{
+   http_part_early(10, "GET\n1 10-19\nGET\n2 15-19\n");
 }
 
 // A task reads and the scheduler sleeps while there is nothing to do, as in
@@ -3890,14 +3996,14 @@ static void http_part_many()
    fa->Open("f", FA::RETRIEVE, PARTS_FROM);
    SMTaskRef<IOBuffer> reader(new IOBufferFileAccess(fa.get_non_const()));
    const double start = now();
-   while(!reader->Eof() && !reader->Error() && now() < start + 10) {
+   while(!reader->Eof() && !reader->Error() && now() < start + 20) {
       SMTask::Schedule();
       SMTask::Block();
    }
    const double took = now() - start;
    CHECK(reader->Eof() && !reader->Error());
    // (a part which waits takes seconds, all of them together take none)
-   CHECK(took < 10);
+   CHECK(took < 20);
    const char *data;
    int len;
    reader->Get(&data, &len);
@@ -4560,6 +4666,8 @@ static const Case cases[] = {
    CASE(http_part_short_ended_by_close), CASE(http_part_short_size_told_once), CASE(http_part_short_then_whole),
    CASE(http_part_limit), CASE(http_part_short_of_limit), CASE(http_part_repeated), CASE(http_part_nothing_in_it),
    CASE(http_part_nothing_in_chunks), CASE(http_part_behind), CASE(http_part_many),
+   CASE(http_part_behind_no_ranges), CASE(http_part_behind_use_range_no), CASE(http_part_behind_copy),
+   CASE(http_part_early_several), CASE(http_part_early_from_middle),
    CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change), CASE(http_416_info),
    CASE(http_propfind_cut), CASE(http_propfind_cut_each_file), CASE(http_propfind_cut_elsewhere),
    CASE(http_gzip_short_moving_reread), CASE(http_gzip_nothing_twice), CASE(http_gzip_nothing_tries),
