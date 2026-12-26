@@ -1082,6 +1082,45 @@ static void test_fish_every_upload_lost()
 }
 
 // --------------------------------------------------------------------------
+// "cat" with cmd:fail-exit: it ends after an error, too.
+
+// The files are read from the directory lftp runs in; "nothing" is none.
+static void test_cat_error(const char *name, const char *set, const char *files, const char *want,
+                           bool to_file)
+{
+   new_case(name);
+   xstring a, b;
+   a.set("first file\n");
+   b.set("second file\n");
+   write_file("a", a);
+   write_file("b", b);
+   xstring cmd;
+   cmd.setf("%sopen file://%s; cat %s%s", set, work_dir.get(), files, to_file ? " >got" : "");
+   const double limit = time_limit;
+   time_limit = 20;
+   CHECK_FAILS(run_lftp(cmd));
+   time_limit = limit;
+   xstring got;
+   read_file(to_file ? "got" : "out", got);
+   CHECK(got.eq(want));
+   if(!got.eq(want))
+      fprintf(stderr, "  got \"%s\"\n", got.get());
+   CHECK_SAID("nothing");
+}
+
+static void test_cat_errors()
+{
+   const char *const fail_exit = "set cmd:fail-exit yes; ";
+   test_cat_error("cat, fail-exit, a missing file", fail_exit, "a nothing b", "first file\n", false);
+   test_cat_error("cat, fail-exit, a missing file, into a file", fail_exit, "a nothing b", "first file\n", true);
+   test_cat_error("cat, fail-exit, the only file is missing", fail_exit, "nothing", "", false);
+   test_cat_error("cat, fail-exit, the last file is missing, into a file", fail_exit, "a nothing", "first file\n",
+                  true);
+   // without the setting the files after the error are read, too
+   test_cat_error("cat, a missing file", "", "a nothing b", "first file\nsecond file\n", false);
+}
+
+// --------------------------------------------------------------------------
 
 // --limit N: passes the first N bytes of the input on, and ends.
 static int pass_on(long long left)
@@ -1239,6 +1278,8 @@ int main(int argc, char **argv)
    test_fish_dd_slow_question(false);
    test_fish_dd_slow_question(true);
    test_fish_every_upload_lost();
+
+   test_cat_errors();
 
    const pid_t rm = fork();
    if(rm == 0) {
