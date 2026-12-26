@@ -19,6 +19,7 @@
 
 #include <config.h>
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
@@ -41,6 +42,7 @@
 #include "SMTask.h"
 #include "alias.h"
 #include "bookmark.h"
+#include "url.h"
 
 char *program_name;
 
@@ -330,7 +332,7 @@ static void test_alias_redaction()
    { "open --password pa ss:wd", "***", "ss", 0, 0 },
    { "open --password=pa =ss", "***", "ss", 0, 0 },
    { "open -u alice,pa h:12x", "***", "12x", 0, 0 },
-   { "open -u alice,pw bob@h.example:21/pub/x-1", "open -u alice,*** bob@h.example:21/pub/x-1", "pw", 0, 0 },
+   { "open -u alice,pw bob@h.example:21/pub/x-1", "open -u alice,*** ***@h.example:21/pub/x-1", "pw", 0, 0 },
    { "open -u alice,pw [::1]:21", "open -u alice,*** [::1]:21", "pw", 0, 0 },
    { "connect -u my user,pw", "***", "pw", 0, 0 },
    // a password split by a space, with the site left to the caller of the alias:
@@ -350,6 +352,37 @@ static void test_alias_redaction()
    { "open -u alice,pw ftp.example.com", "open -u alice,*** ftp.example.com", "pw", 0, 0 },
    { "open --password pw localhost:21/pub", "open --password *** localhost:21/pub", "pw", 0, 0 },
    { "open -u alice ftp.example.com", "open -u alice ftp.example.com", 0, 0, 0 },
+   { "open -u alice,pw 192.0.2.7:2121", "open -u alice,*** 192.0.2.7:2121", "pw", 0, 0 },
+   { "open -u alice,pw FTP.Example.COM.", "open -u alice,*** FTP.Example.COM.", "pw", 0, 0 },
+   // of a word with '@' at most what follows the last one is shown
+   { "open -u alice,pa qq@wd.example", "open -u alice,*** ***@wd.example", "qq", 0, 0 },
+   { "open --password pa qq@wd.example:21/pub", "open --password *** ***@wd.example:21/pub", "qq", 0, 0 },
+   { "open -u alice,pa qq@wd", "open -u alice,*** ***", "qq", 0, 0 },
+   { "open -u alice,pa qq@zz@wd.example", "***", "qq", 0, 0 },
+   // what is no valid host name or address
+   { "open --password pa 1.2", "open --password *** ***", "1.2", 0, 0 },
+   { "open -u alice,pa qq.12", "open -u alice,*** ***", "qq", 0, 0 },
+   { "open -u alice,pa qq..wd", "open -u alice,*** ***", "qq", 0, 0 },
+   { "open -u alice,pa qq.", "open -u alice,*** ***", "qq", 0, 0 },
+   { "open -u alice,pa .qq", "open -u alice,*** ***", "qq", 0, 0 },
+   // a single dotted word reads as a host name
+   { "open -u alice,pa qq.wd", "open -u alice,*** qq.wd", 0, 0, 0 },
+   // several words: nothing of any of them
+   { "open -u alice,pa qq.wd ftp.example.com", "***", "qq", 0, 0 },
+   { "open -p 21 -u alice,pa qq.wd ftp.example.com", "***", "qq", 0, 0 },
+   { "open -u alice,pa -p 21 qq.wd ftp.example.com", "***", "qq", 0, 0 },
+   { "open ftp.example.com -u alice,pa qq", "***", "qq", 0, 0 },
+   { "open ftp.example.com -u alice,pw", "open ftp.example.com -u alice,***", "pw", 0, 0 },
+   { "open -u alice,pw ftp.example.com && cls", "***", "pw", 0, 0 },
+   { "cls; open -u alice,pw ftp.example.com", "***", "pw", 0, 0 },
+   // a URL with such a host stays readable, its own login masked as usual
+   { "open -u alice,pw ftp://ftp.example.com/pub", "open -u alice,*** ftp://ftp.example.com/pub", "pw", 0, 0 },
+   { "open --password pw sftp://bob:other@[::1]:22/", "open --password *** sftp://bob:***@[::1]:22/", "other", 0, 0 },
+   { "open -u alice,pa qq://wd.example/", "***", "qq", 0, 0 },
+   { "open -u alice,pa ftp://qq", "***", "qq", 0, 0 },
+   { "open -u alice,pa qq@ftp://wd.example/", "***", "qq", 0, 0 },
+   { "open -u alice,pa ftp://wd.example/x@qq", "***", "qq", 0, 0 },
+   { "open -u alice,pa ftp://qq:12/wd@h.example", "***", "qq", 0, 0 },
    // the closure of a setting name
    { "set net:limit-rate/u:pw@h 5", "set net:limit-rate/u:***@h 5", "pw", 0, 0 },
    { "set net:limit-rate/ftp://u:pw@h 5", "set net:limit-rate/ftp://u:***@h 5", "pw", 0, 0 },
@@ -797,7 +830,7 @@ static void test_alias_set_destination_directory_requires_absolute_path()
 // of its own.
 // ---------------------------------------------------------------------------
 
-static xstring bm_path, bm_new_path;
+static xstring bm_path, bm_new_path, bm_saved_path;
 
 static void put_file(const char *path, const char *text)
 {
@@ -990,10 +1023,12 @@ static void test_a_failed_write_keeps_file_and_memory()
    assert(svc.GetBookmark("added", &e).code == LFTP_API_ERR_NOT_FOUND);
    assert(rmdir(bm_new_path) == 0);
 
-   // a leftover file of that name is replaced; the file grows and shrinks
+   // a leftover file of that name is moved out of the way; the file grows and shrinks
    put_file(bm_new_path, "leftover");
    assert(svc.SetBookmark("added", "ftp://h.invalid/a/long/path/which/makes/the/file/grow").ok());
    assert(!exists(bm_new_path));
+   expect_file(bm_saved_path, "leftover");
+   assert(unlink(bm_saved_path) == 0);
    expect_file(bm_path, "added\tftp://h.invalid/a/long/path/which/makes/the/file/grow\n"
                         "kept\tftp://h.invalid/x\n");
    assert(svc.DeleteBookmark("added").ok());
@@ -1063,7 +1098,7 @@ static void test_a_full_disk_keeps_file_and_memory()
 // Linux can make such a file (a sealed memory file).
 static void test_a_file_which_cannot_grow_stays_as_it_was()
 {
-#ifdef F_SEAL_GROW
+#if defined(__linux__) && defined(F_SEAL_GROW)
    ApiPolicy policy;
    policy.Seal();
    BookmarkAliasCacheService svc(policy);
@@ -1087,6 +1122,369 @@ static void test_a_file_which_cannot_grow_stays_as_it_was()
    assert(svc.GetBookmark("added", &e).code == LFTP_API_ERR_NOT_FOUND);
    close(fd);
    assert(unlink(bm_path) == 0);
+#endif
+}
+
+// Whether a child process gets a lock of that type on the file at once.
+static bool lock_is_free(const char *path, short type)
+{
+   pid_t pid = fork();
+   assert(pid >= 0);
+   if(pid == 0) {
+      int fd = open(path, O_RDWR);
+      struct flock lk;
+      memset(&lk, 0, sizeof(lk));
+      lk.l_type = type;
+      lk.l_whence = SEEK_SET;
+      _exit(fd < 0 ? 2 : fcntl(fd, F_SETLK, &lk) == 0 ? 0 : 1);
+   }
+   int status = 0;
+   assert(waitpid(pid, &status, 0) == pid);
+   assert(WIFEXITED(status) && WEXITSTATUS(status) < 2);
+   return WEXITSTATUS(status) == 0;
+}
+
+// The lowest free descriptor: it stays the same if nothing is left open.
+static int next_fd()
+{
+   int fd = open("/dev/null", O_RDONLY);
+   assert(fd >= 0);
+   assert(close(fd) == 0);
+   return fd;
+}
+
+// One way of reading the bookmarks; its name.
+static const char *read_bookmarks(BookmarkAliasCacheService &svc, int reader)
+{
+   ApiBookmarkEntry e;
+   xstring_c raw;
+   switch(reader) {
+   case 0:
+      lftp_bookmarks.Rewind();
+      for(const char *k = lftp_bookmarks.CurrentKey(); k; k = lftp_bookmarks.CurrentKey())
+         if(!lftp_bookmarks.Next())
+            break;
+      return "Rewind (completion)";
+   case 1:
+      (void)lftp_bookmarks.UserLoad();
+      return "UserLoad";
+   case 2:
+      assert(lftp_bookmarks.Lookup("held") != 0);
+      return "Lookup";
+   case 3: {
+      xstring_ca text(lftp_bookmarks.Format());
+      return "Format";
+   }
+   case 4: {
+      xstring_ca text(lftp_bookmarks.FormatHidePasswords());
+      return "FormatHidePasswords";
+   }
+   case 5: {
+      ParsedURL u("bm:held");
+      assert(u.proto && !strcmp(u.proto, "ftp"));
+      return "a bm: URL";
+   }
+   case 6:
+      assert(url::path_index("bm:held/x") > 0);
+      return "url::path_index";
+   case 7:
+      assert(lftp_bookmarks.Sync(false) == 0);
+      return "Sync";
+   case 8: {
+      xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+      assert(svc.ListBookmarks(list).ok());
+      return "the API's list";
+   }
+   case 9:
+      assert(svc.GetBookmark("held", &e).ok());
+      return "the API's get";
+   case 10:
+      assert(svc.LookupValidatedBookmarkRawUrl("held", &raw).ok());
+      return "the API's look-up for a session";
+   case 11:
+      assert(svc.DeleteBookmark("missing").code == LFTP_API_ERR_NOT_FOUND);
+      return "the API's delete of nothing";
+   case 12:
+      assert(svc.SetBookmark("over", "ftp://h.invalid/").code == LFTP_API_ERR_RATE_LIMITED);
+      return "the API's count";
+   default:
+      return 0;
+   }
+}
+
+static void test_no_lock_stays_after_a_read()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   // a full file, so that a new name is counted and refused
+   xstring text;
+   text.set("held\tftp://h.invalid/x\n");
+   for(int i = 1; i < 1000; i++)
+      text.appendf("n%04d\tftp://h.invalid/\n", i);
+
+   static const char *const sync[] = { "yes", "no" };
+   for(int s = 0; s < 2; s++) {
+      assert(ResMgr::Set("bmk:auto-sync", 0, sync[s]) == 0);
+      // without auto-sync only completion and "bookmark load" read the file
+      const int readers = s == 0 ? 13 : 2;
+      for(int i = 0; i < readers; i++) {
+         put_file(bm_path, text);
+         mark_changed(bm_path);
+         lftp_bookmarks.Empty();
+         const int before = next_fd();
+         const char *name = read_bookmarks(svc, i);
+         assert(name != 0);
+         if(!lock_is_free(bm_path, F_WRLCK) || next_fd() != before) {
+            (void)fprintf(stderr, "a lock or an open file stays after %s (auto-sync %s)\n", name, sync[s]);
+            abort();
+         }
+         assert(lftp_bookmarks.KeyValueDB::Lookup("held") != 0);   // it was read
+      }
+   }
+   assert(ResMgr::Set("bmk:auto-sync", 0, "yes") == 0);
+   assert(unlink(bm_path) == 0);
+}
+
+static int probe_reads, probe_writes;
+static int sync_error;   // 0: the rewritten file reaches the disk
+
+static void expect_write_lock()
+{
+   if(lock_is_free(bm_path, F_RDLCK)) {   // not even a reader may get in
+      (void)fprintf(stderr, "no write lock is held (after %d reads, %d rewrites)\n", probe_reads, probe_writes);
+      abort();
+   }
+}
+
+static void probe_read()
+{
+   probe_reads++;
+   expect_write_lock();
+}
+
+static int probe_sync(int)
+{
+   probe_writes++;
+   expect_write_lock();
+   if(!sync_error)
+      return 0;
+   errno = sync_error;
+   return -1;
+}
+
+static void set_probes(bool on)
+{
+   probe_reads = probe_writes = sync_error = 0;
+   Bookmark::read_for_change = on ? probe_read : 0;
+   Bookmark::sync_file = on ? probe_sync : fsync;
+}
+
+static void test_the_write_lock_is_held_during_a_change()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   put_file(bm_path, "kept\tftp://h.invalid/x\n");
+   mark_changed(bm_path);
+   set_probes(true);
+   assert(svc.SetBookmark("added", "ftp://h.invalid/a/long/path").ok());   // grows
+   assert(svc.DeleteBookmark("added").ok());                               // shrinks
+   // The API has read a changed file before it takes the write lock. A change
+   // by the command line reads it under that lock.
+   put_file(bm_path, "kept\tftp://h.invalid/x\nother\tftp://h.invalid/o\n");
+   mark_changed(bm_path);
+   assert(lftp_bookmarks.Add("typed", "ftp://h.invalid/y") == 0);
+   assert(lftp_bookmarks.KeyValueDB::Lookup("other") != 0);   // it was read
+   mark_changed(bm_path);
+   assert(lftp_bookmarks.Remove("typed") == 0);
+   assert(lftp_bookmarks.UserSave() == 0);   // writes the memory, reads nothing
+   assert(probe_reads == 4 && probe_writes == 5);
+   assert(lock_is_free(bm_path, F_WRLCK));
+   set_probes(false);
+   assert(unlink(bm_path) == 0);
+}
+
+// The message of a failure which may have damaged the file.
+static void expect_damage_told(const char *text)
+{
+   const char *home = getenv("LFTP_HOME");
+   assert(home != 0);
+   if(!strstr(text, "may be damaged") || !strstr(text, "bookmarks.new") || strstr(text, home)) {
+      (void)fprintf(stderr, "the damage is not told as it should be: %s\n", text);
+      abort();
+   }
+}
+
+static void expect_damaged(const ApiStatus &st, lftp_api_err_t code)
+{
+   if(st.code != code) {
+      (void)fprintf(stderr, "a rewrite which is not on the disk gave code %d\n", st.code);
+      abort();
+   }
+   expect_damage_told(st.message);
+}
+
+static void capture_begin(FILE **to, int *saved)
+{
+   *to = tmpfile();
+   *saved = dup(2);
+   assert(*to != 0 && *saved >= 0 && dup2(fileno(*to), 2) == 2);
+}
+
+static void capture_end(FILE *to, int saved, xstring &out)
+{
+   assert(dup2(saved, 2) == 2);
+   assert(close(saved) == 0);
+   assert(fseek(to, 0, SEEK_SET) == 0);
+   char buf[1024];
+   const size_t n = fread(buf, 1, sizeof(buf), to);
+   out.nset(buf, static_cast<int>(n));
+   assert(fclose(to) == 0);
+}
+
+// The rewritten file is put on the disk before the copy beside it goes.
+static void test_a_rewrite_which_is_not_on_the_disk()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   ApiBookmarkEntry e;
+
+   const char *const old = "kept\tftp://h.invalid/x\n";
+   const char *const both = "added\tftp://h.invalid/y\nkept\tftp://h.invalid/x\n";
+   put_file(bm_path, old);
+   mark_changed(bm_path);
+   assert(svc.GetBookmark("kept", &e).ok());
+   set_probes(true);
+
+   // a file system which has no such thing is no failure
+   static const int none[] = { EINVAL, ENOTSUP };
+   for(size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+      sync_error = none[i];
+      assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
+      assert(!exists(bm_new_path));
+      assert(svc.DeleteBookmark("added").ok());
+      expect_file(bm_path, old);
+   }
+
+   sync_error = EIO;
+   expect_damaged(svc.SetBookmark("added", "ftp://h.invalid/y"), LFTP_API_ERR_INTERNAL);
+   assert(lftp_bookmarks.KeyValueDB::Lookup("added") == 0);
+   expect_file(bm_new_path, both);   // the full copy stays
+
+   // the next change moves the copy aside and does not delete it
+   sync_error = 0;
+   put_file(bm_path, "kept\tftp://h.inva");   // as a damaged file
+   mark_changed(bm_path);
+   assert(svc.SetBookmark("next", "ftp://h.invalid/n").ok());
+   assert(!exists(bm_new_path));
+   expect_file(bm_saved_path, both);
+   assert(unlink(bm_saved_path) == 0);
+
+   sync_error = EROFS;
+   expect_damaged(svc.DeleteBookmark("next"), LFTP_API_ERR_POLICY_DENIED);
+
+   // the command line says the same
+   sync_error = EIO;
+   FILE *to = 0;
+   int saved = -1;
+   xstring printed;
+   capture_begin(&to, &saved);
+   const int added = lftp_bookmarks.Add("typed", "ftp://h.invalid/t");
+   capture_end(to, saved, printed);
+   assert(added == EIO);
+   expect_damage_told(printed);
+   capture_begin(&to, &saved);
+   const int written = lftp_bookmarks.UserSave();
+   capture_end(to, saved, printed);
+   assert(written == EIO);
+   expect_damage_told(printed);
+
+   // and nothing of the kind when the file was not touched
+   assert(unlink(bm_new_path) == 0 && mkdir(bm_new_path, 0700) == 0);
+   sync_error = 0;
+   capture_begin(&to, &saved);
+   const int blocked = lftp_bookmarks.Add("typed", "ftp://h.invalid/t");
+   capture_end(to, saved, printed);
+   assert(blocked != 0 && strstr(printed, "writing failed") != 0 && !strstr(printed, "damaged"));
+   const ApiStatus st = svc.SetBookmark("typed", "ftp://h.invalid/t");
+   expect_write_error(st);
+   assert(!strstr(st.message, "damaged"));
+
+   set_probes(false);
+   assert(rmdir(bm_new_path) == 0 && unlink(bm_path) == 0);
+   (void)unlink(bm_saved_path);
+}
+
+// A copy which an earlier change left behind may be the only good one.
+static void test_a_leftover_copy_is_kept()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   const char *const old = "kept\tftp://h.invalid/x\n";
+   put_file(bm_path, old);
+   mark_changed(bm_path);
+   put_file(bm_new_path, "the good copy\n");
+   assert(svc.SetBookmark("added", "ftp://h.invalid/y").ok());
+   assert(!exists(bm_new_path));
+   expect_file(bm_saved_path, "the good copy\n");
+   // over an older one
+   put_file(bm_new_path, "a later copy\n");
+   assert(svc.DeleteBookmark("added").ok());
+   expect_file(bm_saved_path, "a later copy\n");
+   expect_file(bm_path, old);
+
+   // what is no regular file of ours under that name stops the change
+   xstring other;
+   other.setf("%s.other", bm_path.get());
+   put_file(other, "other\n");
+   assert(symlink(other, bm_new_path) == 0);
+   expect_write_error(svc.SetBookmark("added", "ftp://h.invalid/y"));
+   struct stat st;
+   assert(lstat(bm_new_path, &st) == 0 && S_ISLNK(st.st_mode));
+   expect_file(other, "other\n");
+   expect_file(bm_path, old);
+   expect_file(bm_saved_path, "a later copy\n");
+   assert(unlink(bm_new_path) == 0 && unlink(other) == 0);
+
+   // if it cannot be moved, it stays and nothing is changed
+   assert(unlink(bm_saved_path) == 0 && mkdir(bm_saved_path, 0700) == 0);
+   put_file(bm_new_path, "the good copy\n");
+   expect_write_error(svc.SetBookmark("added", "ftp://h.invalid/y"));
+   expect_file(bm_new_path, "the good copy\n");
+   expect_file(bm_path, old);
+   assert(rmdir(bm_saved_path) == 0 && unlink(bm_new_path) == 0 && unlink(bm_path) == 0);
+}
+
+// The new text is shorter and written over the old one, but the file cannot be
+// cut to its length (a sealed memory file, Linux only).
+static void test_a_rewrite_which_stops_half_way()
+{
+#if defined(__linux__) && defined(F_SEAL_SHRINK)
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   const char *const old = "gone\tftp://h.invalid/g\nkept\tftp://h.invalid/x\n";
+   int fd = memfd_create("bookmarks", MFD_ALLOW_SEALING);
+   assert(fd >= 0);
+   assert(write(fd, old, strlen(old)) == static_cast<ssize_t>(strlen(old)));
+   assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0);
+   xstring link;
+   link.setf("/proc/self/fd/%d", fd);
+   assert(symlink(link, bm_path) == 0);
+   mark_changed(bm_path);
+
+   expect_damaged(svc.DeleteBookmark("gone"), LFTP_API_ERR_POLICY_DENIED);   // EPERM
+   expect_file(bm_new_path, "kept\tftp://h.invalid/x\n");
+   assert(lftp_bookmarks.KeyValueDB::Lookup("gone") != 0);
+   close(fd);
+   assert(unlink(bm_path) == 0 && unlink(bm_new_path) == 0);
 #endif
 }
 
@@ -1190,7 +1588,7 @@ int main(int argc, char **argv)
          _exit(127);
       }
       wait_ok(pid);
-      static const char *const left[] = { "bookmarks", "bookmarks.new" };
+      static const char *const left[] = { "bookmarks", "bookmarks.new", "bookmarks.saved" };
       for(size_t i = 0; i < sizeof(left) / sizeof(left[0]); i++) {
          xstring path;
          path.setf("%s/%s", tmpl, left[i]);
@@ -1202,6 +1600,7 @@ int main(int argc, char **argv)
    assert(getenv("LFTP_HOME") != 0);
    bm_path.setf("%s/bookmarks", getenv("LFTP_HOME"));
    bm_new_path.setf("%s.new", bm_path.get());
+   bm_saved_path.setf("%s.saved", bm_path.get());
    assert(!strcmp(lftp_bookmarks.GetFilePath(), bm_path));
 
    FileAccess::ClassInit();
@@ -1224,6 +1623,11 @@ int main(int argc, char **argv)
    test_a_failed_write_keeps_file_and_memory();
    test_a_full_disk_keeps_file_and_memory();
    test_a_file_which_cannot_grow_stays_as_it_was();
+   test_no_lock_stays_after_a_read();
+   test_the_write_lock_is_held_during_a_change();
+   test_a_rewrite_which_is_not_on_the_disk();
+   test_a_leftover_copy_is_kept();
+   test_a_rewrite_which_stops_half_way();
 
    SMTask::CollectGarbage();
    return 0;

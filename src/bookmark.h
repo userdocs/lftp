@@ -28,6 +28,7 @@ class Bookmark : public KeyValueDB
    xstring bm_file;
    int bm_fd;
    time_t stamp;
+   bool damaged;   // see Damaged()
 
    // All of these give 0 or an errno value. With command_line a held lock is
    // waited for and failures are printed; without it nothing waits or is
@@ -38,13 +39,21 @@ class Bookmark : public KeyValueDB
    int PreModify(bool command_line);
    int PostModify();
    int Store();
+   void ReportWriteFailure(int err) const;
    int Change(const char *id,const char *value,bool command_line);
    void Close();
    void AutoSync() { (void)Sync(true); }
 public:
-   // Reads the file anew if it has changed (with bmk:auto-sync).
+   // For tests only, both called while the write lock is held: once a change
+   // has read the file, and in place of fsync for the rewritten file.
+   static void (*read_for_change)();
+   static int (*sync_file)(int fd);
+
+   // Reads the file anew if it has changed (with bmk:auto-sync). No call which
+   // only reads leaves the file open, so none leaves it locked.
    int Sync(bool command_line);
-   // A change which fails leaves both the file and the memory as they were.
+   // A change which fails leaves both the file and the memory as they were,
+   // unless the rewrite failed after the file was touched: see Damaged().
    int Add(const char *id,const char *value,bool command_line=true) { return Change(id,value,command_line); }
    int Remove(const char *id,bool command_line=true) { return Change(id,0,command_line); }
    const char *Lookup(const char *id);
@@ -52,6 +61,9 @@ public:
    char *FormatHidePasswords();
    int UserLoad();
    int UserSave();
+   // Whether the last Add, Remove or UserSave failed so that the file may be
+   // damaged. A full copy of the new text is then in "bookmarks.new" beside it.
+   bool Damaged() const { return damaged; }
 
    Bookmark();
    ~Bookmark();

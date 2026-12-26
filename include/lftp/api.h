@@ -357,18 +357,32 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
  * "***". lftp_api_bookmark_set stores no password unless save_password is
  * non-zero or the setting bmk:save-passwords is true. Aliases that would run
  * host commands (and bookmarks that would recurse or inject) are refused. In an
- * alias, what may be the rest of a password split by a space is "***" too.
+ * alias, after a password only a single word which reads as a site is shown: a
+ * dotted host name, "localhost", an IP address, or a URL with such a host (of
+ * another word with '@' only what follows it, if that is such a site). Other
+ * words there are "***".
  *
  * Bookmark file: no bookmark function, and no session open by bookmark name,
  * waits for the lock of another process; they fail with LFTP_API_ERR_CONFLICT.
  * A file which cannot be read or written is LFTP_API_ERR_INTERNAL, or
- * LFTP_API_ERR_POLICY_DENIED where access is refused; a change which fails leaves
- * the file and the stored bookmarks as they were.
+ * LFTP_API_ERR_POLICY_DENIED where access is refused. All this goes for every
+ * lftp_api_session_open whose url_or_host has no scheme, without proto, as a
+ * host name may be the name of a bookmark: such a failure is no ruling on the
+ * host. Three ways out: a full URL, proto, or no_bookmark.
+ *
+ * A change which fails leaves the file and the stored bookmarks as they were,
+ * with one exception: if the rewrite of the file fails after the file was
+ * touched, the file may be damaged and a full copy of the new text is in
+ * "bookmarks.new" beside it; the error message says so. The next change renames
+ * that copy to "bookmarks.saved" (over an older one) and does not delete it.
  *
  * Limits: 1000 bookmarks and 1000 aliases (those of the command line count),
  * names, urls and values of up to 4096 bytes (LFTP_API_ERR_INVALID_ARGUMENT).
- * A new entry above the number is LFTP_API_ERR_RATE_LIMITED; entries that exist
- * can always be overwritten and deleted.
+ * A new entry above the number is LFTP_API_ERR_RATE_LIMITED. An entry which
+ * exists can be deleted, and overwritten if its name has at most 4096 bytes,
+ * also above the number, provided that the set functions accept its name. The
+ * command line can make others (a quote in a bookmark name, "&" in an alias
+ * name): they count, and only the command line removes them.
  */
 typedef struct lftp_api_bookmark_entry {
    const char *name;

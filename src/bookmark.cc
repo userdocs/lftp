@@ -32,6 +32,8 @@
 #define super KeyValueDB
 
 Bookmark lftp_bookmarks;
+void (*Bookmark::read_for_change)();
+int (*Bookmark::sync_file)(int)=fsync;
 
 ResDecl res_auto_sync("bmk:auto-sync","yes",ResMgr::BoolValidate,ResMgr::NoClosure);
 
@@ -42,6 +44,7 @@ Bookmark::Bookmark()
       bm_file.vset(home,"/bookmarks",NULL);
    bm_fd=-1;
    stamp=(time_t)-1;
+   damaged=false;
 }
 
 Bookmark::~Bookmark()
@@ -70,6 +73,9 @@ int Bookmark::Refresh(bool command_line)
    return Load(command_line);
 }
 
+// A file which is opened here, to be read alone, is closed again on every way
+// out, as an open one keeps its lock. PreModify opens the file for a change
+// before, and keeps it.
 int Bookmark::Load(bool command_line)
 {
    if(!bm_file)
@@ -77,7 +83,8 @@ int Bookmark::Load(bool command_line)
       super::Empty();
       return 0;
    }
-   if(bm_fd==-1)
+   const bool only_reading=(bm_fd==-1);
+   if(only_reading)
    {
       bm_fd=open(bm_file,O_RDONLY);
       if(bm_fd==-1)
@@ -100,11 +107,15 @@ int Bookmark::Load(bool command_line)
 	 fprintf(stderr,"%s: lock for reading failed, trying to read anyway\n",bm_file.get());
       }
    }
+   int err=0;
    struct stat st;
    if(fstat(bm_fd,&st)==-1 || lseek(bm_fd,0,SEEK_SET)==-1 || ReadFrom(bm_fd,true)==-1)
-      return errno;
-   stamp=st.st_mtime;
-   return 0;
+      err=errno;
+   else
+      stamp=st.st_mtime;
+   if(only_reading)
+      Close();
+   return err;
 }
 
 // Opens and locks the file for a change, and reads what it holds now.
@@ -126,6 +137,8 @@ int Bookmark::PreModify(bool command_line)
    }
    else
       err=Refresh(command_line);
+   if(!err && read_for_change)
+      read_for_change();
    if(err)
       Close();
    return err;
@@ -146,6 +159,19 @@ static int write_all(int fd,const char *data,size_t len)
    return 0;
 }
 
+// A copy which an earlier change left behind may be the only good one, so it is
+// moved out of the way, over an older one, and not deleted. What is no regular
+// file of ours is left alone.
+static int keep_leftover(const char *copy,const char *saved)
+{
+   struct stat st;
+   if(lstat(copy,&st)==-1)
+      return errno==ENOENT ? 0 : errno;
+   if(!S_ISREG(st.st_mode) || st.st_uid!=geteuid())
+      return EEXIST;
+   return rename(copy,saved)==-1 ? errno : 0;
+}
+
 // Writes the memory into the locked file. The file cannot be replaced by a new
 // one, as the lock is on the old one, so it is rewritten in place. The new text
 // is first written completely beside it: that shows that there is room, and it
@@ -161,11 +187,14 @@ int Bookmark::Store()
       return write_all(bm_fd,text.get(),len);
 
    const xstring_c copy(xstring::cat(bm_file.get(),".new",NULL));
-   (void)unlink(copy);   // a leftover one; only done while the lock is held
+   const xstring_c saved(xstring::cat(bm_file.get(),".saved",NULL));
+   int err=keep_leftover(copy,saved);   // only done while the lock is held
+   if(err)
+      return err;
    int fd=open(copy,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
    if(fd==-1)
       return errno;
-   int err=write_all(fd,text.get(),len);
+   err=write_all(fd,text.get(),len);
    if(close(fd)==-1 && !err)
       err=errno;
    if(err)
@@ -186,18 +215,39 @@ int Bookmark::Store()
       {
 	 if(ftruncate(bm_fd,old_len)==0)
 	    (void)unlink(copy);
+	 else
+	    damaged=true;
 	 return err;
       }
    }
+   // from here on a failure can leave old and new text mixed
    if(lseek(bm_fd,0,SEEK_SET)==-1)
-      return errno;
-   err=write_all(bm_fd,text.get(),len<old_len ? len : old_len);
+      err=errno;
+   else
+      err=write_all(bm_fd,text.get(),len<old_len ? len : old_len);
+   if(!err && ftruncate(bm_fd,len)==-1)
+      err=errno;
+   // The copy goes only when the new text is on the disk, as some file systems
+   // report a full disk or a lost server late. EINVAL and ENOTSUP: there is no
+   // such call here.
+   if(!err && sync_file(bm_fd)==-1 && errno!=EINVAL && errno!=ENOTSUP)
+      err=errno;
    if(err)
+   {
+      damaged=true;
       return err;
-   if(ftruncate(bm_fd,len)==-1)
-      return errno;
+   }
    (void)unlink(copy);
    return 0;
+}
+
+void Bookmark::ReportWriteFailure(int err) const
+{
+   if(damaged)
+      fprintf(stderr,"%s: writing failed: %s; the bookmark file may be damaged, a full copy is in bookmarks.new beside it\n",
+	 basename_ptr(bm_file.get()),strerror(err));
+   else
+      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
 }
 
 int Bookmark::PostModify()
@@ -215,6 +265,7 @@ int Bookmark::Change(const char *id,const char *value,bool command_line)
    const xstring_c name(id);
    const xstring_c new_value(value);
    const bool sync=bm_file && ResMgr::QueryBool("bmk:auto-sync",0);
+   damaged=false;
 
    int err=sync ? PreModify(command_line) : 0;
    if(!err)
@@ -236,17 +287,15 @@ int Bookmark::Change(const char *id,const char *value,bool command_line)
 	    super::Remove(name);
       }
    }
-   // EAGAIN has been reported by PreModify
-   if(err && err!=EAGAIN && command_line)
-      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
+   // EAGAIN of a file left untouched has been reported by PreModify
+   if(err && (damaged || err!=EAGAIN) && command_line)
+      ReportWriteFailure(err);
    return err;
 }
 
 int Bookmark::UserLoad()
 {
-   int err=Load(true);
-   Close();
-   return err;
+   return Load(true);
 }
 
 int Bookmark::UserSave()
@@ -254,6 +303,7 @@ int Bookmark::UserSave()
    if(!bm_file)
       return 0;
    Close();
+   damaged=false;
    int err=0;
    bm_fd=open(bm_file,O_RDWR|O_CREAT,0600);
    if(bm_fd==-1)
@@ -270,7 +320,7 @@ int Bookmark::UserSave()
       err=PostModify();
    }
    if(err)
-      fprintf(stderr,"%s: writing failed: %s\n",bm_file.get(),strerror(err));
+      ReportWriteFailure(err);
    return err;
 }
 
@@ -287,9 +337,7 @@ int Bookmark::Sync(bool command_line)
 {
    if(!ResMgr::QueryBool("bmk:auto-sync",0))
       return 0;
-   int err=Refresh(command_line);
-   Close();
-   return err;
+   return Refresh(command_line);
 }
 
 const char *Bookmark::Lookup(const char *key)
