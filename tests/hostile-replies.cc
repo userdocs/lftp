@@ -2719,16 +2719,22 @@ static bool pieces_reply(int fd, const char *mode, const xstring &sent, int conn
       from = 10;
       last = 14;
    }
+   // "-behind": every answer begins at 0, says that it goes to 14, and brings 5 bytes
+   if(IS("-behind")) {
+      from = 0;
+      last = 4;
+   }
    if(IS("-then-whole") && request + connection > 2)
       return reply_text(fd, "200 OK", "", "abcdefghijklmnopqrst");
    const size_t len = IS("-empty") || IS("-empty-chunked") ? 0 : static_cast<size_t>(last - from + 1);
    const char *const data = "abcdefghijklmnopqrst" + from;
    // (only the first answer of "-star" tells the size)
    const bool size_told = !IS("-star") || from == 10;
-   const bool close_it = IS("") || IS("-same") || IS("-empty") || IS("-star") || IS("-then-whole") || IS("-ended-by-close");
+   const bool close_it = IS("") || IS("-same") || IS("-behind") || IS("-empty") || IS("-star") || IS("-then-whole")
+      || IS("-ended-by-close");
    xstring fields;
-   fields.setf("%sContent-Range: bytes %lld-%lld/%s\r\n", close_it ? "Connection: close\r\n" : "", from, last,
-               size_told ? "20" : "*");
+   fields.setf("%sContent-Range: bytes %lld-%lld/%s\r\n", close_it ? "Connection: close\r\n" : "", from,
+               IS("-behind") ? 14 : last, size_told ? "20" : "*");
    static const char PART[] = "206 Partial Content";
    if(IS("-chunked") || IS("-empty-chunked")) {
       fields.append("Transfer-Encoding: chunked\r\n");
@@ -2742,6 +2748,32 @@ static bool pieces_reply(int fd, const char *mode, const xstring &sent, int conn
    }
    return reply_body(fd, PART, fields, data, len) && !close_it;
 #undef IS
+}
+
+// "parts-large": a file of many parts, one connection for all of them. It is
+// asked for from PARTS_FROM: a part is no answer to a request without a Range.
+static const int MANY_PARTS = 25;
+static const long long PART_SIZE = 20000, PARTS_FROM = 100;
+static const long long PARTS_SIZE = PARTS_FROM + MANY_PARTS * PART_SIZE;
+
+static void large_file(xstring &out, long long from, long long len)
+{
+   fill(out, 'a', static_cast<size_t>(len));
+   char *b = out.get_non_const();
+   for(long long i = 0; i < len; i++)
+      b[i] = static_cast<char>('a' + (from + i) % 23);
+}
+
+static bool large_reply(int fd, const xstring &sent)
+{
+   long long from = 0;
+   const char *range = strstr(sent, "Range: bytes=");
+   if(range)
+      sscanf(range, "Range: bytes=%lld-", &from);
+   xstring fields, part;
+   large_file(part, from, PART_SIZE);
+   fields.setf("Content-Range: bytes %lld-%lld/%lld\r\n", from, from + PART_SIZE - 1, PARTS_SIZE);
+   return reply_body(fd, "206 Partial Content", fields, part, part.length());
 }
 
 // One reply. False: the connection is to be closed.
@@ -2783,6 +2815,8 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
    }
    if(!strncmp(mode, "pieces", 6))
       return pieces_reply(fd, mode, sent, connection, request);
+   if(IS("parts-large"))
+      return large_reply(fd, sent);
    // a question about "f" is refused, the one about "g" is answered
    if(IS("416-info")) {
       if(connection == 1)
@@ -3812,6 +3846,71 @@ static void http_part_empty(const char *mode)
 }
 static void http_part_nothing_in_it() { http_part_empty("pieces-empty"); }
 static void http_part_nothing_in_chunks() { http_part_empty("pieces-empty-chunked"); }
+
+// The part begins before the position and ends there, too: a reader which takes
+// it from its start, as a file copy does, gets some data with each try, but the
+// position goes no further. The tries are counted all the same.
+static void http_part_behind()
+{
+   ResMgr::Set("net:max-retries", 0, "3");
+   ResMgr::Set("net:reconnect-interval-base", 0, "0");
+   const HttpServer server = reply_server("pieces-behind");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->RereadManual();
+   fa->Open("f", FA::RETRIEVE, 10);
+   Buffer buf;
+   Result r;
+   const double deadline = now() + 8;
+   while(now() < deadline) {
+      step();
+      if(fa->GetRealPos() == 0 && fa->GetPos() > 0)
+         fa->SeekReal();
+      const int res = fa->Read(&buf, 0x10000);
+      if(res > 0 || res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      if(res < 0)
+         r.err.set(fa->StrError(res));
+      break;
+   }
+   check_refused(r, "max-retries exceeded");
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(count_of(requests, "GET\n") == 3);
+   if(failures)
+      fprintf(stderr, "  %d requests\n", count_of(requests, "GET\n"));
+}
+
+// A task reads and the scheduler sleeps while there is nothing to do, as in
+// lftp itself: the request for the next part does not wait for some other timer.
+static void http_part_many()
+{
+   const HttpServer server = reply_server("parts-large");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->Open("f", FA::RETRIEVE, PARTS_FROM);
+   SMTaskRef<IOBuffer> reader(new IOBufferFileAccess(fa.get_non_const()));
+   const double start = now();
+   while(!reader->Eof() && !reader->Error() && now() < start + 10) {
+      SMTask::Schedule();
+      SMTask::Block();
+   }
+   const double took = now() - start;
+   CHECK(reader->Eof() && !reader->Error());
+   // (a part which waits takes seconds, all of them together take none)
+   CHECK(took < 10);
+   const char *data;
+   int len;
+   reader->Get(&data, &len);
+   xstring want;
+   large_file(want, PARTS_FROM, MANY_PARTS * PART_SIZE);
+   CHECK(len == static_cast<int>(want.length()) && data && !memcmp(data, want.get(), want.length()));
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(count_of(requests, "GET\n") == MANY_PARTS);
+   if(failures)
+      fprintf(stderr, "  %d bytes, %d requests, %.1f s, error \"%.200s\"\n", len, count_of(requests, "GET\n"), took,
+              reader->Error() ? reader->ErrorText() : "");
+}
 #undef REST
 
 // A range which cannot be satisfied ends a resumed download only if the file
@@ -4460,7 +4559,7 @@ static const Case cases[] = {
    CASE(http_part_short), CASE(http_part_short_keep_alive), CASE(http_part_short_chunked),
    CASE(http_part_short_ended_by_close), CASE(http_part_short_size_told_once), CASE(http_part_short_then_whole),
    CASE(http_part_limit), CASE(http_part_short_of_limit), CASE(http_part_repeated), CASE(http_part_nothing_in_it),
-   CASE(http_part_nothing_in_chunks),
+   CASE(http_part_nothing_in_chunks), CASE(http_part_behind), CASE(http_part_many),
    CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change), CASE(http_416_info),
    CASE(http_propfind_cut), CASE(http_propfind_cut_each_file), CASE(http_propfind_cut_elsewhere),
    CASE(http_gzip_short_moving_reread), CASE(http_gzip_nothing_twice), CASE(http_gzip_nothing_tries),

@@ -250,6 +250,7 @@ void Http::Init()
    range_asked=-1;
    part_from=0;
    part_total=-1;
+   part_stalls=0;
    cut_at=-1;
    cut_streams=0;
    length_told=-1;
@@ -426,6 +427,7 @@ void Http::Close()
    found_absent=false;
    whole_file=false;
    part_total=-1;
+   part_stalls=0;
    cut_at=-1;
    cut_streams=0;
    super::Close();
@@ -2702,13 +2704,18 @@ void Http::AskForRest()
 {
    if(range_total>=0)
       part_total=range_total;
-   // A part which has brought nothing new is a failed try: the next request is
-   // counted and waited for as after any other. So every request which is not
-   // counted starts further on than the one before it.
+   // A try which has not ended further on than it began is a failed one, and
+   // the next one is waited for as after any other. It can have given data (to
+   // a reader which takes the part from its start), and data resets `retries`,
+   // so these tries are counted here. After every other one the position is
+   // further on than it was.
    if(pos<=part_from)
    {
       real_pos=-1;   // nothing is cut off, also for a fragile session
       Disconnect();
+      const int most_tries=GetMaxRetries();
+      if(most_tries>0 && ++part_stalls>=most_tries)
+	 Fatal(_("max-retries exceeded"));
       return;
    }
    // (the body has been read to its end: the connection can be used again)
@@ -2730,8 +2737,9 @@ void Http::AskForRest()
       real_pos=-1;
       Disconnect();
    }
-   reconnect_timer.Stop();
    DontSleep();
+   // this is called by the reader: the session is to run again at once
+   Timeout(0);
 }
 
 // Where a body has been read to its end: 0, the end of the data, unless the
@@ -2741,7 +2749,7 @@ int Http::EndOfBody()
    if(!PartEndsEarly())
       return 0;
    AskForRest();
-   return DO_AGAIN;
+   return Error() ? error_code : DO_AGAIN;
 }
 
 int Http::Read(Buffer *buf,int size)

@@ -1121,6 +1121,25 @@ static void test_cat_errors()
 }
 
 // --------------------------------------------------------------------------
+// The command which takes the output ends before all of it has come.
+static void test_cat_closed_output(const char *set)
+{
+   new_case(xstring::format("cat into head, %s", set));
+   xstring big;
+   local_data(big, 4000000);
+   write_file("big", big);
+   xstring cmd;
+   cmd.setf("%sopen file://%s; cat big | head -c 5 >got", set, work_dir.get());
+   const double limit = time_limit;
+   time_limit = 20;
+   CHECK(run_lftp(cmd) != 1000);
+   time_limit = limit;
+   xstring got;
+   read_file("got", got);
+   CHECK(got.length() == 5 && !memcmp(got.get(), big.get(), 5));
+}
+
+// --------------------------------------------------------------------------
 
 // --limit N: passes the first N bytes of the input on, and ends.
 static int pass_on(long long left)
@@ -1280,6 +1299,8 @@ int main(int argc, char **argv)
    test_fish_every_upload_lost();
 
    test_cat_errors();
+   test_cat_closed_output("");
+   test_cat_closed_output("set cmd:fail-exit yes; ");
 
    const pid_t rm = fork();
    if(rm == 0) {
