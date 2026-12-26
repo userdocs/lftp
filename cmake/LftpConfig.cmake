@@ -234,6 +234,11 @@ check_struct_has_member("struct sockaddr_in6" sin6_scope_id
                         HAVE_STRUCT_SOCKADDR_IN6_SIN6_SCOPE_ID LANGUAGE C)
 check_struct_has_member("struct tm" tm_gmtoff "time.h" HAVE_STRUCT_TM_TM_GMTOFF LANGUAGE C)
 check_struct_has_member("struct tm" tm_zone "time.h" HAVE_STRUCT_TM_TM_ZONE LANGUAGE C)
+# Nanoseconds of file times, under the names gnulib's stat-time.m4 gives them.
+check_struct_has_member("struct stat" st_atim.tv_nsec "sys/types.h;sys/stat.h"
+                        HAVE_STRUCT_STAT_ST_ATIM_TV_NSEC LANGUAGE C)
+check_struct_has_member("struct stat" st_atimespec.tv_nsec "sys/types.h;sys/stat.h"
+                        HAVE_STRUCT_STAT_ST_ATIMESPEC_TV_NSEC LANGUAGE C)
 check_struct_has_member("struct msghdr" msg_accrights
                         "sys/types.h;sys/socket.h;sys/uio.h"
                         HAVE_STRUCT_MSGHDR_MSG_ACCRIGHTS LANGUAGE C)

@@ -2723,6 +2723,17 @@ The location can be changed by log:file/xfer setting.
 .I "~/.local/share/lftp/bookmarks \fPor\fI ~/.lftp/bookmarks"
 The file is used to store lftp's bookmarks.  See the \fBbookmark\fR
 command.
+A line with a name and no location is kept as it is, is in no list and can be
+seen and removed with \fBbookmark edit\fR only.
+A change first writes the new text to \fBbookmarks.new\fR beside the file.
+If that is still there, because a change was cut off or failed, the next change
+renames it to \fBbookmarks.saved\fR.  While both are there, every change is
+refused until one of the two is moved away or removed.  A good copy is brought
+back by moving it over \fBbookmarks\fR.  A \fBbookmarks.new\fR which is not a
+regular file of the user refuses changes too; look at it first, it may hold a
+good copy.
+\fBbookmarks.saved\fR stays until you remove it and may hold logins which you
+have deleted since.
 .TP
 .I "~/.local/share/lftp/cwd_history \fPor\fI ~/.lftp/cwd_history"
 The file is used to store last working directories for each site visited.

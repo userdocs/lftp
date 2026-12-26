@@ -27,7 +27,9 @@ class Bookmark : public KeyValueDB
 {
    xstring bm_file;
    int bm_fd;
-   time_t stamp;
+   time_t stamp;       // mtime and size of the file as it was last read
+   long stamp_ns;
+   off_t stamp_size;
    bool damaged;       // the rewrite failed after the file was touched
    const char *note;   // see FailureNote()
 
@@ -35,6 +37,7 @@ class Bookmark : public KeyValueDB
    // waited for and failures are printed; without it nothing waits or is
    // printed, and EAGAIN means that another process holds the file.
    int Load(bool command_line);
+   void ForgetStamp();
    int Refresh(bool command_line);
    int Lock(int type,bool wait);
    int PreModify(bool command_line);
@@ -54,7 +57,8 @@ public:
    static int (*sync_file)(int fd);
    static int (*link_file)(const char *from,const char *to);
 
-   // Reads the file anew if it has changed (with bmk:auto-sync). No call which
+   // Reads the file anew if its time or size has changed (with bmk:auto-sync);
+   // Add and Remove read it in any case. No call which
    // only reads leaves the file open, so none leaves it locked.
    int Sync(bool command_line);
    // A change which fails leaves both the file and the memory as they were,

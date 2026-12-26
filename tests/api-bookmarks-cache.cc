@@ -38,6 +38,7 @@
 #include "api/SessionSlotService.h"
 #include "FileAccess.h"
 #include "LsCache.h"
+#include "History.h"
 #include "ResMgr.h"
 #include "SMTask.h"
 #include "alias.h"
@@ -1475,7 +1476,8 @@ static void test_a_rewrite_which_is_not_on_the_disk()
 // The text of a refusal because both copies are there.
 static void expect_both_told(const char *text)
 {
-   if(!strstr(text, "bookmarks.new") || !strstr(text, "bookmarks.saved") || !strstr(text, "remove or restore")) {
+   if(!strstr(text, "bookmarks.new") || !strstr(text, "bookmarks.saved")
+      || !strstr(text, "move one of the two away or remove it") || !strstr(text, "over bookmarks")) {
       (void)fprintf(stderr, "both copies are not named: %s\n", text);
       abort();
    }
@@ -1549,7 +1551,8 @@ static void test_a_leftover_copy_is_kept()
    assert(symlink(other, bm_new_path) == 0);
    const ApiStatus st_link = svc.SetBookmark("added", "ftp://h.invalid/y");
    expect_write_error(st_link);
-   if(!strstr(st_link.message, "bookmarks.new") || !strstr(st_link.message, "in the way")) {
+   if(!strstr(st_link.message, "bookmarks.new") || !strstr(st_link.message, "in the way")
+      || !strstr(st_link.message, "good copy") || !strstr(st_link.message, "look at it first")) {
       (void)fprintf(stderr, "what is in the way is not named: %s\n", st_link.message.get());
       abort();
    }
@@ -1598,6 +1601,7 @@ static void test_two_failed_rewrites_keep_both_copies()
    // this time the copy stays where it is
    assert(!strstr(second_st.message, "after the next change") && strstr(second_st.message, "refused"));
    get_file(bm_new_path, second);
+   expect_both_told(second_st.message);
 
    sync_error = 0;
    expect_changes_refused(svc);
@@ -1840,6 +1844,183 @@ static void test_a_line_without_a_value_is_kept()
    (void)unlink(bm_saved_path);
 }
 
+static void set_mtime(const char *path, time_t when)
+{
+   struct utimbuf t;
+   t.actime = t.modtime = when;
+   assert(utime(path, &t) == 0);
+}
+
+#define ENTRY_A "a\tftp://h.invalid/a\n"
+#define ENTRY_B "b\tftp://h.invalid/b\n"
+#define ENTRY_C "c\tftp://h.invalid/c\n"
+
+// Another process can change the file within the second in which it was read
+// here, so a change reads it in any case.
+static void test_a_change_reads_what_another_wrote()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+
+   // another bookmark of the same size under the same time
+   put_file(bm_path, ENTRY_A);
+   set_mtime(bm_path, 500000);
+   assert(svc.ListBookmarks(list).ok() && list.count() == 1);
+   put_file(bm_path, ENTRY_B);
+   set_mtime(bm_path, 500000);
+   assert(svc.SetBookmark("c", "ftp://h.invalid/c").ok());
+   expect_file(bm_path, ENTRY_B ENTRY_C);
+
+   // one more bookmark under the same time, a change by the command line
+   put_file(bm_path, ENTRY_A);
+   set_mtime(bm_path, 500001);
+   assert(lftp_bookmarks.UserLoad() == 0);
+   put_file(bm_path, ENTRY_A ENTRY_B);
+   set_mtime(bm_path, 500001);
+   assert(lftp_bookmarks.Add("c", "ftp://h.invalid/c") == 0);
+   expect_file(bm_path, ENTRY_A ENTRY_B ENTRY_C);
+   assert(unlink(bm_path) == 0);
+}
+
+static void test_a_read_sees_another_size()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+
+   put_file(bm_path, ENTRY_A);
+   set_mtime(bm_path, 500002);
+   assert(svc.ListBookmarks(list).ok() && list.count() == 1);
+   put_file(bm_path, ENTRY_A ENTRY_B);
+   set_mtime(bm_path, 500002);
+   assert(svc.ListBookmarks(list).ok() && list.count() == 2);
+   assert(unlink(bm_path) == 0);
+}
+
+// Where the file system and struct stat have nanoseconds.
+static void test_a_read_sees_another_part_of_a_second()
+{
+#if defined HAVE_STRUCT_STAT_ST_ATIM_TV_NSEC || defined HAVE_STRUCT_STAT_ST_ATIMESPEC_TV_NSEC
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   ApiBookmarkEntry e;
+
+   struct timespec times[2];
+   times[0].tv_sec = times[1].tv_sec = 500003;
+   times[0].tv_nsec = times[1].tv_nsec = 100000000;
+   put_file(bm_path, ENTRY_A);
+   assert(utimensat(AT_FDCWD, bm_path, times, 0) == 0);
+   struct stat before, after;
+   assert(stat(bm_path, &before) == 0);
+   assert(svc.GetBookmark("a", &e).ok());
+   put_file(bm_path, ENTRY_B);
+   times[0].tv_nsec = times[1].tv_nsec = 600000000;
+   assert(utimensat(AT_FDCWD, bm_path, times, 0) == 0);
+   assert(stat(bm_path, &after) == 0);
+#ifdef HAVE_STRUCT_STAT_ST_ATIM_TV_NSEC
+   const bool told_apart = before.st_mtim.tv_nsec != after.st_mtim.tv_nsec;
+#else
+   const bool told_apart = before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec;
+#endif
+   if(told_apart)
+      assert(svc.GetBookmark("b", &e).ok());
+   else
+      (void)printf("no nanoseconds here, left out\n");
+   assert(unlink(bm_path) == 0);
+#endif
+}
+
+// As a process leaves it which is killed between link() and unlink().
+static void test_one_copy_under_two_names()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+
+   put_file(bm_path, ENTRY_A);
+   mark_changed(bm_path);
+   put_file(bm_new_path, "the good copy\n");
+   if(link(bm_new_path, bm_saved_path) == 0) {
+      const ApiStatus st = svc.SetBookmark("b", "ftp://h.invalid/b");
+      if(!st.ok()) {
+         (void)fprintf(stderr, "one copy under two names stops a change: %s\n", st.message.get());
+         abort();
+      }
+      assert(!exists(bm_new_path));
+      expect_file(bm_saved_path, "the good copy\n");
+      expect_file(bm_path, ENTRY_A ENTRY_B);
+      assert(unlink(bm_saved_path) == 0);
+   } else {
+      assert(unlink(bm_new_path) == 0);
+   }
+   assert(unlink(bm_path) == 0);
+}
+
+// A location of blanks is an empty one: a line with no value would be no
+// bookmark, and every further "add" would leave one more.
+static void test_a_location_of_blanks_is_an_empty_one()
+{
+   static const char *const blanks[] = { " ", "  \t ", "", " \n" };
+   for(size_t i = 0; i < sizeof(blanks) / sizeof(blanks[0]); i++) {
+      put_file(bm_path, ENTRY_A);
+      mark_changed(bm_path);
+      assert(lftp_bookmarks.Add("x", blanks[i]) == 0);
+      expect_file(bm_path, ENTRY_A "x\t\"\"\n");
+      assert(lftp_bookmarks.Add("x", blanks[i]) == 0);
+      expect_file(bm_path, ENTRY_A "x\t\"\"\n");
+   }
+   assert(unlink(bm_path) == 0);
+}
+
+// A hand-made file can hold a URL with a login where the name belongs.
+static void test_a_login_in_a_name_is_masked()
+{
+   ApiPolicy policy;
+   policy.Seal();
+   BookmarkAliasCacheService svc(policy);
+   xarray_p<ApiBookmarkEntry> &list = scratch_bm_list();
+
+   put_file(bm_path,
+      "ftp://u:secretpw@h.invalid/\tmy server\n"
+      "x=ftp://u:secretpw@h.invalid/\tmy server\n"
+      "me@example:2\tftp://h.invalid/m\n"
+      "ftp://h.invalid/plain\tftp://h.invalid/p\n");
+   mark_changed(bm_path);
+   assert(svc.ListBookmarks(list).ok() && list.count() == 4);
+   for(int i = 0; i < list.count(); i++) {
+      if(strstr(list[i]->name, "secretpw")) {
+         (void)fprintf(stderr, "a name shows a password\n");
+         abort();
+      }
+   }
+   assert(find_bm(list, "ftp://u:***@h.invalid/") != 0);
+   assert(find_bm(list, "me@example:2") != 0);
+   assert(find_bm(list, "ftp://h.invalid/plain") != 0);
+   assert(unlink(bm_path) == 0);
+}
+
+// The history of working directories is read by the same code.
+static void test_history_reads_on_after_a_line_without_a_value()
+{
+   xstring path;
+   path.setf("%s/cwd_history", getenv("LFTP_HOME"));
+   put_file(path, "ftp://a.invalid\t1:/one\nlone\nftp://h.invalid\t1:/two\n");
+   SMTaskRef<FileAccess> session(FileAccess::New("ftp", "h.invalid"));
+   assert(session != 0);
+   History history;
+   const char *dir = history.Lookup(session);
+   assert(dir != 0 && !strcmp(dir, "/two"));
+   assert(unlink(path) == 0);
+}
+
+#undef ENTRY_A
+#undef ENTRY_B
+#undef ENTRY_C
+
 static void test_bookmark_and_alias_limits()
 {
    ApiPolicy policy;
@@ -1985,6 +2166,13 @@ int main(int argc, char **argv)
    test_the_copy_is_on_the_disk_first();
    test_a_rewrite_which_stops_half_way();
    test_a_line_without_a_value_is_kept();
+   test_a_change_reads_what_another_wrote();
+   test_a_read_sees_another_size();
+   test_a_read_sees_another_part_of_a_second();
+   test_one_copy_under_two_names();
+   test_a_location_of_blanks_is_an_empty_one();
+   test_a_login_in_a_name_is_masked();
+   test_history_reads_on_after_a_line_without_a_value();
 
    SMTask::CollectGarbage();
    return 0;

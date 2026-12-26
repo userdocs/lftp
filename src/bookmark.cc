@@ -44,7 +44,7 @@ Bookmark::Bookmark()
    if(home)
       bm_file.vset(home,"/bookmarks",NULL);
    bm_fd=-1;
-   stamp=(time_t)-1;
+   ForgetStamp();
    damaged=false;
    note=0;
 }
@@ -63,6 +63,27 @@ int Bookmark::Lock(int type,bool wait)
    return errno;
 }
 
+void Bookmark::ForgetStamp()
+{
+   stamp=(time_t)-1;
+   stamp_ns=0;
+   stamp_size=-1;
+}
+
+static long mtime_ns(const struct stat &st)
+{
+#if defined HAVE_STRUCT_STAT_ST_ATIM_TV_NSEC
+   return st.st_mtim.tv_nsec;
+#elif defined HAVE_STRUCT_STAT_ST_ATIMESPEC_TV_NSEC
+   return st.st_mtimespec.tv_nsec;
+#else
+   (void)st;
+   return 0;
+#endif
+}
+
+// For reading alone: a change reads the file in any case, as two writes can
+// leave the same time and size.
 int Bookmark::Refresh(bool command_line)
 {
    if(!bm_file)
@@ -70,7 +91,7 @@ int Bookmark::Refresh(bool command_line)
    struct stat st;
    if((bm_fd==-1 ? stat(bm_file,&st) : fstat(bm_fd,&st)) == -1)
       return (errno==ENOENT || errno==ENOTDIR) ? 0 : errno;
-   if(st.st_mtime==stamp)
+   if(st.st_mtime==stamp && mtime_ns(st)==stamp_ns && st.st_size==stamp_size)
       return 0;
    return Load(command_line);
 }
@@ -94,7 +115,7 @@ int Bookmark::Load(bool command_line)
 	 if(errno!=ENOENT && errno!=ENOTDIR)
 	    return errno;
 	 super::Empty();
-	 stamp=(time_t)-1;
+	 ForgetStamp();
 	 return 0;
       }
       fcntl(bm_fd,F_SETFD,FD_CLOEXEC);
@@ -114,7 +135,11 @@ int Bookmark::Load(bool command_line)
    if(fstat(bm_fd,&st)==-1 || lseek(bm_fd,0,SEEK_SET)==-1 || ReadFrom(bm_fd,true)==-1)
       err=errno;
    else
+   {
       stamp=st.st_mtime;
+      stamp_ns=mtime_ns(st);
+      stamp_size=st.st_size;
+   }
    if(only_reading)
       Close();
    return err;
@@ -138,7 +163,7 @@ int Bookmark::PreModify(bool command_line)
       }
    }
    else
-      err=Refresh(command_line);
+      err=Load(command_line);
    if(!err && read_for_change)
       read_for_change();
    if(err)
@@ -177,8 +202,9 @@ static int put_on_disk(int fd)
 // not deleted but moved to "bookmarks.saved", and never over what is there
 // under that name: then nothing is changed, as it is not known which of the two
 // is good. link() cannot put one file over another, with or without the lock
-// (which some file systems do not have). What is no regular file of ours is
-// left alone.
+// (which some file systems do not have). One file under both names, as a
+// process leaves it which is stopped between link() and unlink(), needs only
+// the first name removed. What is no regular file of ours is left alone.
 int Bookmark::KeepLeftover(const char *copy,const char *saved)
 {
    struct stat st;
@@ -186,19 +212,26 @@ int Bookmark::KeepLeftover(const char *copy,const char *saved)
       return errno==ENOENT ? 0 : errno;
    if(!S_ISREG(st.st_mode) || st.st_uid!=geteuid())
    {
-      note="bookmarks.new beside the bookmark file is in the way, look at it and remove it";
+      note="bookmarks.new beside the bookmark file is in the way and may be a good copy: look at it first, then move it away";
       return EEXIST;
    }
    if(link_file(copy,saved)==0)
       return unlink(copy)==-1 ? errno : 0;
-   if(errno!=EEXIST && lstat(saved,&st)==-1)
+   const bool name_taken=(errno==EEXIST);
+   struct stat other;
+   if(lstat(saved,&other)==0)
+   {
+      if(other.st_dev==st.st_dev && other.st_ino==st.st_ino)
+	 return unlink(copy)==-1 ? errno : 0;
+   }
+   else if(!name_taken)
    {
       // there are no hard links here: looking first is as good as the lock
       if(errno!=ENOENT)
 	 return errno;
       return rename(copy,saved)==-1 ? errno : 0;
    }
-   note="bookmarks.new and bookmarks.saved are both there beside the bookmark file, look at them and remove or restore them";
+   note="bookmarks.new and bookmarks.saved are both there beside the bookmark file: move one of the two away or remove it (a good copy is brought back by moving it over bookmarks)";
    return EEXIST;
 }
 
@@ -209,8 +242,8 @@ void Bookmark::SetDamaged(const char *saved)
    struct stat st;
    damaged=true;
    note=lstat(saved,&st)==0
-      ? "the bookmark file may be damaged, a full copy is in bookmarks.new beside it; bookmarks.saved is there too, and changes are refused until one of the two is removed"
-      : "the bookmark file may be damaged, a full copy is in bookmarks.new beside it (bookmarks.saved after the next change)";
+      ? "the bookmark file may be damaged, a full copy is in bookmarks.new beside it; bookmarks.saved is there too: move one of the two away or remove it (a good copy is brought back by moving it over bookmarks), till then changes are refused"
+      : "the bookmark file may be damaged, a full copy is in bookmarks.new beside it (bookmarks.saved after the next change); moving it over bookmarks brings it back";
 }
 
 // Writes the memory into the locked file. The file cannot be replaced by a new
@@ -305,7 +338,9 @@ int Bookmark::Change(const char *id,const char *value,bool command_line)
 {
    // copies: reading the file again replaces the pairs
    const xstring_c name(id);
-   const xstring_c new_value(value);
+   // blanks only would give a line with a name and no value: as empty
+   const char *first=value ? value+strspn(value," \t") : 0;
+   const xstring_c new_value(first && (!*first || *first=='\n') ? "\"\"" : value);
    const bool sync=bm_file && ResMgr::QueryBool("bmk:auto-sync",0);
    damaged=false;
    note=0;

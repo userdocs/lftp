@@ -406,14 +406,17 @@ void lftp_api_scache_entry_array_free(lftp_api_scache_entry_t *items, size_t cou
  * that copy to "bookmarks.saved" and does not delete it. It is never put over a
  * "bookmarks.saved" which is there: while both exist, every change is refused
  * (LFTP_API_ERR_INTERNAL, the message names both) and nothing is touched until
- * the user has removed or restored them; reading goes on. Anything else than a
- * regular file of the user under "bookmarks.new" refuses changes too.
+ * the user has moved away or removed one of the two; reading goes on. A good
+ * copy is brought back by moving it over the bookmark file. Anything else than
+ * a regular file of the user under "bookmarks.new" refuses changes too: look at
+ * it first, it may hold a good copy.
  * "bookmarks.saved" stays until the user removes it and may hold logins which
  * were deleted since.
  *
  * A line of the bookmark file which has a name and no URL is not listed and
  * not counted against the limits; a change writes it back as it is, after the
- * bookmarks.
+ * bookmarks. A name which holds a URL with a login (no function here makes one)
+ * is listed with the login masked.
  *
  * Limits: 1000 bookmarks and 1000 aliases (those of the command line count),
  * names, urls and values of up to 4096 bytes (LFTP_API_ERR_INVALID_ARGUMENT).

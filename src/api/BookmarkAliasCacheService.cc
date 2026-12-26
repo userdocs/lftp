@@ -1018,6 +1018,16 @@ void redact_bookmark_url(const char *stored, xstring &out)
    ApiPolicy::RedactUrl(stored, out);
 }
 
+// Only a file written by hand or by the command line has such a name. Every
+// other one is given as it is.
+void redact_bookmark_name(const char *name, xstring &out)
+{
+   if(strstr(name, "://") && strchr(name, '@'))
+      redact_bookmark_url(name, out);
+   else
+      out.set(name);
+}
+
 int cmp_bookmark(const ApiBookmarkEntry **a, const ApiBookmarkEntry **b)
 {
    return strcmp((*a)->name.get(), (*b)->name.get());
@@ -1043,7 +1053,9 @@ ApiStatus BookmarkAliasCacheService::ListBookmarks(xarray_p<ApiBookmarkEntry> &o
    lftp_bookmarks.KeyValueDB::Rewind();
    for(const char *k = lftp_bookmarks.CurrentKey(); k; k = lftp_bookmarks.CurrentKey()) {
       ApiBookmarkEntry *e = new ApiBookmarkEntry;
-      e->name.set(k);
+      xstring name;
+      redact_bookmark_name(k, name);
+      e->name.set(name.get());
       xstring red;
       redact_bookmark_url(lftp_bookmarks.CurrentValue(), red);
       e->url.set(red.get());
