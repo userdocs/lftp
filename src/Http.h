@@ -181,6 +181,13 @@ class Http : public NetAccess
    off_t range_first,range_last,range_total;
    off_t range_asked;	   // where the Range header of the request began; <0: none
    const char *RangeError() const;
+   // A 206 may hold less than was asked for. Where its body ends before the
+   // file does, the rest is asked for from the position which has been reached.
+   off_t part_from;	   // `pos` when the file was asked for
+   off_t part_total;	   // the size told by a part which ended early; <0: none did
+   bool PartEndsEarly() const;
+   void AskForRest();
+   int EndOfBody();
    off_t length_told;	   // the Content-Length of this reply; <0: none
    bool DecodesBody() const;
    bool StreamCutShort() const;

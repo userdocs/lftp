@@ -2692,6 +2692,56 @@ static const char CHUNKED_GZIP[] =
 
 static bool part_reply(int fd, const char *mode, long long from, int connection, int request);
 
+// The "pieces" modes: an answer holds at most a few bytes of the 20 of the file.
+static bool pieces_reply(int fd, const char *mode, const xstring &sent, int connection, int request)
+{
+#define IS(m) (!strcmp(mode, "pieces" m))
+   long long from = 0, to = 19;
+   const char *range = strstr(sent, "Range: bytes=");
+   if(range)
+      sscanf(range, "Range: bytes=%lld-%lld", &from, &to);
+   if(note_fd >= 0) {
+      // which connection the request came on, and what it asked for
+      xstring note;
+      if(range)
+         note.setf("%d %lld-%lld\n", connection, from, to);
+      else
+         note.setf("%d -\n", connection);
+      write_all(note_fd, note, note.length());
+   }
+   if(to > 19)
+      to = 19;
+   const long long most = IS("-star") || IS("-then-whole") ? 3 : 5;
+   long long last = from + most - 1 < to ? from + most - 1 : to;
+   if(IS("-same")) {
+      from = 10;
+      last = 14;
+   }
+   if(IS("-then-whole") && request + connection > 2)
+      return reply_text(fd, "200 OK", "", "abcdefghijklmnopqrst");
+   const size_t len = IS("-empty") || IS("-empty-chunked") ? 0 : static_cast<size_t>(last - from + 1);
+   const char *const data = "abcdefghijklmnopqrst" + from;
+   // (only the first answer of "-star" tells the size)
+   const bool size_told = !IS("-star") || from == 10;
+   const bool close_it = IS("") || IS("-same") || IS("-empty") || IS("-star") || IS("-then-whole") || IS("-ended-by-close");
+   xstring fields;
+   fields.setf("%sContent-Range: bytes %lld-%lld/%s\r\n", close_it ? "Connection: close\r\n" : "", from, last,
+               size_told ? "20" : "*");
+   static const char PART[] = "206 Partial Content";
+   if(IS("-chunked") || IS("-empty-chunked")) {
+      fields.append("Transfer-Encoding: chunked\r\n");
+      if(!reply_head(fd, PART, fields, -1) || (len > 0 && !put_chunk(fd, data, len)) || !put(fd, "0\r\n\r\n"))
+         return false;
+      return true;
+   }
+   if(IS("-ended-by-close")) {
+      reply_head(fd, PART, fields, -1) && write_all(fd, data, len);
+      return false;
+   }
+   return reply_body(fd, PART, fields, data, len) && !close_it;
+#undef IS
+}
+
 // One reply. False: the connection is to be closed.
 static bool http_reply(int fd, const char *mode, const xstring &method, const xstring &sent, long long from,
                        int connection, int request)
@@ -2700,6 +2750,8 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
    xstring text, big;
 
 #define IS(m) (!strcmp(mode, m))
+   if(!strncmp(mode, "pieces", 6))
+      return pieces_reply(fd, mode, sent, connection, request);
    // a question about "f" is refused, the one about "g" is answered
    if(IS("416-info")) {
       if(connection == 1)
@@ -3571,6 +3623,153 @@ static void http_range_limit()
    CHECK(r.code == 0 && len == 5 && !memcmp(b, "klmno", 5));
 }
 
+// A server which answers with a smaller part than asked for: the rest is asked
+// for, from where the part has ended.
+
+// Reads "f" from `pos` (up to `limit`, if not 0) from a "pieces" server; the
+// size which is told goes to "size", and the requests to "requests".
+static void read_pieces(const char *mode, off_t pos, off_t limit, Result &r, off_t &size, xstring &requests)
+{
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   fa->Open("f", FA::RETRIEVE, pos);
+   if(limit > 0)
+      fa->SetLimit(limit);
+   size = NO_SIZE;
+   fa->WantSize(&size);
+   Buffer buf;
+   const double deadline = now() + 8;
+   while(now() < deadline) {
+      step();
+      const int res = fa->Read(&buf, 0x10000);
+      if(res > 0) {
+         buf.SpaceAdd(res);
+         continue;
+      }
+      if(res == FA::DO_AGAIN)
+         continue;
+      r.code = res;
+      if(res < 0)
+         r.err.set(fa->StrError(res));
+      break;
+   }
+   const char *b;
+   int len;
+   buf.Get(&b, &len);
+   if(len > 0)
+      r.data.nset(b, len);
+   requests_of(server, requests);
+   fa->Close();
+}
+
+static int count_of(const xstring &log, const char *what)
+{
+   int n = 0;
+   for(const char *p = log.get(); p && (p = strstr(p, what)) != 0; p += strlen(what))
+      n++;
+   return n;
+}
+
+static void http_pieces(const char *mode, off_t limit, const char *data, const char *asked)
+{
+   // a request for the rest does not wait
+   ResMgr::Set("net:reconnect-interval-base", 0, "30");
+   Result r;
+   off_t size;
+   xstring requests;
+   read_pieces(mode, 10, limit, r, size, requests);
+   CHECK(r.code == 0);
+   CHECK(r.data.eq(data));
+   CHECK(size == 20);
+   CHECK(requests.eq(asked));
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "  size %lld, requests:\n%s", static_cast<long long>(size), requests.get());
+   }
+}
+
+#define REST "klmnopqrst"
+static void http_part_short()
+{
+   http_pieces("pieces", 0, REST, "GET\n1 10-19\nGET\n2 15-19\n");
+}
+static void http_part_short_keep_alive()
+{
+   http_pieces("pieces-keep", 0, REST, "GET\n1 10-19\nGET\n1 15-19\n");
+}
+static void http_part_short_chunked()
+{
+   http_pieces("pieces-chunked", 0, REST, "GET\n1 10-19\nGET\n1 15-19\n");
+}
+static void http_part_short_ended_by_close()
+{
+   http_pieces("pieces-ended-by-close", 0, REST, "GET\n1 10-19\nGET\n2 15-19\n");
+}
+// only the first part tells the size of the file
+static void http_part_short_size_told_once()
+{
+   http_pieces("pieces-star", 0, REST, "GET\n1 10-19\nGET\n2 13-19\nGET\n3 16-19\nGET\n4 19-19\n");
+}
+// the Range of the second request is not taken
+static void http_part_short_then_whole()
+{
+   ResMgr::Set("net:reconnect-interval-base", 0, "30");
+   Result r;
+   off_t size;
+   xstring requests;
+   read_pieces("pieces-then-whole", 10, 0, r, size, requests);
+   CHECK(r.code == 0 && r.data.eq(REST) && size == 20);
+   if(failures)
+      tell(r);
+}
+// The limit is the end of what is asked for.
+static void http_part_limit()
+{
+   http_pieces("pieces", 15, "klmno", "GET\n1 10-14\n");
+}
+static void http_part_short_of_limit()
+{
+   http_pieces("pieces", 18, "klmnopqr", "GET\n1 10-17\nGET\n2 15-17\n");
+}
+
+// A part which brings nothing new: the download ends with an error.
+static void http_part_repeated()
+{
+   Result r;
+   off_t size;
+   xstring requests;
+   read_pieces("pieces-same", 10, 0, r, size, requests);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+   CHECK(strstr(r.err, "another part"));
+   CHECK(r.data.eq("klmno"));
+   CHECK(requests.eq("GET\n1 10-19\nGET\n2 15-19\n"));
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "%s", requests.get());
+   }
+}
+
+static void http_part_empty(const char *mode)
+{
+   ResMgr::Set("net:max-retries", 0, "3");
+   ResMgr::Set("net:reconnect-interval-base", 0, "0");
+   Result r;
+   off_t size;
+   xstring requests;
+   read_pieces(mode, 10, 0, r, size, requests);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+   CHECK(strstr(r.err, "max-retries"));
+   CHECK(r.data.length() == 0);
+   CHECK(count_of(requests, "GET\n") == 3);
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "%s", requests.get());
+   }
+}
+static void http_part_nothing_in_it() { http_part_empty("pieces-empty"); }
+static void http_part_nothing_in_chunks() { http_part_empty("pieces-empty-chunked"); }
+#undef REST
+
 // A range which cannot be satisfied ends a resumed download only if the file
 // has just that size.
 static void http_416(const char *mode, off_t pos, const char *requests)
@@ -4144,6 +4343,10 @@ static const Case cases[] = {
    CASE(http_range_unasked_part), CASE(http_range_short), CASE(http_range_other_unit), CASE(http_range_items), CASE(http_range_last_unset),
    CASE(http_range_nothing), CASE(http_range_nothing_chunked), CASE(http_range_end_one_high),
    CASE(http_range_end_beyond), CASE(http_range_end_beyond_length), CASE(http_range_limit),
+   CASE(http_part_short), CASE(http_part_short_keep_alive), CASE(http_part_short_chunked),
+   CASE(http_part_short_ended_by_close), CASE(http_part_short_size_told_once), CASE(http_part_short_then_whole),
+   CASE(http_part_limit), CASE(http_part_short_of_limit), CASE(http_part_repeated), CASE(http_part_nothing_in_it),
+   CASE(http_part_nothing_in_chunks),
    CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change), CASE(http_416_info),
    CASE(http_gzip_resume), CASE(http_gzip_lost), CASE(http_gzip_lost_416), CASE(http_gzip_resume_416),
    CASE(http_gzip_lost_refused), CASE(http_gzip_range_part), CASE(http_gzip_short_close),

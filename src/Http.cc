@@ -248,6 +248,8 @@ void Http::Init()
    whole_file=false;
    range_first=range_last=range_total=-1;
    range_asked=-1;
+   part_from=0;
+   part_total=-1;
    cut_at=-1;
    cut_streams=0;
    length_told=-1;
@@ -423,6 +425,7 @@ void Http::Close()
    delete_sent=false;
    found_absent=false;
    whole_file=false;
+   part_total=-1;
    cut_at=-1;
    cut_streams=0;
    super::Close();
@@ -901,6 +904,7 @@ void Http::SendRequest(const char *connection,const char *f)
       SendMethod("GET",efile);
       range_first=-1;
       range_asked=(pos>0 && !no_ranges && !whole_file ? pos : -1);
+      part_from=pos;
       if(range_asked>0)
       {
 	 if(limit==FILE_END)
@@ -2108,7 +2112,9 @@ int Http::Do()
 		     // we avoid the DONE state since we have yet to handle propfind data
 		     propfind->PutEOF();
 		     state=CONNECTED;
-		  } else
+		  } else if(PartEndsEarly())
+		     AskForRest();
+		  else
 		     state=DONE;
 		  return MOVED;
 	       }
@@ -2666,6 +2672,64 @@ void Http::ResumeInternal()
    super::ResumeInternal();
 }
 
+// Asked where a body ends: true if it was a part which has ended before the
+// file does, and the reader wants more.
+bool Http::PartEndsEarly() const
+{
+   const off_t total=(range_total>=0 ? range_total : part_total);
+   return status_code==H_Partial_Content && (mode==RETRIEVE || mode==LONG_LIST)
+      && !inflate   // a range counts other bytes than the reader does
+      && total>=0 && pos<total
+      && (limit==FILE_END || pos<limit);
+}
+
+// The rest of a file whose part has ended is asked for.
+void Http::AskForRest()
+{
+   if(range_total>=0)
+      part_total=range_total;
+   // A part which has brought nothing new is a failed try: the next request is
+   // counted and waited for as after any other. So every request which is not
+   // counted starts further on than the one before it.
+   if(pos<=part_from)
+   {
+      real_pos=-1;   // nothing is cut off, also for a fragile session
+      Disconnect();
+      return;
+   }
+   // (the body has been read to its end: the connection can be used again)
+   const bool same_connection=keep_alive
+      && (keep_alive_max>0 || keep_alive_max==-1)
+      && !chunked && body_size>=0 && bytes_received==body_size
+      && conn->recv_buf->Size()==0 && !conn->recv_buf->Eof();
+   if(same_connection)
+   {
+      ResetRequestData();
+      real_pos=-1;
+      status_code=0;
+      // the login was accepted: the next request may need it again
+      auth_sent[0]=auth_sent[1]=0;
+      state=CONNECTED;
+   }
+   else
+   {
+      real_pos=-1;
+      Disconnect();
+   }
+   reconnect_timer.Stop();
+   DontSleep();
+}
+
+// Where a body has been read to its end: 0, the end of the data, unless the
+// rest of the file is asked for.
+int Http::EndOfBody()
+{
+   if(!PartEndsEarly())
+      return 0;
+   AskForRest();
+   return DO_AGAIN;
+}
+
 int Http::Read(Buffer *buf,int size)
 {
    if(Error())
@@ -2745,7 +2809,7 @@ get_again:
       if(!inflate || inflate->Size()==0)
       {
 	 if(!StreamCutShort())
-	    return 0;
+	    return EndOfBody();
 	 // Only the end of the connection ends this body: it may be complete
 	 // the next time, but not if it ends at the same place again. Data
 	 // resets the count of tries, so these are counted here.
@@ -2774,7 +2838,7 @@ get_again:
 	    return error_code;
 	 }
 	 LogNote(9,_("Received all"));
-	 return 0; // all received
+	 return EndOfBody();
       }
       if(entity_size>=0 && pos>=entity_size)
       {
