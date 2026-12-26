@@ -277,9 +277,10 @@ ApiStatus SettingsService::ListSchema(xarray_p<ApiSettingSchema> &out) const
       item->default_value.set(redacted.get());
       item->value_type.set(map_value_type(type->val_valid));
       item->tier = ApiPolicy::ClassifySetting(type->name);
-      item->writable = policy.CheckSettingWrite(type->name, 0, 0).ok();
+      // with a suitable closure: the entry says it for its own
+      item->writable = policy.CheckSettingAccess(type->name).ok();
       item->accepts_closure = (type->closure_valid != ResMgr::NoClosure);
-      item->requires_closure = (type->closure_valid == ResMgr::HasClosure);
+      item->requires_closure = type->closure_valid == ResMgr::HasClosure || policy.NeedsHostClosure(type->name);
       out.append(item);
    }
 

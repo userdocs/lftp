@@ -25,8 +25,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "ResMgr.h"
+#include "alias.h"
 #include "bookmark.h"
+#include "module.h"
 #include "api/ApiPolicy.h"
+#include "api/BookmarkAliasCacheService.h"
 #include "api/SettingsService.h"
 
 char *program_name;
@@ -58,6 +61,7 @@ static void test_schema_and_crud()
 {
    using namespace lftp_api;
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());   // dns:name, net:no-proxy
    policy.Seal();
    SettingsService svc(policy);
 
@@ -176,6 +180,7 @@ static void test_review_focus_security_guards()
 {
    using namespace lftp_api;
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());   // the proxies and a login without a closure
    policy.Seal();
    SettingsService svc(policy);
 
@@ -215,14 +220,9 @@ static void test_review_focus_security_guards()
    assert(svc.Set("xfer:log-file", 0, "/tmp/hijack.log").code == LFTP_API_ERR_POLICY_DENIED);
    assert(svc.Set("xfer:log_file", 0, "/tmp/hijack.log").code == LFTP_API_ERR_POLICY_DENIED);
 
-   // Alias targeting a Tier 1 setting with closure ("xfer:log" -> "log:enabled/xfer") resolves canonically
-   assert(svc.Set("xfer:log", 0, "no").ok());
-   ApiSettingEntry log_entry;
-   assert(svc.Get("xfer:log", 0, &log_entry).ok());
-   assert(!strcmp(log_entry.name, "log:enabled"));
-   assert(log_entry.closure.get() != 0 && !strcmp(log_entry.closure, "xfer"));
-   assert(!strcmp(log_entry.effective_value, "no"));
-   assert(svc.Set("log:enabled", "xfer", "yes").ok());
+   // The alias "xfer:log" -> "log:enabled/xfer" takes the class of its target
+   assert(svc.Set("xfer:log", 0, "no").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(svc.Set("log:enabled", "xfer", "yes").code == LFTP_API_ERR_POLICY_DENIED);
 
    // Review Focus #3: blocked FileExecutable / FileReadable settings must return POLICY_DENIED before probing host filesystem
    ApiStatus probe = svc.Set("xfer:verify-command", 0, "/nonexistent/secret/probe/binary");
@@ -248,6 +248,7 @@ static void test_atomic_batch_rollback()
 {
    using namespace lftp_api;
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());   // ftp:proxy and a login without a closure
    policy.Seal();
    SettingsService svc(policy);
 
@@ -348,6 +349,14 @@ static void test_unlocked_tier2_policy()
    assert(!strcmp(entry.effective_value, "no"));
    assert(svc.Unset("ssl:verify-certificate", 0).ok());
 
+   // Alias targeting a setting with a closure ("xfer:log" -> "log:enabled/xfer") resolves canonically
+   assert(svc.Set("xfer:log", 0, "no").ok());
+   assert(svc.Get("xfer:log", 0, &entry).ok());
+   assert(!strcmp(entry.name, "log:enabled"));
+   assert(entry.closure.get() != 0 && !strcmp(entry.closure, "xfer"));
+   assert(!strcmp(entry.effective_value, "no"));
+   assert(svc.Set("log:enabled", "xfer", "yes").ok());
+
    // Tier 3 remains blocked
    assert(svc.Set("sftp:connect-program", 0, "/bin/false").code == LFTP_API_ERR_POLICY_DENIED);
 
@@ -366,6 +375,7 @@ static void test_proxy_settings_refuse_bookmark_and_slot_references()
 {
    using namespace lftp_api;
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());
    policy.Seal();
    SettingsService svc(policy);
    // a bookmark that names itself: ParsedURL expansion recurses without end
@@ -555,10 +565,434 @@ static void test_control_characters_are_refused()
    free(canon);
 }
 
+// ---------------------------------------------------------------------------
+// Settings by list
+// ---------------------------------------------------------------------------
+
+enum TestSwitch { SW_NONE, SW_LOGIN, SW_TLS, SW_HOST, SW_COUNT };
+
+static void set_switch(lftp_api::ApiPolicy &policy, int sw)
+{
+   if(sw == SW_LOGIN)
+      assert(policy.SetAllowLoginRouting(true).ok());
+   if(sw == SW_TLS)
+      assert(policy.SetAllowTlsTrustMutation(true).ok());
+   if(sw == SW_HOST)
+      assert(policy.SetAllowHostExec(true).ok());
+}
+
+static void open_all_switches(lftp_api::ApiPolicy &policy)
+{
+   for(int sw = SW_LOGIN; sw < SW_COUNT; sw++)
+      set_switch(policy, sw);
+}
+
+#define EXPECT_CODE(status, want) expect_code((status), (want), __LINE__)
+static void expect_code(const lftp_api::ApiStatus &st, lftp_api_err_t want, int line)
+{
+   if(st.code != want) {
+      (void)fprintf(stderr, "line %d: code %d (%s: %s), expected %d\n", line, st.code,
+                    st.field ? st.field.get() : "", st.message ? st.message.get() : "", want);
+      abort();
+   }
+}
+
+// Modules register their settings when they are loaded; module:path comes from
+// LFTP_MODULE_PATH (ResType::ClassInit()). A module which cannot be loaded
+// fails the test: its settings would go unchecked.
+static void load_all_modules()
+{
+#ifdef WITH_MODULES
+   static const char *const modules[] = {
+      "proto-ftp", "proto-http", "proto-file", "proto-fish", "proto-sftp",
+      "cmd-mirror", "cmd-sleep", "cmd-torrent"
+   };
+   for(size_t i = 0; i < sizeof(modules) / sizeof(modules[0]); i++) {
+      if(!module_load(modules[i], 0, 0)) {
+         (void)fprintf(stderr, "cannot load %s: %s\n", modules[i], module_error_message());
+         abort();
+      }
+   }
+#endif
+}
+
+// Whether this build, or this test program, has a reason not to register a row.
+static bool may_be_missing(unsigned flags)
+{
+   using namespace lftp_api;
+   unsigned absent = API_SETTING_PROGRAM;   // src/lftp.cc is not part of this program
+#if !USE_SSL
+   absent |= API_SETTING_SSL | API_SETTING_OPENSSL;
+#endif
+#if !USE_OPENSSL
+   absent |= API_SETTING_OPENSSL;
+#endif
+#ifndef DNSSEC_LOCAL_VALIDATION
+   absent |= API_SETTING_DNSSEC;
+#endif
+#if !INET6
+   absent |= API_SETTING_INET6;
+#endif
+   return (flags & absent) != 0;
+}
+
+static void test_every_setting_is_classified()
+{
+   using namespace lftp_api;
+   ApiPolicy policy;
+   policy.Seal();
+   SettingsService svc(policy);   // ResType::ClassInit()
+   load_all_modules();
+
+   int failures = 0, registered = 0;
+   assert(ResType::types_by_name != 0);
+   for(const ResType *t = ResType::types_by_name->each_begin(); t; t = ResType::types_by_name->each_next()) {
+      xstring name(t->name);
+      if(t->IsAlias()) {
+         // resolved before the policy looks: what needs a row is the target
+         name.set(t->GetAliasTarget());
+         const char *slash = strchr(name, '/');
+         if(slash)
+            name.truncate(static_cast<size_t>(slash - name.get()));
+      } else {
+         registered++;
+      }
+      if(!ApiPolicy::FindSettingRule(name)) {
+         (void)fprintf(stderr, "setting %s is not in the policy's table\n", name.get());
+         failures++;
+      }
+   }
+
+   for(int i = 0; i < ApiPolicy::SettingRuleCount(); i++) {
+      const ApiSettingRule *rule = ApiPolicy::SettingRuleAt(i);
+      assert(ApiPolicy::FindSettingRule(rule->name) == rule);   // no name twice
+      const ResType *t = ResType::types_by_name->lookup(rule->name);
+      if((!t || t->IsAlias()) && !may_be_missing(rule->flags)) {
+         (void)fprintf(stderr, "the policy's table lists %s, which is not registered\n", rule->name);
+         failures++;
+      }
+   }
+   if(failures) {
+      (void)fprintf(stderr, "%d settings and table rows do not match\n", failures);
+      abort();
+   }
+   assert(registered > 200);
+
+   // "api:" is a rule for the prefix: the names come with the transport
+   const ApiSettingRule *api = ApiPolicy::FindSettingRule("api:auth-token");
+   assert(api != 0 && api->cls == API_SETTING_CLOSED);
+   assert(ApiPolicy::ClassifySetting("api:auth-token") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+}
+
+static void test_unlisted_setting_is_closed()
+{
+   using namespace lftp_api;
+   // registered by this test, listed nowhere (static: ResDecl relies on the
+   // zeroed memory of an object with static storage)
+   static ResDecl unlisted("zz:api-test-unlisted", "no", ResMgr::BoolValidate, 0);
+
+   assert(ApiPolicy::ClassifySetting("zz:api-test-unlisted") == LFTP_API_TIER_3_HOST_EXEC);
+   assert(ApiPolicy::ClassifySetting(0) == LFTP_API_TIER_3_HOST_EXEC);
+
+   ApiPolicy policy;
+   open_all_switches(policy);
+   policy.Seal();
+   SettingsService svc(policy);
+   EXPECT_CODE(svc.Set("zz:api-test-unlisted", 0, "yes"), LFTP_API_ERR_POLICY_DENIED);
+   EXPECT_CODE(svc.Set("zz:api-test", "host.example", "yes"), LFTP_API_ERR_POLICY_DENIED);
+   EXPECT_CODE(svc.Unset("zz:api-test-unlisted", 0), LFTP_API_ERR_POLICY_DENIED);
+   ApiSettingMutation item;
+   item.name.set("zz:api-test-unlisted");
+   item.value.set("yes");
+   EXPECT_CODE(svc.ApplyBatch(&item, 1), LFTP_API_ERR_POLICY_DENIED);
+   ApiSettingEntry e;
+   assert(svc.Get("zz:api-test-unlisted", 0, &e).ok());
+   assert(e.tier == LFTP_API_TIER_3_HOST_EXEC && !e.writable && !e.is_overridden);
+}
+
+static void test_regex_settings_closed()
+{
+   using namespace lftp_api;
+   ApiPolicy policy;
+   open_all_switches(policy);
+   policy.Seal();
+   SettingsService svc(policy);
+
+   // collected first: a lookup by name walks the same registry
+   xarray<const ResType *> regex;
+   for(const ResType *t = ResType::types_by_name->each_begin(); t; t = ResType::types_by_name->each_next()) {
+      if(t->val_valid == ResMgr::ERegExpValidate)
+         regex.append(t);
+   }
+   assert(regex.count() >= 7);
+
+   for(int i = 0; i < regex.count(); i++) {
+      const char *name = regex[i]->name;
+      // "(" is no expression. The policy answers: the validator, which would
+      // compile it, is not asked.
+      ApiStatus st = svc.Set(name, 0, "(");
+      if(st.code != LFTP_API_ERR_POLICY_DENIED) {
+         (void)fprintf(stderr, "Set %s: code %d\n", name, st.code);
+         abort();
+      }
+      const ApiSettingRule *rule = ApiPolicy::FindSettingRule(name);
+      assert(rule != 0 && rule->cls == API_SETTING_CLOSED);
+      // nested repetitions, which regcomp() would expand: refused before it
+      EXPECT_CODE(svc.Set(name, 0, "(((a{1000}){1000}){1000}){1000}"), LFTP_API_ERR_POLICY_DENIED);
+      ApiSettingMutation item[2];
+      item[0].name.set("net:max-retries");
+      item[0].value.set("9");
+      item[1].name.set(name);
+      item[1].value.set("(");
+      EXPECT_CODE(svc.ApplyBatch(item, 2), LFTP_API_ERR_POLICY_DENIED);
+      EXPECT_CODE(svc.Unset(name, 0), LFTP_API_ERR_POLICY_DENIED);
+   }
+   ApiSettingEntry e;
+   assert(svc.Get("net:max-retries", 0, &e).ok());
+   assert(!e.is_overridden);
+}
+
+// One setting of a class under every name a client can use for it.
+struct ClassCase {
+   int own;                 // the switch which opens it; SW_NONE: none does
+   const char *canonical;
+   const char *forms[3];    // full name, abbreviation, alias or '_' for '-'
+   const char *value;
+};
+
+static const ClassCase kClassCases[] = {
+   {SW_LOGIN, "http:set-cookies", {"http:set-cookies", "http:set-cook", "http:set_cookies"}, "yes"},
+   {SW_LOGIN, "ftp:trust-feat", {"ftp:trust-feat", "ftp:trust", "ftp:trust_feat"}, "yes"},
+   {SW_TLS, "log:show-time", {"log:show-time", "log:show-t", "log:show_time"}, "yes"},
+   {SW_TLS, "log:enabled", {"log:enabled", "log:enab", "xfer:log"}, "yes"},
+   {SW_TLS, "log:file", {"log:file", "xfer:log-file", "xfer:log_file"}, ""},
+   {SW_NONE, "ftp:too-many-re", {"ftp:too-many-re", "ftp:too-many", "ftp:too_many_re"}, "x"},
+   {SW_NONE, "mirror:exclude-regex", {"mirror:exclude-regex", "mirror:exclude-re", "mirror:exclude_regex"}, "x"},
+   {SW_NONE, "torrent:retracker", {"torrent:retracker", "torrent:retr", "torrent:retracker"}, "http://t.example/"},
+   {SW_HOST, "fish:connect-program", {"fish:connect-program", "fish:connect", "fish:connect_program"}, "ssh"},
+   {SW_HOST, "xfer:verify", {"xfer:verify", "xfer:verify", "xfer:verify"}, "no"},
+   {SW_HOST, "cmd:at-exit", {"cmd:at-exit", "cmd:at_exit", "cmd:at-exit"}, "x"},
+};
+
+static void expect_alias(lftp_api::BookmarkAliasCacheService &aliases, const char *command, lftp_api_err_t want)
+{
+   lftp_api::ApiStatus st = aliases.SetAlias("zz-settings", command);
+   if(st.code != want) {
+      (void)fprintf(stderr, "alias \"%s\": code %d, expected %d\n", command, st.code, want);
+      abort();
+   }
+   if(want == LFTP_API_OK)
+      assert(aliases.DeleteAlias("zz-settings").ok());
+   else
+      assert(!Alias::Find("zz-settings"));
+}
+
+static void check_class_case(const ClassCase &c, int sw)
+{
+   using namespace lftp_api;
+   ApiPolicy policy;
+   set_switch(policy, sw);
+   policy.Seal();
+   SettingsService svc(policy);
+   BookmarkAliasCacheService aliases(policy);
+   const bool allowed = c.own != SW_NONE && sw == c.own;
+   // with allow_host_exec an alias is not looked into at all
+   const lftp_api_err_t alias_answer = (allowed || sw == SW_HOST) ? LFTP_API_OK : LFTP_API_ERR_POLICY_DENIED;
+
+   for(int f = 0; f < 3; f++) {
+      const char *form = c.forms[f];
+      ApiSettingEntry e;
+      assert(svc.Get(form, 0, &e).ok());
+      assert(!strcmp(e.name, c.canonical));
+
+      ApiSettingMutation batch[2];
+      batch[0].name.set("net:max-retries");
+      batch[0].value.set("9");
+      batch[1].name.set(form);
+      batch[1].value.set(c.value);
+      if(allowed) {
+         EXPECT_CODE(svc.Set(form, 0, c.value), LFTP_API_OK);
+         EXPECT_CODE(svc.Unset(form, 0), LFTP_API_OK);
+         EXPECT_CODE(svc.ApplyBatch(batch + 1, 1), LFTP_API_OK);
+         EXPECT_CODE(svc.Unset(form, 0), LFTP_API_OK);
+      } else {
+         EXPECT_CODE(svc.Set(form, 0, c.value), LFTP_API_ERR_POLICY_DENIED);
+         EXPECT_CODE(svc.Set(form, "host.example", c.value), LFTP_API_ERR_POLICY_DENIED);
+         EXPECT_CODE(svc.Unset(form, 0), LFTP_API_ERR_POLICY_DENIED);
+         EXPECT_CODE(svc.Unset(form, "host.example"), LFTP_API_ERR_POLICY_DENIED);
+         EXPECT_CODE(svc.ApplyBatch(batch, 2), LFTP_API_ERR_POLICY_DENIED);
+         batch[1].unset = true;
+         EXPECT_CODE(svc.ApplyBatch(batch, 2), LFTP_API_ERR_POLICY_DENIED);
+         assert(svc.Get("net:max-retries", 0, &e).ok());
+         assert(!e.is_overridden);
+      }
+
+      xstring command;
+      command.setf("set %s %s", form, c.value);
+      expect_alias(aliases, command, alias_answer);
+      command.setf("set %s/host.example %s", form, c.value);
+      expect_alias(aliases, command, alias_answer);
+      command.setf("set %s", form);
+      expect_alias(aliases, command, alias_answer);
+   }
+}
+
+static void test_setting_classes()
+{
+   for(size_t i = 0; i < sizeof(kClassCases) / sizeof(kClassCases[0]); i++) {
+      for(int sw = SW_NONE; sw < SW_COUNT; sw++)
+         check_class_case(kClassCases[i], sw);
+   }
+}
+
+// The class is decided before closure and value are looked at, and the answer
+// names the setting and the switch, never the value.
+static void test_class_is_decided_first()
+{
+   using namespace lftp_api;
+   ApiPolicy policy;
+   policy.Seal();
+   SettingsService svc(policy);
+   static const struct {
+      const char *name, *needs;
+   } rows[] = {
+      {"http:proxy", "api:allow-login-routing"},
+      {"ssl:verify-certificate", "api:allow-tls-trust-mutation"},
+      {"sftp:connect-program", "api:allow-host-exec"},
+      {"mirror:exclude-regex", "configuration"},
+   };
+   for(size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+      ApiStatus st = svc.Set(rows[i].name, 0, "sentinel-value\n");
+      EXPECT_CODE(st, LFTP_API_ERR_POLICY_DENIED);
+      assert(st.field && !strcmp(st.field, rows[i].name));
+      assert(strstr(st.message, rows[i].name) && strstr(st.message, rows[i].needs));
+      assert(!strstr(st.message, "sentinel"));
+   }
+   // closed, with a closure the setting does not take
+   EXPECT_CODE(svc.Set("mirror:exclude-regex", "host.example", "x"), LFTP_API_ERR_POLICY_DENIED);
+   EXPECT_CODE(svc.Unset("mirror:exclude-regex", "host.example"), LFTP_API_ERR_POLICY_DENIED);
+   EXPECT_CODE(svc.Set("net:no-proxy", "host.example", "x"), LFTP_API_ERR_POLICY_DENIED);
+   // the schema and the entries say the same
+   xarray_p<ApiSettingSchema> schema;
+   assert(svc.ListSchema(schema).ok());
+   assert(!find_schema(schema, "http:proxy")->writable);
+   assert(!find_schema(schema, "ssl:verify-certificate")->writable);
+   assert(!find_schema(schema, "mirror:exclude-regex")->writable);
+   assert(find_schema(schema, "net:timeout")->writable);
+   assert(find_schema(schema, "http:proxy")->tier == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+   assert(find_schema(schema, "xfer:verify")->tier == LFTP_API_TIER_3_HOST_EXEC);
+   assert(find_schema(schema, "mirror:exclude-regex")->tier == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+}
+
+static const char *const kLoginSettings[] = {"http:authorization", "http:cookie", "ftp:acct"};
+
+static void test_login_settings_need_a_host_closure()
+{
+   using namespace lftp_api;
+   // none of these names one host
+   static const char *const bad[] = {
+      0, "", "*", "*.example.org", "a?c", "[ab]", "a\\b", "[::1]", "host.example/x", "u@host.example",
+      ";path=/", "*;path=/", "*.example.org;secure", "a?c;path=/x"
+   };
+   // tls and host exec do not lift the rule
+   static const int rule_on[] = {SW_NONE, SW_TLS, SW_HOST};
+   for(size_t p = 0; p < sizeof(rule_on) / sizeof(rule_on[0]); p++) {
+      ApiPolicy policy;
+      set_switch(policy, rule_on[p]);
+      policy.Seal();
+      SettingsService svc(policy);
+      for(size_t n = 0; n < sizeof(kLoginSettings) / sizeof(kLoginSettings[0]); n++) {
+         const char *name = kLoginSettings[n];
+         const bool cookie = !strcmp(name, "http:cookie");
+         for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            ApiStatus st = svc.Set(name, bad[i], "sentinel-value");
+            EXPECT_CODE(st, LFTP_API_ERR_INVALID_ARGUMENT);
+            assert(st.field && !strcmp(st.field, name));
+            assert(strstr(st.message, "closure") && strstr(st.message, "one host"));
+            assert(!strstr(st.message, "sentinel"));
+            EXPECT_CODE(svc.Unset(name, bad[i]), LFTP_API_ERR_INVALID_ARGUMENT);
+            ApiSettingMutation item[2];
+            item[0].name.set("net:max-retries");
+            item[0].value.set("9");
+            item[1].name.set(name);
+            item[1].closure.set(bad[i]);
+            item[1].value.set("sentinel-value");
+            EXPECT_CODE(svc.ApplyBatch(item, 2), LFTP_API_ERR_INVALID_ARGUMENT);
+         }
+         // only the cookie setting takes a path after the host
+         const char *with_path = "host.example;path=/x;secure";
+         EXPECT_CODE(svc.Set(name, with_path, "s=1"), cookie ? LFTP_API_OK : LFTP_API_ERR_INVALID_ARGUMENT);
+         if(cookie)
+            EXPECT_CODE(svc.Unset(name, with_path), LFTP_API_OK);
+         static const char *const good[] = {"host.example", "127.0.0.1", "::1"};
+         for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+            EXPECT_CODE(svc.Set(name, good[i], "u:pw"), LFTP_API_OK);
+            ApiSettingEntry e;
+            assert(svc.Get(name, good[i], &e).ok());
+            assert(e.writable && !strcmp(e.effective_value, "***"));
+            EXPECT_CODE(svc.Unset(name, good[i]), LFTP_API_OK);
+         }
+         ApiSettingEntry e;
+         assert(svc.Get("net:max-retries", 0, &e).ok());
+         assert(!e.is_overridden);
+         assert(svc.Get(name, 0, &e).ok());
+         assert(!e.writable && !e.is_overridden && e.tier == LFTP_API_TIER_1_SAFE);
+      }
+      // abbreviations are resolved first
+      EXPECT_CODE(svc.Set("http:author", 0, "x"), LFTP_API_ERR_INVALID_ARGUMENT);
+      EXPECT_CODE(svc.Set("http:cooki", "*", "x"), LFTP_API_ERR_INVALID_ARGUMENT);
+      EXPECT_CODE(svc.Set("ftp:acc", 0, "x"), LFTP_API_ERR_INVALID_ARGUMENT);
+
+      xarray_p<ApiSettingSchema> schema;
+      assert(svc.ListSchema(schema).ok());
+      for(size_t n = 0; n < sizeof(kLoginSettings) / sizeof(kLoginSettings[0]); n++) {
+         const ApiSettingSchema *s = find_schema(schema, kLoginSettings[n]);
+         assert(s != 0 && s->requires_closure && s->writable && s->accepts_closure);
+      }
+      assert(find_schema(schema, "dns:name")->requires_closure);
+
+      BookmarkAliasCacheService aliases(policy);
+      const lftp_api_err_t refused = rule_on[p] == SW_HOST ? LFTP_API_OK : LFTP_API_ERR_POLICY_DENIED;
+      expect_alias(aliases, "set ftp:acct secret", refused);
+      expect_alias(aliases, "set ftp:acct", refused);
+      expect_alias(aliases, "set http:authorization secret", refused);
+      expect_alias(aliases, "set http:cookie/*.example.org x", refused);
+      expect_alias(aliases, "set ftp:acct/host.example secret", LFTP_API_OK);
+      expect_alias(aliases, "set http:cookie/host.example x", LFTP_API_OK);
+   }
+
+   ApiPolicy routing;
+   set_switch(routing, SW_LOGIN);
+   routing.Seal();
+   SettingsService svc(routing);
+   BookmarkAliasCacheService aliases(routing);
+   for(size_t n = 0; n < sizeof(kLoginSettings) / sizeof(kLoginSettings[0]); n++) {
+      EXPECT_CODE(svc.Set(kLoginSettings[n], 0, "u:pw"), LFTP_API_OK);
+      EXPECT_CODE(svc.Set(kLoginSettings[n], "*.example.org", "u:pw"), LFTP_API_OK);
+      EXPECT_CODE(svc.Unset(kLoginSettings[n], "*.example.org"), LFTP_API_OK);
+      ApiSettingEntry e;
+      assert(svc.Get(kLoginSettings[n], 0, &e).ok());
+      assert(e.writable);
+      EXPECT_CODE(svc.Unset(kLoginSettings[n], 0), LFTP_API_OK);
+   }
+   expect_alias(aliases, "set ftp:acct secret", LFTP_API_OK);
+   xarray_p<ApiSettingSchema> schema;
+   assert(svc.ListSchema(schema).ok());
+   assert(!find_schema(schema, "http:authorization")->requires_closure);
+   assert(find_schema(schema, "dns:name")->requires_closure);
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-settings";
    program_name = argc > 0 ? argv[0] : fallback_prog;
+   // first: it loads the modules, so that later tests see every setting
+   test_every_setting_is_classified();
+   test_unlisted_setting_is_closed();
+   test_regex_settings_closed();
+   test_setting_classes();
+   test_class_is_decided_first();
+   test_login_settings_need_a_host_closure();
    test_schema_and_crud();
    test_review_focus_security_guards();
    test_atomic_batch_rollback();

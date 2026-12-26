@@ -27,8 +27,36 @@
 
 namespace lftp_api {
 
+// What a client may do with a setting. The settings lftp registers are listed in
+// ApiPolicy.cc, one row each; a setting which is not listed is closed.
+enum ApiSettingClass {
+   API_SETTING_PLAIN,     // Tier 1: a client may write it
+   API_SETTING_ROUTING,   // Tier 2: with api:allow-login-routing
+   API_SETTING_TRUST,     // Tier 2: with api:allow-tls-trust-mutation
+   API_SETTING_CLOSED,    // Tier 2: never; in lftp's own configuration only
+   API_SETTING_HOST       // Tier 3: with api:allow-host-exec
+};
+
+// Why a listed setting can be missing from the registry.
+enum {
+   API_SETTING_SSL = 1,       // a build without TLS
+   API_SETTING_OPENSSL = 2,   // a build without OpenSSL
+   API_SETTING_DNSSEC = 4,    // a build without local DNSSEC validation
+   API_SETTING_INET6 = 8,     // a build without IPv6
+   API_SETTING_TORRENT = 16,  // registered by the torrent module
+   API_SETTING_PROGRAM = 32   // registered by the lftp program only (src/lftp.cc)
+};
+
+struct ApiSettingRule {
+   const char *name;       // canonical
+   ApiSettingClass cls;
+   unsigned flags;         // API_SETTING_SSL and so on
+   long long min, max;     // bounds of a number; 0, 0: none
+};
+
 class ApiPolicy {
    bool sealed;
+   bool allow_login_routing;
    bool allow_tls_trust_mutation;
    bool allow_host_exec;
    StringSet allowed_local_dirs;   // real paths
@@ -55,6 +83,7 @@ public:
 
    ApiStatus SetAllowTlsTrustMutation(bool allow);
    ApiStatus SetAllowHostExec(bool allow);
+   ApiStatus SetAllowLoginRouting(bool allow);
    ApiStatus AddAllowedLocalDir(const char *dir_path);
    ApiStatus ClearAllowedLocalDirs();
    const char *FirstAllowedLocalDir() const;
@@ -83,6 +112,7 @@ public:
    ApiStatus CheckProtocol(const char *proto) const;
    bool AllowsTlsTrustMutation() const { return allow_tls_trust_mutation; }
    bool AllowsHostExec() const { return allow_host_exec; }
+   bool AllowsLoginRouting() const { return allow_login_routing; }
 
    // The places AddAllowedLocalDir() refuses, made absolute, as the environment
    // and the password database name them now (nothing is created or remembered):
@@ -91,10 +121,24 @@ public:
    // System calls made by the walk of ValidateLocalPath(). Tests read it.
    static unsigned long walk_syscalls;
 
+   // The table of settings. A name is canonical: aliases and abbreviations are
+   // resolved before. FindSettingRule() takes "api:" as a whole, closed; 0 when
+   // the name is not listed.
+   static int SettingRuleCount();
+   static const ApiSettingRule *SettingRuleAt(int index);
+   static const ApiSettingRule *FindSettingRule(const char *canonical_name);
+   // The tier of the setting's class; Tier 3 for a setting which is not listed.
    static lftp_api_tier_t ClassifySetting(const char *canonical_name);
    static bool IsSecretSetting(const char *canonical_name);
    static bool IsUrlCredentialSetting(const char *canonical_name);
 
+   // Whether a client may write this setting at all, whatever the closure and
+   // the value: its class and the switches decide. CheckSettingWrite() asks
+   // this first.
+   ApiStatus CheckSettingAccess(const char *canonical_name) const;
+   // Whether a write of this setting needs a closure which names one host: lftp
+   // sends the login it holds to the hosts which the closure matches.
+   bool NeedsHostClosure(const char *canonical_name) const;
    ApiStatus CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const;
    ApiStatus ValidateLocalPath(const char *input_path, xstring_c *canonical_out = 0) const;
 

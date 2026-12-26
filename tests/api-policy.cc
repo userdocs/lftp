@@ -109,7 +109,9 @@ static void test_tier_classification_and_seal() {
    assert(ApiPolicy::ClassifySetting("ssl:check-hostname") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
    assert(ApiPolicy::ClassifySetting("ssl:priority") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
    assert(ApiPolicy::ClassifySetting("log:file") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
-   assert(ApiPolicy::ClassifySetting("xfer:log-file") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+   // an alias is resolved before; its own name is not listed
+   assert(ApiPolicy::ClassifySetting("xfer:log-file") == LFTP_API_TIER_3_HOST_EXEC);
+   assert(ApiPolicy::ClassifySetting("log:enabled") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
    assert(ApiPolicy::ClassifySetting("api:token-file") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
    assert(ApiPolicy::ClassifySetting("sftp:connect-program") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("sftp:server-program") == LFTP_API_TIER_3_HOST_EXEC);
@@ -121,17 +123,26 @@ static void test_tier_classification_and_seal() {
    assert(ApiPolicy::ClassifySetting("dns:use-fork") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("cmd:at-exit") == LFTP_API_TIER_3_HOST_EXEC);
    assert(ApiPolicy::ClassifySetting("cmd:at-queue-finish") == LFTP_API_TIER_3_HOST_EXEC);
+   assert(ApiPolicy::ClassifySetting("xfer:verify") == LFTP_API_TIER_3_HOST_EXEC);
+   assert(ApiPolicy::ClassifySetting("ftp:proxy") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+   assert(ApiPolicy::ClassifySetting("dns:name") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+   assert(ApiPolicy::ClassifySetting("ftp:retry-530") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
+   assert(ApiPolicy::ClassifySetting("http:authorization") == LFTP_API_TIER_1_SAFE);
+   assert(ApiPolicy::ClassifySetting("net:no-such-setting") == LFTP_API_TIER_3_HOST_EXEC);
 
    ApiPolicy p;
    assert(!p.IsSealed());
    assert(!p.AllowsTlsTrustMutation());
    assert(!p.AllowsHostExec());
+   assert(!p.AllowsLoginRouting());
    p.Seal();
    assert(p.IsSealed());
 
    assert(!p.SetAllowHostExec(true).ok());
    assert(p.SetAllowHostExec(true).code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.SetAllowTlsTrustMutation(true).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(p.SetAllowLoginRouting(true).code == LFTP_API_ERR_POLICY_DENIED);
+   assert(!p.AllowsLoginRouting());
    assert(p.ClearAllowedLocalDirs().code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.AddAllowedLocalDir("/tmp").code == LFTP_API_ERR_POLICY_DENIED);
 
@@ -141,11 +152,20 @@ static void test_tier_classification_and_seal() {
    assert(p.CheckSettingWrite("api:token-file", 0, "/tmp/tok").code == LFTP_API_ERR_POLICY_DENIED);
    assert(p.CheckSettingWrite("net:max-retries", 0, "5").ok());
    assert(p.CheckSettingWrite("xfer:destination-directory", 0, "").ok());
+   assert(p.CheckSettingWrite("http:proxy", 0, "http://proxy.example:3128").code == LFTP_API_ERR_POLICY_DENIED);
+   assert(p.CheckSettingAccess("http:authorization").ok());
+   assert(p.NeedsHostClosure("http:authorization") && p.NeedsHostClosure("http:cookie")
+          && p.NeedsHostClosure("ftp:acct") && !p.NeedsHostClosure("ftp:anon-pass"));
 
    ApiPolicy unlocked;
    assert(unlocked.SetAllowTlsTrustMutation(true).ok());
    assert(unlocked.SetAllowHostExec(true).ok());
+   assert(unlocked.SetAllowLoginRouting(true).ok());
    unlocked.Seal();
+   assert(unlocked.AllowsLoginRouting());
+   assert(!unlocked.NeedsHostClosure("http:authorization"));
+   assert(unlocked.CheckSettingWrite("http:proxy", 0, "http://proxy.example:3128").ok());
+   assert(unlocked.CheckSettingWrite("ftp:retry-530", 0, "x").code == LFTP_API_ERR_POLICY_DENIED);
    assert(unlocked.AllowsTlsTrustMutation());
    assert(unlocked.AllowsHostExec());
    assert(unlocked.CheckSettingWrite("ssl:verify-certificate", 0, "no").ok());
@@ -2074,6 +2094,7 @@ static void test_check_host_and_default_protocol()
    assert(ApiPolicy::CheckHost(0).code == LFTP_API_ERR_INVALID_ARGUMENT);
 
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());   // the proxy settings below
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "ftp").ok());
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, "SFTP").ok());
    assert(policy.CheckSettingWrite("cmd:default-protocol", 0, 0).ok());

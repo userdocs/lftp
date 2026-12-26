@@ -501,6 +501,7 @@ static void test_fix1_bookmark_cases()
 static void test_fix2_hosts_and_aliases()
 {
    ApiPolicy policy;
+   assert(policy.SetAllowTlsTrustMutation(true).ok());   // "set file:use-lock" below
    policy.Seal();
    BookmarkAliasCacheService svc(policy);
    xstring_c raw;
@@ -778,6 +779,7 @@ static void test_lscache_status_flush_and_atomic_config()
 static void test_alias_set_refuses_bookmark_and_slot_proxy_values()
 {
    ApiPolicy policy;
+   assert(policy.SetAllowLoginRouting(true).ok());   // the proxy check, behind the switch
    policy.Seal();
    BookmarkAliasCacheService svc(policy);
    lftp_bookmarks.Add("loop", "bm:loop");   // self-referential: ParsedURL expansion never terminates

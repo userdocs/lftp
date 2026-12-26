@@ -72,6 +72,7 @@ static void test_null_guards_and_free_helpers()
    assert(!strcmp(lftp_api_last_error_message(0), ""));
    assert(lftp_api_policy_allow_tls_trust_mutation(0, 1) == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(lftp_api_policy_allow_host_exec(0, 1) == LFTP_API_ERR_INVALID_ARGUMENT);
+   assert(lftp_api_policy_allow_login_routing(0, 1) == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(lftp_api_policy_clear_allowed_local_dirs(0) == LFTP_API_ERR_INVALID_ARGUMENT);
    assert(lftp_api_policy_add_allowed_local_dir(0, "/tmp") == LFTP_API_ERR_INVALID_ARGUMENT);
    lftp_api_ctx_seal(0);
@@ -130,6 +131,7 @@ static void test_policy_system_and_crud()
    // Pre-seal configuration works; post-seal policy mutation is denied
    assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_allow_host_exec(ctx, 0) == LFTP_API_OK);
+   assert(lftp_api_policy_allow_login_routing(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
    assert(lftp_api_policy_add_allowed_local_dir(ctx, local_dir) == LFTP_API_OK);
 
@@ -144,6 +146,7 @@ static void test_policy_system_and_crud()
    assert(lftp_api_policy_allow_host_exec(ctx, 1) == LFTP_API_ERR_POLICY_DENIED);
    assert(strlen(lftp_api_last_error_message(ctx)) > 0);
    assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_policy_allow_login_routing(ctx, 1) == LFTP_API_ERR_POLICY_DENIED);
    assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_ERR_POLICY_DENIED);
    assert(lftp_api_policy_add_allowed_local_dir(ctx, "/tmp") == LFTP_API_ERR_POLICY_DENIED);
 
@@ -184,8 +187,9 @@ static void test_policy_system_and_crud()
    assert(lftp_api_settings_get(ctx, "log:enabled", "debug", &dbg_enabled) == LFTP_API_OK);
    assert(dbg_enabled != 0 && !strcmp(dbg_enabled->effective_value, "no"));
    lftp_api_setting_entry_free(dbg_enabled);
-   assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_OK);
-   assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_settings_set(ctx, "dns:name", "api.example.com", "127.0.0.1") == LFTP_API_ERR_POLICY_DENIED);
 
    // Cooperative event-loop step: lftp's own task is always counted
    assert(lftp_api_ctx_step(ctx) > 0);
@@ -262,10 +266,14 @@ static void test_policy_system_and_crud()
    ok_batch[1].closure = 0;
    ok_batch[1].value = "Bearer top-secret";
    ok_batch[1].unset = 0;
+   assert(lftp_api_settings_apply_batch(ctx, ok_batch, 2) == LFTP_API_ERR_INVALID_ARGUMENT);
+   ok_batch[1].closure = "api.example.com";
+   ok_batch[1].value = "Bearer top-secret";
+   ok_batch[1].unset = 0;
    assert(lftp_api_settings_apply_batch(ctx, ok_batch, 2) == LFTP_API_OK);
 
    // Secret value must be redacted as "***" over C ABI
-   assert(lftp_api_settings_get(ctx, "http:authorization", 0, &entry) == LFTP_API_OK);
+   assert(lftp_api_settings_get(ctx, "http:authorization", "api.example.com", &entry) == LFTP_API_OK);
    assert(!strcmp(entry->effective_value, "***"));
    lftp_api_setting_entry_free(entry);
 
@@ -292,13 +300,38 @@ static void test_policy_system_and_crud()
    clean_batch[0].value = 0;
    clean_batch[0].unset = 1;
    clean_batch[1].name = "http:authorization";
-   clean_batch[1].closure = 0;
+   clean_batch[1].closure = "api.example.com";
    clean_batch[1].value = 0;
    clean_batch[1].unset = 1;
    assert(lftp_api_settings_apply_batch(ctx, clean_batch, 2) == LFTP_API_OK);
 
    lftp_api_ctx_destroy(ctx);
    assert(rmdir(local_dir) == 0);
+}
+
+// api:allow-login-routing: off by default, set before sealing.
+static void test_login_routing_switch()
+{
+   for(int allow = 0; allow < 2; allow++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      assert(ctx != 0);
+      if(allow)
+         assert(lftp_api_policy_allow_login_routing(ctx, 1) == LFTP_API_OK);
+      const lftp_api_err_t routed = allow ? LFTP_API_OK : LFTP_API_ERR_POLICY_DENIED;
+      const lftp_api_err_t login = allow ? LFTP_API_OK : LFTP_API_ERR_INVALID_ARGUMENT;
+      assert(lftp_api_settings_set(ctx, "dns:name", "api.example.com", "127.0.0.1") == routed);
+      assert(lftp_api_settings_unset(ctx, "dns:name", "api.example.com") == routed);
+      assert(lftp_api_settings_set(ctx, "ftp:acct", 0, "account") == login);
+      assert(lftp_api_settings_unset(ctx, "ftp:acct", 0) == login);
+
+      lftp_api_setting_schema_t *schemas = 0;
+      size_t count = 0;
+      assert(lftp_api_settings_list_schema(ctx, &schemas, &count) == LFTP_API_OK);
+      const lftp_api_setting_schema_t *acct = find_schema_item(schemas, count, "ftp:acct");
+      assert(acct != 0 && acct->writable && acct->requires_closure == !allow);
+      lftp_api_setting_schema_array_free(schemas, count);
+      lftp_api_ctx_destroy(ctx);
+   }
 }
 
 static void test_auto_seal_on_operational_calls()
@@ -340,7 +373,7 @@ static void test_auto_seal_on_operational_calls()
       assert(ctx != 0);
       assert(lftp_api_system_set_debug_level(ctx, 0) == LFTP_API_OK);
       assert(lftp_api_policy_add_allowed_local_dir(ctx, "/tmp") == LFTP_API_ERR_POLICY_DENIED);
-      assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_OK);
+      assert(lftp_api_policy_allow_login_routing(ctx, 1) == LFTP_API_ERR_POLICY_DENIED);
       lftp_api_ctx_destroy(ctx);
    }
 }
@@ -1069,6 +1102,7 @@ static void test_m2_bookmarks_aliases_cache_c_abi()
    lftp_api_ctx_t *ctx = lftp_api_ctx_create();
    assert(ctx != 0);
    // keep the test from writing the user's bookmark file
+   assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_OK);   // bmk:auto-sync
    assert(lftp_api_settings_set(ctx, "bmk:auto-sync", 0, "no") == LFTP_API_OK);
 
    // bookmarks: the password is redacted on every read
@@ -4511,6 +4545,7 @@ int main(int argc, char **argv)
    test_no_local_folder_until_added();
    test_policy_system_and_crud();
    test_auto_seal_on_operational_calls();
+   test_login_routing_switch();
    test_m2_null_guards_and_free_helpers();
    test_m2_sessions_slots_scache_c_abi();
    test_m2_bookmarks_aliases_cache_null_guards();

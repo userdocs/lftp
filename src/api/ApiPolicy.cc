@@ -43,6 +43,328 @@
 
 namespace lftp_api {
 
+// The settings a client can meet, by canonical name. A setting which lftp
+// registers and this table does not list is closed to clients, under every
+// switch; the test of this table fails for it.
+namespace {
+
+const ApiSettingClass PLAIN = API_SETTING_PLAIN;
+const ApiSettingClass ROUTING = API_SETTING_ROUTING;
+const ApiSettingClass TRUST = API_SETTING_TRUST;
+const ApiSettingClass CLOSED = API_SETTING_CLOSED;
+const ApiSettingClass HOST = API_SETTING_HOST;
+
+const unsigned NEEDS_SSL = API_SETTING_SSL;
+const unsigned NEEDS_OPENSSL = API_SETTING_OPENSSL;
+const unsigned NEEDS_DNSSEC = API_SETTING_DNSSEC;
+const unsigned NEEDS_INET6 = API_SETTING_INET6;
+const unsigned IN_TORRENT = API_SETTING_TORRENT;
+const unsigned IN_PROGRAM = API_SETTING_PROGRAM;
+
+const ApiSettingRule kSettingRules[] = {
+   {"ftp:abor-max-wait", PLAIN, 0, 0, 0},
+   {"ftp:acct", PLAIN, 0, 0, 0},
+   {"ftp:anon-pass", PLAIN, 0, 0, 0},
+   {"ftp:anon-user", PLAIN, 0, 0, 0},
+   {"ftp:auto-sync-mode", CLOSED, 0, 0, 0},
+   {"ftp:auto-passive-mode", PLAIN, 0, 0, 0},
+   {"ftp:bind-data-socket", PLAIN, 0, 0, 0},
+   {"ftp:catch-size", PLAIN, 0, 0, 0},
+   {"ftp:charset", PLAIN, 0, 0, 0},
+   {"ftp:client", PLAIN, 0, 0, 0},
+   {"ftp:compressed-re", CLOSED, 0, 0, 0},
+   {"ftp:device-prefix", PLAIN, 0, 0, 0},
+   {"ftp:fix-pasv-address", ROUTING, 0, 0, 0},
+   {"ftp:ignore-pasv-address", ROUTING, 0, 0, 0},
+   {"ftp:fxp-force", PLAIN, 0, 0, 0},
+   {"ftp:fxp-passive-source", PLAIN, 0, 0, 0},
+   {"ftp:fxp-passive-sscn", PLAIN, 0, 0, 0},
+   {"ftp:home", PLAIN, 0, 0, 0},
+   {"ftp:site", ROUTING, 0, 0, 0},
+   {"ftp:site-group", ROUTING, 0, 0, 0},
+   {"ftp:lang", PLAIN, 0, 0, 0},
+   {"ftp:list-empty-ok", PLAIN, 0, 0, 0},
+   {"ftp:list-options", PLAIN, 0, 0, 0},
+   {"ftp:mode-z-level", PLAIN, 0, 0, 0},
+   {"ftp:nop-interval", PLAIN, 0, 0, 0},
+   {"ftp:passive-mode", PLAIN, 0, 0, 0},
+   {"ftp:port-range", PLAIN, 0, 0, 0},
+   {"ftp:port-ipv4", ROUTING, 0, 0, 0},
+   {"ftp:prefer-epsv", PLAIN, 0, 0, 0},
+   {"ftp:proxy", ROUTING, 0, 0, 0},
+   {"ftp:proxy-auth-type", ROUTING, 0, 0, 0},
+   {"ftp:rest-list", PLAIN, 0, 0, 0},
+   {"ftp:rest-stor", PLAIN, 0, 0, 0},
+   {"ftp:timezone", PLAIN, 0, 0, 0},
+   {"ftp:too-many-re", CLOSED, 0, 0, 0},
+   {"ftp:skey-allow", ROUTING, 0, 0, 0},
+   {"ftp:skey-force", ROUTING, 0, 0, 0},
+   {"ftp:netkey-allow", ROUTING, 0, 0, 0},
+   {"ftp:stat-interval", PLAIN, 0, 0, 0},
+   {"ftp:strict-multiline", PLAIN, 0, 0, 0},
+   {"ftp:sync-mode", PLAIN, 0, 0, 0},
+   {"ftp:trust-feat", ROUTING, 0, 0, 0},
+   {"ftp:use-abor", PLAIN, 0, 0, 0},
+   {"ftp:use-allo", PLAIN, 0, 0, 0},
+   {"ftp:use-feat", PLAIN, 0, 0, 0},
+   {"ftp:use-fxp", PLAIN, 0, 0, 0},
+   {"ftp:use-hftp", ROUTING, 0, 0, 0},
+   {"ftp:use-mdtm", PLAIN, 0, 0, 0},
+   {"ftp:use-mdtm-overloaded", PLAIN, 0, 0, 0},
+   {"ftp:use-mlsd", PLAIN, 0, 0, 0},
+   {"ftp:use-mode-z", PLAIN, 0, 0, 0},
+   {"ftp:use-pret", PLAIN, 0, 0, 0},
+   {"ftp:use-site-chmod", PLAIN, 0, 0, 0},
+   {"ftp:use-site-idle", PLAIN, 0, 0, 0},
+   {"ftp:use-site-utime", PLAIN, 0, 0, 0},
+   {"ftp:use-site-utime2", PLAIN, 0, 0, 0},
+   {"ftp:use-size", PLAIN, 0, 0, 0},
+   {"ftp:use-stat", PLAIN, 0, 0, 0},
+   {"ftp:use-stat-for-list", PLAIN, 0, 0, 0},
+   {"ftp:use-telnet-iac", PLAIN, 0, 0, 0},
+   {"ftp:use-tvfs", PLAIN, 0, 0, 0},
+   {"ftp:use-ip-tos", PLAIN, 0, 0, 0},
+   {"ftp:use-utf8", PLAIN, 0, 0, 0},
+   {"ftp:use-quit", PLAIN, 0, 0, 0},
+   {"ftp:verify-address", ROUTING, 0, 0, 0},
+   {"ftp:verify-port", ROUTING, 0, 0, 0},
+   {"ftp:web-mode", PLAIN, 0, 0, 0},
+   {"ftp:waiting-150-timeout", PLAIN, 0, 0, 0},
+   {"ftp:retry-530", CLOSED, 0, 0, 0},
+   {"ftp:retry-530-anonymous", CLOSED, 0, 0, 0},
+   {"ftp:ssl-allow", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-force", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-protect-data", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-protect-fxp", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-protect-list", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-auth", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-allow-anonymous", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-use-ccc", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-shutdown-timeout", PLAIN, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-data-use-keys", ROUTING, NEEDS_SSL, 0, 0},
+   {"ftp:ssl-copy-sid", ROUTING, NEEDS_SSL, 0, 0},
+
+   {"ftps:initial-prot", ROUTING, NEEDS_SSL, 0, 0},
+
+   {"hftp:cache", PLAIN, 0, 0, 0},
+   {"hftp:cache-control", PLAIN, 0, 0, 0},
+   {"hftp:decode", PLAIN, 0, 0, 0},
+   {"hftp:proxy", ROUTING, 0, 0, 0},
+   {"hftp:use-authorization", ROUTING, 0, 0, 0},
+   {"hftp:use-head", PLAIN, 0, 0, 0},
+   {"hftp:use-mkcol", PLAIN, 0, 0, 0},
+   {"hftp:use-propfind", PLAIN, 0, 0, 0},
+   {"hftp:use-range", PLAIN, 0, 0, 0},
+   {"hftp:use-allprop", PLAIN, 0, 0, 0},
+   {"hftp:use-type", PLAIN, 0, 0, 0},
+
+   {"http:accept", PLAIN, 0, 0, 0},
+   {"http:accept-language", PLAIN, 0, 0, 0},
+   {"http:accept-charset", PLAIN, 0, 0, 0},
+   {"http:accept-encoding", PLAIN, 0, 0, 0},
+   {"http:authorization", PLAIN, 0, 0, 0},
+   {"http:cache", PLAIN, 0, 0, 0},
+   {"http:cache-control", PLAIN, 0, 0, 0},
+   {"http:decode", PLAIN, 0, 0, 0},
+   {"http:proxy", ROUTING, 0, 0, 0},
+   {"http:use-mkcol", PLAIN, 0, 0, 0},
+   {"http:use-propfind", PLAIN, 0, 0, 0},
+   {"http:use-range", PLAIN, 0, 0, 0},
+   {"http:use-allprop", PLAIN, 0, 0, 0},
+   {"http:user-agent", PLAIN, 0, 0, 0},
+   {"http:cookie", PLAIN, 0, 0, 0},
+   {"http:set-cookies", ROUTING, 0, 0, 0},
+   {"http:post-content-type", PLAIN, 0, 0, 0},
+   {"http:put-method", PLAIN, 0, 0, 0},
+   {"http:put-content-type", PLAIN, 0, 0, 0},
+   {"http:referer", PLAIN, 0, 0, 0},
+
+   {"https:proxy", ROUTING, NEEDS_SSL, 0, 0},
+
+   {"net:idle", PLAIN, 0, 0, 0},
+   {"net:limit-max", PLAIN, 0, 0, 0},
+   {"net:limit-rate", PLAIN, 0, 0, 0},
+   {"net:limit-total-max", PLAIN, 0, 0, 0},
+   {"net:limit-total-rate", PLAIN, 0, 0, 0},
+   {"net:max-retries", PLAIN, 0, 0, 0},
+   {"net:persist-retries", PLAIN, 0, 0, 0},
+   {"net:no-proxy", ROUTING, 0, 0, 0},
+   {"net:reconnect-interval-base", PLAIN, 0, 0, 0},
+   {"net:reconnect-interval-multiplier", PLAIN, 0, 0, 0},
+   {"net:reconnect-interval-max", PLAIN, 0, 0, 0},
+   {"net:socket-buffer", PLAIN, 0, 0, 0},
+   {"net:socket-maxseg", PLAIN, 0, 0, 0},
+   {"net:socket-bind-ipv4", ROUTING, 0, 0, 0},
+   {"net:timeout", PLAIN, 0, 0, 0},
+   {"net:connection-limit", PLAIN, 0, 0, 0},
+   {"net:connection-limit-timer", PLAIN, 0, 0, 0},
+   {"net:connection-takeover", PLAIN, 0, 0, 0},
+   {"net:socket-bind-ipv6", ROUTING, NEEDS_INET6, 0, 0},
+
+   {"mirror:sort-by", PLAIN, 0, 0, 0},
+   {"mirror:order", PLAIN, 0, 0, 0},
+   {"mirror:parallel-directories", PLAIN, 0, 0, 0},
+   {"mirror:parallel-transfer-count", PLAIN, 0, 0, 0},
+   {"mirror:exclude-regex", CLOSED, 0, 0, 0},
+   {"mirror:include-regex", CLOSED, 0, 0, 0},
+   {"mirror:use-pget-n", PLAIN, 0, 0, 0},
+   {"mirror:set-permissions", PLAIN, 0, 0, 0},
+   {"mirror:dereference", PLAIN, 0, 0, 0},
+   {"mirror:skip-noaccess", PLAIN, 0, 0, 0},
+   {"mirror:no-empty-dirs", PLAIN, 0, 0, 0},
+   {"mirror:require-source", PLAIN, 0, 0, 0},
+   {"mirror:overwrite", PLAIN, 0, 0, 0},
+
+   {"sftp:auto-confirm", TRUST, 0, 0, 0},
+   {"sftp:max-packets-in-flight", PLAIN, 0, 0, 0},
+   {"sftp:protocol-version", PLAIN, 0, 0, 0},
+   {"sftp:size-read", PLAIN, 0, 0, 0},
+   {"sftp:size-write", PLAIN, 0, 0, 0},
+   {"sftp:connect-program", HOST, 0, 0, 0},
+   {"sftp:server-program", HOST, 0, 0, 0},
+   {"sftp:charset", PLAIN, 0, 0, 0},
+   {"sftp:use-full-path", PLAIN, 0, 0, 0},
+
+   {"fish:auto-confirm", TRUST, 0, 0, 0},
+   {"fish:shell", HOST, 0, 0, 0},
+   {"fish:connect-program", HOST, 0, 0, 0},
+   {"fish:charset", PLAIN, 0, 0, 0},
+   {"fish:use-list-marker", TRUST, 0, 0, 0},
+
+   {"file:charset", PLAIN, 0, 0, 0},
+   {"file:use-lock", TRUST, 0, 0, 0},
+   {"file:use-fallocate", PLAIN, 0, 0, 0},
+
+   {"dns:cache-enable", PLAIN, 0, 0, 0},
+   {"dns:cache-expire", PLAIN, 0, 0, 0},
+   {"dns:cache-size", PLAIN, 0, 0, 0},
+   {"dns:fatal-timeout", PLAIN, 0, 0, 0},
+   {"dns:max-retries", PLAIN, 0, 0, 0},
+   {"dns:name", ROUTING, 0, 0, 0},
+   {"dns:order", ROUTING, 0, 0, 0},
+   {"dns:SRV-query", ROUTING, 0, 0, 0},
+   {"dns:use-fork", HOST, 0, 0, 0},
+   {"dns:strict-dnssec", ROUTING, NEEDS_DNSSEC, 0, 0},
+
+   {"xfer:destination-directory", PLAIN, 0, 0, 0},
+   {"xfer:verify", HOST, 0, 0, 0},
+   {"xfer:verify-command", HOST, 0, 0, 0},
+   {"xfer:auto-rename", PLAIN, 0, 0, 0},
+   {"xfer:use-temp-file", PLAIN, 0, 0, 0},
+   {"xfer:temp-file-name", PLAIN, 0, 0, 0},
+   {"xfer:timeout", PLAIN, 0, 0, 0},
+   {"xfer:clobber", PLAIN, 0, 0, 0},
+   {"xfer:make-backup", PLAIN, 0, 0, 0},
+   {"xfer:keep-backup", PLAIN, 0, 0, 0},
+   {"xfer:backup-suffix", PLAIN, 0, 0, 0},
+   {"xfer:parallel", PLAIN, 0, 0, 0},
+   {"xfer:rate-period", PLAIN, 0, 0, 0},
+   {"xfer:eta-period", PLAIN, 0, 0, 0},
+   {"xfer:max-redirections", PLAIN, 0, 0, 0},
+   {"xfer:buffer-size", PLAIN, 0, 0, 0},
+   {"xfer:disk-full-fatal", PLAIN, 0, 0, 0},
+   {"xfer:eta-terse", PLAIN, 0, 0, 0},
+
+   {"ssl:ca-file", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:crl-file", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:key-file", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:cert-file", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:check-hostname", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:verify-certificate", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:use-sni", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:priority", TRUST, NEEDS_SSL, 0, 0},
+   {"ssl:ca-path", TRUST, NEEDS_OPENSSL, 0, 0},
+   {"ssl:crl-path", TRUST, NEEDS_OPENSSL, 0, 0},
+
+   {"log:enabled", TRUST, 0, 0, 0},
+   {"log:level", TRUST, 0, 0, 0},
+   {"log:show-time", TRUST, 0, 0, 0},
+   {"log:show-pid", TRUST, 0, 0, 0},
+   {"log:show-ctx", TRUST, 0, 0, 0},
+   {"log:file", TRUST, 0, 0, 0},
+   {"log:max-size", TRUST, 0, 0, 0},
+   {"log:prefix-recv", TRUST, 0, 0, 0},
+   {"log:prefix-send", TRUST, 0, 0, 0},
+   {"log:prefix-note", TRUST, 0, 0, 0},
+   {"log:prefix-error", TRUST, 0, 0, 0},
+
+   {"bmk:auto-sync", TRUST, 0, 0, 0},
+   {"bmk:save-passwords", TRUST, 0, 0, 0},
+
+   {"cmd:default-protocol", PLAIN, 0, 0, 0},
+   {"cmd:long-running", PLAIN, 0, 0, 0},
+   {"cmd:remote-completion", PLAIN, 0, 0, 0},
+   {"cmd:prompt", PLAIN, 0, 0, 0},
+   {"cmd:default-title", PLAIN, 0, 0, 0},
+   {"cmd:ls-default", PLAIN, 0, 0, 0},
+   {"cmd:csh-history", PLAIN, 0, 0, 0},
+   {"cmd:verify-path", PLAIN, 0, 0, 0},
+   {"cmd:verify-path-cached", PLAIN, 0, 0, 0},
+   {"cmd:verify-host", PLAIN, 0, 0, 0},
+   {"cmd:at-exit", HOST, 0, 0, 0},
+   {"cmd:at-exit-bg", HOST, 0, 0, 0},
+   {"cmd:at-exit-fg", HOST, 0, 0, 0},
+   {"cmd:at-background", HOST, 0, 0, 0},
+   {"cmd:at-terminate", HOST, 0, 0, 0},
+   {"cmd:at-finish", HOST, 0, 0, 0},
+   {"cmd:at-queue-finish", HOST, 0, 0, 0},
+   {"cmd:fail-exit", PLAIN, 0, 0, 0},
+   {"cmd:verbose", PLAIN, 0, 0, 0},
+   {"cmd:interactive", PLAIN, 0, 0, 0},
+   {"cmd:show-status", PLAIN, 0, 0, 0},
+   {"cmd:move-background", PLAIN, 0, 0, 0},
+   {"cmd:move-background-detach", PLAIN, 0, 0, 0},
+   {"cmd:set-term-status", PLAIN, 0, 0, 0},
+   {"cmd:term-status", PLAIN, 0, 0, 0},
+   {"cmd:trace", PLAIN, 0, 0, 0},
+   {"cmd:parallel", PLAIN, 0, 0, 0},
+   {"cmd:queue-parallel", PLAIN, 0, 0, 0},
+   {"cmd:cls-exact-time", PLAIN, 0, 0, 0},
+   {"cmd:nullglob", PLAIN, 0, 0, 0},
+   {"cmd:cls-default", PLAIN, 0, 0, 0},
+   {"cmd:cls-completion-default", PLAIN, 0, 0, 0},
+   {"cmd:time-style", PLAIN, 0, 0, 0},
+   {"cmd:status-interval", PLAIN, 0, 0, 0},
+   {"cmd:save-cwd-history", PLAIN, IN_PROGRAM, 0, 0},
+   {"cmd:save-rl-history", PLAIN, IN_PROGRAM, 0, 0},
+   {"cmd:stifle-rl-history", PLAIN, IN_PROGRAM, 0, 0},
+
+   {"cache:cache-empty-listings", PLAIN, 0, 0, 0},
+   {"cache:enable", PLAIN, 0, 0, 0},
+   {"cache:expire", PLAIN, 0, 0, 0},
+   {"cache:expire-negative", PLAIN, 0, 0, 0},
+   {"cache:size", PLAIN, 0, 0, 0},
+
+   {"color:dir-colors", PLAIN, 0, 0, 0},
+   {"color:use-color", PLAIN, 0, 0, 0},
+
+   {"module:path", HOST, 0, 0, 0},
+
+   {"pget:save-status", PLAIN, 0, 0, 0},
+   {"pget:default-n", PLAIN, 0, 0, 0},
+   {"pget:min-chunk-size", PLAIN, 0, 0, 0},
+
+   {"torrent:port-range", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:max-peers", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:save-metadata", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:stop-min-ppr", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:stop-on-ratio", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:seed-max-time", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:seed-min-peers", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:ip", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:retracker", CLOSED, IN_TORRENT, 0, 0},
+   {"torrent:use-dht", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:timeout", PLAIN, IN_TORRENT, 0, 0},
+   {"torrent:ipv6", PLAIN, IN_TORRENT | NEEDS_INET6, 0, 0},
+};
+
+const int kSettingRuleCount = static_cast<int>(sizeof(kSettingRules) / sizeof(kSettingRules[0]));
+
+// The names under "api:" come with the transport: closed as a whole.
+const ApiSettingRule kApiRule = {"api:", API_SETTING_CLOSED, 0, 0, 0};
+
+} // namespace
+
 // The bounds of one local path check.
 static const int kMaxLocalComponents = 256;
 static const int kMaxLocalLinks = 40;
@@ -65,6 +387,7 @@ unsigned long ApiPolicy::walk_syscalls = 0;
 
 ApiPolicy::ApiPolicy()
    : sealed(false),
+     allow_login_routing(false),
      allow_tls_trust_mutation(false),
      allow_host_exec(false)
 {
@@ -97,6 +420,14 @@ ApiStatus ApiPolicy::SetAllowHostExec(bool allow)
    if(sealed)
       return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot modify sealed policy", "allow_host_exec");
    allow_host_exec = allow;
+   return ApiStatus::Ok();
+}
+
+ApiStatus ApiPolicy::SetAllowLoginRouting(bool allow)
+{
+   if(sealed)
+      return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, "cannot modify sealed policy", "allow_login_routing");
+   allow_login_routing = allow;
    return ApiStatus::Ok();
 }
 
@@ -576,39 +907,45 @@ ApiStatus ApiPolicy::CheckProtocol(const char *proto) const
       "proto");
 }
 
-lftp_api_tier_t ApiPolicy::ClassifySetting(const char *canonical_name)
+int ApiPolicy::SettingRuleCount()
+{
+   return kSettingRuleCount;
+}
+
+const ApiSettingRule *ApiPolicy::SettingRuleAt(int index)
+{
+   return (index >= 0 && index < kSettingRuleCount) ? &kSettingRules[index] : 0;
+}
+
+const ApiSettingRule *ApiPolicy::FindSettingRule(const char *canonical_name)
 {
    if(!canonical_name)
-      return LFTP_API_TIER_1_SAFE;
+      return 0;
+   if(strncmp(canonical_name, "api:", 4) == 0)
+      return &kApiRule;
+   for(int i = 0; i < kSettingRuleCount; i++) {
+      if(strcmp(canonical_name, kSettingRules[i].name) == 0)
+         return &kSettingRules[i];
+   }
+   return 0;
+}
 
-   if(strcmp(canonical_name, "sftp:connect-program") == 0
-   || strcmp(canonical_name, "sftp:server-program") == 0
-   || strcmp(canonical_name, "fish:connect-program") == 0
-   || strcmp(canonical_name, "fish:shell") == 0
-   || strcmp(canonical_name, "xfer:verify-command") == 0
-   || strcmp(canonical_name, "module:path") == 0
-   || strcmp(canonical_name, "dns:use-fork") == 0
-   || strncmp(canonical_name, "cmd:at-", 7) == 0) {
+lftp_api_tier_t ApiPolicy::ClassifySetting(const char *canonical_name)
+{
+   const ApiSettingRule *rule = FindSettingRule(canonical_name);
+   if(!rule)
       return LFTP_API_TIER_3_HOST_EXEC;
-   }
-
-   if(strcmp(canonical_name, "ssl:ca-file") == 0
-   || strcmp(canonical_name, "ssl:ca-path") == 0
-   || strcmp(canonical_name, "ssl:crl-file") == 0
-   || strcmp(canonical_name, "ssl:crl-path") == 0
-   || strcmp(canonical_name, "ssl:cert-file") == 0
-   || strcmp(canonical_name, "ssl:key-file") == 0
-   || strcmp(canonical_name, "ssl:verify-certificate") == 0
-   || strcmp(canonical_name, "ssl:check-hostname") == 0
-   || strcmp(canonical_name, "ssl:priority") == 0
-   || strcmp(canonical_name, "log:file") == 0
-   || strcmp(canonical_name, "xfer:log-file") == 0
-   || strcmp(canonical_name, "fish:use-list-marker") == 0   // off: a file name can end a listing
-   || strncmp(canonical_name, "api:", 4) == 0) {
+   switch(rule->cls) {
+   case API_SETTING_PLAIN:
+      return LFTP_API_TIER_1_SAFE;
+   case API_SETTING_ROUTING:
+   case API_SETTING_TRUST:
+   case API_SETTING_CLOSED:
       return LFTP_API_TIER_2_SENSITIVE_FS_TLS;
+   case API_SETTING_HOST:
+      break;
    }
-
-   return LFTP_API_TIER_1_SAFE;
+   return LFTP_API_TIER_3_HOST_EXEC;
 }
 
 bool ApiPolicy::IsSecretSetting(const char *canonical_name)
@@ -661,32 +998,84 @@ static bool has_control_char(const char *s)
    return false;
 }
 
-ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const
+ApiStatus ApiPolicy::CheckSettingAccess(const char *canonical_name) const
 {
    if(!canonical_name || !*canonical_name)
       return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, "setting name is empty", "name");
 
-   if(strncmp(canonical_name, "api:", 4) == 0) {
-      return ApiStatus::Error(
-         LFTP_API_ERR_POLICY_DENIED,
-         "api:* settings cannot be modified through API policy guard",
-         canonical_name);
+   const ApiSettingRule *rule = FindSettingRule(canonical_name);
+   const char *needs = 0;
+   if(rule) {
+      switch(rule->cls) {
+      case API_SETTING_PLAIN:
+         return ApiStatus::Ok();
+      case API_SETTING_ROUTING:
+         if(allow_login_routing)
+            return ApiStatus::Ok();
+         needs = "api:allow-login-routing";
+         break;
+      case API_SETTING_TRUST:
+         if(allow_tls_trust_mutation)
+            return ApiStatus::Ok();
+         needs = "api:allow-tls-trust-mutation";
+         break;
+      case API_SETTING_HOST:
+         if(allow_host_exec)
+            return ApiStatus::Ok();
+         needs = "api:allow-host-exec";
+         break;
+      case API_SETTING_CLOSED:
+         break;
+      }
    }
+   xstring message;
+   if(needs)
+      message.setf("setting %s is blocked by policy: %s is off", canonical_name, needs);
+   else if(rule)
+      message.setf("setting %s can be changed in lftp's configuration only", canonical_name);
+   else
+      message.setf("setting %s is not listed by the policy and can be changed in lftp's configuration only",
+                   canonical_name);
+   return ApiStatus::Error(LFTP_API_ERR_POLICY_DENIED, message, canonical_name);
+}
 
-   lftp_api_tier_t tier = ClassifySetting(canonical_name);
-   if(tier == LFTP_API_TIER_3_HOST_EXEC && !allow_host_exec) {
-      return ApiStatus::Error(
-         LFTP_API_ERR_POLICY_DENIED,
-         "setting blocked by policy (Tier 3 host execution disabled)",
-         canonical_name);
-   }
+// The settings which hold a login.
+static bool is_login_setting(const char *canonical_name)
+{
+   return strcmp(canonical_name, "http:authorization") == 0
+       || strcmp(canonical_name, "http:cookie") == 0
+       || strcmp(canonical_name, "ftp:acct") == 0;
+}
 
-   if(tier == LFTP_API_TIER_2_SENSITIVE_FS_TLS && !allow_tls_trust_mutation) {
-      return ApiStatus::Error(
-         LFTP_API_ERR_POLICY_DENIED,
-         "setting blocked by policy (Tier 2 TLS/log trust mutation disabled)",
-         canonical_name);
+bool ApiPolicy::NeedsHostClosure(const char *canonical_name) const
+{
+   return !allow_login_routing && canonical_name && is_login_setting(canonical_name);
+}
+
+// Whether the closure of a login setting matches one host only. ResMgr matches a
+// closure with fnmatch() against the host name. http:cookie takes
+// "host;path=...;secure" instead, where an empty host matches every one
+// (Http::CookieClosureMatch()).
+static bool closure_names_one_host(const char *canonical_name, const char *closure)
+{
+   if(!closure)
+      return false;
+   xstring host(closure);
+   if(strcmp(canonical_name, "http:cookie") == 0) {
+      const char *semi = strchr(closure, ';');
+      if(semi)
+         host.truncate(static_cast<size_t>(semi - closure));
    }
+   // CheckHost() takes "[v6]", which fnmatch() reads as a set of characters.
+   return !strpbrk(host.get(), "*?[\\") && ApiPolicy::CheckHost(host.get()).ok();
+}
+
+ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *closure, const char *new_value) const
+{
+   // The class first: what is refused is not looked at any further.
+   ApiStatus access = CheckSettingAccess(canonical_name);
+   if(!access.ok())
+      return access;
 
    // lftp ends a command at a newline even inside quotes, and the "set" dump and
    // "mirror --script" write values and closures unquoted. A control character in
@@ -697,6 +1086,13 @@ ApiStatus ApiPolicy::CheckSettingWrite(const char *canonical_name, const char *c
          LFTP_API_ERR_INVALID_ARGUMENT,
          "setting value or closure contains a control character",
          canonical_name);
+   }
+
+   if(NeedsHostClosure(canonical_name) && !closure_names_one_host(canonical_name, closure)) {
+      xstring message;
+      message.setf("setting %s needs a closure which names one host, unless api:allow-login-routing is on",
+                   canonical_name);
+      return ApiStatus::Error(LFTP_API_ERR_INVALID_ARGUMENT, message, canonical_name);
    }
 
    // The proxy validators and users of these settings expand "bm:" and "slot:"

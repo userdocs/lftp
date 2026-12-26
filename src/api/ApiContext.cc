@@ -494,6 +494,11 @@ ApiStatus ApiContext::AllowHostExec(bool allow)
    return policy.SetAllowHostExec(allow);
 }
 
+ApiStatus ApiContext::AllowLoginRouting(bool allow)
+{
+   return policy.SetAllowLoginRouting(allow);
+}
+
 ApiStatus ApiContext::ClearAllowedLocalDirs()
 {
    return policy.ClearAllowedLocalDirs();
@@ -1118,6 +1123,13 @@ lftp_api_err_t lftp_api_policy_allow_host_exec(lftp_api_ctx_t *ctx, int allow)
    if(!ctx)
       return LFTP_API_ERR_INVALID_ARGUMENT;
    return ctx->impl.RecordStatus(ctx->impl.AllowHostExec(allow != 0));
+}
+
+lftp_api_err_t lftp_api_policy_allow_login_routing(lftp_api_ctx_t *ctx, int allow)
+{
+   if(!ctx)
+      return LFTP_API_ERR_INVALID_ARGUMENT;
+   return ctx->impl.RecordStatus(ctx->impl.AllowLoginRouting(allow != 0));
 }
 
 lftp_api_err_t lftp_api_policy_clear_allowed_local_dirs(lftp_api_ctx_t *ctx)

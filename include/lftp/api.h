@@ -40,6 +40,14 @@ typedef enum lftp_api_err {
    LFTP_API_ERR_INTERNAL = 10
 } lftp_api_err_t;
 
+/* What it takes to change a setting through this interface.
+   Tier 1: a setting on a list of harmless ones.
+   Tier 2: a switch set before sealing (lftp_api_policy_allow_login_routing,
+   lftp_api_policy_allow_tls_trust_mutation), or, for the settings which hold
+   regular expressions, torrent:retracker and api:*, nothing: they are changed
+   in lftp's configuration only.
+   Tier 3: a setting which runs a program (lftp_api_policy_allow_host_exec), and
+   every setting which the list does not name, which no switch opens. */
 typedef enum lftp_api_tier {
    LFTP_API_TIER_1_SAFE = 1,
    LFTP_API_TIER_2_SENSITIVE_FS_TLS = 2,
@@ -57,6 +65,14 @@ const char *lftp_api_err_name(lftp_api_err_t err);
 
 typedef struct lftp_api_ctx lftp_api_ctx_t;
 
+/* writable: the policy lets a client change the setting; where requires_closure
+   is 1, with a suitable closure only. requires_closure: lftp takes no value
+   without a closure, or the setting holds a login (http:authorization,
+   http:cookie, ftp:acct) and login routing is not allowed: then set and unset
+   need a closure which names one host, without '*', '?', '[' or a backslash
+   (http:cookie: "host", "host;path=/dir" or "host;secure"), and anything else
+   is LFTP_API_ERR_INVALID_ARGUMENT. The writable of a setting entry is about
+   the closure of that entry. */
 typedef struct lftp_api_setting_schema {
    const char *name;
    const char *default_value;
@@ -107,6 +123,11 @@ const char *lftp_api_last_error_message(const lftp_api_ctx_t *ctx);
 /* Policy configuration (must be called before lftp_api_ctx_seal) */
 lftp_api_err_t lftp_api_policy_allow_tls_trust_mutation(lftp_api_ctx_t *ctx, int allow);
 lftp_api_err_t lftp_api_policy_allow_host_exec(lftp_api_ctx_t *ctx, int allow);
+/* Default 0. Lets a client change the settings which decide where a login goes
+   (proxies, name resolution, the addresses of connections, FTP's TLS switches),
+   and set or unset http:authorization, http:cookie and ftp:acct without a
+   closure which names one host. It opens no other setting. */
+lftp_api_err_t lftp_api_policy_allow_login_routing(lftp_api_ctx_t *ctx, int allow);
 /* The local folders. A context has none: every local path (also of a file:
    session) is LFTP_API_ERR_POLICY_DENIED until one is added. Refused with
    LFTP_API_ERR_INVALID_ARGUMENT, whatever else is allowed: "/", a home

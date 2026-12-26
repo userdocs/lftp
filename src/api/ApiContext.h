@@ -89,6 +89,7 @@ public:
 
    ApiStatus AllowTlsTrustMutation(bool allow);
    ApiStatus AllowHostExec(bool allow);
+   ApiStatus AllowLoginRouting(bool allow);
    ApiStatus ClearAllowedLocalDirs();
    ApiStatus AddAllowedLocalDir(const char *dir_path);
    ApiStatus ClearAllowedProtocols();
