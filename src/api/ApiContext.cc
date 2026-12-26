@@ -633,6 +633,11 @@ ApiStatus ApiContext::SetDebugLevel(int new_level)
          "debug level must be between 0 and 10",
          "level");
    }
+   // It writes log:enabled and log:level: the same question as for a client's
+   // own write of them.
+   ApiStatus access = policy.CheckSettingAccess("log:enabled");
+   if(!access.ok())
+      return access;
    if(new_level == 0) {
       ResMgr::Set("log:enabled", "debug", "no");
    } else {

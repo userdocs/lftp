@@ -119,6 +119,7 @@ static void test_null_guards_and_free_helpers()
 }
 
 static void make_sandbox(char *root_out, size_t size);
+static void copy_text(char *dst, size_t size, const char *src);
 
 static void test_policy_system_and_crud()
 {
@@ -129,7 +130,7 @@ static void test_policy_system_and_crud()
    assert(ctx != 0);
 
    // Pre-seal configuration works; post-seal policy mutation is denied
-   assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 0) == LFTP_API_OK);
+   assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_OK);   // the debug log
    assert(lftp_api_policy_allow_host_exec(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_allow_login_routing(ctx, 0) == LFTP_API_OK);
    assert(lftp_api_policy_clear_allowed_local_dirs(ctx) == LFTP_API_OK);
@@ -138,7 +139,7 @@ static void test_policy_system_and_crud()
    lftp_api_system_info_t pre_info;
    assert(lftp_api_system_get_info(ctx, &pre_info) == LFTP_API_OK);
    assert(pre_info.policy_sealed == 0);
-   assert(pre_info.allow_tls_trust_mutation == 0);
+   assert(pre_info.allow_tls_trust_mutation == 1);
    assert(pre_info.allow_host_exec == 0);
    assert(pre_info.debug_level == 0);
 
@@ -164,7 +165,7 @@ static void test_policy_system_and_crud()
    assert(info.with_modules == 0 || info.with_modules == 1);
    assert(info.with_ssl == 0 || info.with_ssl == 1);
    assert(info.policy_sealed == 1);
-   assert(info.allow_tls_trust_mutation == 0);
+   assert(info.allow_tls_trust_mutation == 1);
    assert(info.allow_host_exec == 0);
    assert(info.active_sm_tasks >= 0);
    assert(info.active_jobs == 0);
@@ -187,8 +188,8 @@ static void test_policy_system_and_crud()
    assert(lftp_api_settings_get(ctx, "log:enabled", "debug", &dbg_enabled) == LFTP_API_OK);
    assert(dbg_enabled != 0 && !strcmp(dbg_enabled->effective_value, "no"));
    lftp_api_setting_entry_free(dbg_enabled);
-   assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_ERR_POLICY_DENIED);
-   assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_ERR_POLICY_DENIED);
+   assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_OK);
+   assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_OK);
    assert(lftp_api_settings_set(ctx, "dns:name", "api.example.com", "127.0.0.1") == LFTP_API_ERR_POLICY_DENIED);
 
    // Cooperative event-loop step: lftp's own task is always counted
@@ -309,6 +310,67 @@ static void test_policy_system_and_crud()
    assert(rmdir(local_dir) == 0);
 }
 
+// The debug level writes log:enabled and log:level: it needs what they need.
+static void test_debug_level_needs_the_trust_switch()
+{
+   // 0: no switch, 1: login routing, 2: host exec, 3: TLS trust
+   for(int sw = 0; sw < 4; sw++) {
+      lftp_api_ctx_t *ctx = lftp_api_ctx_create();
+      assert(ctx != 0);
+      if(sw == 1)
+         assert(lftp_api_policy_allow_login_routing(ctx, 1) == LFTP_API_OK);
+      if(sw == 2)
+         assert(lftp_api_policy_allow_host_exec(ctx, 1) == LFTP_API_OK);
+      if(sw == 3)
+         assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_OK);
+
+      lftp_api_setting_entry_t *enabled = 0, *level = 0;
+      assert(lftp_api_settings_get(ctx, "log:enabled", "debug", &enabled) == LFTP_API_OK);
+      assert(lftp_api_settings_get(ctx, "log:level", "debug", &level) == LFTP_API_OK);
+
+      const lftp_api_err_t want = sw == 3 ? LFTP_API_OK : LFTP_API_ERR_POLICY_DENIED;
+      for(int n = 5; n >= 0; n -= 5) {
+         assert(lftp_api_system_set_debug_level(ctx, n) == want);
+         if(sw == 3)
+            continue;
+         // the answer of the setting itself
+         char said[256];
+         copy_text(said, sizeof(said), lftp_api_last_error_message(ctx));
+         assert(lftp_api_settings_set(ctx, "log:enabled", "debug", n ? "yes" : "no") == want);
+         assert(!strcmp(said, lftp_api_last_error_message(ctx)));
+         assert(strstr(said, "log:enabled") && strstr(said, "api:allow-tls-trust-mutation"));
+      }
+      // the range is looked at first
+      assert(lftp_api_system_set_debug_level(ctx, 11) == LFTP_API_ERR_INVALID_ARGUMENT);
+
+      lftp_api_system_info_t info;
+      assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+      assert(info.policy_sealed == 1 && info.debug_level == 0);
+      if(sw != 3) {
+         // nothing was changed
+         lftp_api_setting_entry_t *after = 0;
+         assert(lftp_api_settings_get(ctx, "log:enabled", "debug", &after) == LFTP_API_OK);
+         assert(after->is_overridden == enabled->is_overridden);
+         assert(!strcmp(after->effective_value, enabled->effective_value));
+         lftp_api_setting_entry_free(after);
+         assert(lftp_api_settings_get(ctx, "log:level", "debug", &after) == LFTP_API_OK);
+         assert(after->is_overridden == level->is_overridden);
+         assert(!strcmp(after->effective_value, level->effective_value));
+         lftp_api_setting_entry_free(after);
+      } else {
+         assert(lftp_api_system_set_debug_level(ctx, 5) == LFTP_API_OK);
+         assert(lftp_api_system_get_info(ctx, &info) == LFTP_API_OK);
+         assert(info.debug_level == 5);
+         assert(lftp_api_system_set_debug_level(ctx, 0) == LFTP_API_OK);
+         assert(lftp_api_settings_unset(ctx, "log:enabled", "debug") == LFTP_API_OK);
+         assert(lftp_api_settings_unset(ctx, "log:level", "debug") == LFTP_API_OK);
+      }
+      lftp_api_setting_entry_free(enabled);
+      lftp_api_setting_entry_free(level);
+      lftp_api_ctx_destroy(ctx);
+   }
+}
+
 // api:allow-login-routing: off by default, set before sealing.
 static void test_login_routing_switch()
 {
@@ -371,6 +433,7 @@ static void test_auto_seal_on_operational_calls()
    {
       lftp_api_ctx_t *ctx = lftp_api_ctx_create();
       assert(ctx != 0);
+      assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_OK);
       assert(lftp_api_system_set_debug_level(ctx, 0) == LFTP_API_OK);
       assert(lftp_api_policy_add_allowed_local_dir(ctx, "/tmp") == LFTP_API_ERR_POLICY_DENIED);
       assert(lftp_api_policy_allow_login_routing(ctx, 1) == LFTP_API_ERR_POLICY_DENIED);
@@ -4492,6 +4555,7 @@ static void test_session_limits_c_abi()
 {
    lftp_api_ctx_t *ctx = lftp_api_ctx_create();
    assert(ctx != 0);
+   assert(lftp_api_policy_allow_tls_trust_mutation(ctx, 1) == LFTP_API_OK);   // bmk:auto-sync
    assert(lftp_api_settings_set(ctx, "bmk:auto-sync", 0, "no") == LFTP_API_OK);
    assert(lftp_api_bookmark_set(ctx, "c-abi-port", "ftp://alice:s3cr3t@127.0.0.1:2121/", 1) == LFTP_API_OK);
 
@@ -4545,6 +4609,7 @@ int main(int argc, char **argv)
    test_no_local_folder_until_added();
    test_policy_system_and_crud();
    test_auto_seal_on_operational_calls();
+   test_debug_level_needs_the_trust_switch();
    test_login_routing_switch();
    test_m2_null_guards_and_free_helpers();
    test_m2_sessions_slots_scache_c_abi();

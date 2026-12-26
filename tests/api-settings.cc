@@ -684,6 +684,84 @@ static void test_every_setting_is_classified()
    assert(ApiPolicy::ClassifySetting("api:auth-token") == LFTP_API_TIER_2_SENSITIVE_FS_TLS);
 }
 
+// Every setting whose class is not PLAIN, with that class.
+static const struct {
+   const char *name;
+   lftp_api::ApiSettingClass cls;
+} kNotPlain[] = {
+#define ROUTING(n) {n, lftp_api::API_SETTING_ROUTING}
+#define TRUST(n) {n, lftp_api::API_SETTING_TRUST}
+#define CLOSED(n) {n, lftp_api::API_SETTING_CLOSED}
+#define HOST(n) {n, lftp_api::API_SETTING_HOST}
+   ROUTING("ftp:proxy"), ROUTING("http:proxy"), ROUTING("https:proxy"), ROUTING("hftp:proxy"),
+   ROUTING("net:no-proxy"), ROUTING("ftp:proxy-auth-type"), ROUTING("ftp:use-hftp"),
+   ROUTING("hftp:use-authorization"),
+   ROUTING("dns:name"), ROUTING("dns:order"), ROUTING("dns:SRV-query"), ROUTING("dns:strict-dnssec"),
+   ROUTING("net:socket-bind-ipv4"), ROUTING("net:socket-bind-ipv6"), ROUTING("ftp:port-ipv4"),
+   ROUTING("ftp:ssl-allow"), ROUTING("ftp:ssl-allow-anonymous"), ROUTING("ftp:ssl-auth"),
+   ROUTING("ftp:ssl-copy-sid"), ROUTING("ftp:ssl-data-use-keys"), ROUTING("ftp:ssl-force"),
+   ROUTING("ftp:ssl-protect-data"), ROUTING("ftp:ssl-protect-fxp"), ROUTING("ftp:ssl-protect-list"),
+   ROUTING("ftp:ssl-use-ccc"), ROUTING("ftps:initial-prot"),
+   ROUTING("ftp:skey-allow"), ROUTING("ftp:skey-force"), ROUTING("ftp:netkey-allow"),
+   ROUTING("ftp:fix-pasv-address"), ROUTING("ftp:ignore-pasv-address"),
+   ROUTING("ftp:verify-address"), ROUTING("ftp:verify-port"), ROUTING("ftp:trust-feat"),
+   ROUTING("ftp:site"), ROUTING("ftp:site-group"), ROUTING("http:set-cookies"),
+
+   TRUST("ssl:ca-file"), TRUST("ssl:ca-path"), TRUST("ssl:cert-file"), TRUST("ssl:check-hostname"),
+   TRUST("ssl:crl-file"), TRUST("ssl:crl-path"), TRUST("ssl:key-file"), TRUST("ssl:priority"),
+   TRUST("ssl:use-sni"), TRUST("ssl:verify-certificate"),
+   TRUST("log:enabled"), TRUST("log:file"), TRUST("log:level"), TRUST("log:max-size"),
+   TRUST("log:prefix-error"), TRUST("log:prefix-note"), TRUST("log:prefix-recv"),
+   TRUST("log:prefix-send"), TRUST("log:show-ctx"), TRUST("log:show-pid"), TRUST("log:show-time"),
+   TRUST("sftp:auto-confirm"), TRUST("fish:auto-confirm"), TRUST("fish:use-list-marker"),
+   TRUST("bmk:save-passwords"), TRUST("bmk:auto-sync"), TRUST("file:use-lock"),
+   TRUST("cmd:trace"), TRUST("cmd:fail-exit"),
+
+   CLOSED("ftp:retry-530"), CLOSED("ftp:retry-530-anonymous"), CLOSED("ftp:too-many-re"),
+   CLOSED("ftp:auto-sync-mode"), CLOSED("ftp:compressed-re"), CLOSED("mirror:exclude-regex"),
+   CLOSED("mirror:include-regex"), CLOSED("torrent:retracker"),
+
+   HOST("sftp:connect-program"), HOST("sftp:server-program"), HOST("fish:connect-program"),
+   HOST("fish:shell"), HOST("xfer:verify"), HOST("xfer:verify-command"), HOST("module:path"),
+   HOST("dns:use-fork"), HOST("cmd:at-background"), HOST("cmd:at-exit"), HOST("cmd:at-exit-bg"),
+   HOST("cmd:at-exit-fg"), HOST("cmd:at-finish"), HOST("cmd:at-queue-finish"),
+   HOST("cmd:at-terminate"),
+#undef ROUTING
+#undef TRUST
+#undef CLOSED
+#undef HOST
+};
+
+// The table against that list, both ways.
+static void test_classes_are_the_expected_ones()
+{
+   using namespace lftp_api;
+   const int expected = static_cast<int>(sizeof(kNotPlain) / sizeof(kNotPlain[0]));
+   int failures = 0;
+   for(int i = 0; i < ApiPolicy::SettingRuleCount(); i++) {
+      const ApiSettingRule *rule = ApiPolicy::SettingRuleAt(i);
+      ApiSettingClass want = API_SETTING_PLAIN;
+      for(int n = 0; n < expected; n++) {
+         if(!strcmp(kNotPlain[n].name, rule->name))
+            want = kNotPlain[n].cls;
+      }
+      if(rule->cls != want) {
+         (void)fprintf(stderr, "%s has class %d, expected %d\n", rule->name, rule->cls, want);
+         failures++;
+      }
+   }
+   for(int n = 0; n < expected; n++) {
+      if(!ApiPolicy::FindSettingRule(kNotPlain[n].name)) {
+         (void)fprintf(stderr, "%s is expected in the policy's table\n", kNotPlain[n].name);
+         failures++;
+      }
+   }
+   if(failures) {
+      (void)fprintf(stderr, "%d classes differ from the expected list\n", failures);
+      abort();
+   }
+}
+
 static void test_unlisted_setting_is_closed()
 {
    using namespace lftp_api;
@@ -766,6 +844,8 @@ static const ClassCase kClassCases[] = {
    {SW_TLS, "log:show-time", {"log:show-time", "log:show-t", "log:show_time"}, "yes"},
    {SW_TLS, "log:enabled", {"log:enabled", "log:enab", "xfer:log"}, "yes"},
    {SW_TLS, "log:file", {"log:file", "xfer:log-file", "xfer:log_file"}, ""},
+   {SW_TLS, "cmd:trace", {"cmd:trace", "cmd:tra", "cmd:trace"}, "yes"},
+   {SW_TLS, "cmd:fail-exit", {"cmd:fail-exit", "cmd:fail", "cmd:fail_exit"}, "yes"},
    {SW_NONE, "ftp:too-many-re", {"ftp:too-many-re", "ftp:too-many", "ftp:too_many_re"}, "x"},
    {SW_NONE, "mirror:exclude-regex", {"mirror:exclude-regex", "mirror:exclude-re", "mirror:exclude_regex"}, "x"},
    {SW_NONE, "torrent:retracker", {"torrent:retracker", "torrent:retr", "torrent:retracker"}, "http://t.example/"},
@@ -891,7 +971,7 @@ static void test_login_settings_need_a_host_closure()
    using namespace lftp_api;
    // none of these names one host
    static const char *const bad[] = {
-      0, "", "*", "*.example.org", "a?c", "[ab]", "a\\b", "[::1]", "host.example/x", "u@host.example",
+      0, "", "*", "*.example.org", "a?c", "[ab]", "a\\b", "[::1]", "host.example/x",
       ";path=/", "*;path=/", "*.example.org;secure", "a?c;path=/x"
    };
    // tls and host exec do not lift the rule
@@ -919,6 +999,9 @@ static void test_login_settings_need_a_host_closure()
             item[1].value.set("sentinel-value");
             EXPECT_CODE(svc.ApplyBatch(item, 2), LFTP_API_ERR_INVALID_ARGUMENT);
          }
+         // only ftp:acct takes a user before the host: see the test below
+         if(strcmp(name, "ftp:acct") != 0)
+            EXPECT_CODE(svc.Set(name, "u@host.example", "u:pw"), LFTP_API_ERR_INVALID_ARGUMENT);
          // only the cookie setting takes a path after the host
          const char *with_path = "host.example;path=/x;secure";
          EXPECT_CODE(svc.Set(name, with_path, "s=1"), cookie ? LFTP_API_OK : LFTP_API_ERR_INVALID_ARGUMENT);
@@ -982,17 +1065,83 @@ static void test_login_settings_need_a_host_closure()
    assert(find_schema(schema, "dns:name")->requires_closure);
 }
 
+// ftp:acct also takes "user@host", split at the last '@': lftp looks for the
+// account of a login under that text first (Ftp::QueryStringWithUserAtHost()).
+static void test_acct_takes_user_at_host()
+{
+   using namespace lftp_api;
+   static const char *const good[] = {
+      "u@host.example", "john.doe@example.org@host.example", "anonymous@127.0.0.1",
+      "u@::1", "DOMAIN/u@host.example", "first last@host.example"
+   };
+   static const char *const bad[] = {
+      "@host.example", "u@", "@", "u@*", "u@*.example.org", "*@host.example", "u?@host.example",
+      "[u]@host.example", "u\\x@host.example", "a*@b@host.example", "u@a?c", "u@[::1]",
+      "u@host.example/x", "u@host.example;path=/", "u@-host"
+   };
+   static const char *const control[] = {"u\t@host.example", "u@host.example\n", "u\x7f@host.example"};
+
+   static const int rule_on[] = {SW_NONE, SW_TLS, SW_HOST};
+   for(size_t p = 0; p < sizeof(rule_on) / sizeof(rule_on[0]); p++) {
+      ApiPolicy policy;
+      set_switch(policy, rule_on[p]);
+      policy.Seal();
+      SettingsService svc(policy);
+      for(size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+         EXPECT_CODE(svc.Set("ftp:acct", good[i], "account-of-u"), LFTP_API_OK);
+         // the text lftp compares for this login, and not for another one
+         assert(!xstrcmp(ResMgr::Query("ftp:acct", good[i]), "account-of-u"));
+         const char *at = strrchr(good[i], '@');
+         xstring other;
+         other.setf("other%s", at);
+         assert(xstrcmp(ResMgr::Query("ftp:acct", other), "account-of-u"));
+         assert(xstrcmp(ResMgr::Query("ftp:acct", at + 1), "account-of-u"));
+         ApiSettingEntry e;
+         assert(svc.Get("ftp:acct", good[i], &e).ok());
+         assert(e.writable && !strcmp(e.effective_value, "***"));
+         EXPECT_CODE(svc.Unset("ftp:acct", good[i]), LFTP_API_OK);
+         ApiSettingMutation item;
+         item.name.set("ftp:acct");
+         item.closure.set(good[i]);
+         item.value.set("account-of-u");
+         EXPECT_CODE(svc.ApplyBatch(&item, 1), LFTP_API_OK);
+         item.unset = true;
+         EXPECT_CODE(svc.ApplyBatch(&item, 1), LFTP_API_OK);
+      }
+      for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+         EXPECT_CODE(svc.Set("ftp:acct", bad[i], "sentinel-value"), LFTP_API_ERR_INVALID_ARGUMENT);
+         EXPECT_CODE(svc.Unset("ftp:acct", bad[i]), LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      for(size_t i = 0; i < sizeof(control) / sizeof(control[0]); i++) {
+         EXPECT_CODE(svc.Set("ftp:acct", control[i], "sentinel-value"), LFTP_API_ERR_INVALID_ARGUMENT);
+         EXPECT_CODE(svc.Unset("ftp:acct", control[i]), LFTP_API_ERR_INVALID_ARGUMENT);
+      }
+      // the other login settings are matched against the host alone
+      EXPECT_CODE(svc.Set("http:authorization", "u@host.example", "u:pw"), LFTP_API_ERR_INVALID_ARGUMENT);
+      EXPECT_CODE(svc.Set("http:cookie", "u@host.example", "s=1"), LFTP_API_ERR_INVALID_ARGUMENT);
+
+      BookmarkAliasCacheService aliases(policy);
+      const lftp_api_err_t refused = rule_on[p] == SW_HOST ? LFTP_API_OK : LFTP_API_ERR_POLICY_DENIED;
+      expect_alias(aliases, "set ftp:acct/u@host.example secret", LFTP_API_OK);
+      expect_alias(aliases, "set ftp:acct/*@host.example secret", refused);
+      expect_alias(aliases, "set ftp:acct/u@*.example.org secret", refused);
+      expect_alias(aliases, "set http:authorization/u@host.example x", refused);
+   }
+}
+
 int main(int argc, char **argv)
 {
    static char fallback_prog[] = "api-settings";
    program_name = argc > 0 ? argv[0] : fallback_prog;
    // first: it loads the modules, so that later tests see every setting
    test_every_setting_is_classified();
+   test_classes_are_the_expected_ones();
    test_unlisted_setting_is_closed();
    test_regex_settings_closed();
    test_setting_classes();
    test_class_is_decided_first();
    test_login_settings_need_a_host_closure();
+   test_acct_takes_user_at_host();
    test_schema_and_crud();
    test_review_focus_security_guards();
    test_atomic_batch_rollback();

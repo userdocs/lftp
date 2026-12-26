@@ -45,7 +45,8 @@ typedef enum lftp_api_err {
    Tier 2: a switch set before sealing (lftp_api_policy_allow_login_routing,
    lftp_api_policy_allow_tls_trust_mutation), or, for the settings which hold
    regular expressions, torrent:retracker and api:*, nothing: they are changed
-   in lftp's configuration only.
+   in lftp's configuration only. Only the lftp program reads lftp.conf and rc:
+   a program which links the library must load such a value itself.
    Tier 3: a setting which runs a program (lftp_api_policy_allow_host_exec), and
    every setting which the list does not name, which no switch opens. */
 typedef enum lftp_api_tier {
@@ -70,9 +71,10 @@ typedef struct lftp_api_ctx lftp_api_ctx_t;
    without a closure, or the setting holds a login (http:authorization,
    http:cookie, ftp:acct) and login routing is not allowed: then set and unset
    need a closure which names one host, without '*', '?', '[' or a backslash
-   (http:cookie: "host", "host;path=/dir" or "host;secure"), and anything else
-   is LFTP_API_ERR_INVALID_ARGUMENT. The writable of a setting entry is about
-   the closure of that entry. */
+   (http:cookie: "host", "host;path=/dir" or "host;secure"; ftp:acct: also
+   "user@host", split at the last '@', the user not empty and without those
+   characters), and anything else is LFTP_API_ERR_INVALID_ARGUMENT. The writable
+   of a setting entry is about the closure of that entry. */
 typedef struct lftp_api_setting_schema {
    const char *name;
    const char *default_value;
@@ -155,6 +157,10 @@ int lftp_api_ctx_step(lftp_api_ctx_t *ctx);
 
 /* System & diagnostics (ver, capabilities, tasks, debug level) */
 lftp_api_err_t lftp_api_system_get_info(lftp_api_ctx_t *ctx, lftp_api_system_info_t *out_info);
+/* level: 0 (off) to 10, else LFTP_API_ERR_INVALID_ARGUMENT. It writes
+   log:enabled and log:level for the debug log, so it needs what they need:
+   without lftp_api_policy_allow_tls_trust_mutation() it is
+   LFTP_API_ERR_POLICY_DENIED and nothing changes. */
 lftp_api_err_t lftp_api_system_set_debug_level(lftp_api_ctx_t *ctx, int level);
 
 /* Settings API */

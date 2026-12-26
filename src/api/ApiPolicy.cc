@@ -308,7 +308,7 @@ const ApiSettingRule kSettingRules[] = {
    {"cmd:at-terminate", HOST, 0, 0, 0},
    {"cmd:at-finish", HOST, 0, 0, 0},
    {"cmd:at-queue-finish", HOST, 0, 0, 0},
-   {"cmd:fail-exit", PLAIN, 0, 0, 0},
+   {"cmd:fail-exit", TRUST, 0, 0, 0},
    {"cmd:verbose", PLAIN, 0, 0, 0},
    {"cmd:interactive", PLAIN, 0, 0, 0},
    {"cmd:show-status", PLAIN, 0, 0, 0},
@@ -316,7 +316,7 @@ const ApiSettingRule kSettingRules[] = {
    {"cmd:move-background-detach", PLAIN, 0, 0, 0},
    {"cmd:set-term-status", PLAIN, 0, 0, 0},
    {"cmd:term-status", PLAIN, 0, 0, 0},
-   {"cmd:trace", PLAIN, 0, 0, 0},
+   {"cmd:trace", TRUST, 0, 0, 0},
    {"cmd:parallel", PLAIN, 0, 0, 0},
    {"cmd:queue-parallel", PLAIN, 0, 0, 0},
    {"cmd:cls-exact-time", PLAIN, 0, 0, 0},
@@ -1055,16 +1055,28 @@ bool ApiPolicy::NeedsHostClosure(const char *canonical_name) const
 // Whether the closure of a login setting matches one host only. ResMgr matches a
 // closure with fnmatch() against the host name. http:cookie takes
 // "host;path=...;secure" instead, where an empty host matches every one
-// (Http::CookieClosureMatch()).
+// (Http::CookieClosureMatch()). ftp:acct also takes "user@host", one user on
+// one host: lftp asks for the account under that text first
+// (Ftp::QueryStringWithUserAtHost()). A host holds no '@', so the last one ends
+// the user.
 static bool closure_names_one_host(const char *canonical_name, const char *closure)
 {
    if(!closure)
       return false;
-   xstring host(closure);
+   const char *host_part = closure;
+   const char *at = strcmp(canonical_name, "ftp:acct") == 0 ? strrchr(closure, '@') : 0;
+   if(at) {
+      xstring user;
+      user.nset(closure, static_cast<int>(at - closure));
+      if(at == closure || strpbrk(user.get(), "*?[\\") || has_control_char(user.get()))
+         return false;
+      host_part = at + 1;
+   }
+   xstring host(host_part);
    if(strcmp(canonical_name, "http:cookie") == 0) {
-      const char *semi = strchr(closure, ';');
+      const char *semi = strchr(host_part, ';');
       if(semi)
-         host.truncate(static_cast<size_t>(semi - closure));
+         host.truncate(static_cast<size_t>(semi - host_part));
    }
    // CheckHost() takes "[v6]", which fnmatch() reads as a set of characters.
    return !strpbrk(host.get(), "*?[\\") && ApiPolicy::CheckHost(host.get()).ok();
