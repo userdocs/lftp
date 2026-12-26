@@ -115,4 +115,4 @@ After Task 8 the user ordered a second round, Tasks 9 to 15 ("Accept all", "Acce
 ### Task 18: Replies of servers are checked before use
 
 - [x] 18A: SFTP, ssh, FISH, FTP, HTTP proxies for FTP, authentication challenges: lengths, counts, addresses and line sizes.
-- [ ] 18B: HTTP replies: chunk sizes, content lengths, PROPFIND documents, header sizes.
+- [x] 18B: HTTP replies: chunk sizes, content lengths, PROPFIND documents, header sizes.
