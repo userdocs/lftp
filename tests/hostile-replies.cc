@@ -2692,6 +2692,8 @@ static const char CHUNKED_GZIP[] =
 
 static bool part_reply(int fd, const char *mode, long long from, int connection, int request);
 
+static xstring asked_line;   // the first line of the request which is answered
+
 // The "pieces" modes: an answer holds at most a few bytes of the 20 of the file.
 static bool pieces_reply(int fd, const char *mode, const xstring &sent, int connection, int request)
 {
@@ -2750,6 +2752,35 @@ static bool http_reply(int fd, const char *mode, const xstring &method, const xs
    xstring text, big;
 
 #define IS(m) (!strcmp(mode, m))
+   // the answers to PROPFIND about "f" and about "g", some of them cut
+   if(!strncmp(mode, "propfind-", 9)) {
+      static int answers, about[2];
+      const int g = strstr(asked_line, "/g ") != 0;
+      answers++;
+      const bool first = (++about[g] == 1);
+      static const char DOC_F[] = XML_HEAD "<response><href>/f</href>" XML_FILE("7") "</response>" XML_TAIL;
+      static const char DOC_G[] = XML_HEAD "<response><href>/g</href>" XML_FILE("9") "</response>" XML_TAIL;
+      const char *const answer = g ? DOC_G : DOC_F;
+      const size_t len = strlen(answer);
+      static const char MULTI[] = "207 Multi-Status";
+      if(IS("propfind-cut")) {
+         if(first && !g) {
+            reply_head(fd, MULTI, "Content-Type: text/xml\r\n", static_cast<long long>(len))
+               && write_all(fd, answer, len / 2);
+            return false;
+         }
+         return reply_body(fd, MULTI, "Content-Type: text/xml\r\n", answer, len);
+      }
+      // compressed, and only the end of the connection ends a body
+      const Gzip z(answer, len);
+      // at the same place for both files, or at another one each time
+      const size_t cut = IS("propfind-gzip-cut-moving") ? 40 + static_cast<size_t>(answers)
+                         : first                       ? 40
+                                                        : z.length();
+      reply_head(fd, MULTI, "Connection: close\r\nContent-Type: text/xml\r\nContent-Encoding: gzip\r\n", -1)
+         && write_all(fd, z.get(), cut);
+      return false;
+   }
    if(!strncmp(mode, "pieces", 6))
       return pieces_reply(fd, mode, sent, connection, request);
    // a question about "f" is refused, the one about "g" is answered
@@ -3046,6 +3077,18 @@ static bool gzip_reply(int fd, const char *mode, long long from, int connection)
       reply_head(fd, "200 OK", "Connection: close\r\nContent-Encoding: gzip\r\n", -1) && write_all(fd, z.get(), size);
       return false;
    }
+   // cut at another place each time
+   if(IS("gzip-short-moving")) {
+      reply_head(fd, "200 OK", "Connection: close\r\nContent-Encoding: gzip\r\n", -1)
+         && write_all(fd, z.get(), half + static_cast<size_t>(connection));
+      return false;
+   }
+   // two answers with no byte of a body
+   if(IS("gzip-nothing-twice")) {
+      reply_head(fd, "200 OK", "Connection: close\r\nContent-Encoding: gzip\r\n", -1)
+         && (connection > 2 ? write_all(fd, z.get(), size) : true);
+      return false;
+   }
    if(IS("gzip-short-chunked")) {
       put(fd, CHUNKED_GZIP) && put_chunk(fd, z.get(), half) && put(fd, "0\r\n\r\n");
       return false;
@@ -3206,6 +3249,7 @@ static void serve_reply(int fd, const char *mode)
    for(int request = 1;; request++) {
       if(!net_line(fd, line))
          return;
+      asked_line.set(line);
       const char *space = strchr(line, ' ');
       method.nset(line, space ? static_cast<int>(space - line.get()) : static_cast<int>(line.length()));
       long long body = 0, from = -1;
@@ -3313,6 +3357,14 @@ static void read_from(FileAccess *fa, const char *file, off_t pos, Result &r, do
    buf.Get(&b, &len);
    if(len > 0)
       r.data.nset(b, len);
+}
+
+static int count_of(const xstring &log, const char *what)
+{
+   int n = 0;
+   for(const char *p = log.get(); p && (p = strstr(p, what)) != 0; p += strlen(what))
+      n++;
+   return n;
 }
 
 static void http_fetch(const char *mode, Result &r, off_t pos = 0, double seconds = 8)
@@ -3662,14 +3714,6 @@ static void read_pieces(const char *mode, off_t pos, off_t limit, Result &r, off
    fa->Close();
 }
 
-static int count_of(const xstring &log, const char *what)
-{
-   int n = 0;
-   for(const char *p = log.get(); p && (p = strstr(p, what)) != 0; p += strlen(what))
-      n++;
-   return n;
-}
-
 static void http_pieces(const char *mode, off_t limit, const char *data, const char *asked)
 {
    // a request for the rest does not wait
@@ -3810,6 +3854,51 @@ static void http_416_info()
    fa->Close();
 }
 
+static const char CUT_GZIP[] = "compressed data of the server ends too early";
+
+// The sizes of "f" and "g", asked for with PROPFIND.
+static void http_sizes(const char *mode, bool known, int requests_expected)
+{
+   ResMgr::Set("http:use-propfind", 0, "yes");
+   ResMgr::Set("net:max-retries", 0, "3");
+   ResMgr::Set("net:reconnect-interval-base", 0, "0");
+   const HttpServer server = reply_server(mode);
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   FileSet set;
+   static const char *const names[] = { "f", "g" };
+   for(int i = 0; i < 2; i++) {
+      FileInfo *fi = new FileInfo(names[i]);
+      fi->Need(fi->SIZE);
+      set.Add(fi);
+   }
+   fa->GetInfoArray(&set);
+   Result r;
+   finish(fa.get_non_const(), r, 8);
+   const FileInfo *f = set.FindByName("f");
+   const FileInfo *g = set.FindByName("g");
+   if(known) {
+      CHECK(r.code == 0);
+      CHECK(f && f->Has(f->SIZE) && f->size == 7);
+      CHECK(g && g->Has(g->SIZE) && g->size == 9);
+   } else {
+      CHECK(r.code != TIMED_OUT && r.code < 0);
+      CHECK(strstr(r.err, CUT_GZIP));
+   }
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(count_of(requests, "PROPFIND\n") == requests_expected);
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "%s", requests.get());
+   }
+   fa->Close();
+}
+// an answer which is cut part-way is read again from its start
+static void http_propfind_cut() { http_sizes("propfind-cut", true, 3); }
+// the places where compressed answers were cut are counted for each file
+static void http_propfind_cut_each_file() { http_sizes("propfind-gzip-cut-each", true, 4); }
+static void http_propfind_cut_elsewhere() { http_sizes("propfind-gzip-cut-moving", false, 3); }
+
 static void http_416_unasked() { http_refused("416-unasked", "range which was not asked for"); }
 
 // No change has a range: with such a reply it was not done.
@@ -3888,8 +3977,6 @@ static void gzip_fails(const char *mode, const char *what = 0, off_t pos = 0)
       tell(r);
 }
 
-static const char CUT_GZIP[] = "compressed data of the server ends too early";
-
 static void http_gzip_resume() { gzip_file("gzip-whole", 30000); }
 static void http_gzip_lost() { gzip_file("gzip-lost"); }
 static void http_gzip_lost_416() { gzip_file("gzip-lost-416"); }
@@ -3899,10 +3986,11 @@ static void http_gzip_range_part() { gzip_fails("gzip-range-part", "part of the 
 static void http_gzip_short_close() { gzip_fails("gzip-short-close"); }
 
 // As a file copy reads: what comes again from the start is taken from there.
-static void http_gzip_short_close_reread()
+// The number of requests which were made.
+static int reread(const char *mode)
 {
    ResMgr::Set("net:max-retries", 0, "3");
-   const HttpServer server = reply_server("gzip-short-close");
+   const HttpServer server = reply_server(mode);
    SMTaskRef<FileAccess> fa(net_session("http", server.port));
    fa->RereadManual();
    fa->Open("f", FA::RETRIEVE);
@@ -3928,6 +4016,32 @@ static void http_gzip_short_close_reread()
    CHECK(code < 0 && code != TIMED_OUT);
    if(failures)
       fprintf(stderr, "  code %d\n", code);
+   xstring requests;
+   requests_of(server, requests);
+   return count_of(requests, "GET\n");
+}
+
+static void http_gzip_short_close_reread() { reread("gzip-short-close"); }
+static void http_gzip_short_moving_reread() { CHECK(reread("gzip-short-moving") == 3); }
+
+// A body of which nothing came is no place where it was cut: it is asked for
+// again as often as net:max-retries says.
+static void http_gzip_nothing_twice() { gzip_file("gzip-nothing-twice"); }
+static void http_gzip_nothing_tries()
+{
+   ResMgr::Set("net:max-retries", 0, "3");
+   const HttpServer server = reply_server("gzip-nothing-close");
+   SMTaskRef<FileAccess> fa(net_session("http", server.port));
+   Result r;
+   read_from(fa.get_non_const(), "f", 0, r);
+   CHECK(r.code != TIMED_OUT && r.code < 0);
+   xstring requests;
+   requests_of(server, requests);
+   CHECK(count_of(requests, "GET\n") == 3);
+   if(failures) {
+      tell(r);
+      fprintf(stderr, "%s", requests.get());
+   }
 }
 
 static void http_gzip_short_close_once() { gzip_file("gzip-short-close-once"); }
@@ -4348,6 +4462,8 @@ static const Case cases[] = {
    CASE(http_part_limit), CASE(http_part_short_of_limit), CASE(http_part_repeated), CASE(http_part_nothing_in_it),
    CASE(http_part_nothing_in_chunks),
    CASE(http_416_complete), CASE(http_416_without_size), CASE(http_416_unasked), CASE(http_416_change), CASE(http_416_info),
+   CASE(http_propfind_cut), CASE(http_propfind_cut_each_file), CASE(http_propfind_cut_elsewhere),
+   CASE(http_gzip_short_moving_reread), CASE(http_gzip_nothing_twice), CASE(http_gzip_nothing_tries),
    CASE(http_gzip_resume), CASE(http_gzip_lost), CASE(http_gzip_lost_416), CASE(http_gzip_resume_416),
    CASE(http_gzip_lost_refused), CASE(http_gzip_range_part), CASE(http_gzip_short_close),
    CASE(http_gzip_short_close_once), CASE(http_gzip_short_close_reread), CASE(http_gzip_short_chunked), CASE(http_gzip_short_length),

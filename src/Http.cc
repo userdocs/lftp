@@ -1021,7 +1021,12 @@ void Http::SendRequest(const char *connection,const char *f)
 
    case ARRAY_INFO:
       if(use_propfind_now)
+      {
+	 // the answer is read from its start, not from where a cut one had got to
+	 pos=real_pos=0;
+	 entity_size=NO_SIZE;
 	 SendPropfind(efile,0);
+      }
       else
 	 SendMethod("HEAD",efile);
       break;
@@ -1071,10 +1076,19 @@ void Http::SendRequest(const char *connection,const char *f)
    conn->send_buf->SetPos(0);
 }
 
+// A query about several files goes to the next one. What was counted for the
+// file before it is not counted for this one.
+FileInfo *Http::NextFileForInfo()
+{
+   cut_at=-1;
+   cut_streams=0;
+   return fileset_for_info->next();
+}
+
 int Http::SendArrayInfoRequest()
 {
    // skip to next needed file
-   for(FileInfo *fi=fileset_for_info->curr(); fi; fi=fileset_for_info->next())
+   for(FileInfo *fi=fileset_for_info->curr(); fi; fi=NextFileForInfo())
       if(fi->need)
 	 break;
    if(array_send<fileset_for_info->curr_index())
@@ -1117,7 +1131,7 @@ void Http::ProceedArrayInfo()
    for(;;)
    {
       // skip to next needed file
-      FileInfo *fi=fileset_for_info->next();
+      FileInfo *fi=NextFileForInfo();
       if(!fi || fi->need)
 	 break;
    }
@@ -1692,7 +1706,7 @@ int Http::Do()
 	    return MOVED;
 	 }
 	 if(propfind_fatal)
-	    fileset_for_info->next();
+	    NextFileForInfo();
 	 Disconnect();
 	 return MOVED;
       }
@@ -2420,7 +2434,7 @@ int Http::Do()
 	 if(mode==ARRAY_INFO)
 	 {
 	    if(!H_TRANSIENT(status_code))
-	       fileset_for_info->next();
+	       NextFileForInfo();
 	    Disconnect();
 	    DontSleep();
 	 }
@@ -2814,7 +2828,8 @@ get_again:
 	 // the next time, but not if it ends at the same place again. Data
 	 // resets the count of tries, so these are counted here.
 	 const int max_retries=GetMaxRetries();
-	 if(body_size<0 && bytes_received!=cut_at
+	 // (of a body of which nothing came, there is no place where it ended)
+	 if(body_size<0 && (bytes_received==0 || bytes_received!=cut_at)
 	 && (max_retries<=0 || ++cut_streams<max_retries))
 	 {
 	    cut_at=bytes_received;

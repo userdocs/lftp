@@ -105,6 +105,7 @@ class Http : public NetAccess
       }
    int SendArrayInfoRequest(); // returns count of sent requests
    void ProceedArrayInfo();
+   FileInfo *NextFileForInfo();
    void SendPropfind(const xstring& efile,int depth);
    void SendPropfindBody();
    static const xstring& FormatLastModified(time_t);
@@ -193,6 +194,7 @@ class Http : public NetAccess
    bool StreamCutShort() const;
    void RefuseCutStream();
    // Compressed bodies of this file which ended too early with the connection.
+   // (A query about several files counts for each of them.)
    off_t cut_at;	   // where the last one ended; <0: none did
    int cut_streams;
    bool entity_date_set;
